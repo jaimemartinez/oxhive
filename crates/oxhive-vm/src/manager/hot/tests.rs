@@ -88,7 +88,7 @@ async fn places(e: &Entry) -> Vec<String> {
 async fn content(m: &Manager, file: &Path, at: u64) -> u8 {
     use std::io::{Read, Seek, SeekFrom};
     let raw = m.data.join(format!("{}.raw", crate::auth::random_hex(4).unwrap()));
-    qemu::img(&m.tools, ["convert".as_ref(), "-O".as_ref(), "raw".as_ref(), file.as_os_str(), raw.as_os_str()]).await.unwrap();
+    qemu::img(&m.tools, ["convert".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-O".as_ref(), "raw".as_ref(), file.as_os_str(), raw.as_os_str()]).await.unwrap();
     let mut f = std::fs::File::open(&raw).unwrap();
     f.seek(SeekFrom::Start(at)).unwrap();
     let mut b = [0];
@@ -575,6 +575,61 @@ async fn a_confined_machine_is_handed_what_is_added() {
     std::fs::remove_dir_all(far).unwrap();
 }
 
+/// The kernel keeps what a confined QEMU was allowed to touch while it runs, whatever it is called and even
+/// if nobody has it open.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_running_machine_no_longer_has_takes_no_space() {
+    use super::super::storage::{When, discard, tests::watched};
+    use std::os::unix::fs::MetadataExt;
+    let d = Drives::new().await;
+    let m = d.lab.0.clone();
+    std::fs::write(m.iso_dir().join("big.iso"), vec![1; 4 << 20]).unwrap();
+    m.set_disc(100, Some("big.iso".into()), false).await.unwrap();
+    m.add_disk(100, new_disk()).await.unwrap();
+    // So that what is written is in the files that it has when it starts.
+    m.start(100).await.unwrap();
+    for disk in [0, 2] {
+        d.lab.fill(disk, 7, 8).await;
+    }
+    let e = m.entry(100).unwrap();
+    let report = e.runtime().unwrap().confinement.unwrap();
+    assert!(report.level != Level::None, "{report:?}");
+    let files = [disk_path(&m.vm_dir(100), 0), disk_path(&m.vm_dir(100), 2), m.iso_dir().join("big.iso")];
+    let seen = files.each_ref().map(|f| watched(f));
+    // Blocks of 512 bytes, and whether it has a name.
+    let left = |i: usize| seen[i].metadata().map(|f| (f.blocks(), f.nlink())).unwrap();
+    assert!((0..3).all(|i| left(i).0 >= 4 << 11 && left(i).1 == 1));
+
+    m.move_disk(100, 0, Some("a".into())).await.unwrap();
+    m.clean_leftovers().await;
+    {
+        let _obeys = Obeys::new(&e);
+        m.detach_disk(100, 2, false).await.unwrap();
+    }
+    m.delete_detached(100, 2).await.unwrap();
+    m.clean_leftovers().await;
+    m.set_disc(100, None, false).await.unwrap();
+    discard(&files[2], When::After).unwrap();
+    for (i, file) in files.iter().enumerate() {
+        assert!(!file.exists() && left(i).0 < 64 && left(i).1 == 0, "{}: {:?}", file.display(), left(i));
+    }
+    assert!(m.entry(100).unwrap().is_on());
+
+    // As if the server had died between emptying the old one and deleting it.
+    std::fs::write(&files[0], b"").unwrap();
+    let old = m.hold(vec![Manager::spot(100, 0, &None)]).unwrap();
+    std::mem::forget(old);
+    m.stop(100).await.unwrap();
+    m.disconnect().await;
+    let second = Lab::open(&d.lab.1);
+    second.clean_leftovers().await;
+    let now = second.disk_file(&second.entry(100).unwrap().vm(), 0).unwrap();
+    assert!(!files[0].exists() && now.starts_with(d.root.0.join("a")), "{}", now.display());
+    assert_eq!(content(&second, &now, 0).await, 7);
+    second.disconnect().await;
+}
+
 /// Nothing here takes memory, as in a system without the driver. The processors QEMU adds by itself.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
@@ -720,6 +775,7 @@ async fn updating_moves_no_device_of_the_machines_there_were() {
     let mut old = Vm { shape: None, ..e.vm() };
     old.disks.iter_mut().for_each(|d| (d.seat, d.number) = (None, None));
     old.settings.networks.iter_mut().for_each(|c| c.seat = None);
+    old.settings.give_back = None;
     m.save(&e, old.clone()).unwrap();
     let before = root_bus(&m, &old).await;
     m.start(100).await.unwrap();
@@ -756,7 +812,7 @@ fn whoever_adds_a_setting_says_what_it_does_to_a_running_machine() {
     let vm: Vm = serde_json::from_value(json!({ "id": 100, "disks": [], "settings": { "name": "a", "cores": 1, "memory_mib": 64 } })).unwrap();
     let old = vm.settings.clone();
     // Without `..`, so that a new one does not compile until it is here.
-    let Settings { name: _, cores, memory_mib, arch: _, iso: _, firmware: _, boot: _, secure_boot, tpm, networks: _, autostart: _, screen, system: _, tags: _, note: _, resources: _, folders } = old.clone();
+    let Settings { name: _, cores, memory_mib, arch: _, iso: _, firmware: _, boot: _, secure_boot, tpm, networks: _, autostart: _, screen, system: _, tags: _, note: _, resources: _, give_back: _, folders } = old.clone();
     let of = |s: Settings| differences(&vm, &s, true, None, &[]).len();
     for (what, new) in [
         ("cores", Settings { cores: cores + 1, ..old.clone() }),

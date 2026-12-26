@@ -4,29 +4,29 @@
 use crate::compile::{NodeConfig, Tap, compile};
 use crate::error::{Error, Result};
 use crate::host::{Env, Host};
+pub use crate::kept::Saved;
+use crate::kept::{read_journal, write_journal};
 use crate::model::{Desired, Key, VXLAN_OVERHEAD};
 use crate::plan::{Joined, LinkKind, NodeState, Step, plan};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Which files say what is in effect: each is written anew every time.
+/// Which files say what is in effect: each is written anew every time. The number is `APPLIED`.
 #[cfg(target_os = "linux")]
-pub(crate) type Stamp = [Option<(u64, u64, i64, i64)>; 2];
+pub(crate) type Stamp = ([Option<(u64, u64, i64, i64)>; 2], u64);
+
+/// How many times this process has put the networks as they are declared. With the drive full the files stay
+/// as they were, and whoever waits for the networks still has to know.
+static APPLIED: AtomicU64 = AtomicU64::new(0);
 
 pub const MIN_CONFIRM: u64 = 2;
 pub const MAX_CONFIRM: u64 = 3600;
 /// What a question waits for a change that is being made.
 const SETTLES: Duration = Duration::from_secs(5);
-
-/// Last declaration applied (and confirmed, if that was needed).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Saved {
-    pub desired: Desired,
-    pub accept_risk: bool,
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Journal {
@@ -119,9 +119,22 @@ fn uptime() -> Option<u64> {
 
 /// Atomic replacement: after a power cut there is the old file or the new one, never half.
 pub(crate) fn write_atomic(path: &Path, v: &impl Serialize) -> Result<()> {
+    write_whole(path, &serde_json::to_vec_pretty(v)?)
+}
+
+pub(crate) fn write_whole(path: &Path, text: &[u8]) -> Result<()> {
+    let done = replace(path, text);
+    // Nothing new to write: a full drive does not matter then. It is tried anyway, because others look at when it was written.
+    if done.is_err() && std::fs::read(path).is_ok_and(|b| b == text) {
+        return Ok(());
+    }
+    done
+}
+
+fn replace(path: &Path, text: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp");
     let mut f = File::create(&tmp)?;
-    std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(v)?)?;
+    std::io::Write::write_all(&mut f, text)?;
     f.sync_all()?;
     drop(f);
     std::fs::rename(&tmp, path)?;
@@ -179,7 +192,7 @@ pub fn check(want: &NodeState, steps: &[Step], env: &Env) -> Result<Vec<String>>
     let mut missing_ip = Vec::new();
     for l in want.links.values() {
         match &l.kind {
-            LinkKind::Bridge | LinkKind::Bond { .. } | LinkKind::Tap { .. } | LinkKind::Cable | LinkKind::Door | LinkKind::Mesh | LinkKind::Tunnel { .. } | LinkKind::Giver => {}
+            LinkKind::Bridge | LinkKind::Bond { .. } | LinkKind::Tap { .. } | LinkKind::Cable | LinkKind::Door | LinkKind::Front | LinkKind::Mesh | LinkKind::Tunnel { .. } | LinkKind::Giver => {}
             LinkKind::Vlan { parent: p, .. } => parent(p, l.mtu),
             LinkKind::Vxlan { local, .. } => match env.addresses.get(local) {
                 Some(i) => parent(i, l.mtu + VXLAN_OVERHEAD),
@@ -238,9 +251,6 @@ impl<H: Host> Engine<H> {
     fn journal(&self) -> PathBuf {
         self.dir.join("change.json")
     }
-    fn saved(&self) -> PathBuf {
-        self.dir.join("applied.json")
-    }
 
     pub fn key_file(dir: &Path) -> PathBuf {
         dir.join("nodes.key")
@@ -279,19 +289,15 @@ impl<H: Host> Engine<H> {
         Ok(f)
     }
 
-    pub fn current(&self) -> Result<Option<Saved>> {
-        read_json(&self.saved())
-    }
-
     /// The change waiting for confirmation and the time it has left.
     pub fn pending(&self) -> Result<Option<Pending>> {
-        let j = read_json::<Journal>(&self.journal())?;
+        let j = read_journal::<Journal>(&self.journal())?;
         Ok(j.and_then(|j| Some(Pending { seconds: j.left()?, id: j.id })))
     }
 
     /// What the node should look like now: also a change that is not confirmed yet.
     pub(crate) fn in_effect(&self) -> Result<Option<Saved>> {
-        let j = read_json::<Journal>(&self.journal())?.filter(|j| j.deadline.is_some() && !j.is_of_another_boot());
+        let j = read_journal::<Journal>(&self.journal())?.filter(|j| j.deadline.is_some() && !j.is_of_another_boot());
         Ok(j.map(|j| j.next).or(self.current()?))
     }
 
@@ -316,7 +322,9 @@ impl<H: Host> Engine<H> {
     #[cfg(target_os = "linux")]
     pub(crate) fn stamp(&self) -> Stamp {
         use std::os::unix::fs::MetadataExt;
-        [self.journal(), self.saved()].map(|p| std::fs::metadata(p).ok().map(|m| (m.ino(), m.len(), m.mtime(), m.mtime_nsec())))
+        // First the number: read after the files, it could tell a change that they do not have yet.
+        let applied = APPLIED.load(Ordering::Relaxed);
+        ([self.journal(), self.saved()].map(|p| std::fs::metadata(p).ok().map(|m| (m.ino(), m.len(), m.mtime(), m.mtime_nsec()))), applied)
     }
 
     /// Physical interfaces that the last applied declaration attached to a switch.
@@ -417,7 +425,8 @@ impl<H: Host> Engine<H> {
     }
 
     pub fn apply(&self, desired: &Desired, opts: &Options, guard: Guard) -> Result<Applied> {
-        self.apply_with(|_| Ok(desired.clone()), opts, guard)
+        // What cannot be given is not in a declaration, so nobody took it out of this one.
+        self.apply_with(|now| Ok(Desired { broken: now.map(|n| n.broken).unwrap_or_default(), ..desired.clone() }), opts, guard)
     }
 
     /// `make` gets the last applied declaration, which nobody else can change meanwhile.
@@ -457,7 +466,7 @@ impl<H: Host> Engine<H> {
         physical.extend(cfg.state.joined.keys().cloned());
         let next = Saved { desired: desired.clone(), accept_risk: !p.risks.is_empty() || kept_risk };
         if p.steps.is_empty() {
-            write_atomic(&self.saved(), &next)?;
+            self.save(&next)?;
             return Ok(Applied { changed: false, warnings: p.warnings, pending: None, taps: p.taps });
         }
         let links = p.steps.iter().any(|s| s.subject().is_some());
@@ -488,7 +497,15 @@ impl<H: Host> Engine<H> {
         let joined = &previous.joined;
         previous.cards.retain(|n, _| touched(n) && !joined.contains_key(n));
         let mut j = Journal { id: crate::api::random_hex(8)?, previous, creating: creating.collect(), physical, next, deadline: None, until: None, boot: boot() };
-        write_atomic(&self.journal(), &j)?;
+        if let Err(e) = write_journal(&self.journal(), &j) {
+            // After a reboot with the drive full, the network has to be there. What is put back is what is
+            // saved, so cut halfway it is only put back again.
+            let same = self.current()?.is_some_and(|s| s.desired == j.next.desired);
+            if timer.is_some() || before.is_some() || !same {
+                return Err(e);
+            }
+            eprintln!("WARNING: putting the network back without noting it first: {e}");
+        }
         if let Some((_, guard)) = &timer
             && let Err(e) = guard(&j.id)
         {
@@ -504,7 +521,7 @@ impl<H: Host> Engine<H> {
         Ok(match timer {
             Some((seconds, _)) => {
                 (j.deadline, j.until) = (Some(now() + seconds), uptime().map(|u| u + seconds));
-                write_atomic(&self.journal(), &j)?;
+                write_journal(&self.journal(), &j)?;
                 Some(Pending { id: j.id, seconds })
             }
             None => {
@@ -514,14 +531,18 @@ impl<H: Host> Engine<H> {
         })
     }
 
-    pub(crate) fn save(&self, s: &Saved) -> Result<()> {
-        write_atomic(&self.saved(), s)
-    }
-
     fn commit(&self, j: &Journal) -> Result<()> {
-        write_atomic(&self.saved(), &j.next)?;
-        std::fs::remove_file(self.journal())?;
-        Ok(())
+        if let Err(e) = self.save(&j.next) {
+            if self.current()?.is_none_or(|s| s.desired != j.next.desired) {
+                return Err(e);
+            }
+            eprintln!("WARNING: the network is as it was saved, but this could not be noted: {e}");
+        }
+        APPLIED.fetch_add(1, Ordering::Relaxed);
+        match std::fs::remove_file(self.journal()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
     }
 
     /// What counts is what the kernel says, not that the commands succeeded.
@@ -571,14 +592,14 @@ impl<H: Host> Engine<H> {
     /// returns its identifier.
     pub fn recover(&self) -> Result<Option<String>> {
         let _lock = self.lock()?;
-        match read_json::<Journal>(&self.journal())? {
+        match read_journal::<Journal>(&self.journal())? {
             Some(j) if j.left().is_some() => Ok(Some(j.id)),
             _ => self.recover_locked().map(|()| None),
         }
     }
 
     pub(crate) fn recover_locked(&self) -> Result<()> {
-        match read_json::<Journal>(&self.journal())? {
+        match read_journal::<Journal>(&self.journal())? {
             None => Ok(()),
             Some(j) if j.left().is_some() => {
                 Err(Error::conflict(format!("There is an unconfirmed change ({}). Confirm or revert it before applying another.", j.id)))
@@ -589,7 +610,7 @@ impl<H: Host> Engine<H> {
 
     pub fn confirm(&self, id: &str) -> Result<()> {
         let _lock = self.lock()?;
-        match read_json::<Journal>(&self.journal())? {
+        match read_journal::<Journal>(&self.journal())? {
             Some(j) if j.id == id && j.left().is_some() => self.commit(&j),
             _ => Err(Error::conflict("That change is no longer pending: it was confirmed or undone")),
         }
@@ -598,7 +619,7 @@ impl<H: Host> Engine<H> {
     /// Returns whether there was anything to undo.
     pub fn revert(&self) -> Result<bool> {
         let _lock = self.lock()?;
-        let j = read_json::<Journal>(&self.journal())?;
+        let j = read_journal::<Journal>(&self.journal())?;
         j.map(|j| self.undo(&j)).transpose().map(|r| r.is_some())
     }
 
@@ -608,7 +629,7 @@ impl<H: Host> Engine<H> {
         loop {
             let wait = {
                 let _lock = self.lock()?;
-                match read_json::<Journal>(&self.journal())? {
+                match read_journal::<Journal>(&self.journal())? {
                     Some(j) if j.id == id => match j.left() {
                         Some(s) => s,
                         None => match self.undo(&j) {
@@ -625,5 +646,35 @@ impl<H: Host> Engine<H> {
             // In short naps, so it also ends soon after a confirmation.
             std::thread::sleep(Duration::from_secs(wait.min(1)));
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::host::Simulated;
+
+    /// Remote access, the services and the addresses wait for this to go on.
+    #[test]
+    fn it_is_known_that_the_networks_are_back_also_with_the_drive_full() {
+        let dir = std::env::temp_dir().join(format!("oxhive-back-{}", crate::api::random_hex(6).unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let e = Engine { host: Simulated::default(), dir: dir.clone(), node: "a".into() };
+        let d = serde_json::from_value(serde_json::json!({ "nodes": [{ "name": "a", "ip": "0.0.0.0", "mtu": 1500 }], "networks": [{ "name": "lan", "kind": { "local": { "node": "a" } }, "cidrs": ["10.4.0.0/24"] }], "ports": [] })).unwrap();
+        e.apply(&d, &Options::default(), &|_| Ok(())).unwrap();
+        for full in [false, true] {
+            e.host.0.lock().unwrap().0 = NodeState::default();
+            if full {
+                std::fs::create_dir(dir.join("applied.tmp")).unwrap();
+                std::fs::create_dir(dir.join("change.tmp")).unwrap();
+            }
+            let (files, applied) = e.stamp();
+            assert!(e.restore().unwrap().unwrap().changed);
+            let after = e.stamp();
+            assert!(after.0 == files || !full, "the drive was not full");
+            assert!(after.0 != files || full, "a file that is written says so");
+            assert!(after.1 > applied);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

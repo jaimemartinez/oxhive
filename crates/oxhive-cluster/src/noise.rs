@@ -232,7 +232,16 @@ pub async fn serve(listener: TcpListener, node: Arc<Node>) {
 
 enum Incoming {
     Node { conn: Connection, key: PublicKey, first: Request },
-    Invitee { conn: Connection, key: PublicKey, data: NodeSpec },
+    Invitee { conn: Connection, key: PublicKey, data: Newcomer },
+}
+
+#[derive(Serialize, Deserialize)]
+struct Newcomer {
+    #[serde(flatten)]
+    data: NodeSpec,
+    /// Of an earlier cluster. An earlier version does not say it, nor looks at it.
+    #[serde(default)]
+    highest_epoch: u64,
 }
 
 async fn receive_handshake(mut s: TcpStream, node: &Node) -> io::Result<Incoming> {
@@ -301,8 +310,14 @@ enum Admission {
     Rejected(String),
 }
 
-async fn admit(mut c: Connection, key: PublicKey, data: NodeSpec, node: &Node) {
-    let r = match node.admit(data, key).await {
+async fn admit(mut c: Connection, key: PublicKey, new: Newcomer, node: &Node) {
+    let (at, epoch) = (node.view().at().0, new.highest_epoch);
+    if epoch > at {
+        let why = format!("it started machines with the number {epoch}, in a cluster of before, and this cluster is at {at}: they would not start. Raise this one with `oxhive-cluster go-on-alone --above {epoch}` on one node");
+        let _ = timeout(HANDSHAKE_TIMEOUT, c.send_json(&Admission::Rejected(why))).await;
+        return;
+    }
+    let r = match node.admit(new.data, key).await {
         Ok((id, nodes)) => Admission::Accepted { id, psk: node.identity().psk.clone(), nodes },
         Err(e) => Admission::Rejected(e.to_string()),
     };
@@ -310,14 +325,14 @@ async fn admit(mut c: Connection, key: PublicKey, data: NodeSpec, node: &Node) {
 }
 
 /// Spends an invite and returns this node's identity, not saved yet.
-pub async fn join_cluster(inv: &Invite, data: NodeSpec) -> Result<Identity> {
+pub async fn join_cluster(inv: &Invite, data: NodeSpec, highest_epoch: u64) -> Result<Identity> {
     data.validate().map_err(anyhow::Error::msg)?;
     let (private, public) = generate_keys();
     let mut c = timeout(HANDSHAKE_TIMEOUT, connect(&inv.peer, &private, &inv.secret, INVITEE, &inv.id))
         .await
         .context("the inviting node does not answer")?
         .context("the inviting node is unreachable or the invite no longer works")?;
-    c.send_json(&data).await?;
+    c.send_json(&Newcomer { data: data.clone(), highest_epoch }).await?;
     let r = timeout(Duration::from_secs(20), c.receive_json()).await.context("the inviting node does not answer")?;
     match r.context("the invite no longer works")? {
         Admission::Accepted { id, psk, nodes } => {

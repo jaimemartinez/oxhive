@@ -4,7 +4,7 @@
 //! treat both alike. The module runs them; here is what needs the other modules: their networks, when
 //! they start, and their backups. Only here do they start, because their ports have to exist before.
 
-use super::backup::{Busy, Job, blocking};
+use super::backup::{Busy, Job, blocking, fits};
 use super::measure::{Meter, unix};
 use super::shared::Plug;
 use super::*;
@@ -15,14 +15,20 @@ use crate::tasks::{Tasks, now};
 use anyhow::ensure;
 use oxhive_backup::{Backup, Meta, Repo, Source};
 use oxhive_box::client;
-use oxhive_box::proto::{Ask, Aside, BoxNetwork, Fault, Saved, State, Usage, Uses, View, Why, Wire, is_box};
+use oxhive_box::proto::{Ask, Aside, BoxNetwork, Fault, Saved, State, Usage, Uses, View, Volume, Why, Wire, is_box};
 use serde::de::DeserializeOwned;
 use std::collections::{HashMap, btree_map::Entry};
 use std::net::Ipv4Addr;
 use std::sync::OnceLock;
 
+mod tags;
+
 /// In the configuration of a backup: it is of a container.
 const CONTAINER: &str = "container";
+/// In a backup, the groups of the firewall where it was. An older one does not say.
+const GROUPS: &str = "groups";
+/// Enough for anybody; what a repository says is not believed without a limit.
+const MOST_GROUPS: usize = 64;
 /// For its programs to end by themselves.
 const GRACE: u32 = 30;
 const LOOK: Duration = Duration::from_secs(2);
@@ -45,6 +51,9 @@ pub(super) struct Boxes {
     stops: Mutex<Stops>,
     /// Held while the list of those that start with the node is read and changed.
     list: Mutex<()>,
+    tags: tags::Tags,
+    /// Held by whoever takes a snapshot of each one, from counting them until there is one more.
+    snapping: Mutex<BTreeMap<u32, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 #[derive(Clone, Default)]
@@ -89,8 +98,27 @@ struct Known {
     /// Why there is no news, if there is not.
     fault: Option<Fault>,
     heard: bool,
+    /// Also those of the last time. Nothing if nobody knows them.
+    volumes: Option<Vec<Volume>>,
+    /// They are of now, and not of the last time.
+    volumes_heard: bool,
+    /// Deleted here since the server started.
+    gone: BTreeSet<u32>,
     used: BTreeMap<u32, Measured>,
     tries: HashMap<u32, (usize, u64)>,
+}
+
+/// Of a container, for the alerts.
+pub(crate) struct Watched {
+    pub view: View,
+    /// How many times in a row it was started again.
+    pub tries: usize,
+    /// It is being started, or will be when its turn comes after the node started.
+    pub waiting: bool,
+    /// Used and size of its disk, if it is known now.
+    pub disk: Option<(u64, u64)>,
+    /// The same of each volume that it has.
+    pub volumes: BTreeMap<String, Option<(u64, u64)>>,
 }
 
 struct Measured {
@@ -133,6 +161,18 @@ pub(super) fn saved_in(b: &Backup) -> Option<Saved> {
     serde_json::from_value(b.meta.config[CONTAINER].clone()).ok()
 }
 
+/// Those of the firewall that have it, as the network module tells them.
+fn groups_with(state: &Value, id: u32) -> Vec<String> {
+    let me = format!("vm-{id}");
+    let has = |g: &&Value| g["vms"].as_array().is_some_and(|l| l.iter().any(|v| *v == me));
+    state["intent"]["groups"].as_array().into_iter().flatten().filter(has).filter_map(|g| g["name"].as_str().map(str::to_owned)).collect()
+}
+
+fn groups_in(b: &Backup) -> Vec<String> {
+    let all: Vec<String> = serde_json::from_value(b.meta.config[GROUPS].clone()).unwrap_or_default();
+    all.into_iter().filter(|g| is_safe_name(g, 63)).take(MOST_GROUPS).collect()
+}
+
 pub(super) fn is_of_box(b: &Backup) -> bool {
     b.meta.owner.parse().is_ok_and(is_box)
 }
@@ -146,6 +186,43 @@ impl Manager {
         let mut k = self.boxes.known.lock().unwrap();
         k.last = all.iter().map(|v| v.id).max().unwrap_or(0).max(last);
         k.all = all.into_iter().map(|v| (v.id, v)).collect();
+        drop(k);
+        self.load_tags();
+    }
+
+    fn left_file(&self) -> PathBuf {
+        self.data.join("containers-groups.json")
+    }
+
+    /// The groups where each restored one was before, until somebody decides about them.
+    fn left_groups(&self) -> BTreeMap<u32, Vec<String>> {
+        std::fs::read(self.left_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    /// A rule never lets in one that was restored until a person says so: here it is only remembered.
+    fn leave_groups(&self, id: u32, groups: Vec<String>) -> Result<()> {
+        let k = self.boxes.known.lock().unwrap();
+        let mut all = self.left_groups();
+        all.retain(|n, _| k.all.contains_key(n));
+        all.remove(&id);
+        if !groups.is_empty() {
+            all.insert(id, groups);
+        }
+        Ok(write_atomic(&self.left_file(), &serde_json::to_vec(&all)?)?)
+    }
+
+    pub fn forget_groups(&self, id: u32) -> Result<()> {
+        if !self.has_box(id) {
+            return Err(Error::not_found(format!("Container {id} does not exist")));
+        }
+        self.leave_groups(id, vec![])
+    }
+
+    /// What a restore says when it ends.
+    pub fn restored_note(&self, id: u32) -> Option<String> {
+        let groups = self.left_groups().contains_key(&id).then(|| "It is not in the groups of the firewall where it was: Networks offers to put it back".into());
+        let all: Vec<String> = door::made(id).into_iter().chain(groups).collect();
+        (!all.is_empty()).then(|| all.join(". "))
     }
 
     fn last_file(&self) -> PathBuf {
@@ -165,10 +242,9 @@ impl Manager {
         self.tell_box(ask, secs).await
     }
 
-    /// Without asking who may: only for what undoes an order that was allowed.
+    /// Without asking who may: only for what undoes an order that was allowed, and what the node asks for itself.
     async fn tell_box<T: DeserializeOwned + Send + 'static>(&self, ask: Ask, secs: u64) -> Result<T> {
-        let socket = self.boxes.socket.get().cloned().ok_or_else(|| told(Fault::new(Why::Absent, client::NOT_RUNNING)))?;
-        let got = tokio::task::spawn_blocking(move || client::ask(&socket, &ask, Duration::from_secs(secs))).await.context("internal failure")?.map_err(told)?;
+        let got = self.hear(ask, secs).await?.map_err(told)?;
         // It answers, so the list does not go on saying that it is not there.
         if self.boxes.known.lock().unwrap().fault.is_some() {
             let _ = self.look_at_boxes().await;
@@ -176,18 +252,36 @@ impl Manager {
         Ok(got)
     }
 
+    /// What the module answers, and nothing else.
+    async fn hear<T: DeserializeOwned + Send + 'static>(&self, ask: Ask, secs: u64) -> Result<std::result::Result<T, Fault>> {
+        Ok(match self.boxes.socket.get().cloned() {
+            Some(s) => tokio::task::spawn_blocking(move || client::ask(&s, &ask, Duration::from_secs(secs))).await.context("internal failure")?,
+            None => Err(Fault::new(Why::Absent, client::NOT_RUNNING)),
+        })
+    }
+
     // ---- Looking ----
 
     pub async fn look_at_boxes(&self) -> Result<()> {
-        let got = match self.boxes.socket.get().cloned() {
-            Some(s) => tokio::task::spawn_blocking(move || client::ask::<Vec<View>>(&s, &Ask::List {}, Duration::from_secs(20))).await.context("internal failure")?,
-            None => Err(Fault::new(Why::Absent, client::NOT_RUNNING)),
-        };
+        let got = self.hear(Ask::List {}, 20).await?;
+        let (changed, volumes) = self.learn_boxes(got)?;
+        if changed {
+            self.check_ports();
+        }
+        if volumes && let Err(e) = self.look_at_volumes().await {
+            // It is asked again the next time, and until then they are as they were.
+            eprintln!("Warning: the volumes of the containers are not known now: {}", e.message);
+        }
+        Ok(())
+    }
+
+    /// Whether they are not the same as before, and whether the volumes have still to be asked for.
+    fn learn_boxes(&self, got: std::result::Result<Vec<View>, Fault>) -> Result<(bool, bool)> {
         let mut k = self.boxes.known.lock().unwrap();
         let all: BTreeMap<u32, View> = match got {
             Ok(l) => l.into_iter().map(|v| (v.id, v)).collect(),
             Err(e) => {
-                k.fault = Some(e.clone());
+                (k.fault, k.volumes_heard) = (Some(e.clone()), false);
                 return Err(told(e));
             }
         };
@@ -203,42 +297,65 @@ impl Manager {
         }
         k.used.retain(|id, _| all.contains_key(id));
         (k.all, k.fault, k.heard) = (all, None, true);
-        drop(k);
-        if changed {
-            self.check_ports();
-        }
-        Ok(())
+        Ok((changed, !k.volumes_heard))
     }
 
-    fn show_box(&self, k: &Known, v: &View) -> Value {
+    /// `rules`: whether whoever asks may change those of the firewall. The others only know that there were groups.
+    fn show_box(&self, k: &Known, v: &View, left: &BTreeMap<u32, Vec<String>>, rules: bool) -> Value {
         let mut out = serde_json::to_value(v).unwrap_or_default();
         out.as_object_mut().map(|o| o.remove("identity"));
+        out["tags"] = json!(self.tags_of(v.id, &v.identity).unwrap_or_default());
         let fresh = k.used.get(&v.id).filter(|m| m.at.elapsed() < MEASURE * 3 && v.state != State::Stopped);
-        out["usage"] = fresh.map_or(Value::Null, |m| json!({ "cpu_percent": m.cpu, "memory": m.raw.memory, "tasks": m.raw.tasks, "disk_used": m.raw.disk.0, "disk_size": m.raw.disk.1 }));
+        out["usage"] = fresh.map_or(Value::Null, |m| json!({ "cpu_percent": m.cpu, "memory": m.raw.memory, "tasks": m.raw.tasks, "short": m.raw.short, "disk_used": m.raw.disk.0, "disk_size": m.raw.disk.1,
+            "volumes": m.raw.volumes.as_ref().map(|l| l.iter().map(|(n, v)| (n, json!({ "used": v.0, "size": v.1 }))).collect::<BTreeMap<_, _>>()) }));
         out["backup"] = self.boxes.busy.lock().unwrap().get(&v.id).map_or(Value::Null, |b| b.view());
+        out["was_in"] = left.get(&v.id).map_or(Value::Null, |g| if rules { json!(g) } else { json!([]) });
         out
     }
 
     /// `absent` where there are no containers, and that is no error.
-    pub fn boxes_view(&self, sees: impl Fn(u32) -> bool) -> Value {
+    pub fn boxes_view(&self, sees: impl Fn(u32) -> bool, rules: bool) -> Value {
+        let left = self.left_groups();
         let k = self.boxes.known.lock().unwrap();
         match &k.fault {
             Some(f) if f.why == Why::Absent && k.all.is_empty() => json!({ "state": "absent", "message": f.message }),
             Some(f) => json!({ "state": "error", "message": f.message }),
             None if !k.heard => json!({ "state": "absent" }),
-            None => json!({ "state": "ok", "data": k.all.values().filter(|v| sees(v.id)).map(|v| self.show_box(&k, v)).collect::<Vec<_>>() }),
+            None => json!({ "state": "ok", "data": k.all.values().filter(|v| sees(v.id)).map(|v| self.show_box(&k, v, &left, rules)).collect::<Vec<_>>() }),
         }
     }
 
-    pub async fn box_view(&self, id: u32) -> Result<Value> {
-        self.look_at_boxes().await?;
+    /// For the alerts. Without them, why, or nothing if nobody has looked yet.
+    pub(crate) fn watched_boxes(&self) -> std::result::Result<Vec<Watched>, Option<String>> {
+        let waiting = self.started().waiting;
         let k = self.boxes.known.lock().unwrap();
-        k.all.get(&id).map(|v| self.show_box(&k, v)).ok_or_else(|| Error::not_found(format!("Container {id} does not exist")))
+        match &k.fault {
+            Some(f) if f.why == Why::Absent && k.all.is_empty() => Ok(vec![]),
+            Some(f) => Err(Some(f.message.clone())),
+            None if !k.heard => Err(None),
+            None => Ok(k.all.values().map(|v| {
+                let used = k.used.get(&v.id).filter(|m| m.at.elapsed() < MEASURE * 3 && v.state != State::Stopped);
+                let volumes = v.settings.mounts.iter().map(|m| (m.volume.clone(), used.and_then(|u| u.raw.volumes.as_ref()?.get(&m.volume).copied()))).collect();
+                Watched { volumes, view: v.clone(), tries: k.tries.get(&v.id).map_or(0, |t| t.0), waiting: waiting.contains(&v.id), disk: used.map(|m| m.raw.disk) }
+            }).collect()),
+        }
+    }
+
+    pub async fn box_view(&self, id: u32, rules: bool) -> Result<Value> {
+        self.look_at_boxes().await?;
+        let left = self.left_groups();
+        let k = self.boxes.known.lock().unwrap();
+        k.all.get(&id).map(|v| self.show_box(&k, v, &left, rules)).ok_or_else(|| Error::not_found(format!("Container {id} does not exist")))
     }
 
     /// Those that run on this node, as of the last news: they never leave it by themselves.
     pub fn running_boxes(&self) -> Vec<(u32, String)> {
         self.boxes.known.lock().unwrap().all.values().filter(|v| v.state != State::Stopped).map(|v| (v.id, v.settings.name.clone())).collect()
+    }
+
+    /// Number and memory of those that run.
+    pub(super) fn boxes_memory(&self) -> Vec<(u32, u64)> {
+        self.boxes.known.lock().unwrap().all.values().filter(|v| v.state != State::Stopped).map(|v| (v.id, v.settings.memory_mib)).collect()
     }
 
     pub(super) fn known_box(&self, id: u32) -> Option<View> {
@@ -422,7 +539,12 @@ impl Manager {
         }
         self.release_id(id).await?;
         self.remember_gone_as(v.identity, id, &v.settings.name)?;
-        self.change_box::<()>(Ask::Delete { id }, 120).await?;
+        self.boxes.known.lock().unwrap().gone.insert(id);
+        if let Err(e) = self.change_box::<()>(Ask::Delete { id }, 120).await {
+            self.boxes.known.lock().unwrap().gone.remove(&id);
+            return Err(e);
+        }
+        self.forget_tags(id);
         let _ = std::fs::remove_file(self.box_history_file(id));
         Ok(())
     }
@@ -642,9 +764,14 @@ impl Manager {
         let id = v.id;
         // Known before starting: without knowing it, there would be one that anybody could delete.
         let protect = self.protection_of(id)?;
+        // Whoever deletes it takes it out of them, and then nobody would know. Without an answer, the backup does not say.
+        let groups = match self.net() {
+            Some(net) => net.call("GET", "/v1/vm/state", &Value::Null, 10).await.ok().map(|s| groups_with(&s, id)),
+            None => None,
+        };
         let a: Aside = self.ask_box(Ask::BackupBegin { id }, 120).await?;
         let socket = self.boxes.socket.get().cloned().unwrap_or_default();
-        let meta = Meta { owner: id.to_string(), label: v.settings.name.clone(), automatic, config: json!({ CONTAINER: a.saved, "identity": v.identity }) };
+        let meta = Meta { owner: id.to_string(), label: v.settings.name.clone(), automatic, config: json!({ CONTAINER: a.saved, "identity": v.identity, GROUPS: groups, tags::TAGS: self.tags_for_backup(v) }) };
         let saved = self.repo(move |repo| {
             let mut sources = vec![];
             for (index, size) in a.sizes.iter().enumerate() {
@@ -679,24 +806,41 @@ impl Manager {
     pub(super) async fn restore_box(self: &Arc<Self>, repo: Arc<Repo>, b: Backup, mut saved: Saved) -> Result<u32> {
         door::whole_box(&mut saved.settings);
         self.given_boxes().await?;
+        // Beside the one it is of, it is only a copy to look at.
+        let still = self.box_identities().values().any(|i| b.meta.config["identity"] == json!(i));
+        let groups = if still { vec![] } else { groups_in(&b) };
         let id: u32 = self.ask_box(Ask::RestoreBegin { saved, sizes: b.disks.iter().map(|d| d.size).collect() }, 60).await?;
         if let Err(e) = self.release_id(id).await {
             let _ = self.change_box::<u32>(Ask::RestoreEnd { id, good: false }, 120).await;
             return Err(e);
         }
         let socket = self.boxes.socket.get().cloned().unwrap_or_default();
+        let config = b.meta.config.clone();
         let written = blocking(move || {
             for (index, d) in b.disks.iter().enumerate() {
                 ensure!(d.name == format!("disk-{index}"), "the backup does not have its disks in order");
                 let disk = client::ask_with_file::<()>(&socket, &Ask::RestoreDisk { id, index }, Duration::from_secs(30))?.1.context("the module did not give the disk")?;
-                repo.restore(d, &mut |at, data| write_at(&disk, at, data))?;
+                // They all go to the same place.
+                if index == 0 {
+                    let needed = b.disks.iter().map(|d| repo.data_in(d)).sum::<anyhow::Result<u64>>()?;
+                    fits("The folder of the containers", needed, free_at(&disk)?)?;
+                }
+                repo.restore(d, &mut |at, data| write_at(&disk, at, data)).map_err(|e| {
+                    let full = e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::StorageFull);
+                    if full { NotNow("The folder of the containers filled up while the backup was being written. Nothing was left behind".into()).into() } else { e }
+                })?;
             }
             Ok(())
         })
         .await;
         let done = self.change_box::<u32>(Ask::RestoreEnd { id, good: written.is_ok() }, 900).await;
         written?;
-        done
+        let done = done?;
+        if let Err(e) = self.leave_groups(done, groups) {
+            eprintln!("Warning: the groups of container {done} cannot be written down: {e}");
+        }
+        self.bring_tags(done, &config).await;
+        Ok(done)
     }
 
     /// Whose a backup is goes by this, as with machines. Without the module nobody knows them, and
@@ -719,6 +863,15 @@ fn read_at(f: &std::fs::File, at: u64, buf: &mut [u8]) -> anyhow::Result<()> {
 #[cfg(unix)]
 fn write_at(f: &std::fs::File, at: u64, data: &[u8]) -> anyhow::Result<()> {
     Ok(std::os::unix::fs::FileExt::write_all_at(f, data, at)?)
+}
+#[cfg(unix)]
+fn free_at(f: &std::fs::File) -> anyhow::Result<u64> {
+    let s = rustix::fs::fstatvfs(f)?;
+    Ok(s.f_bavail.saturating_mul(s.f_frsize))
+}
+#[cfg(not(unix))]
+fn free_at(_: &std::fs::File) -> anyhow::Result<u64> {
+    anyhow::bail!(client::NOT_RUNNING)
 }
 #[cfg(not(unix))]
 fn read_at(_: &std::fs::File, _: u64, _: &mut [u8]) -> anyhow::Result<()> {
@@ -743,5 +896,49 @@ mod tests {
         std::thread::scope(|s| (200..216).for_each(|id| _ = s.spawn(move || m.forget_start(id))));
         assert_eq!(m.started().waiting, Vec::<u32>::new());
         assert_eq!(m.started().boot, "this");
+    }
+
+    /// The containers ask for the volumes. If those asked for the containers again when there is bad news, a module that comes and
+    /// goes would keep both asking for ever.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn asking_for_the_containers_ends_with_a_module_that_comes_and_goes() {
+        use std::io::{BufRead, BufReader, Write};
+        let lab = Lab::new().await;
+        let m = lab.0.clone();
+        let socket = lab.1.join("boxes.sock");
+        let l = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let asked = Arc::new(Mutex::new((0, 0)));
+        let (n, k) = (asked.clone(), m.clone());
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let (mut s, mut line) = (s.unwrap(), String::new());
+                BufReader::new(&s).read_line(&mut line).unwrap();
+                match serde_json::from_str(&line).unwrap() {
+                    Ask::List {} => n.lock().unwrap().0 += 1,
+                    Ask::Volumes {} => {
+                        n.lock().unwrap().1 += 1;
+                        // Meanwhile somebody else asked, and it was not there.
+                        let mut k = k.boxes.known.lock().unwrap();
+                        (k.fault, k.volumes_heard) = (Some(Fault::new(Why::Absent, client::NOT_RUNNING)), false);
+                    }
+                    other => panic!("nobody has to ask for {other:?}"),
+                }
+                let _ = s.write_all(br#"{"Ok":[]}"#);
+            }
+        });
+        m.use_boxes(socket);
+        let ended = tokio::time::timeout(Duration::from_secs(10), m.look_at_boxes()).await;
+        let asked = *asked.lock().unwrap();
+        assert!(ended.is_ok(), "after 10 s it goes on asking: {asked:?} times for the containers and the volumes");
+        ended.unwrap().unwrap();
+        assert_eq!(asked, (1, 1));
+    }
+
+    #[test]
+    fn a_backup_says_in_which_groups_it_was() {
+        let state = json!({ "intent": { "groups": [{ "name": "web", "vms": ["vm-1000001", "vm-7"] }, { "name": "db", "vms": ["vm-10000012"] }, { "name": "all", "vms": ["vm-1000001"] }] } });
+        assert_eq!(groups_with(&state, 1_000_001), ["web", "all"]);
+        assert!(groups_with(&state, 1_000_002).is_empty() && groups_with(&Value::Null, 7).is_empty());
     }
 }

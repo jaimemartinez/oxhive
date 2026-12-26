@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::model::Tap;
-use crate::networks::{Net, Plugged};
+use crate::networks::{Joined, Net, Outside, Plugged};
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,6 +14,8 @@ use tokio::sync::Notify;
 
 /// In case nobody tells us that the module is back.
 const RECHECK: Duration = Duration::from_secs(60);
+/// While it does not answer, so that what was changed meanwhile counts soon after it does.
+const RETRY: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(super) struct Ports {
@@ -24,8 +26,16 @@ pub(super) struct Ports {
     /// How many changes there have been, and how many of them the module knows.
     asked: AtomicU64,
     told: AtomicU64,
+    /// Why the module could not be told the last time.
+    problem: Mutex<Option<String>>,
+    /// The limit of the cards of each machine that the module took the last time.
+    pub(super) limits: Mutex<BTreeMap<u32, Option<u32>>>,
     /// One at a time, so that an older list never arrives after a newer one.
     turn: tokio::sync::Mutex<()>,
+    /// The same for the cards on a bridge of the node. Whether it is known that none has an interface.
+    outside: tokio::sync::Mutex<bool>,
+    pub(super) members: Mutex<super::members::Known>,
+    pub(super) on_left: OnceLock<super::members::Left>,
 }
 
 /// While it exists, the ports of the machine are kept.
@@ -43,10 +53,26 @@ impl Ports {
         self.asked.fetch_add(1, Ordering::SeqCst);
         self.changed.notify_one();
     }
+
+    /// Somebody may have written a group, or brought one back.
+    pub(super) fn rewritten(&self) {
+        let mut known = self.members.lock().unwrap();
+        known.settled = false;
+        self.check();
+    }
+
+    /// Whether nothing was asked for since `asked`.
+    pub(super) fn still(&self, asked: u64) -> bool {
+        self.asked.load(Ordering::SeqCst) == asked
+    }
 }
 
 fn named(vm: &Vm) -> impl Iterator<Item = &crate::model::Card> {
     vm.settings.networks.iter().filter(|c| matches!(c.network, Network::Named { .. }))
+}
+
+fn bridged(vm: &Vm) -> impl Iterator<Item = &crate::model::Card> {
+    vm.settings.networks.iter().filter(|c| matches!(c.network, Network::Bridge { .. }))
 }
 
 /// The addresses that a machine has written, each with its network.
@@ -140,16 +166,40 @@ impl Manager {
                     }
                     None => addresses,
                 };
-                cards.push(json!({
+                let mut card = json!({
                     "vm": vm.id, "name": crate::seed::hostname_from(&vm.settings.name), "network": network, "mac": vm.mac(c), "ips": addresses, "any_address": any_address,
                     "dhcp_server": dhcp_server, "running": *runs || starting.contains(&vm.id),
-                }));
+                });
+                // An earlier module takes the ones that have none.
+                if let Some(l) = vm.settings.resources.and_then(|r| r.network_limit) {
+                    card["limit"] = l.into();
+                }
+                cards.push(card);
             }
         }
         let (of_boxes, not_theirs) = self.box_cards(&given, |id| starting.contains(&id));
         cards.extend(of_boxes);
         refused.extend(not_theirs);
         Ok((json!({ "vms": ids, "cards": cards }), shared, refused))
+    }
+
+    /// The limit that the cards of a machine have now, which may not be the one chosen, and what has none
+    /// and why. Nothing instead of the first if it is not known.
+    pub(super) fn limit_of_cards(&self, vm: &Vm) -> (Option<Option<u32>>, Vec<String>) {
+        let chosen = vm.settings.resources.and_then(|r| r.network_limit);
+        let mut out: Vec<_> = vm.settings.networks.iter().filter(|c| chosen.is_some() && !matches!(c.network, Network::Named { .. }))
+            .map(|c| format!("Its card on {}: only those on networks of the node can have a limit", c.network.describe())).collect();
+        if named(vm).next().is_none() {
+            return (Some(None), out);
+        }
+        let now = self.ports.limits.lock().unwrap().get(&vm.id).copied();
+        let why = self.ports.problem.lock().unwrap().clone().unwrap_or_else(|| "the network module has not answered yet".into());
+        match now {
+            Some(l) if l == chosen => {}
+            Some(_) => out.push(format!("Its network: the limit just chosen does not count yet: {why}")),
+            None => out.push(format!("Its network: the limit that its cards have now is not known: {why}")),
+        }
+        (now, out)
     }
 
     /// The ports of `id` stay while this is kept, even if it does not run yet.
@@ -164,20 +214,88 @@ impl Manager {
         let asked = self.ports.asked.load(Ordering::SeqCst);
         let (cards, shared, refused) = self.cards()?;
         self.share_networks(&net, &shared).await?;
+        let here = cards["vms"].as_array().into_iter().flatten().filter_map(|v| Some(v.as_u64()? as u32)).collect();
+        let leaving = self.leaving(&net, &here).await?;
         let reply = net.call("PUT", "/v1/vm/ports", &cards, 60).await?;
+        self.left_groups_told(leaving, here, asked).await;
         let mut ports: Vec<Plugged> = serde_json::from_value(reply)?;
+        let limits: BTreeMap<_, _> = cards["cards"].as_array().into_iter().flatten().filter_map(|c| Some((c["vm"].as_u64()? as u32, c["limit"].as_u64().map(|l| l as u32)))).collect();
+        *self.ports.problem.lock().unwrap() = None;
+        let changed = { let mut had = self.ports.limits.lock().unwrap(); std::mem::replace(&mut *had, limits) != *had };
+        if changed {
+            self.share_again();
+        }
         ports.extend(refused);
         self.ports.told.fetch_max(asked, Ordering::SeqCst);
         Ok(ports)
+    }
+
+    /// Those on a bridge of the node of the machines that run, start or arrive.
+    fn on_bridges(&self) -> Vec<Value> {
+        let starting = self.ports.starting.lock().unwrap().clone();
+        let mut vms: Vec<_> = self.entries().iter().map(|e| (e.runtime().is_some(), e.vm())).filter(|(runs, v)| *runs || starting.contains(&v.id)).map(|(_, v)| v).collect();
+        for vm in self.arriving() {
+            if !vms.iter().any(|v| v.id == vm.id) {
+                vms.push(vm);
+            }
+        }
+        vms.iter().flat_map(|vm| bridged(vm).filter_map(|c| {
+            let Network::Bridge { bridge, .. } = &c.network else { return None };
+            Some(json!({ "vm": vm.id, "mac": vm.mac(c), "bridge": bridge }))
+        })).collect()
+    }
+
+    /// Nobody waits for the rest of the networks here, so that these cards work without them.
+    async fn sync_bridges(&self) -> Result<Vec<Joined>> {
+        let mut none = self.ports.outside.lock().await;
+        let cards = self.on_bridges();
+        if cards.is_empty() && *none {
+            return Ok(vec![]);
+        }
+        let net = self.net().ok_or_else(|| Error::conflict("The network module (oxhive-net) is not configured on this node"));
+        let reply = match net {
+            Ok(net) => net.call("PUT", "/v1/vm/outside", &json!({ "cards": cards }), 60).await,
+            Err(e) => Err(e),
+        };
+        let reply: Outside = match reply {
+            Ok(r) => serde_json::from_value(r)?,
+            // Nobody misses it.
+            Err(_) if cards.is_empty() => return Ok(vec![]),
+            Err(e) if e.status == axum::http::StatusCode::NOT_FOUND => {
+                return Err(Error::conflict("The network module (oxhive-net) that is running is older than Oxhive and does not know how to do it: restart it"));
+            }
+            Err(e) => return Err(e),
+        };
+        *none = cards.is_empty() && reply.left == 0;
+        Ok(reply.cards)
     }
 
     /// Gets the interfaces for a machine that is about to start and writes them in `vm`. Keep
     /// the result until its process is recorded.
     pub(super) async fn plug(&self, vm: &mut Vm) -> Result<Option<Hold<'_>>> {
         let id = vm.id;
-        let Some(first) = named(vm).next().map(|c| c.network.describe()) else { return Ok(None) };
+        let (first, on_bridge) = (named(vm).next().map(|c| c.network.describe()), bridged(vm).next().map(|c| c.network.describe()));
+        if first.is_none() && on_bridge.is_none() {
+            return Ok(None);
+        }
         self.ports.starting.lock().unwrap().insert(id);
         let hold = Hold(&self.ports, id);
+        if let Some(what) = on_bridge {
+            let joined = self.sync_bridges().await.map_err(|e| Error { message: format!("This machine uses {what}. {}", e.message), ..e })?;
+            let macs: Vec<_> = vm.settings.networks.iter().map(|c| vm.mac(c)).collect();
+            for (c, mac) in vm.settings.networks.iter_mut().zip(macs) {
+                let what = c.network.describe();
+                let Network::Bridge { tap, .. } = &mut c.network else { continue };
+                let refused = |m: &str| Error::conflict(format!("This machine cannot use {what}: {m}"));
+                let got = joined.iter().find(|j| j.vm == id && j.mac.eq_ignore_ascii_case(&mac)).ok_or_else(|| refused("the network module did not answer about it"))?;
+                if let Some(e) = &got.error {
+                    return Err(refused(e));
+                }
+                let name = got.tap.clone().filter(|t| is_safe_name(t, 15)).ok_or_else(|| refused("there is no interface for it"))?;
+                *tap = Some(Tap { name, mtu: got.mtu, given: None });
+            }
+        }
+        let Some(first) = first else { return Ok(Some(hold)) };
         let ports = self.sync_ports().await.map_err(|e| Error { message: format!("This machine uses {first}. {}", e.message), ..e })?;
         for c in &mut vm.settings.networks {
             let what = c.network.describe();
@@ -254,17 +372,21 @@ impl Manager {
     pub async fn watch_ports(self: Arc<Self>) {
         let mut last = String::new();
         loop {
+            let outside = self.sync_bridges().await.err().map(|e| e.message);
             let error = match self.sync_ports().await {
                 Ok(_) => String::new(),
                 // Nobody misses it.
                 Err(e) if !self.entries().iter().any(|x| named(&x.vm()).next().is_some()) => { drop(e); String::new() }
                 Err(e) => e.message,
             };
+            let error = if error.is_empty() { outside.unwrap_or_default() } else { error };
             if error != last {
+                *self.ports.problem.lock().unwrap() = Some(error.clone()).filter(|e| !e.is_empty());
+                self.share_again();
                 eprintln!("{}", if error.is_empty() { "The ports of the machines are up to date again.".into() } else { format!("Warning: cannot check the ports of the machines. {error}") });
                 last = error;
             }
-            let _ = tokio::time::timeout(RECHECK, self.ports.changed.notified()).await;
+            let _ = tokio::time::timeout(if last.is_empty() { RECHECK } else { RETRY }, self.ports.changed.notified()).await;
             // Several changes usually come together.
             tokio::time::sleep(Duration::from_millis(200)).await;
         }

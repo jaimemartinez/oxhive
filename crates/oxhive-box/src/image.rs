@@ -281,7 +281,7 @@ impl Images {
         feed(&mut f, m.len(), digest, &mut std::io::sink())?;
         fchown(&f, Some(0), Some(0))?;
         f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        f.sync_all()?;
+        keep(&f, &from)?;
         std::fs::rename(from, at)?;
         Ok(m.len())
     }
@@ -366,8 +366,24 @@ pub fn show(k: Kept) -> Image {
     Image { size: k.size(), digest: k.digest, name: k.name, kind: k.kind, pulled: k.pulled, run: k.run, boxes: vec![] }
 }
 
+/// Waits until the drive has it. If it cannot, nothing is left: the next time the system would say yes without having it.
+pub(crate) fn keep(f: &std::fs::File, at: &std::path::Path) -> std::io::Result<()> {
+    f.sync_all().inspect_err(|_| drop(std::fs::remove_file(at)))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn what_the_drive_did_not_keep_is_not_used_again() {
+        let d = std::env::temp_dir().join(format!("oxhive-box-keep-{}", std::process::id()));
+        std::fs::write(&d, "part").unwrap();
+        super::keep(&std::fs::File::open(&d).unwrap(), &d).unwrap();
+        assert!(d.exists());
+        // The system refuses to do this with a pipe, as a drive that fails does with a file.
+        let (r, _w) = std::io::pipe().unwrap();
+        assert!(super::keep(&std::os::fd::OwnedFd::from(r).into(), &d).is_err() && !d.exists());
+    }
+
     use super::*;
     use serde_json::json;
 

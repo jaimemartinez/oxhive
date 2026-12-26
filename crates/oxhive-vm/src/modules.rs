@@ -105,15 +105,19 @@ impl Modules {
     }
 
     pub async fn set_maintenance(&self, node: u64, active: bool) -> Result<()> {
+        self.ask_cluster("PUT", &format!("/v1/nodes/{node}/maintenance"), Some(json!({ "active": active }))).await.map(|_| ())
+    }
+
+    pub async fn ask_cluster(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
         let (addr, token) = self.cluster_access().await.ok_or_else(|| Error::not_found("This node is not in a cluster"))??;
-        let body = json!({ "active": active }).to_string();
-        // The cluster itself gives up after 5 s.
-        let (status, reply) =
-            call(addr, "PUT", &format!("/v1/nodes/{node}/maintenance"), &token, &body, Duration::from_secs(8)).await?;
+        let body = body.map(|b| b.to_string()).unwrap_or_default();
+        // The cluster itself gives up after 5 s, and asks each node before removing one.
+        let (status, reply) = call(addr, method, path, &token, &body, Duration::from_secs(15)).await?;
+        let reply: Value = serde_json::from_slice(&reply).unwrap_or_default();
         if (200..300).contains(&status) {
-            return Ok(());
+            return Ok(reply);
         }
-        let message = serde_json::from_slice::<Value>(&reply).ok().and_then(|v| v["message"].as_str().map(str::to_owned));
+        let message = reply["message"].as_str().map(str::to_owned);
         // A 401 would look like an expired browser session.
         let status = StatusCode::from_u16(status).ok().filter(|s| *s != StatusCode::UNAUTHORIZED).unwrap_or(StatusCode::BAD_GATEWAY);
         Err(Error { status, message: message.unwrap_or_else(|| "The cluster refused the change".into()) })
