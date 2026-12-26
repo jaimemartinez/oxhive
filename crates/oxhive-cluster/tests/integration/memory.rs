@@ -35,6 +35,8 @@ struct Links {
     allow_queries: Mutex<bool>,
     /// How many renewals are lost from now on, without anybody saying so.
     lose: Mutex<u32>,
+    /// Nodes of an earlier version, which do not know of removed nodes.
+    old: Mutex<HashSet<u64>>,
 }
 
 impl Links {
@@ -75,6 +77,9 @@ impl Channel for MemoryChannel {
                 sleep(limit.min(20 * MS)).await;
                 return Err(TransportError::Unreachable("cut".into()));
             };
+            if self.links.old.lock().unwrap().contains(&self.target) && matches!(p, Request::Version | Request::Removal(_)) {
+                return Err(TransportError::NoResponse("closed".into()));
+            }
             let lost = matches!(p, Request::Proposal(Proposal::Renew { .. })) && {
                 let mut left = self.links.lose.lock().unwrap();
                 let lose = *left > 0;
@@ -154,7 +159,7 @@ impl Cluster {
         self.ids.insert(id, Arc::new(Identity { id, data: data(i), private, public, psk, seeds }));
         storage::create(&self.dir.path().join(id.to_string())).unwrap();
         self.start(id).await;
-        let (n, alive) = (self.ids.len(), self.nodes.clone());
+        let (n, alive) = (self.nodes[&via].status().nodes.len(), self.nodes.clone());
         wait_until("the new node votes", 15 * S, || alive[&id].voters() == n && alive[&id].has_quorum()).await;
         id
     }
@@ -287,6 +292,138 @@ async fn two_voters_warn_and_tolerate_no_failures() {
     b.links.isolate(1);
     wait_until("neither has quorum", 5 * S, || b.nodes.values().all(|n| !n.has_quorum())).await;
     assert!(b.nodes.values().all(|n| n.status().nodes.len() == 2));
+}
+
+/// One that burnt is taken out, the majority is that of the others, and it is told if it comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dead_node_is_removed_and_comes_back() {
+    let mut b = Cluster::with(3, 1000).await;
+    let ids = b.all();
+    let (one, two, three) = (ids[0], ids[1], ids[2]);
+    b.await_quorum(&ids).await;
+    let of_three = format!("ha-node-{three}");
+    certain(|| b.nodes[&three].put_record(&of_three, Some("x".into()), 0)).await.unwrap();
+    let lease = certain(|| b.nodes[&three].acquire("ha-vm-1", 3 * S)).await.unwrap();
+    // It has machines, so while it answers it has to be emptied.
+    let refused = |r: Result<(), Failure>| match r {
+        Err(Failure::Rejection(r)) => r.message,
+        r => panic!("{r:?}"),
+    };
+    assert!(refused(b.nodes[&one].remove(three, "ana").await).contains("emptied"));
+    let off = now();
+    b.stop(three).await;
+    b.await_quorum(&[one, two]).await;
+    let r = certain(|| b.nodes[&two].removal(one)).await.unwrap();
+    assert!(r.refused.unwrap().contains("not a majority") && r.off == ["n3"]);
+    let r = certain(|| b.nodes[&two].removal(three)).await.unwrap();
+    assert_eq!((r.votes, r.votes_after, r.answering, r.refused), (3, 2, 2, None));
+    certain(|| b.nodes[&two].remove(three, "ana")).await.unwrap();
+    certain(|| b.nodes[&one].remove(three, "ana")).await.expect("twice is the same");
+    wait_until("it does not vote", 10 * S, || [one, two].iter().all(|n| b.nodes[n].voters() == 2)).await;
+    let s = b.nodes[&one].status();
+    assert_eq!((s.nodes.len(), s.gone.len(), s.gone[0].by.as_str()), (2, 1, "ana"));
+    wait_until("what was written of it is gone", 10 * S, || b.nodes[&one].shared().records.keys().eq(["cluster-log", "cluster-removed"])).await;
+    // Its machine waits for its lease as always.
+    let taken = loop {
+        match b.nodes[&one].acquire("ha-vm-1", 3 * S).await {
+            Ok(l) => break l,
+            Err(_) => sleep(50 * MS).await,
+        }
+    };
+    assert!(taken.epoch > lease.epoch && off.until(now()) >= S, "{:?}", off.until(now()));
+
+    b.start(three).await;
+    wait_until("it learns it", 15 * S, || b.nodes[&three].status().removed.is_some()).await;
+    assert!(!b.nodes[&three].has_quorum());
+    assert!(refused(b.nodes[&three].acquire("ha-vm-2", 3 * S).await.map(|_| ())).contains("removed from the cluster by ana"));
+    b.stop(three).await;
+    b.start(three).await;
+    assert!(b.nodes[&three].status().removed.is_some(), "also after a restart");
+    // Again, as a new one with the same name.
+    b.stop(three).await;
+    let id = b.join(3, one).await;
+    assert!(id > three && b.nodes[&one].voters() == 3);
+    assert_eq!(b.nodes[&one].status().nodes.iter().filter(|n| n.info.data.name == "n3").count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_leader_removes_itself_but_not_with_an_old_one() {
+    let b = Cluster::with(4, 1000).await;
+    let ids = b.all();
+    b.await_quorum(&ids).await;
+    let leader = b.leader();
+    let another = *ids.iter().find(|n| **n != leader).unwrap();
+    b.links.old.lock().unwrap().insert(another);
+    let r = certain(|| b.nodes[&leader].removal(leader)).await.unwrap();
+    assert!(r.refused.unwrap().contains("earlier version"));
+    b.links.old.lock().unwrap().clear();
+    certain(|| b.nodes[&leader].remove(leader, "ana")).await.unwrap();
+    let left: Vec<u64> = ids.iter().copied().filter(|n| *n != leader).collect();
+    wait_until("another one leads", 15 * S, || left.iter().all(|n| b.nodes[n].voters() == 3 && b.nodes[n].has_quorum() && b.nodes[n].status().leader != Some(leader))).await;
+    wait_until("it knows", 15 * S, || b.nodes[&leader].status().removed.is_some()).await;
+    // Two at once: whatever happens, one that votes and answers is left.
+    let _ = tokio::join!(b.nodes[&left[0]].remove(left[0], "ana"), b.nodes[&left[1]].remove(left[1], "luis"));
+    wait_until("the last one goes on", 20 * S, || b.nodes[&left[2]].has_quorum()).await;
+}
+
+/// Two of three burnt. The one that is left goes on, above any number of before, and the others learn it if they come back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_goes_on_alone() {
+    let mut b = Cluster::with(3, 1000).await;
+    let ids = b.all();
+    let (one, two, three) = (ids[0], ids[1], ids[2]);
+    b.await_quorum(&ids).await;
+    let old = certain(|| b.nodes[&two].acquire("ha-vm-1", 2 * S)).await.unwrap();
+    certain(|| b.nodes[&two].put_record("ha-vm-1", Some("x".into()), 0)).await.unwrap();
+    wait_until("it has it", 5 * S, || b.nodes[&three].shared().records.contains_key("ha-vm-1")).await;
+    for n in ids {
+        b.stop(n).await;
+    }
+    storage::go_on_alone(&b.dir.path().join(three.to_string()), three, b.ids[&three].peer(), old.epoch + 5_000_000_000, "n3", 7).unwrap();
+    b.start(three).await;
+    b.await_quorum(&[three]).await;
+    let s = b.nodes[&three].status();
+    assert_eq!((s.voters, s.nodes.len(), s.gone.len()), (1, 1, 2));
+    assert_eq!(b.nodes[&three].shared().records["ha-vm-1"].value, "x");
+    let new = loop {
+        match b.nodes[&three].acquire("ha-vm-1", 2 * S).await {
+            Ok(l) => break l,
+            Err(_) => sleep(50 * MS).await,
+        }
+    };
+    assert!(new.epoch > old.epoch + 5_000_000_000);
+    // The two others were only off, and between them they have a majority of before.
+    b.start(one).await;
+    b.start(two).await;
+    wait_until("they learn it", 20 * S, || [one, two].iter().all(|n| b.nodes[n].status().removed.is_some() && !b.nodes[n].has_quorum())).await;
+    assert!(b.nodes[&three].has_quorum() && b.nodes[&three].status().removed.is_none());
+    b.stop(one).await;
+    let id = b.join(1, three).await;
+    assert!(id > new.epoch && b.nodes[&id].shared().records["ha-vm-1"].value == "x");
+}
+
+/// What it stands is counted with the ones that answer, whoever is asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn says_what_it_stands_now() {
+    let mut b = Cluster::with(3, 1000).await;
+    let ids = b.all();
+    b.await_quorum(&ids).await;
+    let said = |n: &Node| {
+        let s = n.status();
+        (s.failures_tolerated, s.failures_tolerated_with_all, s.missing)
+    };
+    wait_until("all answer", 5 * S, || b.nodes.values().all(|n| said(n) == (1, 1, vec![]))).await;
+    // A follower, so that the leader and the other follower are asked.
+    let leader = b.leader();
+    let off = *ids.iter().rfind(|i| **i != leader).unwrap();
+    let name = b.ids[&off].data.name.clone();
+    b.stop(off).await;
+    wait_until("one is missing", 10 * S, || b.nodes.values().all(|n| said(n) == (0, 1, vec![name.clone()]))).await;
+    assert!(b.nodes.values().all(|n| n.status().warnings.iter().any(|w| w.contains(&name) && w.contains("The next failure"))));
+    b.start(off).await;
+    wait_until("it is back", 10 * S, || b.nodes.values().all(|n| said(n) == (1, 1, vec![]) && n.status().warnings.is_empty())).await;
+    b.links.isolate(off);
+    wait_until("alone it stands nothing", 10 * S, || said(&b.nodes[&off]).0 == 0 && said(&b.nodes[&off]).2.len() == 2).await;
 }
 
 /// Period during which a node believed it was the owner.

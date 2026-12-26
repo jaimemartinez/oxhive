@@ -129,16 +129,28 @@ impl Manager {
     }
 
     pub(super) async fn keep_security(&self, vm: &Vm, snapshot: &str) -> Result<()> {
+        self.write_security(vm, snapshot, &self.security_now(vm)?)
+    }
+
+    /// What goes with a snapshot, by the name of its file.
+    pub(super) fn security_now(&self, vm: &Vm) -> Result<Vec<(&'static str, Vec<u8>)>> {
+        let mut all = vec![];
+        if vm.settings.tpm {
+            let dir = self.vm_dir(vm.id);
+            all.extend(tpm::read(&dir)?.map(|state| ("tpm", state)));
+            all.extend(std::fs::read(qemu::vars_path(&dir)).ok().map(|vars| (Self::kept_vars(&vm.settings), vars)));
+        }
+        Ok(all)
+    }
+
+    pub(super) fn write_security(&self, vm: &Vm, snapshot: &str, all: &[(&'static str, Vec<u8>)]) -> Result<()> {
         if !vm.settings.tpm {
             return Ok(());
         }
-        let (dir, to) = (self.vm_dir(vm.id), self.kept(vm.id, snapshot));
+        let to = self.kept(vm.id, snapshot);
         std::fs::create_dir_all(&to)?;
-        if let Some(state) = tpm::read(&dir)? {
-            write_atomic(&to.join("tpm"), &state)?;
-        }
-        if let Ok(vars) = std::fs::read(qemu::vars_path(&dir)) {
-            write_atomic(&to.join(Self::kept_vars(&vm.settings)), &vars)?;
+        for (name, bytes) in all {
+            write_atomic(&to.join(name), bytes)?;
         }
         Ok(())
     }

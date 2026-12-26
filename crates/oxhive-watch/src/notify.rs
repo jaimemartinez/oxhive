@@ -2,9 +2,9 @@
 
 use crate::config::{Email, Secret, Tls, Webhook};
 use crate::engine::{Failure, Message};
-use crate::guard::Resolver;
+use crate::guard::{Reach, Resolver, reachable};
 use crate::utc;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use hmac::{Hmac, KeyInit, Mac};
 use lettre::message::Mailbox;
@@ -18,7 +18,41 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 
 pub enum Sender {
     Webhook { client: reqwest::Client, url: reqwest::Url, secret: Secret },
-    Email { transport: Box<AsyncSmtpTransport<Tokio1Executor>>, from: Mailbox, to: Vec<Mailbox> },
+    Email { server: Box<Server>, from: Mailbox, to: Vec<Mailbox> },
+}
+
+pub struct Server {
+    host: String,
+    port: u16,
+    tls: SmtpTls,
+    login: Option<Credentials>,
+    /// `None` for the one that root wrote.
+    reach: Option<Reach>,
+}
+
+impl Server {
+    /// The certificate is always the one of the name, also when what is given is one of its addresses.
+    fn at(&self, host: &str) -> AsyncSmtpTransport<Tokio1Executor> {
+        let mut t = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host).port(self.port).tls(self.tls.clone()).timeout(Some(TIMEOUT));
+        if let Some(c) = &self.login {
+            t = t.credentials(c.clone());
+        }
+        t.build()
+    }
+
+    async fn transport(&self) -> Result<AsyncSmtpTransport<Tokio1Executor>, Failure> {
+        let Some(reach) = self.reach else { return Ok(self.at(&self.host)) };
+        let found = reachable(&self.host, self.port, reach).await.map_err(|e| Failure { text: clip(&format!("cannot connect: {e}")), refused: false })?;
+        let mut at = found[0];
+        // The first may be of a kind that this network does not have. After the greeting it is too late to try another: it could arrive twice.
+        for a in found.iter().take(4).filter(|_| found.len() > 1) {
+            if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(4), tokio::net::TcpStream::connect(a)).await {
+                at = *a;
+                break;
+            }
+        }
+        Ok(self.at(&at.ip().to_string()))
+    }
 }
 
 /// As in the Standard Webhooks specification, so that receivers can use existing libraries.
@@ -81,18 +115,23 @@ pub fn text(m: &Message) -> String {
 
 impl Sender {
     pub fn webhook(w: &Webhook) -> Result<Self> {
+        let url = reqwest::Url::parse(&w.url)?;
+        // An address in numbers does not go through the resolver.
+        if let Some(ip) = url.host_str().and_then(|h| h.trim_matches(['[', ']']).parse().ok()) {
+            ensure!(w.reach().fits(ip), "that address is not allowed");
+        }
         let mut b = reqwest::Client::builder()
             // A redirect would skip the checks made on the address.
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
-            .dns_resolver(Arc::new(Resolver { private: w.allow_private }))
+            .dns_resolver(Arc::new(Resolver { reach: w.reach() }))
             .timeout(TIMEOUT)
             .user_agent("oxhive");
         if let Some(f) = &w.ca_file {
             let pem = std::fs::read(f).with_context(|| format!("cannot read {}", f.display()))?;
             b = b.add_root_certificate(reqwest::Certificate::from_pem(&pem)?);
         }
-        Ok(Self::Webhook { client: b.build()?, url: reqwest::Url::parse(&w.url)?, secret: w.secret.clone() })
+        Ok(Self::Webhook { client: b.build()?, url, secret: w.secret.clone() })
     }
 
     pub fn email(e: &Email) -> Result<Self> {
@@ -106,12 +145,11 @@ impl Sender {
             Tls::Implicit => (SmtpTls::Wrapper(p), 465),
             Tls::Starttls => (SmtpTls::Required(p), 587),
         };
-        let mut t = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&e.server).port(e.port.unwrap_or(port)).tls(tls).timeout(Some(TIMEOUT));
-        if let Some(user) = &e.user {
-            t = t.credentials(Credentials::new(user.clone(), e.password.0.clone()));
-        }
+        let login = e.user.as_ref().map(|user| Credentials::new(user.clone(), e.password.0.clone()));
+        let reach = e.page.then_some(Reach::Page { inside: e.allow_private, plain: false });
+        let server = Server { host: e.server.clone(), port: e.port.unwrap_or(port), tls, login, reach };
         let address = |a: &String| a.parse::<Mailbox>().with_context(|| format!("{a:?} is not an e-mail address"));
-        Ok(Self::Email { transport: Box::new(t.build()), from: address(&e.from)?, to: e.to.iter().map(address).collect::<Result<_>>()? })
+        Ok(Self::Email { server: Box::new(server), from: address(&e.from)?, to: e.to.iter().map(address).collect::<Result<_>>()? })
     }
 
     pub async fn send(&self, m: &Message, now: u64) -> Result<(), Failure> {
@@ -137,13 +175,13 @@ impl Sender {
                     let text = if code.is_redirection() { "it answered with a redirect, which is not followed".into() } else { format!("it answered with code {}", code.as_u16()) };
                     Err(Failure { text, refused: (300..500).contains(&code.as_u16()) && !matches!(code.as_u16(), 408 | 425 | 429) })
                 }
-                Self::Email { transport, from, to } => {
+                Self::Email { server, from, to } => {
                     let mut b = lettre::Message::builder().from(from.clone()).subject(subject(m)).message_id(Some(format!("<{}@oxhive>", m.id)));
                     for a in to {
                         b = b.to(a.clone());
                     }
                     let mail = b.header(lettre::message::header::ContentType::TEXT_PLAIN).body(text(m)).map_err(|e| later(clip(&e.to_string())))?;
-                    let sent = transport.send(mail).await;
+                    let sent = server.transport().await?.send(mail).await;
                     sent.map(drop).map_err(|e| Failure { refused: e.is_permanent(), text: clip(&format!("{e}")) })
                 }
             }

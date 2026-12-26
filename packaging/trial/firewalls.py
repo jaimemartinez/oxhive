@@ -5,20 +5,22 @@
 
 With the package already installed, real Docker, ufw and firewalld, two containers with NAT and with a network, and a device that comes
 in by remote access from a network namespace. With each firewall it is tried what arrives, what Oxhive says of it, its lines are typed as
-they are, and it is tried again. Only for a computer that is thrown away after."""
+they are, and it is tried again. One of the ways is a service that both containers give at one address. Only for a computer that is thrown away after."""
 import base64, json, os, re, subprocess, sys, time
 
 sys.dont_write_bytecode = True
 from installed import Api, check, failed, password, sh, wait
 
 NODE, HOME = "198.51.100.1", "198.51.100.2"
+FRONT = "10.87.40.50"
 INSIDE = "10.87.40.0/24"
-# It gives its name to whoever asks, and says each moment whether it gets out and whether it reaches the other one.
+# It gives its name to whoever asks, and says each moment whether it gets out, whether it reaches the other one and whether it reaches the service.
 WORKS = """while true; do echo hello | nc -l -p 8000 >/dev/null; done &
 while true; do
   wget -T 4 -q -O /dev/null http://deb.debian.org/ && o=yes || o=no
   p=no; for i in 1 2 3; do test "$(nc -w 3 OTHER 8000 </dev/null)" = hello && p=yes && break; done
-  echo "out=$o peer=$p"; sleep 1
+  s=no; for i in 1 2 3; do test "$(nc -w 3 FRONT 9000 </dev/null)" = hello && s=yes && break; done
+  echo "out=$o peer=$p service=$s"; sleep 1
 done"""
 
 
@@ -70,7 +72,7 @@ class Node:
     def box(self, name, other, ports):
         me = f"10.87.40.{11 if name == 'one' else 12}"
         self.do("POST", "/containers", {"image": self.image, "settings": {
-            "name": name, "cpu": 100, "memory_mib": 128, "disk_gib": 1, "command": ["sh", "-c", WORKS.replace("OTHER", other)],
+            "name": name, "cpu": 100, "memory_mib": 128, "disk_gib": 1, "command": ["sh", "-c", WORKS.replace("OTHER", other).replace("FRONT", FRONT)],
             "networks": [{"mode": "nat", "ports": ports}, {"mode": "named", "network": "inside", "address": me}]}})
         id = next(c for c in self.api.call("GET", "/containers")[1]["data"] if c["settings"]["name"] == name)["id"]
         self.do("POST", f"/containers/{id}/power/start")
@@ -83,9 +85,9 @@ class Node:
             time.sleep(1)
             v = self.api.call("GET", f"/containers/{id}/logs?after={at}")[1]
             at, all = v["next"], all + base64.b64decode(v.get("data") or "").decode(errors="replace")
-            lines = re.findall(r"out=(\w+) peer=(\w+)", all)
+            lines = re.findall(r"out=(\w+) peer=(\w+) service=(\w+)", all)
             if len(lines) >= 3:
-                return {"out": lines[-1][0] == "yes", "peer": lines[-1][1] == "yes"}
+                return {k: v == "yes" for k, v in zip(("out", "peer", "service"), lines[-1])}
         raise SystemExit(f"the container says nothing: {all!r}")
 
 
@@ -107,6 +109,7 @@ ip -n home addr add {HOME}/24 dev eth0; ip -n home link set eth0 up; ip -n home 
     def rules(i, _, v):
         i["groups"] = [{"name": "all", "vms": sorted({p["vm"] for p in v["ports"]})}]
         i["rules"] = [{"name": "look", "from": {"group": "all"}, "to": "all", "services": ["tcp/8000"]}]
+        next(x for x in i["networks"] if x["name"] == "inside")["fronts"] = [{"name": "shared", "address": FRONT, "port": 9000, "to_port": 8000, "to": "all"}]
     n.change(rules)
     n.do("PUT", "/vpn/settings", {"on": True, "address": NODE, "port": 14794, "range": "10.213.0.0/20"})
     public = at_home("umask 77; wg genkey >/root/home.key; wg pubkey </root/home.key").strip()
@@ -120,7 +123,8 @@ ip link set ox up; for c in {allowed.replace(',', ' ')}; do ip route add $c dev 
     return n
 
 
-WAYS = {"out": "the way out of the containers with NAT", "port": "their published ports", "door": "remote access", "peer": "the traffic between the machines of a network"}
+WAYS = {"out": "the way out of the containers with NAT", "port": "their published ports", "door": "remote access", "peer": "the traffic between the machines of a network",
+        "service": "the services of several machines"}
 
 
 def arrives(n):
@@ -171,7 +175,7 @@ def through(n, c):
 
 
 # Docker closes the way through only if it was the one that opened it, as in a node where it was before Oxhive.
-DOCKER = "sysctl -w net.ipv4.ip_forward=0; systemctl enable docker; systemctl start docker; sleep 5; sysctl net.ipv4.ip_forward"
+DOCKER = "sysctl -w net.ipv4.ip_forward=0; systemctl enable docker; systemctl start docker; sleep 5; systemctl is-active docker || exit 1; sysctl net.ipv4.ip_forward"
 BRIDGED = "sysctl -w net.bridge.bridge-nf-call-iptables=1"
 
 
@@ -231,6 +235,6 @@ if __name__ == "__main__":
         begins(n, name)
         PARTS[name](n)
     if failed:
-        print(sh("journalctl", "--no-pager", "-n", "80", "-u", "oxhive-net", "-u", "oxhive-box"))
+        print(sh("journalctl", "--no-pager", "-n", "80", "-u", "oxhive-net", "-u", "oxhive-box", "-u", "oxhive-front"))
     print(f"{len(failed)} failed")
     sys.exit(bool(failed))
