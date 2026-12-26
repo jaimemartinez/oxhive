@@ -362,6 +362,11 @@ fn hostile_names_stay_in_their_place() {
     assert_eq!(clean("a\r\nb\0\u{1b}[31m"), "a\\u{d}\\u{a}b\\u{0}\\u{1b}[31m");
     assert_eq!(clean("ana\u{202e}nimda\u{200b}"), "ana\\u{202e}nimda\\u{200b}");
     assert_eq!(clean("x oxh_0123"), "(hidden)");
+    assert_eq!(clean("https://ana:pass@word@store.example/x"), "https://(hidden)@store.example/x");
+    assert_eq!(clean("not to ana:hunter2@registry.example/app:1, but later"), "not to (hidden)@registry.example/app:1, but later");
+    for kept in ["ana@node-2", "ssh://ana@192.0.2.9:22", "registry.example:5000/app:1", &format!("app:1@sha256:{}", "ab".repeat(32))] {
+        assert_eq!(clean(kept), kept);
+    }
     assert_eq!(clean(&"ñ".repeat(5000)).chars().count(), MAX_TEXT + 1);
     assert_eq!(plain(&json!({ "a": 1 })), None);
     assert_eq!(plain(&json!([1, "a\nb", { "x": 1 }, [2, "c\n", null], []])), Some(json!([1, "a\\u{a}b", "2, c\\u{a}", "none"])));

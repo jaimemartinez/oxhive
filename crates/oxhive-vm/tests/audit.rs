@@ -232,6 +232,17 @@ async fn no_secret_reaches_it() {
         ("POST", "/updates/nodes", json!({ "nodes": [MARK] })), ("POST", "/nodes", json!({ "name": "n", "fingerprint": MARK, "address": "192.0.2.9" })), ("DELETE", &*format!("/nodes/{MARK}"), json!(null)), ("DELETE", &*format!("/ha/maintenance/{MARK}"), json!(null))] {
         s.call(&s.admin, method, path, Some(body)).await;
     }
+    // Where a place, an image or a user is, and in what may be an address with its password.
+    for (method, path, body) in [
+        ("POST", "/vms", json!({ "id": 109, "settings": { "name": "x", "cores": 1, "memory_mib": 64, "iso": MARK }, "disks": [{ "size_gib": 1, "location": MARK }] })),
+        ("POST", "/vms/101/migrate", json!({ "node": gone, "location": MARK })), ("POST", "/vms/101/disks/0/move", json!({ "location": MARK })), ("PUT", "/vms/101/disc", json!({ "iso": MARK })),
+        ("POST", "/vms/101/clone", json!({ "id": 109, "name": "x", "locations": [MARK] })), ("PUT", "/access/people/ana", json!({ "grants": [{ "role": "viewer", "on": { "kind": "location", "location": MARK } }] })),
+        ("DELETE", &*format!("/users/{MARK}"), json!(null)), ("POST", "/directory/check", json!({ "settings": {}, "person": MARK })),
+        ("POST", "/containers", json!({ "settings": { "name": "x" }, "image": format!("ana:{MARK}@registry.example/app:1") })), ("PUT", "/backups/copy/place", json!({ "url": format!("https://ana:{MARK}@store.example") })),
+        ("POST", "/shares", json!({ "name": "x", "kind": "smb", "server": format!("ana:{MARK}@192.0.2.9"), "folder": "x" })), ("POST", "/nodes", json!({ "name": "n", "fingerprint": gone, "address": format!("ana:{MARK}@192.0.2.9") })),
+    ] {
+        s.call(&s.admin, method, path, Some(body)).await;
+    }
     let company = |issuer: String| Some(json!({ "enabled": true, "name": "x", "issuer": issuer, "client_id": "x", "client_secret": MARK, "address": "https://x", "claim": "groups", "ca": "", "session_hours": 1,
         "rules": [{ "group": "staff", "access": { "role": "viewer", "vms": [100, 101] } }, { "group": "ops", "access": { "role": "viewer", "vms": null } }] }));
     assert_eq!(s.call(&s.admin, "PUT", "/oidc", company(format!("https://x:{MARK}@idp.example"))).await.0, 400);
