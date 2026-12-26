@@ -420,7 +420,10 @@ async fn only_a_machine_that_is_new_here_begins_without_anybody() {
     let began: Arc<Mutex<Vec<&str>>> = Default::default();
     for (m, name) in [(&p.a, "a"), (&p.b, "b")] {
         let began = began.clone();
-        m.on_release(Arc::new(move |_| Ok(began.lock().unwrap().push(name))));
+        m.on_release(Arc::new(move |_| {
+            began.lock().unwrap().push(name);
+            Ok(())
+        }));
     }
     p.b.ha_start(VM, &id, 2, guard::now() + 60_000).await.unwrap();
     assert_eq!(*began.lock().unwrap(), ["b"]);
