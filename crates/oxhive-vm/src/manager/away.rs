@@ -185,7 +185,9 @@ impl Manager {
         }
         e.require_ours()?;
         e.require_sole()?;
-        self.bring_up(&e, None).await
+        self.require_time(&e.vm())?;
+        let _begun = e.start.begin();
+        self.bring_up(&e, None, Reader::Anybody).await
     }
 
     /// Its cards as if somebody had pulled the cables out. False if one could not be.
@@ -322,7 +324,7 @@ impl Manager {
         }
         self.set_away(id, None)?;
         if !runs && a.ran {
-            self.start(id).await.map_err(|e| anyhow::anyhow!("machine {id} is of this site again, but it did not start: {}", e.message))?;
+            self.start_unseen(id).await.map_err(|e| anyhow::anyhow!("machine {id} is of this site again, but it did not start: {}", e.message))?;
         }
         Ok(())
     }
@@ -446,7 +448,7 @@ impl Manager {
             return;
         }
         if ran && e.runtime().is_none()
-            && let Err(err) = self.start(id).await
+            && let Err(err) = self.start_unseen(id).await
         {
             eprintln!("Machine {id} was not handed over, and it did not start again: {}", err.message);
         }

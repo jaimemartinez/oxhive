@@ -23,7 +23,8 @@ The concrete rules come from [LESSONS.md](LESSONS.md).
 | `oxhive-volumes` | Creates, opens and deletes LVM and ZFS volumes for `oxhive-vm`, which has no privileges (Linux) | — |
 | `oxhive-shares` | Connects network drives (NFS, SMB, iSCSI, NVMe over TCP) for `oxhive-vm`, which has no privileges, and keeps them connected (Linux) | — |
 | `oxhive-folders` | Starts a confined `virtiofsd` for each folder of the node that a machine sees (Linux) | — |
-| `oxhive-node` | Reads what only root can for `oxhive-vm`: the health of the drives and the messages of the services (Linux). It changes nothing | — |
+| `oxhive-node` | Reads what only root can for `oxhive-vm`: the health of the drives, the messages of the services and whether the kernel ended a machine for lack of memory (Linux). It changes nothing | — |
+| `oxhive-devices` | Gives USB devices and cards of the node to machines for `oxhive-vm`: takes them from the node, hands them over open and gives them back (Linux) ([design](DEVICES.md)) | — |
 | `oxhive-update` | Changes the version of the node module by module, and goes back by itself (Linux). It runs as root and only installs what a trusted key signed | — |
 | `oxhive-box` | Runs Linux containers for `oxhive-vm`, with images from registries, volumes, terminals and limits (Linux) | — |
 | `oxhive-backup` | Deduplicated, verified and optionally encrypted backup repository, with copies to another one; library and command | — |
@@ -31,6 +32,7 @@ The concrete rules come from [LESSONS.md](LESSONS.md).
 | `oxhive-files` | Reads the files inside a disk without mounting it: ext2 to ext4, XFS, NTFS and FAT, in a process with nothing but a pipe | — |
 | `oxhive-watch` | Metrics for Prometheus, and alerts by webhook and e-mail | — |
 | `oxhive-advice` | When things run out, what is wasted, what if and what each machine costs. It only reads ([design](ADVICE.md)) | `oxhive-placement` |
+| `oxhive-balance` | Rules between machines, and which move between nodes is worth it. It moves nothing by itself ([design](BALANCE.md)) | `oxhive-ha`, `oxhive-placement` |
 | `oxhive-store` | Replicated blocks with checksums (**experimental**) | — |
 
 ### Module contract
@@ -61,22 +63,25 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Compute | KVM acceleration | Preferred on Linux; emulation if missing | 1 | Done |
 | Compute | TPM 2.0 and Secure Boot | On by default where the guest needs them; a copy gets a TPM of its own, a restored or moved machine keeps the one it had | 4 | Partial: Linux only, tested with `swtpm` but not yet with Windows |
 | Compute | Automatic start | Order and delay between VMs, once per boot of the node; failures are retried without holding up the rest | 4 | Done |
+| Compute | Scheduled actions | Start, shut down or restart some machines, a tag or a project at an hour, with the next dates in words; it works with the permission of its owner and never cuts the power unless told ([how](SCHEDULE.md)) | 5 | Done for machines, also when they move to another node; not yet those protected by high availability |
+| Compute | Reactions | When something happens to a machine or in the node, start, shut down or restart another one, take a snapshot or send a message to a destination of the alerts; a rule that acts too often pauses itself ([how](REACTIONS.md)) | 5 | First part: without code of one's own, protected machines nor events of other nodes |
 | Compute | Shutdown with the node | In the opposite order, with a limit for each VM and for all, also if the server is stopped, killed or hung ([how](../packaging/README.md#shutting-down-the-node)) | 4 | Done with the package of Ubuntu 24.04. Without the package, and on Windows, VMs are still cut off |
 | Compute | Templates and cloning | Linked or full clone, with a new identity; what a disk depends on is read from the disk itself | 5 | Done |
 | Compute | Initial guest configuration | User, SSH keys and network, through cloud-init (NoCloud) | 5 | Done |
 | Compute | Guest agent | Shutdown, restart, addresses, clock after a pause, released space, and backups and snapshots with the file systems at rest. Nothing depends on it: what it says is limited, checked and shown as text | 4 | Done with Ubuntu 24.04 on KVM; not tested with Windows guests |
 | Compute | Changes while it runs | Disc, network cards, disks, more processors and memory, saying first what waits for the next start and why ([how](RUNNING.md)) | 5 | Done; processors and memory only on Linux nodes |
-| Compute | GPU/USB passthrough | Only what the guest supports, with a warning first | 5 | Pending |
+| Compute | USB devices and cards of the node | Chosen by name and by what they do; they come back alone after being unplugged, and a machine never starts in silence without one ([design](DEVICES.md)). Untested on real devices | 5 | In progress |
+| Compute | What each machine gets of its node | Critical, normal or background, with numbers for whoever wants them; limits, guarantees that are refused when they cannot be kept, and memory that goes back to the node ([how](RESOURCES.md)) | 5 | Done on Linux with systemd 254 or later; on Windows only the limits of the disks. Its importance does not count for the disks yet |
 | Compute | Confinement of each QEMU | Landlock and seccomp, with the level of each machine in sight ([how](CONFINEMENT.md)) | 4 | Done on Linux; tested on Ubuntu 24.04 with KVM |
 | Compute | Linux containers | Separate module (`oxhive-box`), always unprivileged, systems and OCI images. See [CONTAINERS.md](CONTAINERS.md) | 5 | Working, not yet tried in production |
 | Compute | Folders of the node inside a machine | [Only those that the node allows](FOLDERS.md), to be read unless said otherwise, each with a process that sees nothing else. What is lost with them is said where they are chosen. Not on ARM, not tried with Windows | 5 | In progress |
 | Storage | Disks and snapshots | qcow2; running or stopped, all disks at the same instant | 1 | Done |
 | Storage | Snapshots on a schedule | The rule of the backups, with a preview; before the drive fills up no more are made and it says what could go ([SNAPSHOTS.md](SNAPSHOTS.md)) | 4 | Done for machines |
-| Storage | Snapshots with memory | To return to a running machine | 4 | Pending |
+| Storage | Snapshots with memory, and suspending to disk | The memory and all disks of the same instant; it goes on where it was, also after a restart of the node ([SNAPSHOTS.md](SNAPSHOTS.md)) | 4 | Done with QEMU 8.2 on KVM, also with a real Linux and its database at work |
 | Storage | Several locations: folders and mounted network drives | [An identity checked before each use](STORAGE.md), and never waited for; tested on Windows, and on Linux with ext4, XFS, tmpfs and NFS 4.2, also cut off. Two real computers are untested | 5 | Done |
 | Storage | Network drives connected from the page | [NFS 4, SMB 3, iSCSI and NVMe over TCP](STORAGE.md#network-drives-from-the-page), connected again after a restart, never erased without showing what is there. All four tried with real servers and cuts on Linux, on one computer; not with separate servers | 3 | In progress |
 | Storage | Move a disk, running or stopped | The original is deleted only once the new one is in use; interrupted at each step in the tests, on Windows and on Linux with KVM | 5 | Done |
-| Storage | Pause instead of failing when a drive fills up | It says why and goes on where it was; tested with a file system that was really full, on Linux | 5 | Done |
+| Storage | Pause instead of failing when a drive fills up | It says why and goes on where it was; [tested](STORAGE.md#what-has-been-tested-with-full-drives) with several machines on a drive that was really full, and with the data folder on it | 5 | Done |
 | Storage | LVM and ZFS volumes | Thin pools and datasets, through a [small helper with root](STORAGE.md#lvm-and-zfs-volumes) that only touches what it created. Tested on Linux with real pools over files: full, suspended, and interrupted | 5 | Done |
 | Storage | Storage replicated across nodes | Each VM declares copies and failures to tolerate | 2 and 6 | In progress |
 | Network | NAT and published ports | Loopback only by default | 1 | Done |
@@ -84,10 +89,11 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Network | Per-node and shared switches, VLANs | Intent-based networks. Machines use them from the web interface, on each node. Tried with two real machines. [Between paired nodes](NETWORKS.md), encrypted, with one definition; tried with namespaces, not yet with several real computers | 2 and 3 | In progress |
 | Network | Group-based firewall | Explains why something is allowed or blocked. Against false MACs, IPs and DHCP servers by default. On networks between nodes, groups span them | 2 and 3 | In progress |
 | Cluster | Membership and consensus | Losing quorum does not reboot machines | 2 | In progress |
-| Cluster | Placement and load balancing | Decides and explains; no flapping | 2 and 3 | In progress |
+| Cluster | Placement and load balancing | Decides and explains; no flapping ([how](BALANCE.md)) | 2 and 3 | In progress: rules between machines, and advice that a person accepts. It does not move by itself yet |
 | Cluster | Maintenance mode | A plan first, refused if unsafe; one machine at a time, and it can be cancelled ([how](HA.md#maintenance)) | 3 | Works through live migration between paired nodes, or shutting down and starting there. Tried with three real nodes on one computer; not between separate servers |
 | Cluster | Live migration | Between paired nodes, without shared storage; prior check and rollback ([how](MIGRATION.md)). High availability leaves the disks where they are if both nodes see them | 4 | Done; tested with emulation on Windows and with KVM between two Linux servers. Without copying the disks, only between nodes on one computer |
 | Cluster | High availability | Leases with epochs and a deadline on each host, no double start ([how](HA.md)) | 4 | In progress: on Linux, for machines whose disks are all in a location that several nodes see, and without a TPM. Tried with real machines and three nodes on one computer: killing, freezing, upgrading and shutting down one, and cutting all of them at once; not with separate servers or a network drive |
+| Cluster | Access that no one can forge | Who has access to a protected machine is in the cluster and not beside its disks, and a changed configuration is noticed ([how](ACCESS.md#what-the-cluster-knows-of-a-protected-machine)). Before the first image | 5 | In progress: the accepted tags and the groups of its cards |
 | Protection | Backups | Always complete, deduplicated, verified by reading them back; manual or scheduled | 4 | Done |
 | Protection | Backup encryption and second copies | With the key outside the repository; a second repository with its own key, after each backup. Not tested yet with a real network drive | 4 | Done |
 | Protection | Automatic test restore | Boots the backup without network and says whether a system starts, not whether it works. If the guest has an agent, it also tells what the agent says of its services. Tested with a small Linux, without KVM; not yet with Windows | 4 | In progress |
@@ -99,17 +105,19 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Administration | Users, roles and API tokens | Least privilege, checked in a single place; a route without a declared permission is refused | 5 | Done |
 | Administration | Built-in HTTPS | Remote access without a separate proxy; own certificate, reloaded when it changes, or a self-signed one that renews itself | 5 | Done |
 | Administration | Certificates from an authority (ACME) | Asked for and renewed without a restart; whatever fails, the one there was stays; no authority is asked without its address and its terms accepted; a page says when it renews and why it failed ([how](CERTIFICATES.md)) | 3 | In progress: tested with an authority made for the tests and with Pebble, not yet with a public one |
-| Administration | Audit log and signed notifications | [WordJS](WORDJS.md) design. Nothing is destroyed without a record; each record is chained to the one before ([what it proves](AUDIT.md)) | 5 | Done; not yet tried with a disk that is really full |
+| Administration | Audit log and signed notifications | [WordJS](WORDJS.md) design. Nothing is destroyed without a record; each record is chained to the one before ([what it proves](AUDIT.md)) | 5 | Done; tried with drives that are full, give errors or are cut |
 | Administration | Second factor | A single authentication path; codes work once and there are recovery codes | 5 | Done |
 | Administration | Passkeys | Alone or after the password, tied to the name of the server, and never a way around the second factor ([how](PASSKEYS.md)) | 3 | In progress: tried with a device made for the tests, not yet with a real one |
 | Administration | Roles of one's own, groups and tags | Everything given adds up and one function decides; who gains and loses what is seen before saving, and why somebody can do something can be asked ([how](ACCESS.md)) | 3 | In progress |
-| Administration | Quotas and self-service | A tag with limits is a project: what its machines are given is counted once, also with many requests at once, and people create their own inside it ([how](ACCESS.md#projects)) | 3 | In progress |
-| Administration | Single sign-on (OIDC) | Through the same path; the groups of the company give the access, nothing is joined by e-mail, and an administrator with a password always remains | 5 | In progress: tested with a fake provider, not yet with a real one |
-| Administration | LDAP and Active Directory | Only over TLS with the certificate checked; the same path and rules as single sign-on; no password of the directory is kept, and who leaves it loses the sessions in minutes ([how](DIRECTORY.md)) | 3 | In progress: tested with a server made for the tests, with OpenLDAP and with Samba as a domain controller, not with Windows Server |
+| Administration | Quotas and self-service | A tag with limits is a project: what its machines are given is counted once, also with many requests at once, and people create their own inside it ([how](ACCESS.md#projects)), or ask for one of a catalogue, with a last day after which it is off and not deleted ([how](SELF-SERVICE.md)) | 3 | In progress |
+| Administration | Single sign-on (OIDC) | Through the same path; the groups of the company give the access, nothing is joined by e-mail, and an administrator with a password always remains | 5 | In progress: tried with Keycloak, not with another provider |
+| Administration | LDAP and Active Directory | Only over TLS with the certificate checked; the same path and rules as single sign-on; no password of the directory is kept, and who leaves it loses the sessions in minutes ([how](DIRECTORY.md)) | 3 | In progress: tried with OpenLDAP and with Samba as a domain controller, not with Windows Server |
 | Administration | Metrics, history and alerts | Prometheus; few alerts, told once when they start and once when they end; no data is never "all well" | 5 | Done; tested with fake receivers, not with a real mail server or several nodes. A year of history in 1.5 MiB for each machine ([how](METRICS.md)) |
 | Administration | Linux package | `.deb` with a user of its own, no privileges, and machines that outlive the service | 5 | Done; tried on Ubuntu 24.04 |
 | Administration | Several nodes from one web interface | Granted by the managed node, up to a role; checked there against its own permissions ([how](NODES.md)) | 3 | Done; tested with several nodes on one computer, not between real servers |
-| Administration | Import VMs from other platforms | From qcow2, VMDK, VDI, VHD, VHDX, raw or OVA; never opens other files that the image names | 5 | Done |
+| Administration | Import VMs from other platforms | From qcow2, VMDK, VDI, VHD, VHDX, raw or OVA; never opens other files that the image names, and [refuses one that is cut short](IMAGES.md#an-image-that-is-cut-short) | 5 | Done |
+| Administration | Bring machines from Proxmox VE, ESXi and vCenter | [Only reading there](BRING.md), with an account that only reads; what can come and what will change is said before. Tried with a real Proxmox VE 9 and small Linux machines; ESXi and vCenter only against servers made for the tests | 5 | In progress |
+| Administration | Export machines to other platforms | [As OVA, qcow2 or raw](EXPORT.md), straight to the browser and also while they run; what stays behind is said before. Opened by the tools of VMware and VirtualBox, but no machine was started there. A Linux with its database at work, exported and imported here again, starts with all that it had saved | 5 | In progress |
 | Administration | Updates without stopping VMs | [Module by module, going back by itself, and node by node](UPDATES.md). Missing: a key to publish packages with, and Windows | 5 | In progress |
 | Administration | Health of the drives of the node | [NVMe by itself, the others with smartctl](DRIVES.md); what was not read is never called good. Not on Windows. Untested on real drives | 5 | In progress |
 | Administration | Logs of everything in one place | [Search, by machine, and a report without private data](LOGS.md) | 5 | In progress |
@@ -131,18 +139,17 @@ repeated. Each wave starts when the one before leaves room for its tests.
 | 1 | Command line, and machines described in a file | One program for everything, with only the public API. The file says what must exist; it shows the difference first, and never deletes by surprise |
 | 2 | Change a running machine: processors, memory, disks, cards, ISO image. Remove a disk and attach it again | It says what applies now and what waits for a restart, with nothing lost in between |
 | 2 | Limits, guarantees and shares of processor, memory, disk and network; memory returned by the guest | By purpose (critical, normal, background) with numbers for whoever wants them. A guarantee that cannot be kept is refused |
-| 2 | GPU, PCI and USB devices | Chosen by name and by what they do, with what is lost (migration, snapshots) said before |
 | 2 | Processor level shared by several nodes | Found by itself, so that a machine can always move back |
 | 2 | Snapshots with memory, and suspending to disk | One action, with the disks at the same instant |
 | 2 | Snapshots on a schedule | With the same policy as backups, and never forgotten until the drive is full |
 | 3 | Automatic balancing, machines together or apart, nodes switched off when they are not needed | It explains each move, does not go back and forth, and never lowers the protection of a machine |
-| 3 | Bond of the card through which the node is managed, [remote access by VPN](NETWORKS-ACCESS.md) (written) and load balancer (designed) | A change that cuts the way to the node undoes itself |
+| 3 | Bond of the card through which the node is managed, [remote access by VPN](NETWORKS-ACCESS.md) (written) and [load balancer](FRONT.md) (written inside a network; at a port of the node and HTTPS, designed) | A change that cuts the way to the node undoes itself |
 | 3 | Network drives, iSCSI and NVMe over TCP connected from the page; encryption of disks; images and templates shared by all nodes; an ISO image from its address | An image is checked against its published sum. The key never lies beside the disk |
 | 3 | LDAP and Active Directory, passkeys, roles of one's own, groups and tags, quotas and self-service, scheduled actions, certificates from ACME | Permissions can be asked "why can this person do this?" |
 | 4 | Updates without stopping machines, with return; drives of the node and their health; logs in one place | Node by node, stopping by itself at the first problem |
 | 4 | Advice: machines too large or too small, forgotten snapshots, when the space ends | Few, with the figures behind them and the action beside them |
 | 1 | A live screen instead of pictures: fluid, any keyboard, shared clipboard, the size of the window, sound, several screens, text console, phone | It feels like sitting in front of it. No drivers of our own: Oxhive says which one the guest lacks and offers it |
-| 4 | Shared folders with the node; export as OVA | Only the folder that was given, and read-only unless asked |
+| 4 | Shared folders with the node | Only the folder that was given, and read-only unless asked |
 | 4 | Import straight from a running Proxmox or ESXi | The original is only read, and stays as it was |
 | 5 | A second copy that runs in step (fault tolerance) | Only if it can be done without a cost that nobody would accept. Measured first; it may end in "no" |
 
@@ -161,8 +168,9 @@ and its manager of several centres. What is already in a wave above is not repea
 | Wave | What | How we want it |
 |---|---|---|
 | 1 | Clean room against ransomware | The backup starts isolated, is compared with the one before, and shows since when files look encrypted. Nothing goes back to the network until a person says so |
+| 1 | A restored machine is offered the groups of the firewall where it was, as a restored container already is | In none until a person accepts it, and not before it is connected to its networks |
 | 1 | Advice, forecasts, what each machine costs, "what if a node fails or I add ten machines?" | From the year of history that is already kept, with the figures behind each answer and how sure it is. **Done**: [ADVICE.md](ADVICE.md) |
-| 2 | Copy of a machine while it runs, in seconds; more memory than the node has, on a fast drive | The copy has its own identity. It says what the slower memory costs before the guest suffers it |
+| 2 | Copy of a machine while it runs, in seconds (from its disks: [COPIES.md](COPIES.md)); more memory than the node has, on a fast drive | The copy has its own identity. It says what the slower memory costs before the guest suffers it |
 | 2 | Memory of a machine that not even the node can read (SEV-SNP, TDX) | Only where the processor can prove it, and the proof can be seen |
 | 2 | One graphics card for several machines, SR-IOV | What the card and its maker allow, said before buying or changing anything |
 | 3 | Rules for storage instead of places: copies, speed, encryption, two rooms or buildings with a witness, racks | Each disk says what it needs, and whether it is met now |

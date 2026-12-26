@@ -11,6 +11,7 @@ use crate::users_api::me;
 use axum::{Json, extract::{Path, State}, http::StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
@@ -39,6 +40,26 @@ pub struct Plugged {
     /// Only for the card of a container, or of a machine that runs or is about to.
     #[serde(default)]
     pub given: Option<Given>,
+    /// Those of its machine in the firewall of the networks that are only of the node. An earlier module does not say it.
+    #[serde(default)]
+    pub groups: BTreeSet<String>,
+}
+
+/// The interface for a card on a bridge of the node, or why there is none.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Joined {
+    pub vm: u32,
+    pub mac: String,
+    pub tap: Option<String>,
+    pub mtu: u32,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Outside {
+    pub cards: Vec<Joined>,
+    /// Of machines that have not ended yet: they are taken away later.
+    pub left: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -68,6 +89,20 @@ pub enum Answers {
 
 const ABSENT: &str = "The network module (oxhive-net) is not running on this node";
 
+/// Why systemd skips its unit, which has a condition and so does not fail: it is on, and what it needs is not there.
+fn skipped(root: &std::path::Path) -> bool {
+    let nft = std::fs::metadata(root.join("usr/sbin/nft"));
+    #[cfg(unix)]
+    let runs = nft.is_ok_and(|m| m.is_file() && std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0);
+    #[cfg(not(unix))]
+    let runs = nft.is_ok();
+    !runs && root.join("etc/systemd/system/multi-user.target.wants/oxhive-net.service").symlink_metadata().is_ok()
+}
+
+fn absent() -> String {
+    if skipped(std::path::Path::new("/")) { format!("{ABSENT}: it needs the package nftables, which is not installed") } else { ABSENT.into() }
+}
+
 fn unavailable(m: impl Into<String>) -> Error {
     Error { status: StatusCode::SERVICE_UNAVAILABLE, message: m.into() }
 }
@@ -96,7 +131,7 @@ impl Net {
         let body = if body.is_null() { String::new() } else { body.to_string() };
         let (status, reply) = self.exchange(method, path, &body, Duration::from_secs(limit)).await.map_err(|e| {
             if cannot_connect(&e) {
-                unavailable(ABSENT)
+                unavailable(absent())
             } else {
                 unavailable(format!("The network module (oxhive-net) is not answering: {e:#}"))
             }
@@ -114,7 +149,7 @@ impl Net {
     async fn state(&self) -> Value {
         match self.call("GET", "/v1/vm/state", &Value::Null, 15).await {
             Ok(data) => json!({ "state": "ok", "data": data }),
-            Err(e) if e.message == ABSENT => json!({ "state": "absent" }),
+            Err(e) if e.message.starts_with(ABSENT) => json!({ "state": "absent", "skipped": e.message != ABSENT }),
             Err(e) => json!({ "state": "error", "message": e.message }),
         }
     }
@@ -124,6 +159,13 @@ impl Net {
 
 fn net(app: &App) -> Result<Net> {
     app.manager.net().ok_or_else(|| unavailable("The network module is not configured on this node"))
+}
+
+/// The services of several machines that this node gives, by name. None if it cannot be known.
+pub async fn given(app: &App) -> Option<Vec<String>> {
+    let Some(net) = app.manager.net() else { return Some(vec![]) };
+    let all = net.call("GET", "/v1/vm/fronts", &Value::Null, 5).await.ok()?;
+    Some(all["fronts"].as_array()?.iter().filter_map(|f| f["name"].as_str().map(String::from)).collect())
 }
 
 /// Fixing addresses and turning protections off affects the other machines of the network, so
@@ -160,6 +202,7 @@ pub async fn list(State(app): State<App>) -> Json<Value> {
     };
     if v["state"] == "ok" {
         v["data"]["shared"] = app.manager.shared_names();
+        v["data"]["left_groups"] = app.manager.left_groups_view();
     }
     Json(if me().access.everywhere() { v } else { for_some(&v) })
 }
@@ -176,18 +219,21 @@ pub struct Edit {
 
 /// What would change, without changing anything.
 pub async fn preview(State(app): State<App>, Json(e): Json<Edit>) -> Result<Json<Value>> {
+    let net = net(&app)?;
+    app.manager.check_groups(&net, &e.intent).await?;
     let body = json!({ "revision": e.revision, "intent": e.intent });
-    net(&app)?.call("POST", "/v1/vm/preview", &body, 30).await.map(Json)
+    net.call("POST", "/v1/vm/preview", &body, 30).await.map(Json)
 }
 
 /// Unless it only touches the firewall, `GET /networks` then shows it as pending, and it undoes
 /// itself if nobody confirms it.
 pub async fn change(State(app): State<App>, Json(e): Json<Edit>) -> Result<Accepted> {
     let net = net(&app)?;
+    app.manager.check_groups(&net, &e.intent).await?;
     let body = json!({ "change": { "revision": e.revision, "intent": e.intent }, "accept_risk": e.accept_risk, "confirm_secs": CONFIRM_SECS });
     Ok(app.run("change networks", None, |m| async move {
         net.call("POST", "/v1/vm/change", &body, 90).await?;
-        m.check_ports();
+        m.networks_changed();
         Ok(())
     }))
 }
@@ -202,16 +248,22 @@ pub async fn confirm(State(app): State<App>, Json(c): Json<Confirm>) -> Result<A
     let net = net(&app)?;
     Ok(app.run("keep the network change", None, |m| async move {
         net.call("POST", "/v1/vm/confirm", &json!({ "id": c.id }), 30).await?;
-        m.check_ports();
+        m.networks_changed();
         Ok(())
     }))
+}
+
+/// Somebody decided that it does not go in them. Putting it in them is a change of the networks.
+pub async fn forget_groups(State(app): State<App>, Path(id): Path<u32>) -> Result<StatusCode> {
+    app.manager.forget_groups(id)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn revert(State(app): State<App>) -> Result<Accepted> {
     let net = net(&app)?;
     Ok(app.run("undo the network change", None, |m| async move {
         net.call("POST", "/v1/vm/revert", &json!({}), 90).await?;
-        m.check_ports();
+        m.networks_changed();
         Ok(())
     }))
 }
@@ -244,6 +296,11 @@ pub async fn talks(State(app): State<App>) -> Result<Json<Value>> {
     net(&app)?.call("GET", "/v1/vm/talks", &Value::Null, 30).await.map(Json)
 }
 
+/// Services that several machines give together, and how each of those machines is.
+pub async fn services(State(app): State<App>) -> Result<Json<Value>> {
+    net(&app)?.call("GET", "/v1/vm/fronts", &Value::Null, 15).await.map(Json)
+}
+
 // ---- Networks between nodes ----
 
 pub async fn shared(State(app): State<App>) -> Json<Value> {
@@ -263,7 +320,11 @@ pub struct SharedChange {
 }
 
 pub async fn edit_shared(State(app): State<App>, Path(id): Path<String>, Json(c): Json<SharedChange>) -> Accepted {
-    app.run("change a network between nodes", None, |m| async move { m.edit_shared(&id, &c.revision, c.change) })
+    app.run("change a network between nodes", None, |m| async move {
+        // A machine made a moment ago is already a card of its network.
+        let _ = m.ports_told().await;
+        m.edit_shared(&id, &c.revision, c.change)
+    })
 }
 
 pub async fn accept_shared(State(app): State<App>, Path(id): Path<String>) -> Accepted {
@@ -286,4 +347,29 @@ pub struct Choice {
 
 pub async fn resolve_shared(State(app): State<App>, Path(id): Path<String>, Json(c): Json<Choice>) -> Accepted {
     app.run("choose a version of a network between nodes", None, |m| async move { m.resolve_shared(&id, &c.revision, &c.node, c.ours) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn a_service_that_systemd_skips_is_told() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("oxhive-skipped-{}", crate::auth::random_hex(6).unwrap()));
+        let (wants, sbin) = (root.join("etc/systemd/system/multi-user.target.wants"), root.join("usr/sbin"));
+        std::fs::create_dir_all(&wants).unwrap();
+        std::fs::create_dir_all(&sbin).unwrap();
+        // Nobody turned it on: that is another thing to say.
+        assert!(!skipped(&root));
+        std::os::unix::fs::symlink("/usr/lib/systemd/system/oxhive-net.service", wants.join("oxhive-net.service")).unwrap();
+        assert!(skipped(&root));
+        std::fs::write(sbin.join("nft"), "").unwrap();
+        std::fs::set_permissions(sbin.join("nft"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(skipped(&root));
+        std::fs::set_permissions(sbin.join("nft"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!skipped(&root));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

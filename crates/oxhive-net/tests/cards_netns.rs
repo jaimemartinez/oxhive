@@ -82,8 +82,12 @@ impl Lab {
     }
 
     fn serve(&mut self) {
+        self.serve_with("c1,c2,c3");
+    }
+
+    fn serve_with(&mut self, uplinks: &str) {
         let (dir, program) = (self.dir.display(), env!("CARGO_BIN_EXE_oxhive-net"));
-        let script = format!("exec {program} --data {dir}/data serve --listen 127.0.0.1:0 --node a --restore --vm-user 0 --vm-socket {dir}/vm.sock --uplinks c1,c2,c3");
+        let script = format!("exec {program} --data {dir}/data serve --listen 127.0.0.1:0 --node a --restore --vm-user 0 --vm-socket {dir}/vm.sock --uplinks {uplinks}");
         self.module = Some(self.command(&script).spawn().unwrap());
         let socket = self.dir.join("vm.sock");
         wait("the module listens", || UnixStream::connect(&socket).is_ok());
@@ -136,7 +140,7 @@ impl Lab {
     fn plug(&self) {
         let card = json!({ "vm": 1, "network": "lan", "mac": "52:54:00:00:00:01", "ips": ["10.20.0.2"], "running": false });
         self.call("PUT", "/v1/vm/ports", json!({ "vms": [1], "cards": [card] })).unwrap();
-        let tap = oxhive_net::model::Port { vm: "vm-1".into(), name: None, network: "lan".into(), mac: "52:54:00:00:00:01".parse().unwrap(), ips: vec![], any_address: false, dhcp_server: false, plug: None, moved: None }.tap();
+        let tap = oxhive_net::model::Port { vm: "vm-1".into(), name: None, network: "lan".into(), mac: "52:54:00:00:00:01".parse().unwrap(), ips: vec![], any_address: false, dhcp_server: false, plug: None, moved: None, limit: None }.tap();
         let p = &self.prefix;
         sh(&format!("ip link add {tap} netns {p}node type veth peer name eth0 netns {p}vm; ip -n {p}node link set {tap} master oxb-lan up; ip -n {p}vm link set eth0 address 52:54:00:00:00:01 up; ip -n {p}vm addr add 10.20.0.2/24 dev eth0"));
     }
@@ -175,6 +179,63 @@ impl Lab {
         self.ip("switch", "addr add 10.20.0.1/24 dev far");
         self.ip("switch", "link set far up");
     }
+}
+
+/// A machine on a bridge that the owner of the node made: what is joined to it comes and goes, and the bridge
+/// stays as it was.
+#[test]
+#[ignore = "needs Linux, root, iproute2 and nftables"]
+fn a_bridge_of_the_node_is_only_joined() {
+    let mut lab = Lab::new("bridge");
+    lab.ip("node", "link add br0 mtu 1400 type bridge");
+    lab.ip("node", "link set c1 mtu 1400 master br0");
+    lab.ip("node", "addr add 192.0.2.5/24 dev br0");
+    lab.ip("node", "link set br0 up");
+    lab.serve_with("c2,br0");
+    let look = |name: &str| -> Option<Value> {
+        let all: Value = serde_json::from_str(&lab.ip("node", "-j link show")).unwrap();
+        all.as_array().unwrap().iter().find(|l| l["ifname"] == name).cloned()
+    };
+    let bridge = || look("br0").map(|b| (b["address"].clone(), b["mtu"].clone(), b["ifindex"].clone()));
+    let as_it_was = bridge();
+    let on = |bridge: &str| json!({ "vm": 7, "mac": "52:54:00:00:00:07", "bridge": bridge });
+    let put = |cards: Value| lab.call("PUT", "/v1/vm/outside", json!({ "cards": cards })).unwrap();
+
+    let r = put(json!([on("br0"), on("br9"), on("oxb-lan"), on("c3")]));
+    let of = |i: usize| r["cards"][i].clone();
+    let tap = of(0)["tap"].as_str().unwrap().to_string();
+    assert_eq!((&of(0)["mtu"], &of(0)["error"], &r["left"]), (&json!(1400), &Value::Null, &json!(0)), "{r}");
+    let why: Vec<_> = r["cards"].as_array().unwrap().iter().filter_map(|c| c["error"].as_str()).collect();
+    assert_eq!(why.len(), 3, "{r}");
+    assert!(why.iter().any(|w| w.contains("made for a network")) && why.iter().filter(|w| w.contains("--uplinks")).count() == 2, "{r}");
+    let found = look(&tap).unwrap();
+    assert!(found["master"] == "br0" && found["mtu"] == 1400, "{found}");
+    assert_eq!(lab.ip("node", &format!("-6 addr show dev {tap}")).trim(), "", "the node takes no address there");
+    assert_eq!(bridge(), as_it_was, "it keeps its address and its MTU");
+    assert_eq!(put(json!([on("br0")]))["cards"][0]["tap"], *tap, "asking again changes nothing");
+
+    // Somebody that has it open, as QEMU.
+    let open = format!("import fcntl,struct,os,time; f=os.open('/dev/net/tun',os.O_RDWR); fcntl.ioctl(f,0x400454ca,struct.pack('16sH22x',b'{tap}',0x5002)); time.sleep(100)");
+    let mut machine = Command::new("ip").args(["netns", "exec", &format!("{}node", lab.prefix), "python3", "-c", &open]).spawn().unwrap();
+    let carrier = || look(&tap).is_some_and(|l| l["flags"].as_array().unwrap().iter().any(|f| f == "LOWER_UP"));
+    wait("it is open", carrier);
+    assert_eq!(put(json!([]))["left"], 1, "one in use is never taken away");
+    assert!(look(&tap).is_some());
+    lab.ip("node", "link del br0");
+    assert_eq!(put(json!([on("br0")]))["cards"][0]["error"], Value::Null, "a machine that runs is not disturbed");
+    lab.ip("node", "link add br0 type bridge");
+    put(json!([on("br0")]));
+    assert_eq!(look(&tap).unwrap()["master"], "br0", "it comes back to a bridge that was made again");
+    machine.kill().unwrap();
+    machine.wait().unwrap();
+    wait("it is closed", || !carrier());
+    assert_eq!(put(json!([]))["left"], 0);
+    assert!(look(&tap).is_none() && look("br0").is_some());
+
+    // It is there no more, and neither is what was begun.
+    lab.ip("node", "link del br0");
+    let r = put(json!([on("br0")]));
+    assert!(r["cards"][0]["error"].as_str().unwrap().contains("no bridge with that name") && look(&tap).is_none(), "{r}");
 }
 
 fn group(mode: &str, cards: &[&str]) -> Value {

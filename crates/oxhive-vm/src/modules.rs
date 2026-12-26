@@ -100,23 +100,68 @@ impl Modules {
         }
     }
 
+    /// Of all the nodes in it. `None` if there is none or it does not answer.
+    pub async fn cluster_names(&self) -> Option<Vec<String>> {
+        let v = self.cluster().await;
+        Some(v["data"]["nodes"].as_array()?.iter().filter_map(|n| n["name"].as_str().map(Into::into)).collect())
+    }
+
+    /// Something of its records. The status is told apart from an answer that never came.
+    async fn records(&self, method: &str, path: &str, body: &str) -> anyhow::Result<(u16, Vec<u8>)> {
+        let (addr, token) = self.cluster_access().await.context("this node is not in a cluster")??;
+        // The cluster itself gives up after 5 s.
+        call(addr, method, path, &token, body, Duration::from_secs(8)).await
+    }
+
     pub async fn supervisor(&self) -> Value {
         outcome(call(self.supervisor, "GET", "/status", "", "", Duration::from_secs(2)).await)
     }
 
     pub async fn set_maintenance(&self, node: u64, active: bool) -> Result<()> {
+        self.ask_cluster("PUT", &format!("/v1/nodes/{node}/maintenance"), Some(json!({ "active": active }))).await.map(|_| ())
+    }
+
+    pub async fn ask_cluster(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
         let (addr, token) = self.cluster_access().await.ok_or_else(|| Error::not_found("This node is not in a cluster"))??;
-        let body = json!({ "active": active }).to_string();
-        // The cluster itself gives up after 5 s.
-        let (status, reply) =
-            call(addr, "PUT", &format!("/v1/nodes/{node}/maintenance"), &token, &body, Duration::from_secs(8)).await?;
+        let body = body.map(|b| b.to_string()).unwrap_or_default();
+        // The cluster itself gives up after 5 s, and asks each node before removing one.
+        let (status, reply) = call(addr, method, path, &token, &body, Duration::from_secs(15)).await?;
+        let reply: Value = serde_json::from_slice(&reply).unwrap_or_default();
         if (200..300).contains(&status) {
-            return Ok(());
+            return Ok(reply);
         }
-        let message = serde_json::from_slice::<Value>(&reply).ok().and_then(|v| v["message"].as_str().map(str::to_owned));
+        let message = reply["message"].as_str().map(str::to_owned);
         // A 401 would look like an expired browser session.
         let status = StatusCode::from_u16(status).ok().filter(|s| *s != StatusCode::UNAUTHORIZED).unwrap_or(StatusCode::BAD_GATEWAY);
         Err(Error { status, message: message.unwrap_or_else(|| "The cluster refused the change".into()) })
+    }
+}
+
+fn why(status: u16, reply: &[u8]) -> anyhow::Error {
+    let said = serde_json::from_slice::<Value>(reply).ok().and_then(|v| v["message"].as_str().map(str::to_owned));
+    anyhow::anyhow!(said.unwrap_or_else(|| format!("the cluster module replied with code {status}")))
+}
+
+impl crate::manager::Shelf for std::sync::Arc<Modules> {
+    fn look<'a>(&'a self, prefix: &'a str, names: bool) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<crate::manager::Look>> + Send + 'a>> {
+        Box::pin(async move {
+            match self.records("GET", &format!("/v1/records?prefix={prefix}&names={names}"), "").await? {
+                (200, body) => serde_json::from_slice(&body).context("unexpected reply of the cluster module"),
+                (404 | 405, _) => bail!("the cluster module of this node is older and does not keep it"),
+                (status, body) => Err(why(status, &body)),
+            }
+        })
+    }
+
+    fn put<'a>(&'a self, key: &'a str, value: Option<String>, expect: u64) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<Option<u64>>> + Send + 'a>> {
+        Box::pin(async move {
+            let body = json!({ "value": value, "expect": expect }).to_string();
+            match self.records("PUT", &format!("/v1/records/{key}"), &body).await? {
+                (200, body) => Ok(Some(serde_json::from_slice::<Value>(&body)?["version"].as_u64().context("unexpected reply of the cluster module")?)),
+                (409, _) => Ok(None),
+                (status, body) => Err(why(status, &body)),
+            }
+        })
     }
 }
 

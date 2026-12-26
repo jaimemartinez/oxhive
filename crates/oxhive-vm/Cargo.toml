@@ -22,14 +22,18 @@ oxhive-backup = { path = "../oxhive-backup" }
 oxhive-box = { path = "../oxhive-box" }
 oxhive-far = { path = "../oxhive-far" }
 oxhive-files = { path = "../oxhive-files" }
+oxhive-devices = { path = "../oxhive-devices" }
 oxhive-folders = { path = "../oxhive-folders" }
 oxhive-node = { path = "../oxhive-node" }
+oxhive-placement = { path = "../oxhive-placement" }
 oxhive-store = { path = "../oxhive-store" }
 oxhive-update = { path = "../oxhive-update" }
 oxhive-shares = { path = "../oxhive-shares" }
 oxhive-volumes = { path = "../oxhive-volumes" }
 getrandom = "0.3"
 hmac = "0.13"
+# The hours of each place and when they change. The names come from the system (tzdata).
+jiff = { version = "1", default-features = false, features = ["std", "tzdb-zoneinfo"] }
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
@@ -61,10 +65,15 @@ rustix = { version = "1", features = ["net", "process", "stdio", "thread"] }
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
+# There the system has no names of places.
+jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-platform"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_SystemInformation"] }
 
 [dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
 oxhive-advice = { path = "../oxhive-advice" }
+oxhive-balance = { path = "../oxhive-balance" }
+oxhive-ha = { path = "../oxhive-ha" }
 oxhive-net = { path = "../oxhive-net" }
 oxhive-watch = { path = "../oxhive-watch" }
 tokio = { version = "1", features = ["test-util"] }

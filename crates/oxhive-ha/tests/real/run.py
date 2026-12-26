@@ -694,7 +694,7 @@ def maintenance():
             time.sleep(2)
             return False
         say("  plan:", [x["text"] for x in p["steps"]], p["risks"], p["warnings"])
-        s, v = n.call("POST", "/ha/maintenance", {"plan": p["id"], "accept_risk": True})
+        s, v = n.call("POST", "/ha/maintenance", {"plan": p["id"], "accept_risk": True, "accept_stops": True, "accept_power_cut": [x["id"] for x in p["stops"]]})
         say("  start:", s, v)
         return s == 204 and p
     until("maintenance begins", begin)
@@ -768,7 +768,7 @@ def move_cut():
             if s != 200 or p["blockers"] or any(x["how"] != "live" for x in p["steps"]):
                 time.sleep(2)
                 return False
-            return n.call("POST", "/ha/maintenance", {"plan": p["id"], "accept_risk": True})[0] == 204
+            return n.call("POST", "/ha/maintenance", {"plan": p["id"], "accept_risk": True, "accept_stops": True, "accept_power_cut": [x["id"] for x in p["stops"]]})[0] == 204
         until("maintenance begins", begin)
         there = until(point, lambda: next((x for x in nodes if os.path.exists(f"{x.dir}/stopped-at")), None))
         to = there if there is not n else next(x for x in nodes if x is not n and any("-incoming" in cmd and (cwd + "/").startswith(x.dir + "/") for _, cwd, cmd in processes()))
@@ -839,7 +839,7 @@ def maintenance_off():
             return False
         say("  plan:", [x["text"] for x in p["steps"]], p["risks"], p["warnings"])
         assert all(x["how"] != "live" for x in p["steps"])
-        return n.call("POST", "/ha/maintenance", {"plan": p["id"], "accept_risk": True})[0] == 204
+        return n.call("POST", "/ha/maintenance", {"plan": p["id"], "accept_risk": True, "accept_stops": True, "accept_power_cut": [x["id"] for x in p["stops"]]})[0] == 204
     try:
         until("maintenance begins", begin)
         since = time.time()

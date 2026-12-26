@@ -227,7 +227,7 @@ async fn keep(req: Request, fields: &[&str], d: &mut Draft) -> std::result::Resu
             let (name, only_whether) = f.strip_suffix('?').map_or((*f, false), |n| (n, true));
             let (name, no_text) = name.strip_suffix('#').map_or((name, false), |n| (n, true));
             match pick(&v, name) {
-                Some(found) if no_text && !(found.is_number() || found.is_boolean()) => {}
+                Some(found) if no_text && !no_words(&found) => {}
                 Some(found) if only_whether => drop(d.fields.insert(name.into(), (!found.is_null()).into())),
                 // A parameter of the route is what counts, not what the body says.
                 Some(found) if !d.fields.contains_key(name) => d.fields.extend(plain(&found).map(|v| (name.into(), v))),
@@ -236,6 +236,11 @@ async fn keep(req: Request, fields: &[&str], d: &mut Draft) -> std::result::Resu
         }
     }
     Ok(Request::from_parts(parts, Body::from(bytes)))
+}
+
+/// A number or a yes, or a list of them.
+fn no_words(v: &Value) -> bool {
+    v.is_number() || v.is_boolean() || v.as_array().is_some_and(|l| l.iter().all(|v| v.is_number() || v.is_boolean()))
 }
 
 fn pick(v: &Value, path: &str) -> Option<Value> {
@@ -396,6 +401,19 @@ pub fn forget_vm(audit: &Arc<Audit>, auth: &Auth, id: u32) -> Result<()> {
     done
 }
 
+/// The network service took it out of its groups, so that the next one with its number is not let in.
+pub fn left_groups(audit: &Arc<Audit>, id: u32, name: Option<String>, groups: Vec<String>) {
+    let machine = Machine { id, name: name.map(|n| clean(&n)) };
+    let draft = Draft { vm: Some(machine), ..Draft::new(actions::LEFT, Actor::System) };
+    audit.begin_now(draft.field("groups", groups), true).finish_now(Outcome::Ok, None, None, Map::new());
+}
+
+/// The same in a network between nodes, where the groups have cards.
+pub fn cards_left_groups(audit: &Arc<Audit>, network: String, groups: Vec<String>, cards: Vec<String>) {
+    let draft = Draft::new(actions::TIDIED, Actor::System).field("name", network).field("cards", cards).field("groups", groups);
+    audit.begin_now(draft, true).finish_now(Outcome::Ok, None, None, Map::new());
+}
+
 // ---- Routes ----
 
 #[derive(Clone, Default, Deserialize)]
@@ -422,7 +440,7 @@ impl Filter {
         let is = |f: &Option<String>, t: &dyn Fn(&str) -> bool| f.as_deref().is_none_or(t);
         let of_vm = |v: &str| {
             let own = e.vm.as_ref().is_some_and(|m| m.id.to_string() == v || m.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(v)));
-            own || e.fields.get("new").is_some_and(|n| n.as_u64().is_some_and(|n| v.parse() == Ok(n)))
+            own || e.fields.get("new").is_some_and(|n| crate::tasks::numbers(n).iter().any(|n| v.parse() == Ok(*n)))
         };
         let has = |q: &str| {
             let q = q.to_lowercase();

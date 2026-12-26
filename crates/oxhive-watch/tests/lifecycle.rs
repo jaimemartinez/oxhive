@@ -16,7 +16,7 @@ fn vm(status: &str) -> Vm {
 fn feed(vms: Vec<Vm>) -> Feed {
     let node = Node { hostname: Some("hive1".into()), version: "1".into(), uptime: 5, cores: 4, cpu_percent: 50.0, memory_total: 8 * GIB, memory_used: GIB };
     let stores = vec![Store { name: "machines".into(), total: 1000 * GIB, free: 500 * GIB, problem: None }];
-    Feed { node, stores, vms, backups: Some(Backups::default()), backups_error: None, tasks: vec![], audit: None, drives: None }
+    Feed { node, stores, vms, memory_ends: vec![], boxes: Some(vec![]), boxes_error: None, backups: Some(Backups::default()), backups_error: None, tasks: vec![], audit: None, drives: None, actions: None, qemu: None, shelf_full: None }
 }
 
 struct Lab {
@@ -32,7 +32,7 @@ impl Lab {
     fn with(vms: Vec<Vm>, destination: bool, rules: &str) -> Self {
         let mut config = Config::parse(rules, std::path::Path::new(".")).unwrap();
         if destination {
-            let hook = Webhook { name: "ops".into(), url: "https://example.com/T0KEN".into(), secret_file: "x".into(), allow_private: false, ca_file: None, secret: Secret("s".into()) };
+            let hook = Webhook { name: "ops".into(), url: "https://example.com/T0KEN".into(), secret_file: "x".into(), allow_private: false, ca_file: None, secret: Secret("s".into()), page: false };
             config.webhooks.push(hook);
         }
         let obs = Observation { at: START, vm: Reading::Ok(feed(vms)), supervisor: Reading::Absent, cluster: Reading::Absent };
@@ -87,6 +87,84 @@ fn ev(key: &str, status: &str) -> (String, String) {
 }
 
 #[test]
+fn says_what_ended_it() {
+    for (ended, says) in [(None, "stopped by itself"), (Some("Something outside."), "from outside")] {
+        let mut l = Lab::new(vec![vm("running")]);
+        l.pass(60);
+        l.status("stopped");
+        l.feed().vms[0].ended = ended.map(Into::into);
+        l.pass(60);
+        let a = l.engine.firing().next().unwrap();
+        assert!(a.key == "vm_stopped:100" && a.title.contains(says) && a.detail.contains(ended.unwrap_or("Nobody asked")), "{} {}", a.title, a.detail);
+    }
+}
+
+fn starve(l: &mut Lab) {
+    let at = l.obs.at;
+    l.feed().memory_ends = vec![MemoryEnd { id: 100, name: "web".into(), at, own: false, why: "The node ran out of memory.".into() }];
+}
+
+#[test]
+fn a_lack_of_memory_is_told_at_once_and_stays_when_the_machine_is_back() {
+    let mut l = Lab::new(vec![vm("running")]);
+    l.pass(60);
+    // It was off and on again between two looks.
+    starve(&mut l);
+    l.pass(15);
+    assert_eq!(l.firing(), ["vm_memory:100"]);
+    let detail = |l: &Lab| l.engine.firing().next().unwrap().detail.clone();
+    assert!(detail(&l).contains("running again") && detail(&l).contains("less memory") && !detail(&l).contains("times"), "{}", detail(&l));
+    // Every hour, it is the same alert, also after a restart of this service.
+    for n in 2..5 {
+        l.pass(3600);
+        starve(&mut l);
+        l.pass(15);
+        l.restart(15);
+        assert!(detail(&l).contains(&format!("{n} times")), "{}", detail(&l));
+    }
+    assert_eq!(l.mail(), [[ev("vm_memory:100", "started")]]);
+    // The machine manager was restarted and forgot it.
+    l.feed().memory_ends.clear();
+    l.pass(23 * 3600);
+    assert_eq!(l.firing(), ["vm_memory:100"]);
+    l.pass(3600);
+    assert!(l.firing().is_empty());
+    assert_eq!(l.mail(), [[ev("vm_memory:100", "ended")]]);
+}
+
+#[test]
+fn a_lack_of_memory_is_one_alert_and_not_two() {
+    let mut l = Lab::new(vec![vm("running")]);
+    l.pass(60);
+    // First it is only known that it is off.
+    l.status("stopped");
+    l.pass(15);
+    starve(&mut l);
+    l.pass(2 * 24 * 3600);
+    assert_eq!(l.firing(), ["vm_memory:100"], "it is still off");
+    assert!(l.engine.firing().all(|a| a.detail.contains("Its page")));
+    l.engine.accept("vm_memory:100", l.obs.at).unwrap();
+    l.pass(3600);
+    assert!(l.firing().is_empty());
+    assert_eq!(l.mail(), [[ev("vm_memory:100", "started")], [ev("vm_memory:100", "ended")]]);
+    l.status("running");
+    l.pass(60);
+    starve(&mut l);
+    l.pass(15);
+    assert_eq!(l.firing(), ["vm_memory:100"], "it happened again");
+    // It went to another node.
+    l.feed().vms.clear();
+    l.pass(60);
+    assert!(l.engine.firing().all(|a| a.key == "vm_memory:100" && a.detail.contains("no longer on this node")) && l.firing().len() == 1);
+
+    let mut l = Lab::with(vec![vm("running")], true, "[rules]\ndisabled=['vm_memory']");
+    l.status("stopped");
+    starve(&mut l);
+    l.pass(60);
+    assert_eq!(l.firing(), ["vm_stopped:100"], "without that rule, at least that it is off");
+}
+
+#[test]
 fn one_message_when_it_starts_and_one_when_it_ends() {
     let mut l = Lab::new(vec![vm("running")]);
     l.pass(60);
@@ -135,7 +213,7 @@ fn what_was_asked_for_is_not_an_alert() {
 #[test]
 fn a_flapping_condition_makes_no_noise() {
     let mut l = Lab::new(vec![vm("running")]);
-    let module = |healthy, failures| Module { name: "net".into(), state: "running".into(), healthy: Some(healthy), restarts: 1, failures, last_exit: Some("code 1".into()) };
+    let module = |healthy, failures| Module { name: "net".into(), state: "running".into(), healthy: Some(healthy), restarts: 1, failures, silent_since: None, waits_for_drive: false, last_exit: Some("code 1".into()) };
     for i in 0..200 {
         l.obs.supervisor = Reading::Ok(vec![module(i % 3 != 0, 1)]);
         l.pass(15);
@@ -274,6 +352,42 @@ fn a_stop_can_be_accepted() {
 }
 
 #[test]
+fn a_machine_whose_disk_is_open_elsewhere_is_told() {
+    let mut l = Lab::new(vec![vm("stopped")]);
+    l.pass(60);
+    assert!(l.firing().is_empty());
+    l.status("disk-locked");
+    l.pass(90);
+    assert_eq!(l.firing(), ["vm_stopped:100"]);
+    assert_eq!(l.mail(), [[ev("vm_stopped:100", "started")]]);
+    assert!(l.engine.accept("vm_stopped:100", l.obs.at).is_err(), "nobody stopped it");
+    l.status("disk-silent");
+    l.pass(60);
+    assert_eq!(l.firing(), ["vm_stopped:100"]);
+    l.status("running");
+    l.pass(60);
+    assert!(l.firing().is_empty());
+}
+
+#[test]
+fn a_machine_that_stops_again_and_again_is_told_although_it_runs() {
+    let mut l = Lab::new(vec![vm("running")]);
+    l.feed().vms[0].crashes = 2;
+    l.pass(60);
+    assert!(l.firing().is_empty());
+    l.feed().vms[0].crashes = 3;
+    l.pass(60);
+    assert_eq!(l.firing(), ["vm_stopped:100"]);
+    // It goes on another node, and here nobody has asked for anything.
+    l.status("stopped");
+    l.pass(60);
+    assert_eq!(l.firing(), ["vm_stopped:100"]);
+    l.feed().vms[0].crashes = 0;
+    l.pass(60);
+    assert!(l.firing().is_empty());
+}
+
+#[test]
 fn a_deleted_machine_ends_its_alert() {
     let mut l = Lab::new(vec![vm("running")]);
     l.status("stopped");
@@ -381,11 +495,126 @@ fn backups_missing_damaged_and_unreachable() {
     assert!(page.contains("oxhive_backups_available 0") && !page.contains("oxhive_vm_backup"));
 }
 
+fn boxed(state: &str, code: Option<i32>) -> Container {
+    let ended = code.map(|c| Ended { code: Some(c), ..Ended::default() });
+    Container { id: 1_000_001, name: "db".into(), state: state.into(), ended, ..Container::default() }
+}
+
+#[test]
+fn a_container_that_ends_or_does_not_stay_up() {
+    let says = |b: Container| {
+        let mut l = Lab::new(vec![]);
+        l.feed().boxes = Some(vec![b]);
+        l.pass(120);
+        let said = l.engine.firing().map(|a| (a.key.clone(), a.title.clone(), a.acceptable)).next();
+        said.map(|(key, title, acceptable)| {
+            assert_eq!(key, "container_stopped:1000001");
+            (title, acceptable)
+        })
+    };
+    assert_eq!(says(boxed("running", None)), None);
+    assert_eq!(says(boxed("stopped", None)), None, "it never ran");
+    assert_eq!(says(boxed("stopped", Some(0))), None, "it finished its work");
+    assert_eq!(says(boxed("stopped", Some(1))), Some(("Container db ended by itself".into(), true)));
+    assert_eq!(says(Container { restart: true, tries: 2, ..boxed("stopped", Some(1)) }), None, "it comes back by itself");
+    // Also with code 0: whoever asks for it to come back wants it running.
+    assert_eq!(says(Container { restart: true, tries: 3, ..boxed("running", Some(0)) }), Some(("Container db does not stay up".into(), false)));
+    assert_eq!(says(boxed("paused", None)), Some(("Container db waits for space".into(), false)));
+    assert_eq!(says(Container { start_failed: Some("no network".into()), ..boxed("stopped", None) }), Some(("Container db did not start with the node".into(), true)));
+    assert_eq!(says(Container { busy: true, ..boxed("stopped", Some(1)) }), None);
+    let ended = |e: Ended| says(Container { ended: Some(e), ..boxed("stopped", None) }).is_some();
+    assert!(!ended(Ended { asked: true, signal: Some(9), ..Ended::default() }));
+    assert!(ended(Ended { out_of_memory: true, code: Some(0), ..Ended::default() }) && ended(Ended::default()));
+    assert!(!ended(Ended { problem: Some("no file".into()), ..Ended::default() }), "whoever started it was told");
+}
+
+#[test]
+fn a_container_meant_to_be_stopped() {
+    let mut l = Lab::new(vec![]);
+    let key = "container_stopped:1000001";
+    l.feed().boxes = Some(vec![boxed("stopped", Some(1))]);
+    l.pass(120);
+    l.engine.accept(key, l.obs.at).unwrap();
+    l.restart(600);
+    l.pass(600);
+    assert!(l.firing().is_empty());
+    l.feed().boxes = Some(vec![boxed("running", Some(1))]);
+    l.pass(60);
+    l.feed().boxes = Some(vec![boxed("stopped", Some(1))]);
+    l.pass(120);
+    assert_eq!(l.firing(), [key], "it ran again meanwhile");
+    // Without news nothing ends, and that is told apart.
+    l.feed().boxes = None;
+    l.feed().boxes_error = Some("no answer".into());
+    l.pass(600);
+    assert_eq!(l.firing(), [key, "no_data:containers"]);
+    // A server that does not know of containers.
+    l.feed().boxes_error = None;
+    l.pass(600);
+    assert_eq!(l.firing(), [key]);
+    l.feed().boxes = Some(vec![]);
+    l.pass(120);
+    assert!(l.firing().is_empty(), "it was deleted");
+}
+
+#[test]
+fn a_container_without_room_or_without_backups() {
+    let mut l = Lab::new(vec![]);
+    let disk = |l: &mut Lab, used: Option<u64>| {
+        l.feed().boxes = Some(vec![Container { disk: used.map(|u| (u * GIB, 100 * GIB)), ..boxed("running", None) }]);
+        l.pass(900);
+        l.firing()
+    };
+    assert!(disk(&mut l, Some(89)).is_empty());
+    assert_eq!(disk(&mut l, Some(90)), ["container_space:1000001"]);
+    assert_eq!(disk(&mut l, Some(86)), ["container_space:1000001"], "it does not go back and forth");
+    assert_eq!(disk(&mut l, None), ["container_space:1000001"], "it is not known");
+    assert!(disk(&mut l, Some(80)).is_empty());
+    // The automatic backups are also for them.
+    l.feed().backups = Some(Backups { every_hours: Some(24), ..Backups::default() });
+    l.pass(37 * 3600);
+    assert_eq!(l.firing(), ["backup:1000001"]);
+    assert!(l.engine.firing().all(|a| a.title == "Container db has no recent backup"));
+    let at = l.obs.at;
+    let set = |l: &mut Lab, damaged: u32| {
+        l.feed().backups.as_mut().unwrap().vms.insert(1_000_001, VmBackups { good: 1, damaged, last_good: Some(at), last_ok: damaged == 0 });
+        l.pass(120);
+    };
+    set(&mut l, 1);
+    assert!(l.engine.firing().all(|a| a.title == "Container db has a damaged backup"));
+    l.feed().boxes = None;
+    set(&mut l, 0);
+    assert_eq!(l.firing(), ["backup:1000001"], "without news of it, nothing ends");
+    l.feed().boxes = Some(vec![boxed("running", None)]);
+    l.pass(120);
+    assert!(l.firing().is_empty());
+}
+
+#[test]
+fn a_volume_without_room() {
+    let mut l = Lab::new(vec![]);
+    let volume = |l: &mut Lab, volumes: &[(&str, Option<u64>)]| {
+        let volumes = volumes.iter().map(|(n, used)| (n.to_string(), used.map(|u| (u * GIB, 100 * GIB)))).collect();
+        l.feed().boxes = Some(vec![Container { disk: Some((GIB, 100 * GIB)), volumes, ..boxed("running", None) }]);
+        l.pass(900);
+        l.firing()
+    };
+    let key = "container_space:1000001:data";
+    assert!(volume(&mut l, &[("data", None), ("logs", Some(5))]).is_empty(), "an older module does not tell it");
+    assert_eq!(volume(&mut l, &[("data", Some(95)), ("logs", Some(5))]), [key]);
+    assert_eq!(l.engine.firing().next().unwrap().title, "Volume data of container db is almost full");
+    assert_eq!(volume(&mut l, &[("data", None)]), [key], "stopped, it is not measured");
+    l.feed().boxes = None;
+    l.pass(900);
+    assert_eq!(l.firing(), [key]);
+    assert!(volume(&mut l, &[]).is_empty(), "it does not have it any more");
+}
+
 #[test]
 fn nodes() {
     let mut l = Lab::new(vec![]);
     let peer = |id, up, maintenance| Peer { id, name: format!("n{id}"), address: "a:1".into(), maintenance, up };
-    l.obs.cluster = Reading::Ok(Cluster { id: 1, quorum: true, consensus: Default::default(), nodes: vec![peer(1, true, false), peer(2, false, false), peer(3, false, true)] });
+    l.obs.cluster = Reading::Ok(Cluster { id: 1, quorum: true, consensus: Default::default(), nodes: vec![peer(1, true, false), peer(2, false, false), peer(3, false, true)], ..Default::default() });
     l.pass(300);
     assert_eq!(l.firing(), ["node:2"], "one in maintenance is expected to go away");
 }
@@ -394,7 +623,7 @@ fn nodes() {
 fn a_majority_that_does_not_save() {
     let mut l = Lab::new(vec![]);
     let say = |l: &mut Lab, quorum, saves: Option<bool>, secs| {
-        l.obs.cluster = Reading::Ok(Cluster { id: 1, quorum, consensus: Consensus { disk_ms: saves.map(|_| 100), saves }, nodes: vec![] });
+        l.obs.cluster = Reading::Ok(Cluster { id: 1, quorum, consensus: Consensus { disk_ms: saves.map(|_| 100), saves }, ..Default::default() });
         l.pass(secs);
         (l.firing().len(), render(&l.engine, Some(&l.obs), l.obs.at))
     };
@@ -408,12 +637,41 @@ fn a_majority_that_does_not_save() {
     assert!(firing == 0 && !page.contains("cluster_saves"), "an older module does not tell it");
 }
 
+#[test]
+fn a_cluster_that_stands_no_more_failures() {
+    let mut l = Lab::new(vec![]);
+    // (id, in maintenance, answers)
+    let pass = |l: &mut Lab, now, all, nodes: &[(u64, bool, bool)], secs| {
+        let peers: Vec<_> = nodes.iter().map(|(id, maintenance, _)| Peer { id: *id, name: format!("n{id}"), address: "a:1".into(), maintenance: *maintenance, up: true }).collect();
+        let missing = nodes.iter().filter(|n| !n.2).map(|n| format!("n{}", n.0)).collect();
+        l.obs.cluster = Reading::Ok(Cluster { id: 1, quorum: true, failures_tolerated: now, failures_tolerated_with_all: all, missing, nodes: peers, ..Default::default() });
+        l.pass(secs);
+        l.firing()
+    };
+    let (well, off, planned) = ([(2, false, true), (3, false, true)], [(2, false, true), (3, false, false)], [(2, false, true), (3, true, false)]);
+    let margin = ["cluster_margin:nodes"];
+    assert!(pass(&mut l, 1, Some(1), &well, 300).is_empty());
+    assert!(pass(&mut l, 0, Some(1), &off, 30).is_empty(), "a node that restarts is no news");
+    assert_eq!(pass(&mut l, 0, Some(1), &off, 60), margin);
+    assert!(pass(&mut l, 1, Some(1), &well, 90).is_empty());
+    // An update, one by one.
+    for _ in 0..4 {
+        assert!(pass(&mut l, 0, Some(1), &planned, 1200).is_empty());
+        assert!(pass(&mut l, 0, Some(1), &[(2, true, false), (3, false, true)], 1200).is_empty());
+    }
+    assert_eq!(pass(&mut l, 0, Some(1), &planned, 2000), margin, "one that stays off is told");
+    assert!(pass(&mut l, 1, Some(1), &[(2, false, true), (3, true, true)], 90).is_empty(), "in maintenance, and it answers");
+    assert!(pass(&mut l, 1, Some(2), &off, 300).is_empty(), "of five, one more may fail");
+    assert!(pass(&mut l, 0, Some(0), &off, 300).is_empty(), "two nodes never stand any");
+    assert!(pass(&mut l, 0, None, &well, 300).is_empty(), "an older module does not tell it");
+}
+
 /// It is told while the machines are still safe, also when every change is saved in time.
 #[test]
 fn a_disk_that_is_too_slow_for_the_cluster() {
     let mut l = Lab::new(vec![]);
     let pass = |l: &mut Lab, disk_ms: Option<u64>, secs| {
-        l.obs.cluster = Reading::Ok(Cluster { id: 1, quorum: true, consensus: Consensus { disk_ms, saves: Some(true) }, nodes: vec![] });
+        l.obs.cluster = Reading::Ok(Cluster { id: 1, quorum: true, consensus: Consensus { disk_ms, saves: Some(true) }, ..Default::default() });
         l.pass(secs);
         l.firing()
     };
@@ -481,7 +739,7 @@ fn the_page_follows_the_format() {
     let mut l = Lab::new(vec![Vm { name: "a\"b\\c\nd".into(), started: Some(7), cpu_percent: 25.0, ..vm("running") }, Vm { id: 101, ..vm("unknown") }]);
     let at = l.obs.at;
     l.feed().backups.as_mut().unwrap().vms.insert(100, VmBackups { good: 2, damaged: 0, last_good: Some(at - 50), last_ok: true });
-    l.obs.supervisor = Reading::Ok(vec![Module { name: "vm".into(), state: "running".into(), healthy: Some(true), restarts: 3, failures: 0, last_exit: None }]);
+    l.obs.supervisor = Reading::Ok(vec![Module { name: "vm".into(), state: "running".into(), healthy: Some(true), restarts: 3, failures: 0, silent_since: None, waits_for_drive: false, last_exit: None }]);
     let page = render(&l.engine, Some(&l.obs), at);
     for line in [
         r#"oxhive_vm_info{vm="100",name="a\"b\\c\nd"} 1"#,
@@ -537,6 +795,48 @@ fn an_audit_log_that_cannot_be_written_is_an_alert() {
 }
 
 #[test]
+fn a_rule_that_did_nothing_is_told_once_until_it_does() {
+    let mut l = Lab::new(vec![]);
+    let said = |detail: &str| Some(vec![Notice { subject: "0a1b".into(), title: "The rule Office did not do everything".into(), detail: detail.into() }]);
+    l.feed().actions = said("mail (100): the guest did not shut down");
+    l.pass(60);
+    assert_eq!(l.mail(), [[ev("scheduled:0a1b", "started")]]);
+    // Without news it is still so, and another reason is not another alert.
+    for same in [None, said("mail (100): it is paused")] {
+        l.feed().actions = same;
+        l.pass(3600);
+        assert_eq!((l.firing(), l.mail().len()), (vec!["scheduled:0a1b".into()], 0));
+    }
+    l.feed().actions = Some(vec![]);
+    l.pass(120);
+    assert_eq!((l.firing(), l.mail()), (vec![], vec![vec![ev("scheduled:0a1b", "ended")]]));
+}
+
+#[test]
+fn a_qemu_that_loses_data_is_told_once_until_its_machines_start_again() {
+    let mut l = Lab::new(vec![]);
+    let of = |names: &str| Some(vec![Notice { subject: "writes".into(), title: "Machines can lose data".into(), detail: format!("Of {names}.") }]);
+    l.feed().qemu = of("web and db");
+    l.pass(120);
+    assert_eq!((l.firing(), l.mail()), (vec!["qemu:writes".into()], vec![vec![ev("qemu:writes", "started")]]));
+    // An older server does not say it, and one less is still the same alert.
+    for same in [None, of("db")] {
+        l.feed().qemu = same;
+        l.pass(3600);
+        assert_eq!((l.firing(), l.mail().len()), (vec!["qemu:writes".into()], 0));
+    }
+    // The server has started again and has not asked them yet.
+    l.feed().qemu = Some(vec![]);
+    l.pass(60);
+    l.feed().qemu = of("db");
+    l.pass(60);
+    assert_eq!((l.firing(), l.mail().len()), (vec!["qemu:writes".into()], 0));
+    l.feed().qemu = Some(vec![]);
+    l.pass(600);
+    assert_eq!((l.firing(), l.mail()), (vec![], vec![vec![ev("qemu:writes", "ended")]]));
+}
+
+#[test]
 fn a_drive_is_told_about_only_when_it_is_known() {
     let mut l = Lab::new(vec![]);
     let drive = |health: &str| Some(vec![Drive { id: "A1".into(), name: "sda".into(), model: Some("ACME".into()), health: health.into(), why: vec!["1 sector cannot be read".into()], locations: vec![None], ..Drive::default() }]);
@@ -564,5 +864,38 @@ fn a_drive_is_told_about_only_when_it_is_known() {
     // Replaced by another one.
     l.feed().drives = Some(vec![]);
     l.pass(7200);
+    assert!(l.firing().is_empty());
+}
+
+#[test]
+fn what_the_cluster_knows_of_a_machine() {
+    let mut l = Lab::new(vec![vm("running")]);
+    l.feed().vms[0].copy_changed = true;
+    l.feed().vms[0].no_access = Some("the cluster has nothing written about it".into());
+    l.feed().shelf_full = Some(0.79);
+    l.pass(120);
+    assert_eq!(l.firing(), ["copy_changed:100", "machine_access:100"]);
+    l.feed().shelf_full = Some(0.8);
+    l.feed().vms[0].access_unread = true;
+    l.pass(60);
+    assert!(l.engine.firing().any(|f| f.title.contains("waits for the cluster")));
+    l.feed().vms[0].access_unread = false;
+    l.feed().vms[0].no_access = None;
+    l.pass(180);
+    assert_eq!(l.firing(), ["cluster_room:access", "copy_changed:100"]);
+}
+
+#[test]
+fn a_machine_out_of_its_groups_is_told_until_somebody_decides() {
+    let mut l = Lab::new(vec![vm("running")]);
+    l.pass(120);
+    assert!(l.firing().is_empty());
+    l.feed().vms[0].left_groups = Some(LeftGroups { from: "hive2".into(), groups: vec!["db".into(), "web".into()] });
+    l.pass(120);
+    assert_eq!(l.firing(), ["groups:100"]);
+    let detail = l.engine.firing().next().unwrap().detail.clone();
+    assert!(detail.contains("came from hive2") && detail.contains("groups db, web"), "{detail}");
+    l.feed().vms[0].left_groups = None;
+    l.pass(60);
     assert!(l.firing().is_empty());
 }

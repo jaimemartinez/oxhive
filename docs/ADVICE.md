@@ -136,7 +136,8 @@ How much a snapshot holds is not measured: it says how much the disks grew since
 
 A node fails, some machines more, a node changed for another, or a machine taken elsewhere. It is
 answered by `oxhive-placement`, with the rules of high availability: what counts is the memory that
-each machine has assigned, and four virtual cores go on each real one. It says where each one would go,
+each machine has assigned, and four virtual cores go on each real one. Of the memory of each node only what is for its machines
+counts, as in *Guarantees* of RESOURCES.md: not what it keeps for itself, nor the least that the cache of ZFS keeps. A new node is counted without ZFS. It says where each one would go,
 which ones do not fit and what they lack, and what the answer does not count: that the disks of a
 node that fails are lost with it, or that a node does not answer now.
 

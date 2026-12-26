@@ -108,17 +108,20 @@ pub struct Intent {
     pub networks: Vec<Network>,
     pub groups: Vec<Group>,
     pub rules: Vec<Rule>,
+    /// Services that are not given. They can be taken out of here, and nothing can be put in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub broken: Vec<Broken>,
 }
 
 impl Intent {
     /// Without the networks between nodes, which are not changed from here.
     fn of(d: &Desired) -> Self {
         let networks = d.networks.iter().filter(|n| n.shared().is_none()).cloned().collect();
-        Self { nodes: d.nodes.clone(), bonds: d.bonds.clone(), networks, groups: d.groups.clone(), rules: d.rules.clone() }
+        Self { nodes: d.nodes.clone(), bonds: d.bonds.clone(), networks, groups: d.groups.clone(), rules: d.rules.clone(), broken: d.broken.clone() }
     }
 
     fn with(self, ports: Vec<Port>) -> Desired {
-        Desired { nodes: self.nodes, bonds: self.bonds, networks: self.networks, ports, groups: self.groups, rules: self.rules }
+        Desired { nodes: self.nodes, bonds: self.bonds, networks: self.networks, ports, groups: self.groups, rules: self.rules, broken: self.broken }
     }
 
     /// Changes whenever the intent does, so that nobody overwrites what they have not seen.
@@ -155,6 +158,8 @@ pub struct Card {
     /// Of a container: it needs a cable that goes into it, and not an interface that a program opens.
     #[serde(default)]
     pub cable: bool,
+    #[serde(default)]
+    pub limit: Option<u32>,
 }
 
 /// Every machine there is and every card they have. If two clash, the one that is already using it wins,
@@ -164,6 +169,9 @@ pub struct Card {
 pub struct Machines {
     pub vms: BTreeSet<u32>,
     pub cards: Vec<Card>,
+    /// The groups of a machine that comes from another node: here it is in those with that name, and in no other.
+    #[serde(default)]
+    pub came: BTreeMap<u32, BTreeSet<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -177,6 +185,9 @@ pub struct Plugged {
     /// Nobody asks from inside a container for what the network gives, and the first start of a machine is written with it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub given: Option<Given>,
+    /// The groups of the networks of the node that its machine is in.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub groups: BTreeSet<String>,
 }
 
 /// What a card of the network has, the same that its machines get by asking.
@@ -337,6 +348,9 @@ impl<H: Host> Engine<H> {
         if c.intent.networks.iter().any(|n| n.shared().is_some()) {
             return Err(Error::invalid("A network between nodes is not declared here"));
         }
+        if c.intent.broken.iter().any(|b| !now.broken.contains(b)) {
+            return Err(Error::invalid("A service that is not given can be repaired or deleted, and not declared"));
+        }
         for n in now.networks.iter().filter(|n| n.shared().is_none()) {
             let users: BTreeSet<_> = now.ports.iter().filter(|p| p.network == n.name).map(|p| p.vm.as_str()).collect();
             if !users.is_empty() && !c.intent.networks.iter().any(|m| m.name == n.name) {
@@ -410,6 +424,10 @@ impl<H: Host> Engine<H> {
         for g in &mut next.groups {
             // Another machine may get the number of a deleted one, but not its permissions.
             g.vms.retain(|vm| vm.strip_prefix(OURS).and_then(|n| n.parse().ok()).is_none_or(|id| m.vms.contains(&id)));
+            for (id, names) in m.came.iter().filter(|(id, _)| m.vms.contains(id)) {
+                let vm = format!("{OURS}{id}");
+                if names.contains(&g.name) { g.vms.insert(vm) } else { g.vms.remove(&vm) };
+            }
         }
         let (old, by_hand): (Vec<_>, Vec<_>) = std::mem::take(&mut next.ports).into_iter().partition(|p| p.vm.starts_with(OURS));
         let mut taken = Taken::default();
@@ -442,7 +460,7 @@ impl<H: Host> Engine<H> {
             let Some(n) = gives(&next, c) else { continue };
             let known = old.iter().find(|p| p.mac == c.mac && p.network == c.network).and_then(|p| p.ips.first()).copied();
             // One that somebody chose for another machine is left to it, but never while in use.
-            let good = |ip: &Ipv4Addr| n.cidrs[0].is_host(*ip) && n.gateway != Some(*ip) && n.door != Some(*ip) && n.giver().is_none_or(|g| g.1 != *ip);
+            let good = |ip: &Ipv4Addr| n.cidrs[0].is_host(*ip) && !n.is_own(*ip);
             if let Some(ip) = known.filter(good).filter(|ip| c.running || !fixed.contains(ip)) {
                 held.entry(ip).or_insert(c.mac);
             }
@@ -481,6 +499,7 @@ impl<H: Host> Engine<H> {
                 dhcp_server: c.dhcp_server,
                 plug: None,
                 moved: moved.filter(|_| c.running),
+                limit: c.limit,
             };
             if errors.is_empty() {
                 errors = next.port_problems(&p);
@@ -510,7 +529,7 @@ impl<H: Host> Engine<H> {
             if let Some(t) = &tap {
                 running.insert(t.clone());
             }
-            out.push(Plugged { vm: c.vm, network: c.network.clone(), tap, mtu, error: (!ok).then(|| errors.join(". ")), given: None });
+            out.push(Plugged { vm: c.vm, network: c.network.clone(), tap, mtu, error: (!ok).then(|| errors.join(". ")), given: None, groups: next.groups.iter().filter(|g| g.vms.contains(&p.vm)).map(|g| g.name.clone()).collect() });
             if ok {
                 written.push((i, p));
             }
@@ -598,6 +617,7 @@ impl<H: Host> Engine<H> {
                 ipv6: a.ipv6.map(|cidr| Six { cidr, router: None }),
                 dhcp: None,
                 door: None,
+                fronts: vec![],
             };
             next.networks.push(n);
             let problems = match next.validate() {
@@ -792,6 +812,7 @@ impl<H: Host> Engine<H> {
             names.extend(n.uplink(&self.node).map(|u| (u, n.name.as_str())));
             names.extend(n.giver().map(|_| (n.giver_tap(), n.name.as_str())));
             names.extend(n.door().map(|_| (n.door_link(), n.name.as_str())));
+            names.extend(n.front().map(|_| (n.front_link(), n.name.as_str())));
             names.extend(n.shared().into_iter().flat_map(|s| &s.peers).map(|p| (p.tunnel(&n.name), n.name.as_str())));
         }
         names.extend(d.ports.iter().map(|p| (p.tap(), p.network.as_str())));

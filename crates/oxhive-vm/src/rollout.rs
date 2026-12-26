@@ -97,6 +97,8 @@ const LOOK: Duration = Duration::from_secs(3);
 const SILENT: u32 = 200;
 const TO_UPDATE: u32 = 1200;
 const TO_EMPTY: u32 = 2400;
+/// How many plans are asked for while something is not known. Each one already waits 20 s for it.
+const TO_DECIDE: u32 = 15;
 
 type Step<T = ()> = std::result::Result<T, String>;
 
@@ -187,10 +189,23 @@ async fn empty(n: &impl Net, r: &mut Rollout, i: usize) -> Step {
     let node = r.nodes[i].node.clone();
     let Some((_, phase)) = maintenance(n, &node).await? else { return Ok(()) };
     if phase.is_none() {
-        let plan = n.ask(&node, Method::POST, "/ha/plan", None).await?;
-        let texts = |k: &str| plan[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
-        let no = [texts("blockers"), texts("risks")].concat();
-        if !no.is_empty() { return Err(format!("it cannot be emptied: {}", no.join(". "))) }
+        let mut left = TO_DECIDE;
+        let plan = loop {
+            let plan = n.ask(&node, Method::POST, "/ha/plan", None).await?;
+            let texts = |k: &str| plan[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
+            let no = [texts("blockers"), texts("risks")].concat();
+            if !no.is_empty() { return Err(format!("it cannot be emptied: {}", no.join(". "))) }
+            let unknown: Vec<&str> = plan["undecided"].as_array().into_iter().flatten().filter_map(|d| d["text"].as_str()).collect();
+            if unknown.is_empty() { break plan }
+            left -= 1;
+            if left == 0 { return Err(format!("it cannot be emptied, because it is not known {}", unknown.join(", nor "))) }
+            n.wait(LOOK).await;
+        };
+        // RULE: nobody is asked here whether a machine may stop. The steps say it in every version, also those without `stops`.
+        let stops: Vec<&str> = plan["steps"].as_array().into_iter().flatten().filter(|s| s["how"] == "restart").filter_map(|s| s["text"].as_str()).collect();
+        if !stops.is_empty() {
+            return Err(format!("machines would have to be shut down to empty it, and an update of all the nodes does not do that: {}. Empty it on its own page, where that is accepted, and begin again", stops.join(". ")));
+        }
         // Before, so that it is known after a cut. Ending one that did not begin does no harm.
         r.nodes[i].ours = true;
         to(n, r, i, Stage::Emptying)?;
@@ -454,6 +469,10 @@ mod tests {
         breaks: bool,
         maintenance: Option<&'static str>,
         blockers: Vec<&'static str>,
+        /// It would shut a machine down.
+        stops: bool,
+        /// Plans in which something is not known yet.
+        late: u32,
         lost: bool,
     }
 
@@ -493,7 +512,12 @@ mod tests {
                     if seen == Some("draining") { o.maintenance = Some("ready") }
                     json!({ "ha": { "state": "ok", "data": { "node": 1, "maintenance": seen.map_or(json!({}), |p| json!({ "1": { "phase": p } })) } } })
                 }
-                "/ha/plan" => json!({ "id": "p", "blockers": o.blockers, "risks": [] }),
+                "/ha/plan" => {
+                    let late = o.late > 0;
+                    o.late = o.late.saturating_sub(1);
+                    let steps = if o.stops { json!([{ "id": 1, "how": "restart", "text": "shut down db (1) and start it on b" }]) } else { json!([]) };
+                    json!({ "id": "p", "blockers": o.blockers, "risks": [], "steps": steps, "undecided": if late { json!([{ "id": 1, "text": "whether db (1) can be moved" }]) } else { json!([]) } })
+                }
                 "/ha/maintenance" => { o.maintenance = Some("draining"); Value::Null }
                 "/ha/maintenance/1" => { o.maintenance = None; Value::Null }
                 "/updates/start" => {
@@ -558,6 +582,16 @@ mod tests {
         let (f, r) = world(|w| w.nodes.get_mut("a").unwrap().blockers = vec!["db cannot move"]);
         let r = run(&f, r).await.unwrap();
         assert!(r.nodes[0].why.as_ref().unwrap().contains("db cannot move") && f.0.into_inner().unwrap().nodes["a"].maintenance.is_none(), "{r:?}");
+
+        // Nobody accepted here that a machine stops, nor is what is not known taken for that.
+        let (f, r) = world(|w| w.nodes.get_mut("a").unwrap().stops = true);
+        let r = run(&f, r).await.unwrap();
+        assert!(r.nodes[0].why.as_ref().unwrap().contains("shut down db (1)") && !f.0.into_inner().unwrap().log.iter().any(|l| l.ends_with("/ha/maintenance")), "{r:?}");
+        let (f, r) = world(|w| w.nodes.get_mut("a").unwrap().late = u32::MAX);
+        let r = run(&f, r).await.unwrap();
+        assert!(r.nodes[0].why.as_ref().unwrap().contains("not known whether db (1) can be moved") && !f.0.into_inner().unwrap().log.iter().any(|l| l.ends_with("/ha/maintenance")), "{r:?}");
+        let (f, r) = world(|w| w.nodes.get_mut("a").unwrap().late = 3);
+        assert_eq!(run(&f, r).await.unwrap().state, How::Done);
     }
 
     #[tokio::test]

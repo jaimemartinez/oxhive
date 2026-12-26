@@ -171,6 +171,10 @@ def drives(api, name, what):
 
 
 def first():
+    # Without it systemd skips the networks and says nothing: what is looked at here would prove nothing.
+    r = sh("dpkg", "-i", *glob.glob(f"{HERE}/packages/*.deb"))
+    if r.returncode or not os.access("/usr/sbin/nft", os.X_OK) or sh("/usr/sbin/nft", "list", "tables").returncode:
+        raise SystemExit("this machine has no nftables that works, and without it the networks do not start: " + r.stderr[-500:])
     os.makedirs("/root/stubs", exist_ok=True)
     # There is no network to bring QEMU. Oxhive only looks at whether it is there: no machine is started here.
     for p, tool in (("qemu-system-x86", "qemu-system-x86_64"), ("qemu-utils", "qemu-img")):
@@ -179,7 +183,7 @@ def first():
         os.makedirs(bin, exist_ok=True)
         open(f"{bin}/{tool}", "w").write("#!/bin/sh\necho QEMU emulator version 8.2.2\n")
         os.chmod(f"{bin}/{tool}", 0o755)
-        open(d + "/control", "w").write(f"Package: {p}\nVersion: 99\nArchitecture: all\nMaintainer: x <x@example.com>\nDescription: only for this trial\n")
+        open(d + "/control", "w").write(f"Package: {p}\nVersion: 1:99\nArchitecture: all\nMaintainer: x <x@example.com>\nDescription: only for this trial\n")
         sh("dpkg-deb", "--build", f"/root/stubs/{p}", f"/root/{p}.deb")
     r = sh("dpkg", "-i", "/root/qemu-system-x86.deb", "/root/qemu-utils.deb", f"{HERE}/oxhive_0.1.0_amd64.deb")
     check("the package is installed", r.returncode == 0, r.stderr[-300:].replace("\n", " "))
@@ -211,19 +215,52 @@ def first():
         check(f"{version} ends {phase}", j["phase"] == phase and now["version"] == installed and not whole(stopped) and machine.poll() is None and not j["notes"], json.dumps(j), now, whole(stopped))
         api.login()
 
+    # It brings one that is not enabled by anybody, and that has to leave with the version that has it.
+    sh("systemctl", "enable", "--now", "oxhive-net.service")
+    time.sleep(3)
+    active = lambda u: sh("systemctl", "is-active", u).stdout.strip() == "active"
+    check("the networks run", active("oxhive-net.service"), sh("journalctl", "--no-pager", "-n", "5", "-u", "oxhive-net.service").stdout.replace("\n", " | "))
+    front = lambda: ("oxhive-front.service" in units()) == active("oxhive-front.service") == (sh("pgrep", "-x", "oxhive-front").returncode == 0)
+
     before = units()
     # One that somebody stopped is not started by an update.
     sh("systemctl", "stop", "oxhive-node.service")
     go(NEW, "done", NEW, ["oxhive-node.service"])
     sh("systemctl", "start", "oxhive-node.service")
     say("new units:", *sorted(units() - before))
+    check("what shares the connections runs if this version has it", front(), "oxhive-front.service" in units())
+    networks = lambda: api.call("GET", "/networks")[1]
+    v = networks()
+    check("the page has the networks", v["state"] == "ok", str(v)[:300])
+    # The node of somebody who did not install it.
+    os.chmod("/usr/sbin/nft", 0o644)
+    sh("systemctl", "restart", "oxhive-net.service")
+    v = networks()
+    check("without nftables the page says that it is missing", not active("oxhive-net.service") and v == {"state": "absent", "skipped": True}, v)
+    os.chmod("/usr/sbin/nft", 0o755)
+    sh("systemctl", "restart", "oxhive-net.service")
+    time.sleep(3)
+    v = networks()
+    check("with it they are back", v["state"] == "ok" and front(), str(v)[:300])
+    # Everything that a machine can have of its node: the version before knows the first two.
+    known = {"importance": "background", "cpu_limit": 100}
+    limits = {**known, "disk_limit": 100, "network_limit": 50, "cpu_guaranteed": 10, "memory_guaranteed": 32}
+    s, v = api.call("POST", "/vms", {"id": 9003, "settings": {"name": "limited", "cores": 1, "memory_mib": 64, "networks": [], "resources": limits}, "disks": []})
+    time.sleep(3)
+
+    def limited():
+        s, v = api.call("GET", "/vms")
+        return next(({k: x for k, x in (m["settings"].get("resources") or {}).items() if x is not None} for m in v if m["id"] == 9003), None) if s == 200 else (s, v)
+    check("a machine with limits and guarantees", s == 202 and limited() == limits, s, v, limited())
     s, v = api.call("GET", "/updates")
     check("the version before is offered", v["data"]["previous"]["version"] == "0.1.0", v)
     last = status()["job"]
     s, v = api.call("POST", "/updates/back", {"version": "0.1.0"})
     j = ended(before=last)
     check("goes back by hand", s == 204 and j["phase"] == "done" and status()["installed"]["version"] == "0.1.0" and not whole(), j, whole())
+    check("and leaves with it if the one of before did not", front(), "oxhive-front.service" in units())
     api.login()
+    check("the version before has that machine, with what it knows of it", limited() == known, limited())
     go(BAD, "returned", "0.1.0")
     s, v = put(api, BAD_DATA)
     s, v = api.call("POST", "/updates/start", {"version": BAD_DATA})

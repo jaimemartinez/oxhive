@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 440" width="720" height="440" role="img" aria-labelledby="title desc">
+<title id="title">Six exercises</title>
+<desc id="desc">The first four need one node: a file that was in no copy, a shop with three people, a slow Monday, and a script for Fridays. The fifth needs three nodes. The sixth is done on paper. Beside each one, its chapters.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<defs>
+  <symbol id="node" viewBox="0 0 16 16"><path d="M2.5 3h11v4h-11zM2.5 9h11v4h-11zM4.6 5a.4.4 0 1 0 .8 0 .4.4 0 1 0-.8 0zM4.6 11a.4.4 0 1 0 .8 0 .4.4 0 1 0-.8 0z"/></symbol>
+  <symbol id="backup" viewBox="0 0 16 16"><path d="M3 8a5 5 0 1 0 5-5 5.6 5.6 0 0 0-4 1.7M3.5 2.2v2.7h2.7M8 5.3V8l2 1.3"/></symbol>
+  <symbol id="shield" viewBox="0 0 16 16"><path d="M8 1.8l5 1.9v3.9c0 3-2.1 5.4-5 6.6-2.9-1.2-5-3.6-5-6.6V3.7z"/></symbol>
+  <symbol id="machine" viewBox="0 0 16 16"><path d="M2 3h12v8H2zM5.5 13.5h5"/></symbol>
+  <symbol id="service" viewBox="0 0 16 16"><path d="M2.5 3.5h11v9h-11zM4.5 8h2l1.2-2.2 1.5 4.4L10.4 8h1.2"/></symbol>
+  <symbol id="person" viewBox="0 0 16 16"><path d="M8 2.5a2.7 2.7 0 1 0 0 5.4 2.7 2.7 0 0 0 0-5.4zM2.8 13.5c.4-2.6 2.5-4 5.2-4s4.8 1.4 5.2 4"/></symbol>
+</defs>
+<rect class="paper" x=".5" y=".5" width="719" height="439" rx="8"/>
+<rect class="keep" x="24" y="24" width="440" height="52" rx="8"/>
+<use href="#backup" class="icon keep" x="40" y="38" width="24" height="24"/>
+<text class="b" x="80" y="56">1. The file that was in no copy</text>
+<use href="#node" class="icon" x="488" y="38" width="24" height="24"/>
+<text class="soft" x="612" y="56">24, 30, 31</text>
+<rect class="net" x="24" y="86" width="440" height="52" rx="8"/>
+<use href="#shield" class="icon net" x="40" y="100" width="24" height="24"/>
+<text class="b" x="80" y="118">2. A shop, its data and three people</text>
+<use href="#node" class="icon" x="488" y="100" width="24" height="24"/>
+<text class="soft" x="612" y="118">41, 43, 50</text>
+<rect class="run" x="24" y="148" width="440" height="52" rx="8"/>
+<use href="#machine" class="icon run" x="40" y="162" width="24" height="24"/>
+<text class="b" x="80" y="180">3. Everything is slow on Mondays</text>
+<use href="#node" class="icon" x="488" y="162" width="24" height="24"/>
+<text class="soft" x="612" y="180">13, 70, 80</text>
+<rect class="run" x="24" y="210" width="440" height="52" rx="8"/>
+<use href="#service" class="icon run" x="40" y="224" width="24" height="24"/>
+<text class="b" x="80" y="242">4. Friday, by itself</text>
+<use href="#node" class="icon" x="488" y="224" width="24" height="24"/>
+<text class="soft" x="612" y="242">30, 72</text>
+<rect class="iron" x="24" y="272" width="440" height="52" rx="8"/>
+<use href="#node" class="icon" x="40" y="286" width="24" height="24"/>
+<text class="b" x="80" y="304">5. The day of the electrician</text>
+<use href="#node" class="icon" x="488" y="286" width="24" height="24"/>
+<use href="#node" class="icon" x="522" y="286" width="24" height="24"/>
+<use href="#node" class="icon" x="556" y="286" width="24" height="24"/>
+<text class="soft" x="612" y="304">61, 62, 63, 81</text>
+<rect class="plain" x="24" y="334" width="440" height="52" rx="8"/>
+<use href="#person" class="icon" x="40" y="348" width="24" height="24"/>
+<text class="b" x="80" y="366">6. The office of a bookkeeper</text>
+<text class="soft" x="488" y="366">On paper</text>
+<text class="soft" x="612" y="366">35, 55, 82</text>
+<text class="soft" x="24" y="418">The nodes that you need, and the chapters that it joins.</text>
+</svg>
