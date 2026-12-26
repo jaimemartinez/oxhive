@@ -3,15 +3,16 @@
 use crate::agent;
 use crate::confine::{Mode, Program};
 use crate::manager::apart;
-use crate::model::{Arch, Boot, Bus, Card, Firmware, Network, Pointer, Seat, System, VideoCard, Vm};
+use crate::model::{Arch, Boot, Bus, Card, Firmware, Forward, Network, Pointer, Seat, System, VideoCard, Vm};
 use crate::qmp::Endpoint;
 use crate::screen::TOOLS;
 use crate::serial::CHARDEV as TEXT;
 use crate::{arm, reach, tpm};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 
@@ -38,6 +39,11 @@ pub const NO_SECURE_BOOT: &str = if cfg!(target_os = "linux") {
 };
 
 impl Tools {
+    /// It comes with `qemu-img`.
+    pub fn nbd(&self) -> PathBuf {
+        self.img.with_file_name(format!("qemu-nbd{}", std::env::consts::EXE_SUFFIX))
+    }
+
     /// Looks for QEMU in `dir`, or else in the PATH and then in the usual Windows location.
     pub fn find(dir: Option<&Path>) -> Result<Self> {
         let exe = |n: &str| format!("{n}{}", std::env::consts::EXE_SUFFIX);
@@ -229,6 +235,21 @@ pub fn processor(model: &str, helps: &[&str]) -> String {
     std::iter::once(model).chain(helps.iter().copied()).collect::<Vec<_>>().join(",")
 }
 
+/// Whether Linux only promises the memory that it has (`vm.overcommit_memory=2`).
+pub fn strict_memory() -> bool {
+    std::fs::read_to_string("/proc/sys/vm/overcommit_memory").is_ok_and(|t| t.trim() == "2")
+}
+
+/// The room to grow is only a place, and Linux is told so. Otherwise it refuses one bigger than the whole memory of the node, and a machine
+/// could not move to a node smaller than the one where it began, although it uses little.
+/// It promises nothing to the machine: what it has, and what it is given later, Oxhive counts before (promises.rs, hot.rs).
+/// On a strict node Linux counts the place anyway and QEMU refuses to begin if it is told not to. There no machine starts with room, and one that
+/// arrives with it needs that much to be free, or the move is refused. Nor does QEMU for Windows know how to.
+/// It is not part of what both sides of a move have to agree on: a machine that an earlier version started arrives the same.
+pub(crate) fn only_a_place(strict: bool) -> &'static str {
+    if cfg!(target_os = "linux") && !strict { ",reserve=off" } else { "" }
+}
+
 pub fn build_args(
     vm: &Vm,
     vm_dir: &Path,
@@ -283,11 +304,16 @@ pub fn build_args(
     opt("smp", if shape.cores > 0 { format!("{},maxcpus={}", s.cores, shape.cores) } else { s.cores.to_string() });
     if shape.more_mib > 0 {
         opt("m", format!("{}M,maxmem={}M", shape.memory_mib, shape.memory_mib + shape.more_mib));
-        opt("object", format!("memory-backend-ram,id=more,size={}M", shape.more_mib));
+        opt("object", format!("memory-backend-ram,id=more,size={}M{}", shape.more_mib, only_a_place(strict_memory())));
         // What it had been given while it ran, for a machine that arrives from another node.
-        opt("device", format!("virtio-mem-pci,id={MEMORY},memdev=more,block-size=2M,requested-size={}M,addr=0xb", s.memory_mib.saturating_sub(shape.memory_mib)));
+        opt("device", format!("virtio-mem-pci,id={MEMORY},memdev=more,block-size={MEMORY_BLOCK}M,requested-size={}M,addr=0xb", s.memory_mib.saturating_sub(shape.memory_mib)));
     } else {
         opt("m", format!("{}M", s.memory_mib));
+    }
+    if shape.gives && !arm {
+        // What its guest has free goes back to the node by itself. What is asked besides, it takes back rather
+        // than ending one of its programs.
+        opt("device", format!("virtio-balloon-pci,id={BALLOON},free-page-reporting=on,deflate-on-oom=on,addr={BALLOON_PLACE:#x}"));
     }
     opt("display", "none".into());
     // The live screen. Without a door: the connection is handed to it (`qmp.rs`).
@@ -331,7 +357,7 @@ pub fn build_args(
         opt("device", disk_device(vm, i));
     }
     if s.iso.is_some() || shape.drive {
-        let index = if s.boot == Boot::Cdrom { 1 } else { 100 };
+        let index = match s.boot { Boot::Cdrom => 1, Boot::Disk => 100, Boot::Device => 2000 };
         if let Some(iso) = &s.iso {
             let file = esc(&iso_dir.join(iso));
             opt("drive", format!("if=none,id=cd,media=cdrom,readonly=on,format=raw,file={file}"));
@@ -354,7 +380,7 @@ pub fn build_args(
         opt("nic", "none".into());
     }
     for c in &s.networks {
-        opt("netdev", card_net(c));
+        opt("netdev", card_net(vm, c));
         opt("device", card_device(vm, c));
     }
     if vm.guest.is_some() {
@@ -378,8 +404,14 @@ pub fn build_args(
 /// The CD drive, in machines that always have one.
 pub const DISC: &str = "cdrom";
 
+/// What a guest gives its memory back through. Its place is written here because its guest knows it by it.
+pub const BALLOON: &str = "balloon";
+pub const BALLOON_PLACE: u8 = 0xc;
+
 /// The memory that a machine is given while it runs.
 pub const MEMORY: &str = "memory";
+/// The pieces in which it is given, in MiB.
+pub const MEMORY_BLOCK: u64 = 2;
 
 /// What QEMU calls the disk in this position. Its file and its device are named after the same number.
 pub fn disk_name(vm: &Vm, position: usize) -> String {
@@ -409,7 +441,9 @@ pub fn disk_drive(vm: &Vm, position: usize, drive: &Drive) -> String {
 
 fn drive_options(vm: &Vm, position: usize, direct: bool) -> String {
     let direct = if direct { "on" } else { "off" };
-    format!("if=none,id={},format=qcow2,discard=unmap,cache.direct={direct},cache.no-flush=off,werror=stop,rerror=stop", disk_name(vm, position))
+    // Open for writing from the beginning. If not, one that arrives opens each disk again when it is told to go on,
+    // with its guest stopped, and in a network drive that is a third of what it asks the server.
+    format!("if=none,id={},format=qcow2,file.auto-read-only=off,discard=unmap,cache.direct={direct},cache.no-flush=off,werror=stop,rerror=stop", disk_name(vm, position))
 }
 
 /// The same for a machine that is running, with the files that it was handed: the disk and those
@@ -428,9 +462,22 @@ pub fn disk_drive_live(vm: &Vm, position: usize, direct: bool, node: &str, files
     out
 }
 
+/// The place of the devices of the node in the order of start: after the disks and the CD, unless those are moved behind.
+/// What holds no system, as a network card, is always the last: trying it takes a while.
+/// Without one, UEFI does not look at them as soon as anything else has it, and the drive for the discs always does.
+pub fn given_order(may_start: bool, slot: u8, part: usize) -> usize {
+    (if may_start { 200 } else { 3000 }) + usize::from(slot) * 8 + part
+}
+
+/// What a disk says inside that it is, if it says it: the oldest ones do not, and giving them a serial
+/// number now would make them another disk for a system that knows them.
+pub fn disk_serial(vm: &Vm, position: usize) -> Option<String> {
+    Seat::is_port(vm.disks[position].seat).then(|| disk_name(vm, position))
+}
+
 pub fn disk_device(vm: &Vm, position: usize) -> String {
     let (d, number, name) = (&vm.disks[position], vm.number(position), disk_name(vm, position));
-    let first = if vm.settings.boot == Boot::Cdrom { 2 } else { 1 };
+    let first = match vm.settings.boot { Boot::Disk => 1, Boot::Cdrom => 2, Boot::Device => 1000 };
     let dev = match d.bus {
         Bus::Virtio => match vm.shape.map_or(0, |s| s.queues) {
             0 => "virtio-blk-pci".to_string(),
@@ -439,7 +486,7 @@ pub fn disk_device(vm: &Vm, position: usize) -> String {
         Bus::Sata => format!("ide-hd,bus=ide.{number}"),
     };
     // So that the guest and whoever looks inside it can tell which one it is.
-    let serial = if Seat::is_port(d.seat) { format!(",serial={name}") } else { String::new() };
+    let serial = disk_serial(vm, position).map_or(String::new(), |s| format!(",serial={s}"));
     format!("{dev},drive={name},bootindex={}{}{serial}", first + number, seated(vm, d.seat, &name))
 }
 
@@ -447,16 +494,32 @@ pub fn card_name(c: &Card) -> String {
     format!("net{}", c.slot.unwrap_or(0))
 }
 
-fn card_net(c: &Card) -> String {
+/// The cards stay, and their cables seem to work, but nothing is at the other end.
+pub fn connect_to_nothing(args: &mut [String]) {
+    for i in 1..args.len() {
+        if args[i - 1] == "-netdev" && let Some((n, name)) = args[i].split(',').find_map(|p| Some((p.strip_prefix("id=net")?, p))) {
+            args[i] = format!("hubport,{name},hubid={}", n.parse::<u32>().unwrap_or(0) + 1);
+        }
+    }
+}
+
+/// A port of this computer that leads to one of the machine. QEMU takes for granted that the machine has the
+/// first address that it gives, and nobody would answer there in one that was set up with another.
+pub fn forward(vm: &Vm, c: &Card, f: &Forward) -> String {
+    let first = vm.settings.networks.first().is_some_and(|x| x.slot == c.slot);
+    let fixed = vm.guest.as_ref().filter(|_| first).and_then(|g| g.fixed_v4()).filter(|a| a.octets()[..3] == [10, 0, 2]);
+    format!("tcp:127.0.0.1:{}-{}:{}", f.host, fixed.map_or(String::new(), |a| a.to_string()), f.guest)
+}
+
+fn card_net(vm: &Vm, c: &Card) -> String {
     let name = card_name(c);
     match &c.network {
         Network::User { forwards } => {
-            let ports = forwards.iter().map(|f| format!(",hostfwd=tcp:127.0.0.1:{}-:{}", f.host, f.guest));
+            let ports = forwards.iter().map(|f| format!(",hostfwd={}", forward(vm, c, f)));
             format!("user,id={name}{}", ports.collect::<String>())
         }
-        Network::Bridge { bridge } => format!("bridge,id={name},br={bridge}"),
         // It already exists and is connected; QEMU has no permission to create another.
-        Network::Named { tap, .. } => {
+        Network::Bridge { tap, .. } | Network::Named { tap, .. } => {
             let tap = tap.as_ref().map_or("unplugged", |t| &t.name);
             format!("tap,id={name},ifname={tap},script=no,downscript=no")
         }
@@ -464,15 +527,14 @@ fn card_net(c: &Card) -> String {
 }
 
 /// The same for a machine that is running.
-pub fn card_net_live(c: &Card) -> Value {
+pub fn card_net_live(vm: &Vm, c: &Card) -> Value {
     let id = card_name(c);
     match &c.network {
         Network::User { forwards } => {
-            let ports: Vec<_> = forwards.iter().map(|f| json!({ "str": format!("tcp:127.0.0.1:{}-:{}", f.host, f.guest) })).collect();
+            let ports: Vec<_> = forwards.iter().map(|f| json!({ "str": forward(vm, c, f) })).collect();
             json!({ "type": "user", "id": id, "hostfwd": ports })
         }
-        Network::Bridge { bridge } => json!({ "type": "bridge", "id": id, "br": bridge }),
-        Network::Named { tap, .. } => {
+        Network::Bridge { tap, .. } | Network::Named { tap, .. } => {
             json!({ "type": "tap", "id": id, "ifname": tap.as_ref().map_or("unplugged", |t| &t.name), "script": "no", "downscript": "no" })
         }
     }
@@ -543,8 +605,19 @@ pub fn keep_stdio_private() {
     }
 }
 
+/// Whether the format of all that qemu-img opens is said. If not, it looks at the contents and chooses: a damaged
+/// qcow2 would be a raw image, and a raw one with the header of a qcow2 would open the files that it names.
+fn says_format(args: &[&OsStr]) -> bool {
+    let has = |o: &str| args.iter().any(|a| *a == o);
+    let named = args.iter().filter_map(|a| a.to_str()).any(|a| a.starts_with("driver=") || a.starts_with("json:{") && a.contains("\"driver\":\"qcow2\""));
+    let below = !has("-b") || has("-F") || args.windows(2).any(|w| w[0] == "-b" && w[1].is_empty());
+    (has("-f") || named) && below && (!has("compare") || has("-F"))
+}
+
 pub async fn img<S: AsRef<OsStr>>(tools: &Tools, args: impl IntoIterator<Item = S>) -> Result<String> {
     let args: Vec<S> = args.into_iter().collect();
+    let given: Vec<&OsStr> = args.iter().map(AsRef::as_ref).collect();
+    ensure!(says_format(&given), "internal failure: qemu-img {} was not told the format of an image", given.first().unwrap_or(&OsStr::new("")).display());
     // The launcher creates it, because qemu-img cannot; if it fails, nothing must be left of it.
     let (reach, new) = reach::image_tool(&tools.templates, &args).await?;
     let mut cmd = Program::new(&tools.img, tools.confine, reach);
@@ -560,12 +633,79 @@ pub async fn img<S: AsRef<OsStr>>(tools: &Tools, args: impl IntoIterator<Item = 
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Every area that `qemu-img map` finds, one by one: a disk in small pieces has millions, and their text
+/// is not kept.
+pub async fn map<A: serde::de::DeserializeOwned, S: AsRef<OsStr>>(tools: &Tools, args: impl IntoIterator<Item = S>, mut each: impl FnMut(A)) -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    let args: Vec<S> = args.into_iter().collect();
+    let (reach, _) = reach::image_tool(&tools.templates, &args).await?;
+    let mut cmd = Program::new(&tools.img, tools.confine, reach);
+    cmd.args(args).kill_on_drop(true).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (mut child, _) = cmd.spawn().await.context("could not run qemu-img")?;
+    let (out, err) = (child.stdout.take().context("qemu-img has no output")?, child.stderr.take().context("qemu-img has no output")?);
+    let areas = async {
+        let (mut lines, mut line, mut last) = (BufReader::new(out), String::new(), String::new());
+        while { line.clear(); lines.read_line(&mut line).await? > 0 } {
+            // A list with an area in each line.
+            let text = line.trim().trim_start_matches('[').trim_end_matches([',', ']']).trim();
+            if !text.is_empty() {
+                each(serde_json::from_str(text).with_context(|| format!("qemu-img said something else: {}", text.chars().take(200).collect::<String>()))?);
+            }
+            std::mem::swap(&mut last, &mut line);
+        }
+        Ok::<_, anyhow::Error>(last.trim_end().ends_with(']'))
+    };
+    let mut why = String::new();
+    let mut err = err.take(64 << 10);
+    let (whole, _) = tokio::join!(areas, err.read_to_string(&mut why));
+    drop(err);
+    let whole = match whole {
+        Ok(w) => w,
+        Err(e) => { let _ = child.kill().await; return Err(e) }
+    };
+    if !child.wait().await?.success() {
+        bail!("qemu-img: {}", why.trim());
+    }
+    if !whole {
+        bail!("qemu-img did not say all of the disk");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn vm(json: &str) -> Vm {
         serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn qemu_img_never_chooses_a_format() {
+        let says = |args: &str| says_format(&args.split(' ').map(OsStr::new).collect::<Vec<_>>());
+        for good in ["info -f qcow2 a", "create -q -f qcow2 a 1G", "create -f qcow2 -F qcow2 -b b a", "rebase -u -f qcow2 -b  a", "compare -f raw -F qcow2 a b",
+            "measure -O qcow2 --image-opts driver=raw,file.filename=a", r#"map json:{"backing":null,"driver":"qcow2"}"#] {
+            assert!(says(good), "{good}");
+        }
+        for bad in ["info a", "info --output=json a", "convert -O raw a b", "compare a b", "compare -f qcow2 a b", "create -f qcow2 -b b a", "snapshot -c a b", "info --image-opts file.filename=a", r#"map json:{"file":"a"}"#] {
+            assert!(!says(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn what_was_given_starts_after_the_rest_unless_it_goes_first() {
+        for (boot, given_first) in [("disk", false), ("cdrom", false), ("device", true)] {
+            let vm = vm(&format!(r#"{{"id":100,"disks":[{{"size_gib":4}},{{"size_gib":1,"bus":"sata"}}],"settings":{{"name":"a","cores":1,"memory_mib":512,"iso":"x.iso","boot":"{boot}","networks":[]}}}}"#));
+            let drives = ["a", "b"].map(|p| Drive { path: p.into(), direct: false, bases: vec![], behind: None });
+            let s = build_args(&vm, Path::new("x"), &drives, Path::new("iso"), &Endpoint::Tcp(9), &["tcg".into()], None).join(" ");
+            let all: Vec<usize> = s.split("bootindex=").skip(1).map(|t| t.split([',', ' ']).next().unwrap().parse().unwrap()).collect();
+            assert_eq!(all.len(), 3, "{s}");
+            let of = |may| (2..=4).map(move |slot| given_order(may, slot, 0)).chain((11..=14).flat_map(move |slot| (0..8).map(move |i| given_order(may, slot, i)))).collect::<Vec<usize>>();
+            let (given, last) = (of(true), of(false));
+            assert!(all.iter().all(|i| given.iter().all(|g| (g < i) == given_first && g != i)), "{boot}: {all:?}");
+            assert!(last.iter().all(|l| all.iter().chain(&given).all(|i| i < l)), "{boot}: {all:?}");
+            assert_eq!(given.iter().collect::<std::collections::BTreeSet<_>>().len(), given.len());
+        }
     }
 
     #[test]
@@ -587,6 +727,36 @@ mod tests {
         assert!(s.contains("mac=52:54:00:00:01:02"));
         assert!(s.contains("tcp:127.0.0.1:9,server=on"));
         assert!(s.contains("-device virtio-serial-pci,id=serial,max_ports=2,addr=0xe -device virtserialport,bus=serial.0,chardev=agent,name=org.qemu.guest_agent.0"), "{s}");
+    }
+
+    /// Otherwise the published ports of a machine with a fixed address lead to nobody.
+    #[test]
+    fn a_published_port_leads_to_the_address_that_the_machine_was_given() {
+        let of = |address: &str| {
+            let vm = vm(&format!(r#"{{"id":100,"disks":[],"guest":{{"instance_id":"a","hostname":"a","user":"a","ssh_keys":[],"network":{address}}},"settings":{{"name":"a","cores":1,"memory_mib":64,
+                "networks":[{{"mode":"user","slot":0,"forwards":[{{"host":2222,"guest":22}}]}},{{"mode":"user","slot":1,"forwards":[{{"host":2223,"guest":22}}]}}]}}}}"#));
+            [0, 1].map(|i| card_net(&vm, &vm.settings.networks[i]))
+        };
+        let usual = ["user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22", "user,id=net1,hostfwd=tcp:127.0.0.1:2223-:22"];
+        assert_eq!(of(r#"{"mode":"dhcp"}"#), usual);
+        assert_eq!(of(r#"{"mode":"static","address":"10.0.2.77/24"}"#), ["user,id=net0,hostfwd=tcp:127.0.0.1:2222-10.0.2.77:22", usual[1]], "only the first card has it");
+        // There is no way to it from here.
+        assert_eq!(of(r#"{"mode":"static","address":"192.0.2.7/24"}"#), usual);
+    }
+
+    #[test]
+    fn gives_back_only_where_it_was_chosen() {
+        let args = |give: &str| {
+            let vm = vm(&format!(r#"{{"id":100,"disks":[],"settings":{{"name":"a","cores":1,"memory_mib":64}},"shape":{{"ports":0{give}}}"#));
+            assert_eq!(serde_json::to_value(&vm).unwrap()["settings"].get("give_back"), None, "an earlier version would refuse it");
+            assert_eq!(serde_json::from_value::<Vm>(serde_json::to_value(&vm).unwrap()).unwrap().settings, vm.settings);
+            build_args(&vm, Path::new("d"), &[], Path::new("i"), &Endpoint::Tcp(9), &["tcg".into()], None)
+        };
+        let (old, mut new) = (args("}"), args(r#","gives":true}"#));
+        assert_eq!(old, args(r#"},"later":{"now":{"give_back":true}}"#), "chosen after its memory was kept");
+        let at = new.iter().position(|a| a == "virtio-balloon-pci,id=balloon,free-page-reporting=on,deflate-on-oom=on,addr=0xc").unwrap();
+        new.drain(at - 1..=at);
+        assert_eq!(old, new, "nothing else moves");
     }
 
     #[test]
@@ -757,7 +927,7 @@ mod tests {
         let vm = vm(r#"{"id":100,"disks":[],"settings":{"name":"a","cores":1,"memory_mib":64,"networks":[
             {"slot":1,"mode":"bridge","bridge":"br0"},{"slot":15,"mode":"user","forwards":[{"host":8000,"guest":80}]}]}}"#);
         let s = build_args(&vm, Path::new("d"), &[], Path::new("i"), &Endpoint::Tcp(9), &[], None).join(" ");
-        assert!(s.contains("bridge,id=net1,br=br0 -device virtio-net-pci,netdev=net1,mac=52:54:00:10:00:64,addr=0x10"), "{s}");
+        assert!(s.contains("tap,id=net1,ifname=unplugged,script=no,downscript=no -device virtio-net-pci,netdev=net1,mac=52:54:00:10:00:64,addr=0x10"), "{s}");
         assert!(s.contains("user,id=net15,hostfwd=tcp:127.0.0.1:8000-:80 -device virtio-net-pci,netdev=net15,mac=52:54:00:f0:00:64,addr=0x1e"), "{s}");
         assert!(!s.contains("-nic"));
     }
@@ -771,7 +941,7 @@ mod tests {
             build_args(vm, Path::new("d"), &drives, Path::new("i"), &Endpoint::Tcp(9), &[], None).join(" ")
         };
         assert!(!args(&vm).contains("pcie-root-port") && !args(&vm).contains("ide-cd"), "one started before stays the same");
-        vm.shape = Some(crate::model::Shape::new());
+        vm.shape = Some(crate::model::Shape::new(crate::model::PORTS));
         let s = args(&vm);
         assert_eq!(s.matches("pcie-root-port").count(), 16);
         assert!(s.contains("id=port15,chassis=16,slot=16,addr=0xa.7"), "{s}");
@@ -781,10 +951,12 @@ mod tests {
         assert!(s.contains("netdev=net1,mac=52:54:00:10:00:64,addr=0x10,id=dev-net1"), "{s}");
         assert!(s.contains("ide-cd,bus=ide.5,id=cdrom,bootindex=100"), "{s}");
         // What it was given while it ran changes neither its disks nor what it started with.
-        let started = crate::model::Shape::with_room(&vm.settings, 16, 64 << 10);
+        let started = crate::model::Shape::with_room(&vm.settings, 16, 16, 64 << 10);
         (vm.shape, vm.settings.cores, vm.settings.memory_mib) = (Some(started), 3, 192);
         let grown = args(&vm);
         assert!(grown.contains("-smp 3,maxcpus=8 -m 64M,maxmem=") && grown.contains("requested-size=128M"), "{grown}");
+        assert_eq!(only_a_place(true), "", "a strict node counts the place, and QEMU does not begin if it is told not to");
+        assert_eq!(grown.contains(",reserve=off "), cfg!(target_os = "linux") && !strict_memory(), "{grown}");
         assert_eq!(grown.matches("virtio-blk-pci,num-queues=1,").count(), 2, "{grown}");
         // One started by an earlier version has no record and cannot change its processors: QEMU
         // gives its disks the same queues wherever it goes.

@@ -67,7 +67,7 @@ fn on_the_switch_the_door_is_only_itself_and_only_calls_machines() {
     let tap = |vm: &str, net: &str| d.ports.iter().find(|p| p.vm == vm && p.network == net).unwrap().tap();
     let (lan, out) = (d.network("lan").unwrap(), d.network("out").unwrap());
     let from = |n: &oxhive_net::model::Network, oif: String| Frame {
-        bridge: n.bridge(), iif: n.door_link(), oif, mac: n.door().unwrap().0.to_string(), ip: n.door().unwrap().1.to_string(), body: Body::Ip("tcp", 40000, 22), state: "new",
+        bridge: n.bridge(), iif: n.door_link(), oif, mac: n.door().unwrap().0.to_string(), ip: n.door().unwrap().1.to_string(), to: None, body: Body::Ip("tcp", 40000, 22), state: "new",
     };
     assert!(f.crosses(&from(lan, tap("vm-1", "lan"))));
     assert!(f.crosses(&from(out, tap("vm-2", "out"))));
@@ -79,10 +79,10 @@ fn on_the_switch_the_door_is_only_itself_and_only_calls_machines() {
     assert!(!f.crosses(&Frame { iif: "oxv-out".into(), ..from(out, tap("vm-2", "out")) }));
 
     // A machine only answers.
-    let back = |state| Frame { iif: tap("vm-1", "lan"), oif: lan.door_link(), mac: "52:54:00:00:00:01".into(), ip: "10.20.0.2".into(), body: Body::Ip("tcp", 22, 40000), state, bridge: lan.bridge() };
+    let back = |state| Frame { iif: tap("vm-1", "lan"), oif: lan.door_link(), mac: "52:54:00:00:00:01".into(), ip: "10.20.0.2".into(), to: None, body: Body::Ip("tcp", 22, 40000), state, bridge: lan.bridge() };
     assert!(f.crosses(&back("established")) && !f.crosses(&back("new")));
     // And none may say that it is the door, not even one without a fixed address.
-    let liar = Frame { iif: tap("vm-4", "out"), oif: tap("vm-2", "out"), mac: "52:54:00:00:00:05".into(), ip: "10.30.0.200".into(), body: Body::Arp { mac: "52:54:00:00:00:05".into() }, state: "new", bridge: out.bridge() };
+    let liar = Frame { iif: tap("vm-4", "out"), oif: tap("vm-2", "out"), mac: "52:54:00:00:00:05".into(), ip: "10.30.0.200".into(), to: None, body: Body::Arp { mac: "52:54:00:00:00:05".into() }, state: "new", bridge: out.bridge() };
     assert!(!f.crosses(&liar) && f.crosses(&Frame { ip: "10.30.0.9".into(), ..liar.clone() }));
 }
 

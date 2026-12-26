@@ -232,6 +232,7 @@ export async function open({ url, size = [1280, 800], phone = false, anyCertific
 
 /** Runs one trial, says what is good and what failed, and closes the browser. The program ends with 1 if something failed. */
 export async function trial(name, options, body) {
+  if (process.env.ONLY ? process.env.ONLY !== name : options.asked) return true;
   const failed = [];
   let p;
   say(`== ${name}`);

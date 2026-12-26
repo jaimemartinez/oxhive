@@ -44,14 +44,21 @@ if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-deconfigur
     # Those that the version before did not have. They are written down with that version first, so that prerm can take
     # them away if it comes back, also after a power cut.
     new=
-    for unit in oxhive-machines.service oxhive-node.service oxhive-shares.service oxhive-update.service oxhive-folders.service; do
+    for unit in oxhive-keeper.service oxhive-machines.service oxhive-node.service oxhive-devices.socket oxhive-shares.service oxhive-trace.socket oxhive-update.service oxhive-folders.service; do
         [ -n "$2" ] && ! deb-systemd-helper --quiet debian-installed "$unit" || continue
         new="$new $unit"
         [ -d /var/lib/oxhive-update ] || install -d -m 0700 /var/lib/oxhive-update
         echo "$unit $2" >>/var/lib/oxhive-update/new-units
     done
+    # oxhive-net brings this one, so nobody enables it and it is not started here. But it leaves in the same way, and the line
+    # is also what says that it was already there.
+    if ! grep -qs "^oxhive-front.service " /var/lib/oxhive-update/new-units; then
+        new="$new " # Something to sync, and nothing to start.
+        [ -d /var/lib/oxhive-update ] || install -d -m 0700 /var/lib/oxhive-update
+        echo "oxhive-front.service ${2:-0}" >>/var/lib/oxhive-update/new-units
+    fi
     [ -z "$new" ] || sync /var/lib/oxhive-update/new-units /var/lib/oxhive-update
-    for unit in oxhive.service oxhive-machines.service oxhive-node.service oxhive-shares.service oxhive-update.service; do
+    for unit in oxhive.service oxhive-keeper.service oxhive-machines.service oxhive-node.service oxhive-devices.socket oxhive-shares.service oxhive-trace.socket oxhive-update.service; do
         deb-systemd-helper unmask "$unit" >/dev/null || true
         # Respects the administrator who disabled it.
         if deb-systemd-helper --quiet was-enabled "$unit"; then
@@ -65,6 +72,10 @@ if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-deconfigur
     deb-systemd-helper update-state oxhive-folders.service >/dev/null || true
     if [ -d /run/systemd/system ]; then
         systemctl --system daemon-reload >/dev/null || true
+        # The older version did not come in the end, and prerm had already stopped it.
+        if [ "$1" = abort-upgrade ] && systemctl is-active --quiet oxhive-net.service; then
+            begin oxhive-front.service >/dev/null || true
+        fi
         # oxhive-update restarts them itself, one by one, and looks at how each one goes. But it only knows those that
         # were running, so one that is new is started here. One that was stopped stays stopped.
         if [ -n "$OXHIVE_GUIDED_UPDATE" ]; then
@@ -75,6 +86,12 @@ if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-deconfigur
             done
             exit 0
         fi
+        # Before the VM manager, which is let use what the first one loads.
+        for unit in oxhive-devices.socket oxhive-trace.socket; do
+            if deb-systemd-helper --quiet was-enabled "$unit"; then
+                deb-systemd-invoke start "$unit" >/dev/null || true
+            fi
+        done
         # Never restarted: it only matters that it is active when the node shuts down.
         if deb-systemd-helper --quiet was-enabled oxhive-machines.service; then
             deb-systemd-invoke start oxhive-machines.service >/dev/null || true
@@ -82,6 +99,9 @@ if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-deconfigur
         # It only reads. New in an upgrade, it is started like the first time.
         if deb-systemd-helper --quiet was-enabled oxhive-node.service; then
             deb-systemd-invoke start oxhive-node.service >/dev/null || true
+        fi
+        if deb-systemd-helper --quiet was-enabled oxhive-keeper.service; then
+            deb-systemd-invoke start oxhive-keeper.service >/dev/null || true
         fi
         # Before the machines that have their disks in those drives.
         if deb-systemd-helper --quiet was-enabled oxhive-shares.service; then
@@ -96,11 +116,15 @@ if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-deconfigur
             echo "/var/lib/oxhive/logs/vm.log (readable by root)."
         else
             # An upgrade: the machines keep running meanwhile. What was stopped stays stopped.
-            for unit in oxhive-node.service oxhive-shares.service oxhive-update.service oxhive-volumes.service oxhive-folders.service oxhive-box.service oxhive.service oxhive-net.service; do
+            for unit in oxhive-node.service oxhive-devices.service oxhive-keeper.service oxhive-shares.service oxhive-update.service oxhive-volumes.service oxhive-folders.service oxhive-box.service oxhive.service oxhive-net.service; do
                 if systemctl is-active --quiet "$unit"; then
                     deb-systemd-invoke restart "$unit" >/dev/null || true
                 fi
             done
+            # This one changes without cutting what is open.
+            if systemctl is-active --quiet oxhive-front.service; then
+                systemctl reload oxhive-front.service >/dev/null 2>&1 || deb-systemd-invoke restart oxhive-front.service >/dev/null || true
+            fi
         fi
     fi
 fi

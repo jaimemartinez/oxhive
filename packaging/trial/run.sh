@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Trial of the updates with real packages, in a test machine that is made for it and deleted after:
 # never in the system where it runs. Needs KVM, genisoimage, a cloud image with systemd (Debian or Ubuntu), and
-# the programs already built with the example `sign` of oxhive-update.
+# the programs already built with the example `sign` of oxhive-update. The kernel of the image needs vfio-pci and
+# its IOMMU on to try the cards of the node: without them that part is told as UNPROVED.
 #
-#   packaging/trial/run.sh --image FILE --bin-dir DIR --work DIR [--cuts "0.3 0.8 1.5 ..."] [--before DEB]
+#   packaging/trial/run.sh --image FILE --bin-dir DIR --work DIR [--cuts "0.3 0.8 1.5 ..."] [--before DEB] [--packages DIR]
 #
 # With --before, the version that is updated is that package: what is new since then has to start, and to leave if it goes back.
+# The machine has no network and the images do not bring nftables, without which the networks do not start. It is downloaded here from
+# Debian 13, with docker. For another image, --packages is a folder with that package and those that it needs.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # In seconds since it was asked for; with r, since it was written down that it began.
@@ -17,13 +20,21 @@ while [ $# -gt 0 ]; do
         --work) work=$(realpath -m "$2") ;;
         --cuts) cuts=$2 ;;
         --before) before=$(realpath "$2") ;;
+        --packages) packages=$(realpath "$2") ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift 2
 done
 rm -rf "$work/trial"
-mkdir -p "$work/trial/iso" "$work/trial/bad"
+mkdir -p "$work/trial/iso/packages" "$work/trial/bad"
 cd "$work/trial"
+if [ -n "${packages:-}" ]; then
+    cp "$packages"/*.deb iso/packages/
+else
+    docker run --rm -v "$PWD/iso/packages:/out" debian:13 sh -ec \
+        'apt-get update -q && apt-get install -qy --no-install-recommends --download-only nftables && cp /var/cache/apt/archives/*.deb /out/ && chmod 644 /out/*.deb' >packages.log 2>&1 || { tail -20 packages.log; echo "nftables could not be downloaded" >&2; exit 1; }
+fi
+ls iso/packages/nftables_*.deb >/dev/null || { echo "nftables is not among the packages, and without it the networks do not start" >&2; exit 1; }
 build() { "$here/../build-deb.sh" --bin-dir "$1" --out "$PWD/iso" --version "$2" >/dev/null; }
 export PATH="$PATH:/usr/sbin:/sbin"
 # They are thrown away: fast is better than small.
@@ -45,7 +56,7 @@ sed -i 's/^Version:.*/Version: 0.1.3/; s/^Oxhive-Data:.*/Oxhive-Data: 2/' other/
 dpkg-deb --root-owner-group --build other iso/oxhive_0.1.3_amd64.deb >/dev/null
 rm -rf other
 "$bin/examples/sign" iso/*.deb >iso/trial.pub
-cp "$here/guest.py" "$here/drives.py" iso/
+cp "$here/guest.py" "$here/drives.py" "$here/handed.py" iso/
 cat >iso/user-data <<'CLOUD'
 #cloud-config
 write_files:
@@ -74,11 +85,12 @@ pid=
 stop() { [ -z "$pid" ] || { kill -9 "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; pid=; }; }
 trap stop EXIT
 begin() {
-    # An emulated NVMe drive and a SATA one too, to see that the confined service can ask them.
+    # An emulated NVMe drive and a SATA one too, to see that the confined service can ask them. The first one is a card
+    # in a slot, behind an IOMMU, to be handed over as well.
     [ -e nvme.img ] || truncate -s 64M nvme.img sata.img
-    qemu-system-x86_64 -accel kvm -cpu host -smp 2 -m 1536 -display none -nic none \
+    qemu-system-x86_64 -machine q35,accel=kvm,kernel-irqchip=split -device intel-iommu,intremap=on,caching-mode=on -cpu host -smp 2 -m 1536 -display none -nic none \
         -drive file=disk.qcow2,if=none,id=d,cache=writeback -device virtio-blk-pci,drive=d,bootindex=1 -drive file=seed.iso,media=cdrom,readonly=on \
-        -drive file=nvme.img,format=raw,if=none,id=n -device nvme,drive=n,serial=TRIAL1 \
+        -drive file=nvme.img,format=raw,if=none,id=n -device pcie-root-port,id=rp1,chassis=1,slot=1 -device nvme,bus=rp1,drive=n,serial=TRIAL1 \
         -device ahci,id=a -drive file=sata.img,format=raw,if=none,id=t -device ide-hd,bus=a.0,drive=t,serial=TRIAL2,model=EXAMPLE1000,rotation_rate=7200 \
         -chardev file,id=s,path=serial.log,append=on -serial chardev:s &
     pid=$!
@@ -88,7 +100,7 @@ count() { grep -ac "TRIAL $1" serial.log || true; }
 await() {
     for _ in $(seq 1 1800); do
         [ "$(count "$1")" -ge "$2" ] && return 0
-        grep -aq "TRIAL FAIL .*Traceback" serial.log && { echo "the trial itself broke"; return 1; }
+        grep -aq "TRIAL FAIL .*Traceback" serial.log && { echo "the trial itself broke"; grep -a "TRIAL FAIL" serial.log; return 1; }
         kill -0 "$pid" 2>/dev/null || { echo "the machine ended by itself"; return 1; }
         sleep 0.5
     done
@@ -111,5 +123,5 @@ for c in $cuts; do
 done
 stop
 grep -a TRIAL serial.log | grep -avE 'CUT-ME|RECORDED'
-echo "ok: $(count 'ok'), failed: $(count 'FAIL')"
+echo "ok: $(count 'ok'), failed: $(count 'FAIL'), not proved here: $(count 'UNPROVED')"
 [ "$(count FAIL)" -eq 0 ]

@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
 
@@ -22,6 +22,40 @@ pub(super) fn close_on_exec() -> Result<()> {
         unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
     }
     Ok(())
+}
+
+/// Whether nobody else has this file open, in any process. While it stays open here nobody else can open it.
+/// What a confined program may touch does not count, and many file systems of the network cannot tell.
+pub(crate) fn hold_alone(file: &File) -> io::Result<()> {
+    const F_SETSIG: libc::c_int = 10;
+    let set = |what, to: libc::c_int| {
+        // SAFETY: a number for a descriptor that is open.
+        if unsafe { libc::fcntl(file.as_raw_fd(), what, to) } < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    };
+    // Whoever wants to open it meanwhile makes the kernel send us a signal, and the usual one would end us.
+    set(F_SETSIG, libc::SIGURG)?;
+    // Somebody may be reading it for a moment.
+    for _ in 0..10 {
+        match set(libc::F_SETLEASE, libc::F_WRLCK) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(20)),
+            done => return done,
+        }
+    }
+    Err(io::ErrorKind::WouldBlock.into())
+}
+
+/// The same file with this number, which the program that follows inherits. Nobody else may have it.
+pub(super) fn place(fd: OwnedFd, number: i32) -> io::Result<OwnedFd> {
+    if fd.as_raw_fd() == number {
+        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::empty())?;
+        return Ok(fd);
+    }
+    // SAFETY: what had that number, if anything, is ours and is not used again.
+    if unsafe { libc::dup2(fd.as_raw_fd(), number) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: it was just made, and has no other owner.
+    Ok(unsafe { OwnedFd::from_raw_fd(number) })
 }
 
 /// Opens an interface that already exists and belongs to us, as QEMU would.
@@ -155,8 +189,8 @@ fn by_argument(f: &mut Vec<libc::sock_filter>, nr: i64, n: u32, values: &[u32], 
 }
 
 /// What `pid` may ask of the kernel for the rest of its life. `inet`: whether it may open
-/// connections of its own to the network.
-fn filter(pid: u32, inet: bool) -> Vec<libc::sock_filter> {
+/// connections of its own to the network. `usb`: whether devices of USB may be handed to it.
+fn filter(pid: u32, inet: bool, usb: bool) -> Vec<libc::sock_filter> {
     let mut f = vec![load(4), equal(ARCH, 1, 0), end(libc::SECCOMP_RET_KILL_PROCESS), load(0)];
     if cfg!(target_arch = "x86_64") {
         // The same calls with other numbers (x32).
@@ -170,7 +204,16 @@ fn filter(pid: u32, inet: bool) -> Vec<libc::sock_filter> {
     let domains: &[u32] = if inet { &[libc::AF_INET as u32, libc::AF_INET6 as u32] } else { &[] };
     // Without AF_UNIX: Landlock does not stop anyone from connecting to the control socket of
     // another machine before version 9. Those it needs are handed over already open.
-    by_argument(&mut f, libc::SYS_socket, 0, domains, ALLOW, DENY);
+    if usb {
+        // The library that QEMU uses for them does not start without this one, where the kernel says to
+        // everybody what is plugged in. Nothing can be sent to the kernel through it.
+        let count = domains.len() as u8;
+        f.extend([equal(libc::SYS_socket as u32, 0, count + 6), load(arg(0))]);
+        f.extend(domains.iter().enumerate().map(|(i, d)| equal(*d, count - 1 - i as u8 + 3, 0)));
+        f.extend([equal(libc::AF_NETLINK as u32, 0, 3), load(arg(2)), equal(libc::NETLINK_KOBJECT_UEVENT as u32, 0, 1), end(ALLOW), end(DENY)]);
+    } else {
+        by_argument(&mut f, libc::SYS_socket, 0, domains, ALLOW, DENY);
+    }
     by_argument(&mut f, libc::SYS_kill, 0, &[pid], ALLOW, DENY);
     by_argument(&mut f, libc::SYS_tgkill, 0, &[pid], ALLOW, DENY);
     by_argument(&mut f, libc::SYS_prlimit64, 0, &[0, pid], ALLOW, DENY);
@@ -198,8 +241,8 @@ fn filter(pid: u32, inet: bool) -> Vec<libc::sock_filter> {
 }
 
 /// For this process and what it becomes. It needs `no_new_privs`.
-pub(super) fn filter_calls(inet: bool) -> io::Result<()> {
-    let mut f = filter(std::process::id(), inet);
+pub(super) fn filter_calls(inet: bool, usb: bool) -> io::Result<()> {
+    let mut f = filter(std::process::id(), inet, usb);
     let program = libc::sock_fprog { len: f.len() as u16, filter: f.as_mut_ptr() };
     // SAFETY: the kernel copies the program, which outlives the call.
     match unsafe { libc::syscall(libc::SYS_seccomp, libc::SECCOMP_SET_MODE_FILTER, 0, &program) } {

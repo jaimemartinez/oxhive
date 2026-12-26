@@ -31,7 +31,7 @@ is written on a disk is lost on the way.
 | More processors, up to 4 times those it started with | On Linux nodes | It has to turn them on |
 | More memory, up to 4 times what it started with (or 8 GiB more), and back down to that | On Linux nodes | Yes |
 | Fewer processors, less memory than it started with | At its next start | |
-| Priority and limits ([how](RESOURCES.md)) | Yes | No |
+| Priority, guarantees and limits ([how](RESOURCES.md)) | Yes | No |
 | Firmware, order of start | At its next start | |
 
 The settings dialog asks the node (`POST /vms/{id}/changes/check`) and shows two lists, "Now" and
@@ -58,7 +58,10 @@ changes while it runs if it started with one.
 
 ## Places that do not move
 
-Each machine starts with 16 empty PCIe ports, and a CD drive even without a disc. The port of each
+Each machine starts with PCIe ports, some of them empty, and a CD drive even without a disc. A new one has 4. If less
+than two would be free when it starts, or it is given devices of the node, it has 16 from then on: when it says that
+it has no place left for another device, shutting it down and starting it gives it more. The machines of the versions
+that gave 16 to all keep them. The port of each
 disk and card is written in its configuration (`seats`), and so is the number of each disk, which
 names its file, its device and the disk that people see. When one goes, the others keep theirs, also
 after shutting down, in a copy, in a restored backup and on another node.
@@ -66,6 +69,9 @@ after shutting down, in a copy, in a restored backup and on another node.
 Machines made before this keep every device where it was: their places are computed as QEMU used to
 do it, and written down at their first start. New disks and cards go to ports. Because of that, the
 cards that such a machine already had can only be changed for others at its next start.
+
+Why not 16 always: Linux says some ten lines on its serial console of each port, also of the empty ones, and QEMU takes them
+letter by letter. In a server that is itself virtual that is seconds at each start. On a real server it has not been measured.
 
 A node with an older version would build the machine in another way, so it is asked first, and the
 move is refused with that reason.
@@ -76,8 +82,9 @@ with VirtIO drivers as old as that, does not see them: SATA is there for its dis
 ## Processors and memory
 
 A machine starts with room to grow: free places for processors, and a `virtio-mem` device that holds
-nothing until it is asked for. Neither goes over what the node has. Memory given later can be taken
-back; what it started with cannot.
+nothing until it is asked for. Neither goes over what the node has. It is only a place: a machine
+moves with it to a node with less memory than that, and there it can be given what is free. Memory
+given later can be taken back; what it started with cannot.
 
 On a node set to never promise more memory than it has (`vm.overcommit_memory=2`), that room would be
 taken from the other machines before anybody used it. There machines start without it, and more memory
