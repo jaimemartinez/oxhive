@@ -127,7 +127,7 @@ impl Manager {
     }
 
     /// Forgets the location, if no machine has disks there, and disconnects the drive. What is in it stays.
-    async fn disconnect_share(&self, name: &str, force: bool) -> Result<()> {
+    async fn disconnect_share(self: &Arc<Self>, name: &str, force: bool) -> Result<()> {
         // It undoes by itself what it had done.
         if let Some(quit) = self.drives.1.lock().unwrap().get(name) {
             quit.notify_one();
@@ -136,6 +136,7 @@ impl Manager {
         let now: Shares = self.ask_shares(Ask::Look {}, LOOK).await.map_err(told)?;
         let share = now.shares.iter().find(|s| s.name == name).ok_or_else(|| Error::not_found(format!("There is no network drive called {}", name.escape_debug())))?;
         let location = self.storage.site(Some(name)).ok().filter(|l| l.root() == share.folder);
+        let open = self.open_copies_in(name);
         if location.is_some() {
             self.remove_location(name).await?;
         }
@@ -152,6 +153,7 @@ impl Manager {
         if let (Err(_), Some(l)) = (&done, location) {
             // Otherwise it would go on connected and be nowhere.
             self.return_location(l)?;
+            self.return_open_copies(open)?;
         }
         if done.as_ref().is_err_and(|e| e.why == Why::Busy) {
             // What has it open may be this program, that cannot close a file of a server that does not answer.
@@ -447,5 +449,62 @@ mod tests {
         assert!(said.contains("nas was disconnected, but its server did not confirm everything"), "{said}");
         assert!(m.storage.site(Some("nas")).is_err() && fake.lock().unwrap().shares.is_empty());
         assert!(d.root.0.join("far/nas/oxhive-location.json").exists(), "what is in it stays");
+    }
+
+    /// What an encrypted machine was before stays in a drive that does not answer, and the drive does not leave.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drive_that_does_not_leave_goes_on_telling_its_open_copies() {
+        for comes_back in [true, false] {
+            let d = Drives::new().await;
+            let m = d.lab.0.clone();
+            let (socket, fake) = begin(d.root.0.clone());
+            m.use_shares(socket);
+            super::super::keys::tests::begin(&m).await;
+            m.connect_share("nas", smb(), Some(Secret("x".into())), Some(SafeWrites::Yes), Yes::default()).await.unwrap();
+            let id = d.machine("one", &[Some("nas")]).await;
+            let vm = m.entry(id).unwrap().vm();
+            let old = m.disk_file(&vm, 0).unwrap();
+            let held = m.hold(Manager::spots_of(&vm).collect()).unwrap();
+            assert!(message(m.encrypt_disks(id)).await.contains("could not be deleted yet"));
+            m.move_disk(id, 0, Some("b".into())).await.unwrap();
+            let told = vec![(id, Some("nas".to_string()), old.clone())];
+            assert_eq!(m.open_copies(), told);
+
+            // It answers, and what is there cannot be deleted: nothing is even asked.
+            let aside = d.root.0.join("aside");
+            std::fs::rename(&old, &aside).unwrap();
+            std::fs::create_dir(&old).unwrap();
+            drop(held);
+            assert!(message(m.disconnect_share("nas", false)).await.contains("could not be deleted"));
+            assert!(m.storage.site(Some("nas")).is_ok() && fake.lock().unwrap().shares.len() == 1);
+
+            let (nas, away) = (d.root.0.join("far/nas"), d.root.0.join("away"));
+            std::fs::rename(&nas, &away).unwrap();
+            let there = away.join(old.strip_prefix(&nas).unwrap());
+            std::fs::remove_dir(&there).unwrap();
+            std::fs::rename(&aside, &there).unwrap();
+            fake.lock().unwrap().fails = Some(Fault::new(Why::Absent, "its server does not answer"));
+            assert!(message(m.disconnect_share("nas", false)).await.contains("does not answer"));
+            assert!(m.storage.site(Some("nas")).is_ok());
+            // What nobody has to delete any more is forgotten here.
+            m.clean_leftovers().await;
+            assert_eq!(m.open_copies(), told);
+            let name = old.file_name().unwrap().to_str().unwrap();
+            for list in ["leftovers.json", "open-copies.json"] {
+                assert!(std::fs::read_to_string(d.lab.1.join(list)).unwrap().contains(name), "{list}, for the next server");
+            }
+
+            if comes_back {
+                std::fs::rename(&away, &nas).unwrap();
+                m.clean_leftovers().await;
+                assert!(!old.exists() && m.open_copies().is_empty(), "deleted as soon as it can be");
+                m.disconnect_share("nas", false).await.unwrap();
+            } else {
+                m.disconnect_share("nas", true).await.unwrap();
+                m.clean_leftovers().await;
+                assert!(there.exists() && m.open_copies().is_empty(), "it was said before removing it");
+            }
+            assert!(m.storage.site(Some("nas")).is_err() && fake.lock().unwrap().shares.is_empty());
+        }
     }
 }

@@ -7,6 +7,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import install as i
 import spanish
 import talk
+import thin
+import trial
+import zones
 
 GB = 10**9
 HASH = "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$aGFzaGhhc2hoYXNo"
@@ -18,7 +21,7 @@ def drive(serial="S1", holds=(), refused=""):
 
 
 def text(**change):
-    v = {"name": '"node1"', "password_hash": f"'{HASH}'", "drives": '["S1"]', "erase": None, "network": 'address = "dhcp"', "top": ""} | change
+    v = {"name": '"node1"', "password_hash": f"'{HASH}'", "drives": '["S1"]', "erase": None, "timezone": '"Europe/Madrid"', "network": 'address = "dhcp"', "top": ""} | change
     top = "\n".join(f"{k} = {x}" for k, x in v.items() if x is not None and k not in ("network", "top"))
     return f"{top}\n{v['top']}\n[network]\n{v['network']}\n"
 
@@ -69,6 +72,15 @@ class Answers(unittest.TestCase):
         for bad in ("Node", "-a", "a b", "a" * 64, "", "a\\nb"):
             self.refused("cannot be the name", text(name=f'"{bad}"'))
 
+    def test_time_zone(self):
+        self.refused("lacks 'timezone'", text(timezone=None))
+        for bad in ("", "Madrid", "europe/madrid", "../../etc/passwd", "/etc/passwd", "posixrules", "EST", "Europe"):
+            self.refused("write it like Europe/Madrid, or UTC", text(timezone=f'"{bad}"'))
+        for z, said in {"UTC": "Time zone: UTC\n", "Asia/Kolkata": "Time zone: Kolkata (Asia/Kolkata, UTC+5:30)\n"}.items():
+            p = i.from_file(text(timezone=f'"{z}"'), [drive()], CARDS)
+            self.assertEqual(p.zone, z)
+            self.assertIn(said, i.t(p.text()))
+
     def test_spanish(self):
         self.addCleanup(setattr, i, "LANG", "en")
         i.from_file(text(top='language = "es"'), [drive()], CARDS)
@@ -115,7 +127,6 @@ class Answers(unittest.TestCase):
 class Drives(unittest.TestCase):
     def test_judge(self):
         self.assertEqual((i.judge(disk(), set(), True).refused, i.judge(disk(), set(), True).holds), ("", ()))
-        self.assertIn("not known", i.judge(disk(), None, True).refused)
         # The image on a USB drive: what is mounted can be the drive or a part of it.
         part = {"path": "/dev/sda1", "size": GB, "fstype": "iso9660", "label": "OXHIVE_INSTALL", "mountpoints": [None]}
         for at in ("/dev/sda", "/dev/sda1"):
@@ -123,10 +134,60 @@ class Drives(unittest.TestCase):
         self.assertIn("in use", i.judge(disk(children=[part | {"mountpoints": ["/mnt"]}]), set(), False).refused)
         self.assertIn("too small", i.judge(disk(size=GB), set(), True).refused)
         self.assertIn("read", i.judge(disk(ro=True), set(), True).refused)
+        large = disk(**{"log-sec": 4096})
+        self.assertEqual((i.judge(large, set(), True, uefi=True).refused, i.judge(disk(**{"log-sec": 512}), set(), True, uefi=False).refused), ("", ""))
+        self.assertIn("4096", i.judge(large, set(), True, uefi=False).refused)
+
+    def test_which_one_is_the_installer(self):
+        """By what it has, whatever the system says of where it is mounted; and if nothing says it, a person has to."""
+        def iso(path, name, at=0):
+            head = bytearray(2048)
+            head[:6], head[158:162], head[166:170] = b"\x01CD001", (20).to_bytes(4, "little"), (2048).to_bytes(4, "little")
+            with open(path, "wb") as f:
+                f.truncate(1 << 20)
+                f.seek(at + 32768)
+                f.write(head)
+                f.seek(at + 20 * 2048)
+                f.write(b"boot NM " + name + b" pool")
+        with tempfile.TemporaryDirectory() as d:
+            this, old, empty = (f"{d}/{n}" for n in ("this", "old", "empty"))
+            iso(this, b"live-0123456789ab")
+            iso(old, b"live-ffffffffffff")
+            open(empty, "wb").close()
+            node = lambda p, **more: disk(path=p, **more)
+            known = lambda all_, medium: i.started_from(all_, medium, None, "live-0123456789ab")
+            self.assertEqual([i.has_image(p, "live-0123456789ab") for p in (this, old, empty, d + "/none")], [True, False, False, False])
+            for medium in (None, "/dev/loop0", "overlay", empty):
+                self.assertIn(this, known([node(old), node(empty), node(this)], medium))
+            # Only a part of it has it.
+            self.assertIn(this, known([node(empty, children=[{"path": this}])], None))
+            self.assertIn(empty, known([node(old), node(empty)], empty))
+            for medium in (None, "/dev/loop0", "overlay"):
+                self.assertIsNone(known([node(old), node(empty), node("/dev/loop0", type="loop")], medium))
+        sure, doubt = i.judge(disk(), set(), True), i.judge(disk(), None, True)
+        self.assertEqual((sure.refused, sure.asks_for(), doubt.refused, doubt.asks_for()), ("", None, "", "whole"))
+        self.assertIn("not known", doubt.holds[0])
+        long = i.judge(disk(serial="EX1234567"), None, False)
+        self.assertEqual([long.accepts(w) for w in ("", "4567", "ex1234567", " EX1234567 ")], [False, False, False, True])
+        self.assertIn("not known", i.judge(disk(serial=""), None, True).refused)
+        self.assertIn("too small", i.judge(disk(size=GB), None, True).refused)
+        self.assertEqual(talk.drive(long)["asks_for"], "whole")
+
+    def test_waits_for_the_one_that_is_named(self):
+        """The controller of a server finds its drives while the system goes on."""
+        late = iter([[drive("S2")], [drive("S2"), drive()]])
+        with unittest.mock.patch.object(i.time, "sleep"):
+            self.assertEqual(len(i.named(text(), lambda: next(late))), 2)
+        self.assertEqual(i.named(text(), lambda: [], patience=0), [])
+        self.assertEqual(i.named("no", lambda: [], patience=0), [])
+
+    def test_one_that_cannot_be_read(self):
+        self.assertIsNone(i.is_blank("/dev/none", GB))
+        self.assertIn("cannot be read", i.judge(disk(), set(), None).refused)
 
     def test_holds(self):
         lvm = {"path": "/dev/sda1", "size": GB, "fstype": "LVM2_member", "children": [{"path": "/dev/mapper/a", "size": GB, "fstype": "ext4", "label": "data"}]}
-        self.assertEqual(i.holds(disk(pttype="gpt", children=[lvm, {"path": "/dev/sda2", "size": GB}]), False), ("LVM", "a file system ext4 called 'data'", "a partition of 1 GB"))
+        self.assertEqual(i.holds(disk(pttype="gpt", children=[lvm, {"path": "/dev/sda2", "size": GB}]), False), ("part of a group of LVM", "a file system ext4 called 'data'", "a partition of 1 GB"))
         self.assertEqual(i.holds(disk(pttype="dos"), False), ("an empty partition table",))
         self.assertEqual(i.holds(disk(), False), ("something that is not recognised",))
 
@@ -137,6 +198,29 @@ class Drives(unittest.TestCase):
         self.assertEqual(i.parts(disk()), ())
 
     @unittest.skipUnless(sys.platform == "linux", "it needs links and permissions")
+    def test_kernel(self):
+        with tempfile.TemporaryDirectory() as d:
+            a, b = d + "/a", d + "/b"
+            os.mkdir(a), os.mkdir(b)
+            put = lambda p, what: open(p, "wb").write(what)
+            go = lambda: i.kernel(a, b, forget=lambda: None)
+            with self.assertRaisesRegex(i.Stop, "cannot be read"):
+                go()
+            put(a + "/vmlinuz-6.1", b"kernel" * 1000), put(a + "/initrd.img-6.1", b"first")
+            os.chmod(a + "/vmlinuz-6.1", 0o640)
+            go()
+            self.assertEqual((sorted(os.listdir(b)), open(b + "/vmlinuz-6.1", "rb").read()), (["initrd.img-6.1", "vmlinuz-6.1"], b"kernel" * 1000))
+            if os.name == "posix":
+                self.assertEqual(os.stat(b + "/vmlinuz-6.1").st_mode & 0o777, 0o644)
+            # A drive that keeps something else.
+            with self.assertRaisesRegex(i.Stop, "is not the same"):
+                i.kernel(a, b, forget=lambda: put(b + "/vmlinuz-6.1", b"kerneL" * 1000))
+            with self.assertRaisesRegex(i.Stop, "did not keep"):
+                i.kernel(a, d + "/none", forget=lambda: None)
+            put(a + "/vmlinuz-6.2", b"")
+            with self.assertRaisesRegex(i.Stop, "cannot be read"):
+                go()
+
     def test_compare(self):
         with tempfile.TemporaryDirectory() as d:
             a, b, heard = d + "/a", d + "/b", []
@@ -221,6 +305,55 @@ class Drives(unittest.TestCase):
             what()
         return str(e.exception)
 
+    def test_keeps(self):
+        with tempfile.TemporaryDirectory() as d:
+            p, n = os.path.join(d, "x"), 300 << 20
+
+            def lies(f, at=0):
+                """What is there when it is read again."""
+                with open(p, "wb") as x:
+                    x.truncate(n)
+
+                def between():
+                    with open(p, "r+b") as x:
+                        f(x)
+                with self.assertRaises(i.Stop) as e:
+                    i.keeps(p, n, between)
+                self.assertIn("300 MB" if n % 10**6 == 0 else "315 MB", str(e.exception))
+
+            with open(p, "wb") as x:
+                x.truncate(n)
+            i.keeps(p, n, lambda: None)
+            # It has less than it says, and what is written beyond is lost, or goes over what was before.
+            lies(lambda x: (x.truncate(200 << 20), x.truncate(n)))
+
+            def around(x):
+                x.seek(256 << 20)
+                beyond = x.read()
+                x.seek(0)
+                x.write(beyond)
+            lies(around)
+            lies(lambda x: (x.seek(n - 1), x.write(b"!")))
+            with self.assertRaisesRegex(i.Stop, "cannot be written"):
+                i.keeps(d + "/none/x", n, lambda: None)
+
+    def test_what_was_made(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(d + "/etc/a")
+            for f in ("etc/a/one", "etc/two"):
+                with open(f"{d}/{f}", "w") as x:
+                    x.write(f)
+            now = lambda: i.digests(d, ("etc",))
+            made = now()
+            self.assertEqual({p.replace(os.sep, "/") for p in made}, {"/etc/a/one", "/etc/two"})
+            i.same_as(made, now)
+            with open(d + "/etc/two", "w") as x:
+                x.write("etc/twO")
+            self.assertIn("two is not the same", self.stops(lambda: i.same_as(made, now)))
+            os.remove(d + "/etc/two")
+            self.assertIn("two is not the same", self.stops(lambda: i.same_as(made, now)))
+            self.assertIn("did not keep", self.stops(lambda: i.same_as(made, lambda: i.digests(d, ("etc", "gone")))))
+
     def test_blank(self):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "x")
@@ -274,6 +407,76 @@ class Console(unittest.TestCase):
         self.assertIn("has no address on the network", self.shows())
 
 
+class Asks(unittest.TestCase):
+    def test_a_question_is_taken_away_when_the_drives_change(self):
+        with tempfile.TemporaryDirectory() as d:
+            at = f"{d}/whiptail"
+            with open(at, "w") as f:
+                f.write("#!/bin/sh\ncase \"$*\" in *waits*) exec sleep 60 ;; esac\necho 1 >&2\n")
+            os.chmod(at, 0o755)
+            with unittest.mock.patch.dict(os.environ, PATH=f"{d}:{os.environ['PATH']}"), unittest.mock.patch.object(i, "asks", lambda what: None):
+                began = time.time()
+                self.assertIsNone(i.menu("waits", [["0", "a drive"]], until=lambda: True))
+                self.assertLess(time.time() - began, 20)
+                self.assertEqual(i.menu("a drive", [["1", "a drive"]], until=lambda: True), "1")
+                self.assertEqual(i.menu("a drive", [["1", "a drive"]]), "1")
+
+
+class Places(unittest.TestCase):
+    find = staticmethod(lambda text, lang="en": zones.find(text, lang))
+
+    def test_the_names_are_of_zones_that_exist(self):
+        all_ = zones.all_()
+        self.assertGreater(len(all_), 300)
+        used = {*zones.ONLY.values(), *(z for l in zones.LIKELY.values() for z in l), *zones.WRITTEN, *zones.SPANISH, *zones.SAME_HOUR}
+        self.assertEqual(used - set(all_), set())
+        self.assertEqual({*zones.ONLY, *zones.LIKELY}, set(i.KEYBOARDS))
+        self.assertEqual(set(zones.COUNTRIES) - {f[0] for f in zones.table("iso3166.tab")}, set())
+        for z in all_:
+            zones.hour(z)
+            # Each one can be found by what is shown of it, in both languages.
+            for lang in i.LANGUAGES:
+                self.assertIn(z, [f[0] for f in zones.find(zones.name(z, lang), lang)])
+
+    def test_find(self):
+        for text, zone in {
+            "madrid": "Europe/Madrid", "  MADRID ": "Europe/Madrid", "medellin": "America/Bogota", "Medellín": "America/Bogota", "münchen": "Europe/Berlin", "londres": "Europe/London", "kolkata": "Asia/Kolkata", "delhi": "Asia/Kolkata",
+            "alemania": "Europe/Berlin", "germany": "Europe/Berlin", "utc": "UTC", "Europe/Paris": "Europe/Paris", "sao paulo": "America/Sao_Paulo", "nueva york": "America/New_York", "adelaide": "Australia/Adelaide", "spain": "Europe/Madrid",
+        }.items():
+            self.assertEqual(self.find(text)[0][0], zone, text)
+        self.assertEqual(self.find("medell"), [("America/Bogota", "Bogotá (Medellín)")])
+        # In two countries: both, and nobody chooses for the person.
+        self.assertEqual({z for z, _ in self.find("guadalajara")}, {"Europe/Madrid", "America/Mexico_City"})
+        for nothing in ("atlantis", "", "  ", "...", "\n", "\0"):
+            self.assertEqual(self.find(nothing), [], nothing)
+
+    def test_hour(self):
+        winter, summer = (zones.datetime.datetime(2026, m, 1, 12, tzinfo=zones.datetime.timezone.utc) for m in (1, 7))
+        for zone, at, said in (("UTC", winter, ("12:00", "UTC")), ("Asia/Kolkata", winter, ("17:30", "UTC+5:30")), ("America/St_Johns", winter, ("08:30", "UTC-3:30")), ("Europe/Madrid", winter, ("13:00", "UTC+1")), ("Europe/Madrid", summer, ("14:00", "UTC+2")), ("Europe/London", winter, ("12:00", "UTC"))):
+            self.assertEqual(zones.hour(zone, at), said)
+
+    def test_a_plain_console(self):
+        self.assertEqual(i.plain("São Paulo, Bogotá"), "Sao Paulo, Bogotá")
+
+    def test_in_text(self):
+        """Nothing is highlighted as if it were known, and a place that is not there is said."""
+        def asks(*answers):
+            seen, left = [], list(answers)
+
+            def ask(kind, text, *more, first=(), **k):
+                seen.append((kind, i.t(text), first[-1] if "--default-item" in first else "", list(more)))
+                return True, "" if kind == "--msgbox" else left.pop(0)
+            return seen, ask
+        for keyboard, answers, zone, first in (("us", ["UTC"], "UTC", "other"), ("de", ["Europe/Berlin"], "Europe/Berlin", "Europe/Berlin"), ("es", ["other", "atlantis", "other", "medellin", "America/Bogota"], "America/Bogota", "other")):
+            seen, ask = asks(*answers)
+            with unittest.mock.patch.object(i, "ask", ask):
+                self.assertEqual(i.ask_zone(keyboard), zone)
+            self.assertEqual(seen[0][2], first)
+            self.assertIn("UTC", seen[0][3])
+        self.assertEqual([s[1] for s in seen if s[0] == "--msgbox"], ["Not found. Try a larger city nearby, or the country"])
+        self.assertEqual(seen[-1][2], "America/Bogota")
+
+
 class Conversation(unittest.TestCase):
     """With a program that asks, made of what it would write."""
 
@@ -284,6 +487,7 @@ class Conversation(unittest.TestCase):
 
     def setUp(self):
         self.keyboards, self.installed = [], []
+        self.look = ({"ask": "zone", "zone": "Europe/Madrid"}, *self.look)
         now = [drive(), self.full, self.own]
         cards = [CARDS[1], i.Card("eth0", "02:00:00:00:00:01", "", True, "192.0.2.57")]
         for name, v in {"drives": lambda: list(now), "cards": lambda: cards, "use_keyboard": self.keyboards.append, "log": lambda text: None, "LANG": "en"}.items():
@@ -324,7 +528,7 @@ class Conversation(unittest.TestCase):
 
     def test_keyboard_of_the_language(self):
         ask = lambda what, v: {"ask": what, what: v}
-        shown = lambda *said: [v["ok"]["keyboard"] for v in self.talk(*said)[1] if v["ok"]]
+        shown = lambda *said: [v["ok"]["keyboard"] for v in self.talk(*said)[1] if "keyboard" in (v["ok"] or {})]
         self.assertEqual(shown({"ask": "begin"}, ask("language", "es"), ask("language", "en")), ["us", "es", "us"])
         self.assertEqual(self.keyboards, ["es", "us"])
         # The one that a person chose stays.
@@ -342,17 +546,44 @@ class Conversation(unittest.TestCase):
             i.from_person()
         self.assertEqual(asked[1], ("Teclado", ["--nocancel", "--default-item", "es"]))
 
+    def test_time_zone(self):
+        def state(*said):
+            z = self.talk({"ask": "begin"}, *said)[1][-1]["ok"]
+            self.assertLessEqual(len(z["rows"]), zones.MOST)
+            return z["zone"], z["proposed"], [r["id"] for r in z["rows"]], z
+        keyboard, write, zone = (lambda k: {"ask": "keyboard", "keyboard": k}), (lambda t: {"ask": "zones", "text": t}), (lambda z: {"ask": "zone", "zone": z})
+        # Nothing is known until somebody says something, and UTC is there to be chosen.
+        self.assertEqual(state(keyboard("us"))[:2], ("", False))
+        self.assertEqual(state(keyboard("es"))[2], ["Europe/Madrid", "Atlantic/Canary", "UTC"])
+        self.assertEqual(state(keyboard("de"))[:3], ("Europe/Berlin", True, ["Europe/Berlin", "UTC"]))
+        # It is proposed no more if another keyboard is chosen, and not over what somebody writes.
+        self.assertEqual(state(keyboard("de"), keyboard("fr"))[:2], ("", False))
+        self.assertEqual(state(write("medell"), keyboard("de"))[:3], ("", False, ["America/Bogota"]))
+        # What was chosen by hand stays, and is seen, and UTC too.
+        for k in i.KEYBOARDS:
+            z = state(write("tokyo"), zone("Asia/Tokyo"), write(""), zone("Asia/Tokyo"), keyboard(k))
+            self.assertEqual((z[:2], z[2][0], z[2][-1]), (("Asia/Tokyo", False), "Asia/Tokyo", "UTC"))
+        # To write again is to look for another one.
+        self.assertEqual(state(zone("Asia/Tokyo"), write("x"))[0], "")
+        nothing = state(write("atlantis"))[3]
+        self.assertEqual((nothing["rows"], nothing["nothing"]), ([], "Not found. Try a larger city nearby, or the country"))
+        self.assertGreater(state(write("a"))[3]["more"], 0)
+        self.assertIn("not known", self.talk(zone("Europe/Nowhere"))[1][-1]["error"])
+        # Without one there is no plan.
+        _, heard = self.talk(*self.look[1:], self.plan())
+        self.assertIn("Choose a time zone", heard[-1]["error"])
+
     def test_whole(self):
         how, heard = self.talk({"ask": "begin"}, {"ask": "language", "language": "es"}, {"ask": "keyboard", "keyboard": "latam"}, *self.look, self.plan(), self.go, {"ask": "leave", "how": "poweroff"})
         self.assertEqual(how, "poweroff")
         self.assertEqual((len(heard[0]["ok"]["keyboards"]), heard[1]["ok"]["keyboards"][2]), (9, ("es", "Español")))
-        d = heard[3]["ok"][1]
+        d = heard[4]["ok"][1]
         self.assertEqual((d["parts"], d["asks_for"]), ([{"size": 60 * GB, "size_text": "60 GB", "what": "un sistema de archivos ext4", "label": ""}], "serial"))
-        self.assertEqual(heard[3]["ok"][2]["refused"], "está en uso")
+        self.assertEqual(heard[4]["ok"][2]["refused"], "está en uso")
         # The one with a cable goes first.
-        self.assertEqual([(c["cable"], c["now"]) for c in heard[4]["ok"]], [(True, "192.0.2.57"), (False, "")])
-        self.assertEqual([o["id"] for o in heard[5]["ok"]["others"]], ["/dev/sdb", "/dev/sdc"])
-        self.assertEqual(heard[7:10], [{"event": "step", "step": "prepare", "done": None, "of": None}, {"event": "step", "step": "copy", "done": 5, "of": 10}, {"event": "done", "address": "192.0.2.57", "may_change": True}])
+        self.assertEqual([(c["cable"], c["now"]) for c in heard[5]["ok"]], [(True, "192.0.2.57"), (False, "")])
+        self.assertEqual([o["id"] for o in heard[6]["ok"]["others"]], ["/dev/sdb", "/dev/sdc"])
+        self.assertEqual(heard[8:11], [{"event": "step", "step": "prepare", "done": None, "of": None}, {"event": "step", "step": "copy", "done": 5, "of": 10}, {"event": "done", "address": "192.0.2.57", "may_change": True}])
         self.assertEqual((self.keyboards, len(self.installed), self.installed[0].drive.serial), (["es", "latam"], 1, "S1"))
         self.assertNotIn("a long password", json.dumps(heard))
 
@@ -418,6 +649,100 @@ class Conversation(unittest.TestCase):
         with self.assertRaises(i.Stop):
             talk.converse(lines(), heard.append, fails)
         self.assertEqual(heard[-1], {"event": "stopped", "why": "sgdisk failed: x"})
+
+
+class Port:
+    """The serial port of a node: `loses` names are lost, as when the prompt is drawn again, and `refuses` passwords."""
+    name = "console"
+
+    def __init__(self, loses=0, refuses=0, silent=False):
+        self.loses, self.refuses, self.silent, self.said, self.state, self.half = loses, refuses, silent, "", "off", ""
+        self.passwords_seen = []
+
+    root, run = trial.Machine.root, trial.Machine.run
+
+    def text(self):
+        return self.said
+
+    def writes(self, text):
+        pass
+
+    def type(self, text):
+        for c in text:
+            if c == "\r":
+                self.line, self.half = self.half, ""
+                self.takes(self.line)
+            elif c in "\x03\x04":
+                self.half = ""
+            else:
+                self.half += c
+
+    def takes(self, l):
+        prompt = "\n\x1b[?7htrial1 login: "
+        if self.silent:
+            return
+        if self.state in ("off", "login"):
+            if self.state == "off" or not l:
+                self.said, self.state = self.said + prompt, "login"
+            elif self.loses:
+                self.loses -= 1
+                self.said += "\nOxhive on trial1" + prompt
+            else:
+                self.said, self.state = self.said + l + "\nPassword: ", "password"
+        elif self.state == "password":
+            self.passwords_seen.append(l)
+            good, self.refuses = l == trial.PASSWORD and not self.refuses, max(self.refuses - 1, 0)
+            self.said, self.state = self.said + ("\n\x1b[?2004hroot@trial1:~# " if good else "\nLogin incorrect\n" + prompt), "shell" if good else "login"
+        elif l.startswith("exec sh"):
+            self.said += "exec sh\n# "
+        elif m := re.match(r"echo; echo @begin (\d+)", l):
+            self.said += f"\n@begin {m[1]}\n\n@end {m[1]} 0\n"
+
+
+class Trial(unittest.TestCase):
+    def test_comes_in_by_the_console(self):
+        with unittest.mock.patch.object(trial, "wait", lambda what, seconds, step=1: what()), unittest.mock.patch("time.sleep"):
+            for how in ({}, {"loses": 1}, {"loses": 4}, {"refuses": 2}):
+                c = Port(**how)
+                self.assertTrue(c.root(5), how)
+                # Never anywhere else, where it would be seen.
+                self.assertEqual(set(c.passwords_seen), {trial.PASSWORD})
+            # Refused each time: that is of the node. No console at all: nothing was seen of it.
+            self.assertFalse(Port(refuses=9).root(5))
+            with unittest.mock.patch("builtins.print"), self.assertRaises(trial.Broke):
+                Port(silent=True).root(0.2)
+
+
+class Thin(unittest.TestCase):
+    def test_what_stays(self):
+        r = thin.rules()
+        k = "/usr/lib/modules/6.12.1-amd64/kernel/"
+        for p in ("/usr/share/man/man8/lvm.8.gz", "/usr/share/man/es/man1/ls.1.gz", "/usr/share/locale/es/LC_MESSAGES/apt.mo", "/usr/share/doc/nano/README", "/usr/share/doc/a/examples/b", "/usr/lib/firmware/rtw89/rtw8852c_fw.bin",
+                  k + "sound/pci/hda/snd-hda-intel.ko.xz", k + "drivers/media/usb/uvc/uvcvideo.ko.xz", k + "net/mac80211/mac80211.ko.xz", k + "drivers/net/wireless/ath/ath.ko.xz", k + "drivers/iio/adc/x.ko.xz"):
+            self.assertTrue(thin.is_out(r, p), p)
+        for p in ("/usr/share/doc/nano/copyright", "/usr/share/doc/a/b/NOTICE.txt", "/usr/share/doc/oxhive/README.md", "/usr/share/doc/oxhive-image/packages.tsv", "/usr/share/common-licenses/GPL-2", "/usr/lib/firmware/rtl_nic/rtl8168h-2.fw",
+                  "/usr/lib/firmware/bnx2x/x.fw", k + "sound/core/snd.ko.xz", k + "drivers/media/cec/core/cec.ko.xz", k + "drivers/gpu/drm/i915/i915.ko.xz", k + "drivers/net/ethernet/intel/igb/igb.ko.xz", k + "drivers/infiniband/hw/mlx5/mlx5_ib.ko.xz",
+                  k + "drivers/vfio/pci/vfio-pci.ko.xz", k + "drivers/iio/industrialio.ko.xz", "/usr/share/manual", "/usr/bin/man"):
+            self.assertFalse(thin.is_out(r, p), p)
+        # The documents of some packages are a link to those of another: with it goes the licence.
+        self.assertFalse(thin.is_out(r, "/usr/share/doc/libx", folder_or_link=True))
+        self.assertTrue(thin.is_out(r, "/usr/share/man/man1/x.1.gz", folder_or_link=True))
+
+    def test_a_driver_says_what_it_needs(self):
+        import lzma
+        with tempfile.TemporaryDirectory() as d:
+            for n, o in (("a-b.ko", open), ("a_b.ko.xz", lzma.open)):
+                with o(f"{d}/{n}", "wb") as f:
+                    f.write(b"\x7fELF..\0license=GPL\0depends=snd,snd-pcm\0retpoline=Y\0name=other\0vermagic=6\0")
+                self.assertEqual(thin.of_module(f"{d}/{n}"), ("a_b", ["snd", "snd_pcm"]))
+                with open(f"{d}/no.ko", "wb") as f:
+                    f.write(b"\x7fELF")
+                self.assertRaises(SystemExit, thin.of_module, f"{d}/no.ko")
+
+    def test_what_has_grown(self):
+        before = {"oxhive": 136000, "linux-image": 100000, "less": 9000}
+        now = {"oxhive": 190000, "linux-image": 100200, "less": 4000, "new": 80000, "small": 2900}
+        self.assertEqual(thin.grown(before, now, 3000), [("new", None, 80000), ("oxhive", 136000, 190000)])
 
 
 if __name__ == "__main__":

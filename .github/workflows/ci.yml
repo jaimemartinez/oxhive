@@ -1,101 +1,104 @@
-name: ci
+# Makes the image that installs a node and tries it. It is published nowhere, not even as a file of the run: each
+# computer makes its own, and at the end all of them have to be the same one.
+name: iso-drives
 on:
   push:
-    branches: [main, 'test/**']
-  pull_request:
+    branches: ['test/**']
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: iso-${{ github.ref }}
+  cancel-in-progress: true
 env:
-  CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_TEST_DEBUG: 0
   RUST: 1.100.1
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
-      - name: The page opens with each permission alone
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
-      - name: What a new machine proposes for each disc
-        run: node crates/oxhive-vm/tests/tools/discs.mjs
-      - name: An action that cannot be used says why
-        run: node crates/oxhive-vm/tests/tools/menus.mjs
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
-    name: linux ${{ matrix.name }}
+          - { name: refused, cases: refused cannot }
+          - { name: questions, cases: asked }
+          - { name: text, cases: text serial }
+          - { name: bios-drives, cases: bios-drives }
+          - { name: bios-raid, cases: --system /opt/newer bios-raid }
+          - { name: uefi-drives, cases: uefi-drives }
+          - { name: lies, cases: lies }
+    name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
+      - run: python3 packaging/iso/test_install.py
+      # In seconds, what would otherwise be known after half an hour.
+      - run: sudo python3 packaging/iso/test_mounts.py
       - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: Hardware virtualization, if there is
-        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      # Some tests start the programs themselves, which `--lib` alone does not build.
-      - if: matrix.name == 'manager'
-        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
-      - if: matrix.name == 'modules'
-        run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
-        env:
-          OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
-      - name: The first start of a machine, as cloud-init understands it
-        if: matrix.name == 'manager'
+      - name: The package
         run: |
-          for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
-            docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
-          done
-      - name: Real network traffic in namespaces
-        if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
-      - name: Machines that the kernel ends for lack of memory
-        if: matrix.name == 'modules'
-        run: sudo CI=true python3 crates/oxhive-vm/tests/real/no_memory.py target/debug/oxhive-vm target/debug/oxhive-node
-  # A Linux that is writing leaves in every format, is cut, comes back, and then the drive gets full.
-  export:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-      - run: >
-          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends
-          qemu-system-x86 qemu-utils ovmf swtpm busybox-static eject cpio grub-pc-bin grub-common genisoimage
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: KVM
-        run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm
-      - run: cargo build --locked -p oxhive-vm --bin oxhive-vm
-      # The kernel of the runner may have its drives and cards as modules; this one has them inside.
-      - name: The guest
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          cargo build --release --locked
+          packaging/build-deb.sh
+      - name: The image
         run: |
-          set -eux
-          mkdir "$RUNNER_TEMP/kernel" && cd "$RUNNER_TEMP/kernel"
-          name=$(apt-cache depends linux-image-generic | grep -om1 'linux-image-[0-9][^ ]*-generic')
-          apt-get download "$name" && dpkg -x "$name"_*.deb .
-          bash "$GITHUB_WORKSPACE/crates/oxhive-vm/tests/tools/small-guest.sh" boot/vmlinuz-* "$RUNNER_TEMP/guest.iso"
-          ls -l "$RUNNER_TEMP/guest.iso"
+          docker run --rm --privileged -v "$PWD:/src" -w /src debian:13 packaging/iso/build.sh \
+            --deb "$(ls target/deb/*.deb)" --installer target/release/oxhive-installer --out target/iso --day "$(cat packaging/iso/day)" \
+            --home "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          mkdir sums
+          cp target/iso/*.tsv sums/
+          { gcc --version | head -1; ld --version | head -1; echo "$ImageVersion"; nproc; grep -m1 'model name' /proc/cpuinfo; } >sums/computer
+          { cat target/iso/SHA256SUMS; (cd target/deb && sha256sum *.deb); } | tee "sums/$NAME"
+        env:
+          NAME: ${{ matrix.name }}
+      - uses: actions/upload-artifact@v4
+        with: { name: 'sums-${{ matrix.name }}', path: sums, retention-days: 3 }
+      - run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends qemu-system-x86 ovmf xorriso lvm2 netpbm && df -h / /mnt
+      - if: matrix.name == 'lies'
+        # Without it, what does not need it is tried all the same, and the trial says BROKE of the rest.
+        # Whether those drives lie at all is known in seconds.
+        run: packaging/trial/modules.sh dm-flakey || true; sudo python3 packaging/iso/test_lies.py || [ $? = 2 ]
+      - if: matrix.name == 'bios-raid'
+        # The RAID card of the QEMU of this computer fails in every read. That of Debian 13 does not.
+        run: |
+          docker run --name newer debian:13 sh -c 'apt-get update -q && apt-get install -qy --no-install-recommends qemu-system-x86'
+          sudo mkdir /opt/newer && docker export newer | sudo tar -x -C /opt/newer && docker rm newer
+          for d in /dev /proc /var/tmp "$PWD"; do sudo mkdir -p "/opt/newer$d"; sudo mount --bind "$d" "/opt/newer$d"; done
+          sudo chroot /opt/newer qemu-system-x86_64 --version
+      - if: matrix.name == 'sealed'
+        run: sudo apt-get install -qy --no-install-recommends swtpm
+      - if: matrix.name == 'older'
+        run: |
+          packaging/iso/older.sh target/older.iso
+          [ -e target/older.iso ] || echo "LEFT_OUT=1" >>"$GITHUB_ENV"
+      - if: matrix.name == 'update' || matrix.name == 'older'
+        run: cargo build --release --locked -p oxhive-update --example sign && packaging/iso/packages.sh target/later
+      - if: matrix.name == 'move'
+        run: sudo apt-get install -qy ./target/deb/*.deb
       - name: The trial
-        run: python3 crates/oxhive-vm/tests/real/export.py target/debug/oxhive-vm "$RUNNER_TEMP/guest.iso" "$RUNNER_TEMP/out" --drive
-      - name: How much memory it takes
-        run: python3 crates/oxhive-vm/tests/real/export_memory.py target/debug/oxhive-vm 1024 4096 16
+        if: env.LEFT_OUT != '1'
+        run: sudo python3 packaging/iso/${{ matrix.trial || 'trial.py' }} --image target/iso/*.iso --hash-with target/release/oxhive-vm --work /var/tmp/trial ${{ matrix.cases }}
+      - name: Pictures of the questions
+        if: always() && (matrix.name == 'questions' || matrix.name == 'text')
+        run: mkdir -p shots && for f in /var/tmp/trial/asked-*.ppm; do [ ! -e "$f" ] || sudo cat "$f" | pnmtopng >"shots/$(basename "$f" .ppm).png"; done
+      - uses: actions/upload-artifact@v4
+        if: always() && (matrix.name == 'questions' || matrix.name == 'text')
+        with: { name: 'pictures-${{ matrix.name }}', path: shots, retention-days: 3 }
+  same:
+    name: the same image on every computer
+    needs: image
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v5
+        with: { pattern: 'sums-*', path: all }
+      - uses: actions/checkout@v5
+        with: { path: src }
+      - run: |
+          cd all
+          tail -n +1 sums-*/computer
+          # What is not the same goes first: without it the sums only say that something is.
+          ../src/packaging/iso/contents.py --differ sums-*/contents.tsv || true
+          for d in sums-*; do echo "$d"; cat "$d/${d#sums-}"; done
+          [ "$(ls -d sums-* | wc -l)" -ge 2 ]
+          [ "$(for d in sums-*; do sha256sum <"$d/${d#sums-}"; done | sort -u | wc -l)" = 1 ]

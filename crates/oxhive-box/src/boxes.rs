@@ -3,7 +3,7 @@
 use crate::config::Config;
 use crate::disk::{self, make_dir, sync_dir, taken, write_atomic};
 use crate::image::{Images, now, show};
-use crate::keep::{Alive, Order, older, read_log, reason, runtime, take_terminal};
+use crate::keep::{Alive, Order, console_of, older, read_log, reason, runtime, take_terminal};
 use crate::net::{self, Published};
 use crate::proto::*;
 use crate::run::{LONG, SHORT, find, tool, wait};
@@ -13,12 +13,12 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, chown};
+use std::os::unix::fs::{PermissionsExt, chown};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -41,6 +41,8 @@ struct Running {
     #[serde(default)]
     held: Vec<Held>,
     paused: bool,
+    #[serde(default)]
+    replaced: Option<Replaced>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -59,6 +61,8 @@ struct Cell {
     busy: Mutex<Option<&'static str>>,
     /// Somebody wants it stopped at once, while it was given time to end.
     hurry: AtomicBool,
+    /// The same terminal of a system that the process that stays with it reads, to give it to another if that one ends alone.
+    console: Mutex<Option<File>>,
 }
 
 /// While it exists, nobody else does anything with the container.
@@ -131,6 +135,8 @@ pub struct Boxes {
     taps: Mutex<HashMap<u32, Tap>>,
     restoring: Mutex<HashMap<u32, Restoring>>,
     health: Mutex<Option<(Instant, Status)>>,
+    /// Tried once: the drive of the data does not change while this runs.
+    direct: OnceLock<bool>,
 }
 
 fn read<T: serde::de::DeserializeOwned>(p: &Path) -> Option<T> {
@@ -198,6 +204,8 @@ fn delete_door(door: &Path) -> Result<()> {
     }
 }
 
+const INDIRECT: &str = "The file system where the containers are kept does not let their disks be written directly, so what they write goes through the memory once more and counts as theirs. A container with less than 512 MiB that writes fast can be ended for lack of memory. Give it more, or keep the data of Oxhive on ext4 or XFS";
+
 /// Never goes through a link, and goes on if it is not there.
 fn delete_tree(p: &Path) -> Result<()> {
     match std::fs::remove_dir_all(p) {
@@ -215,7 +223,7 @@ impl Boxes {
         }
         let this = Self {
             images: Images::open(c.clone())?, c, terms: Terms::default(), map: RwLock::default(), naming: Mutex::default(), volumes: Mutex::default(), filter: Mutex::default(),
-            taps: Mutex::default(), restoring: Mutex::default(), health: Mutex::default(),
+            taps: Mutex::default(), restoring: Mutex::default(), health: Mutex::default(), direct: OnceLock::new(),
         };
         this.recover()?;
         Ok(Arc::new(this))
@@ -231,7 +239,7 @@ impl Boxes {
             }
             let Some(id) = name.parse::<u32>().ok().filter(|i| is_box(*i)) else { continue };
             match read::<Record>(&e.path().join("box.json")).filter(|r| r.id == id) {
-                Some(r) => drop(self.map.write().unwrap().insert(id, Arc::new(Cell { id, record: Mutex::new(r), running: Mutex::default(), busy: Mutex::default(), hurry: AtomicBool::default() }))),
+                Some(r) => drop(self.map.write().unwrap().insert(id, Arc::new(Cell { id, record: Mutex::new(r), running: Mutex::default(), busy: Mutex::default(), hurry: AtomicBool::default(), console: Mutex::default() }))),
                 // Its disk is left as it is, for whoever knows what happened.
                 None => eprintln!("The record of container {id} cannot be read: it is not shown"),
             }
@@ -261,6 +269,9 @@ impl Boxes {
         for f in std::fs::read_dir(self.c.data.join("volumes"))?.flatten().filter(|f| f.file_name().to_string_lossy().starts_with('.')) {
             told(&f.path().display().to_string(), delete_tree(&f.path()));
         }
+        for v in self.volumes()? {
+            told(&format!("volume {}", v.name), self.level(&v.name).map(drop));
+        }
         if self.all().iter().any(|x| x.running().is_some_and(|r| r.with.has_nat())) {
             self.publish()?;
         }
@@ -275,10 +286,7 @@ impl Boxes {
                 *cell.running.lock().unwrap() = Some(r.clone());
                 let whole = std::iter::once(self.c.name(cell.id)).chain(r.with.mounts.iter().map(|m| self.c.volume(&m.volume))).map(|n| disk::unshadow(&self.c, &n)).collect::<Vec<_>>();
                 self.freeze(cell.id, r.paused);
-                if !read::<Alive>(&state.join("keeper.json")).is_some_and(|k| k.is()) {
-                    self.end_keeper(&state)?;
-                    self.keep(cell.id, Some(r.alive))?;
-                }
+                if self.is_kept(cell.id) { self.hold_console(cell) } else { self.replace_keeper(cell) }
                 whole.into_iter().collect()
             }
             Some(r) => {
@@ -312,6 +320,7 @@ impl Boxes {
     fn view(&self, x: &Cell) -> View {
         let (r, run) = (x.record(), x.running());
         let dir = self.c.dir(x.id);
+        let replaced = run.as_ref().and_then(|r| r.replaced.clone());
         View {
             id: x.id,
             identity: r.identity,
@@ -329,9 +338,11 @@ impl Boxes {
             used: taken(&dir.join("disk.img")),
             snapshots: self.snapshots(x.id),
             missing: r.settings.missing(),
+            has: run.as_ref().map(|w| (w.with.cpu, w.with.memory_mib)),
             pending: run.is_some_and(|w| w.with != Settings { name: w.with.name.clone(), autostart: w.with.autostart, restart: w.with.restart, ..r.settings.clone() }),
             settings: r.settings.without_secrets(),
             image: r.image,
+            replaced,
         }
     }
 
@@ -377,6 +388,9 @@ impl Boxes {
         s.problems.extend(disk::Users::new(c, c.owner(FIRST_ID)).err().map(|e| e.message));
         if net::resolvers(&[], true).is_empty() {
             s.warnings.push("This node has no name servers that a container behind NAT could use".into());
+        }
+        if !self.direct.get_or_init(|| disk::writes_directly(c, &c.data).unwrap_or(true)) {
+            s.warnings.push(INDIRECT.into());
         }
         s
     }
@@ -450,7 +464,7 @@ impl Boxes {
         std::fs::rename(dir, &at)?;
         sync_dir(at.parent().expect("inside the data folder"))?;
         let id = r.id;
-        self.map.write().unwrap().insert(id, Arc::new(Cell { id, record: Mutex::new(r), running: Mutex::default(), busy: Mutex::default(), hurry: AtomicBool::default() }));
+        self.map.write().unwrap().insert(id, Arc::new(Cell { id, record: Mutex::new(r), running: Mutex::default(), busy: Mutex::default(), hurry: AtomicBool::default(), console: Mutex::default() }));
         Ok(id)
     }
 
@@ -561,6 +575,15 @@ impl Boxes {
         Ok(at)
     }
 
+    /// So that one that writes fast waits for the drive instead of being ended for lack of memory. It is a part of its memory, so
+    /// it follows by itself when that changes.
+    fn hold_writes(&self, id: u32, s: &Settings) {
+        disk::hold_back(&self.c.name(id));
+        for m in &s.mounts {
+            disk::hold_back(&self.c.volume(&m.volume));
+        }
+    }
+
     fn volume_dir(&self, name: &str) -> PathBuf {
         self.c.data.join("volumes").join(name)
     }
@@ -595,6 +618,72 @@ impl Boxes {
         Ok(())
     }
 
+    /// Its container goes on with it, or it is opened for a moment if nobody has it.
+    pub fn volume_grow(&self, name: &str, size_gib: u64) -> Result<()> {
+        check_volume(name, size_gib)?;
+        let _one = self.volumes.lock().unwrap();
+        let naming = self.naming.lock().unwrap();
+        if !self.volume_dir(name).exists() {
+            return Err(missing(format!("There is no volume {name}")));
+        }
+        // The one that has it in its settings and the one that runs with it may not be the same.
+        let has = |s: &Settings| s.mounts.iter().any(|m| m.volume == name);
+        let of: Vec<_> = self.all().into_iter().filter(|x| has(&x.record().settings) || x.running().is_some_and(|r| has(&r.with))).collect();
+        let _held = of.iter().map(|x| x.hold("having a volume grown")).collect::<Result<Vec<_>>>()?;
+        // Nobody can take one that has no container while it is open.
+        let _naming = of.is_empty().then_some(naming);
+        let dev = self.c.volume(name);
+        if self.taps.lock().unwrap().values().any(|t| t.disks.iter().any(|(n, _)| *n == dev)) {
+            return Err(busy("The volume is being backed up: wait until it ends"));
+        }
+        let now = self.level(name)?;
+        if size_gib <= now {
+            return Err(refused(format!("A volume can only grow, and {name} already has {now} GiB")));
+        }
+        self.require_room(0)?;
+        self.with_volume(name, now, || {
+            let done = disk::grow(&self.c, &self.volume_dir(name).join("disk.img"), &dev, size_gib);
+            match (self.level(name), done) {
+                (Ok(n), _) if n == size_gib => Ok(()),
+                (Ok(n), done) => Err(failed(format!("The volume {name} could not grow, and has {n} GiB as before. {}", done.err().map_or(String::new(), |e| e.message)))),
+                (Err(e), done) => Err(done.err().unwrap_or(e)),
+            }
+        })
+    }
+
+    /// What a cut left halfway while a volume grew, put right. Says its size.
+    fn level(&self, name: &str) -> Result<u64> {
+        let (file, image) = (self.volume_dir(name).join("volume.json"), self.volume_dir(name).join("disk.img"));
+        let mut s: Store = read(&file).ok_or_else(|| missing(format!("There is no volume {name}")))?;
+        if std::fs::metadata(&image)?.len() > s.size_gib * GIB {
+            let now = self.with_volume(name, s.size_gib, || disk::level(&self.c, &image, &self.c.volume(name), s.size_gib))?;
+            if now != s.size_gib {
+                s.size_gib = now;
+                put(&file, &s)?;
+            }
+        }
+        Ok(s.size_gib)
+    }
+
+    /// While it is mounted, as it is by its container or only for this: a file system that grows
+    /// without being mounted has no journal of it.
+    fn with_volume<T>(&self, name: &str, size_gib: u64, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        let (c, dev, image) = (&self.c, self.c.volume(name), self.volume_dir(name).join("disk.img"));
+        let raw = c.run.join("raw").join(&dev);
+        if disk::mounts().contains(&raw) {
+            return work();
+        }
+        disk::close(c, &dev)?;
+        disk::prepare(c, &image, size_gib)?;
+        disk::open(c, &image, &dev)?;
+        let done = disk::mount_raw(c, &dev, &raw).and_then(|()| work());
+        if let Err(e) = disk::unmount(c, &raw).and_then(|()| disk::close(c, &dev)) {
+            eprintln!("The volume {name} could not be closed: {e}");
+        }
+        let _ = std::fs::remove_dir(&raw);
+        done
+    }
+
     pub fn volume_delete(&self, name: &str) -> Result<()> {
         check_volume(name, 1)?;
         let _one = (self.volumes.lock().unwrap(), self.naming.lock().unwrap());
@@ -611,7 +700,7 @@ impl Boxes {
     }
 
     /// The first time, it belongs to whoever has that folder in the image, or a program that does not
-    /// run as root could not write in it.
+    /// run as root could not write in it. And it is empty: databases do not begin in a folder that has something.
     fn settle(&self, root: &Path, m: &Mount, at: &Path) -> Result<()> {
         use rustix::fs::{Mode, OFlags, ResolveFlags, fstat, openat2};
         use std::os::unix::fs::MetadataExt;
@@ -625,6 +714,7 @@ impl Boxes {
             }
             to.set_permissions(std::fs::Permissions::from_mode(like.st_mode & 0o7777))?;
         }
+        let _ = std::fs::remove_dir(at.join("lost+found"));
         s.fresh = false;
         put(&file, &s)
     }
@@ -665,23 +755,72 @@ impl Boxes {
     }
 
     /// Starts the process that stays with it, in a service of its own.
-    fn keep(&self, id: u32, adopt: Option<Alive>) -> Result<()> {
+    fn keep(&self, id: u32, adopt: Option<Alive>, console: Option<File>) -> Result<()> {
         let x = self.cell(id)?;
         let state = self.state(id);
         // Of its own, because its name may still be taken by one that is on its way out.
         let unit = format!("{}-keep-{id}-{}", self.c.prefix, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
         let order = Order {
             runtime: find(&self.c, &self.c.runtime)?, root: self.c.run.join("runtime"), name: self.c.name(id), cell: state.clone(), log: self.c.dir(id).join("log"), group: self.group(id),
-            terminal: x.record().image.kind == Kind::System, owner: self.c.owner(id), unit: unit.clone(), over: false, adopt,
+            terminal: x.record().image.kind == Kind::System, owner: self.c.owner(id), unit: unit.clone(), over: false, adopt, handed: console.is_some(),
         };
         put(&state.join("order.json"), &order)?;
         let mut child = Command::new(find(&self.c, "systemd-run")?)
             .args(["--scope", "--quiet", "--collect", "--property", "Before=oxhive-box.service", "--slice", &spec::slice(&self.c), "--unit", &unit, "--"])
             .arg(&self.c.exe).arg("keep").arg(state.join("order.json")).arg(&unit)
-            .env_clear().env("PATH", crate::run::PATH).current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .env_clear().env("PATH", crate::run::PATH).current_dir("/").stdin(console.map_or_else(Stdio::null, Stdio::from)).stdout(Stdio::null()).stderr(Stdio::null())
             .spawn()?;
         std::thread::spawn(move || child.wait());
         Ok(())
+    }
+
+    fn is_kept(&self, id: u32) -> bool {
+        read::<Alive>(&self.state(id).join("keeper.json")).is_some_and(|k| k.is())
+    }
+
+    fn hold_console(&self, x: &Cell) {
+        if x.record().image.kind != Kind::System {
+            return;
+        }
+        let keeper = read::<Alive>(&self.state(x.id).join("keeper.json")).filter(|k| k.is());
+        *x.console.lock().unwrap() = keeper.and_then(|k| console_of(k.pid).filter(|_| k.is()));
+    }
+
+    /// The process that stays with one that runs ended alone. Another one goes on reading where the container writes, and the container
+    /// notices nothing. What cannot be put right stays written in it until it starts again.
+    fn replace_keeper(&self, x: &Cell) {
+        let Some(mut run) = x.running() else { return };
+        let state = self.state(x.id);
+        let console = x.console.lock().unwrap().as_ref().and_then(|c| c.try_clone().ok());
+        let lost = x.record().image.kind == Kind::System && console.is_none();
+        let another = || -> Result<()> {
+            self.end_keeper(&state)?;
+            for f in ["keeper.json", "keeper.fault"] {
+                let _ = std::fs::remove_file(state.join(f));
+            }
+            self.keep(x.id, Some(run.alive.clone()), console)?;
+            let since = Instant::now();
+            while !self.is_kept(x.id) {
+                if let Some(why) = read::<String>(&state.join("keeper.fault")) {
+                    return Err(failed(why));
+                }
+                if since.elapsed() > Duration::from_secs(3) {
+                    return Err(failed("it did not begin"));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(())
+        };
+        let missing = another().err().map(|e| e.message);
+        match &missing {
+            None => eprintln!("The process that stays with container {} ended alone, and another one took its place{}", x.id, if lost { ". Its console is lost until it starts again" } else { "" }),
+            Some(why) => eprintln!("The process that stays with container {} ended alone, and there is no other yet: {why}", x.id),
+        }
+        run.replaced = Some(Replaced { at: now(), console_lost: lost, missing });
+        if let Err(e) = put(&state.join("running.json"), &run) {
+            eprintln!("What happened to container {} could not be written down: {e}", x.id);
+        }
+        *x.running.lock().unwrap() = Some(run);
     }
 
     /// Ends the process that stays with it. It lives in a service of its own, so after a death of ours
@@ -764,14 +903,19 @@ impl Boxes {
             let v: Store = read(&self.volume_dir(&m.volume).join("volume.json")).ok_or_else(|| missing(format!("There is no volume {}", m.volume)))?;
             open(&self.volume_dir(&m.volume).join("disk.img"), &c.volume(&m.volume), v.size_gib)?;
             let at = self.mount_disk(id, &c.volume(&m.volume), &format!("v{n}"))?;
+            // It opens with one size or with the other: this is no reason not to start.
+            if let Err(e) = self.level(&m.volume) {
+                eprintln!("Could not put volume {} right: {e}", m.volume);
+            }
             self.settle(&root, m, &at)?;
             volumes.push(at);
         }
+        self.hold_writes(id, s);
         let files = self.write_files(id, s, wires)?;
         let config = spec::build(c, &Given { id, settings: s, image: &r.image, root: &root, files: &files, volumes: &volumes })?;
         // It has the secrets: only root can read it, and it goes away with the container.
         put(&state.join("config.json"), &config)?;
-        self.keep(id, None)?;
+        self.keep(id, None, None)?;
         let since = Instant::now();
         let alive: Alive = loop {
             if let Some(a) = read(&state.join("made.json")) {
@@ -786,7 +930,8 @@ impl Boxes {
             std::thread::sleep(Duration::from_millis(5));
         };
         net::attach(c, id, alive.pid, &s.networks, wires)?;
-        let run = Running { alive, started: now(), with: s.clone(), held: wires.iter().map(|w| Held { network: w.network.clone(), address: w.address, address6: w.address6, name: w.name.clone() }).collect(), paused: false };
+        let run = Running { alive, started: now(), with: s.clone(), held: wires.iter().map(|w| Held { network: w.network.clone(), address: w.address, address6: w.address6, name: w.name.clone() }).collect(), paused: false, replaced: None };
+        self.hold_console(x);
         *x.running.lock().unwrap() = Some(run.clone());
         self.publish()?;
         put(&state.join("running.json"), &run)?;
@@ -885,6 +1030,9 @@ impl Boxes {
     /// Takes away everything of a container that does not run. It can be repeated, and called from any point.
     fn clean(&self, id: u32) -> Result<()> {
         self.terms.close_all(id);
+        if let Ok(x) = self.cell(id) {
+            *x.console.lock().unwrap() = None;
+        }
         let (c, state, door) = (&self.c, self.state(id), self.c.cell(id));
         if state.exists() {
             self.end_keeper(&state)?;
@@ -944,16 +1092,29 @@ impl Boxes {
     /// Notices those that ended, and stops them all for a while when the drive is about to fill up: a file
     /// system that cannot write what it already accepted loses it.
     pub fn watch(&self) {
-        let mut tight = false;
+        let (mut tight, mut held) = (false, None::<Instant>);
+        // When each one was last given another process, not to do it all the time if that fails.
+        let mut tried = HashMap::<u32, Instant>::new();
         loop {
             std::thread::sleep(Duration::from_millis(500));
             self.terms.forget_lonely();
+            // Every ten seconds, because what the node lets wait can be changed, and at once those that another run of ours left.
+            if held.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+                held = Some(Instant::now());
+                for x in self.all() {
+                    if let Some(run) = x.running() {
+                        self.hold_writes(x.id, &run.with);
+                    }
+                }
+            }
             if let Ok((free, _)) = disk::room(&self.c.data) {
                 tight = free < if tight { self.c.reserve / 4 * 5 } else { self.c.reserve };
             }
             for x in self.all() {
+                // Looked at before the container: when that one ends, the process that stays with it ends just after.
+                let alone = !self.is_kept(x.id) && tried.get(&x.id).is_none_or(|t| t.elapsed() > Duration::from_secs(20));
                 // Only with a reason is it held, or whoever asks for something would find it busy.
-                if x.running().is_none_or(|r| r.alive.is() && r.paused == tight) {
+                if x.running().is_none_or(|r| r.alive.is() && r.paused == tight && !alone) {
                     continue;
                 }
                 let Ok(_hold) = x.hold("ending") else { continue };
@@ -962,7 +1123,13 @@ impl Boxes {
                     if let Err(e) = self.finish(&x) {
                         eprintln!("Container {} ended, and it could not be put away: {e}", x.id);
                     }
-                } else if run.paused != tight {
+                    continue;
+                }
+                if alone && !self.is_kept(x.id) {
+                    self.replace_keeper(&x);
+                    tried.insert(x.id, Instant::now());
+                }
+                if let Some(run) = x.running().filter(|r| r.paused != tight) {
                     self.freeze(x.id, tight);
                     eprintln!("Container {} {}", x.id, if tight { "waits: the drive of the node is almost full" } else { "goes on" });
                     let run = Running { paused: tight, ..run };
@@ -985,6 +1152,7 @@ impl Boxes {
             // What can be let go at any moment is not in use.
             u.memory = one("memory.current").saturating_sub(field(&text("memory.stat"), "inactive_file "));
             u.tasks = one("pids.current");
+            u.short = Some(field(&text("memory.events"), "oom_kill "));
             // Each write goes through several devices of ours, one over another: only what it asked for counts.
             let mine: Vec<String> = std::iter::once(self.c.name(x.id)).chain(run.with.mounts.iter().map(|m| self.c.volume(&m.volume))).filter_map(|n| {
                 use std::os::unix::fs::MetadataExt;
@@ -999,9 +1167,9 @@ impl Boxes {
                 u.writes += n("wios=");
             }
             (u.received, u.sent) = net::traffic(run.alive.pid);
-            if let Ok((free, total)) = disk::room(&self.c.run.join("raw").join(self.c.name(x.id))) {
-                u.disk = (total - free, total);
-            }
+            let room = |name: String| disk::room(&self.c.run.join("raw").join(name)).ok().map(|(free, total)| (total - free, total));
+            u.disk = room(self.c.name(x.id)).unwrap_or_default();
+            u.volumes = Some(run.with.mounts.iter().filter_map(|m| Some((m.volume.clone(), room(self.c.volume(&m.volume))?))).collect());
             Some((x.id, u))
         }).collect()
     }
@@ -1048,7 +1216,7 @@ impl Boxes {
         self.require_room(taken(&own.1))?;
         let size = std::fs::metadata(&own.1)?.len();
         let _ = std::fs::remove_file(to);
-        let new = OpenOptions::new().write(true).create_new(true).mode(0o600).open(to)?;
+        let new = disk::new_file(to)?;
         let mut step = |_| self.require_room(0);
         if x.running().is_none() {
             return disk::copy(&File::open(&own.1)?, &new, size, &mut step);
@@ -1112,7 +1280,7 @@ impl Boxes {
         self.require_room(taken(&dir.join("snaps").join(format!("{name}.img"))))?;
         let new = dir.join("disk.new");
         let _ = std::fs::remove_file(&new);
-        let to = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
+        let to = disk::new_file(&new)?;
         let done = disk::copy(&from, &to, from.metadata()?.len(), &mut |_| self.require_room(0)).and_then(|()| disk::close(&self.c, &self.c.name(id)));
         if let Err(e) = done {
             let _ = std::fs::remove_file(&new);
@@ -1250,7 +1418,7 @@ impl Boxes {
         let mut disks = vec![dir.join("disk.img")];
         disks.extend((0..settings.mounts.len()).map(|n| dir.join(format!("volume-{n}.img"))));
         for (d, size) in disks.iter().zip(sizes) {
-            OpenOptions::new().write(true).create_new(true).mode(0o600).open(d)?.set_len(*size)?;
+            disk::new_file(d)?.set_len(*size)?;
         }
         let record = Record { id, identity: new_identity()?, settings, image, created: now(), ended: None };
         self.restoring.lock().unwrap().insert(id, Restoring { record, disks });

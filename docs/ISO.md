@@ -21,6 +21,7 @@ gathers the sources, and `trial.py` tries it in test machines.
 |---|---|---|
 | Language | English | Or Spanish. Only of the installer: the page of the node has its own |
 | Keyboard | The usual one of the language: English (US) or Spanish | Of the installer and the console. If one was chosen, changing the language does not change it |
+| Time zone | Only with a keyboard of a single hour that somebody chose (English (UK), German, Italian). If not, none: it has to be chosen, and UTC is one of them | It is looked for by city or country, in either language, with the hour that it is there now. One that was chosen by hand does not change with the keyboard. The automatic backups begin at their hour in this place. The page of the node shows its hours by the clock of the computer where it is open. It can be changed there later |
 | Drive | None | See below |
 | Network | The first card with a cable, with what DHCP gives | It shows the address that it gives now, which may be another one later. Or a fixed address, with its gateway and DNS. Each card is shown with its maker and model, the name of its port, its MAC address and whether it has a cable |
 | Name of the node | `oxhive-` and four letters of the MAC address | |
@@ -65,19 +66,27 @@ For each drive: maker or model, size and serial number. Then what is on it: part
 whether it is part of a RAID, LVM, ZFS or Ceph. One where nothing is recognised, but that is not all zeros in 65 places along it, has
 "something that is not recognised".
 
-- **The drive from which the installer started cannot be chosen**, nor any other where it is running from.
-  If it cannot tell which one that is, it erases nothing.
+- **The drive from which the installer started cannot be chosen**. It is known by where the installer is read from, and also by its content: any
+  drive that has this very image is refused, whatever it is connected to. If neither says which one it is, it says so, and a drive is only accepted by
+  writing all of its serial number, or with its serial number and `erase = true` in the file. One without a serial number is refused then.
+- One that cannot be read is refused.
+- A drive that is connected, or taken away, while the list is on the screen is seen in some two seconds, with nothing to press. What was already chosen stays only if it is the same in everything.
+- With a file of answers, it waits up to a minute for the drive that it names: the controllers of servers look for theirs while the system goes on.
 - An empty drive only asks for the confirmation at the end. **One with something on it asks for the last four characters of its serial number**, or
   for its size if it has none: something that has to be looked at.
 - Its [health](DRIVES.md) is not looked at yet. It should be: one that is failing should not be chosen.
 - Before erasing it is looked at again. If it is not the same one with the same content, it stops.
 - The other drives are not touched, mounted or put together.
+- **A drive with sectors of 4096 bytes (4Kn) cannot be chosen in a computer that starts with BIOS**, which cannot start from it. With UEFI it can.
 
 ## What is checked after writing
 
+Before making the partitions, it writes a mark in some 90 places along the drive, up to its end, and reads them all again. **A drive that says that it is larger than it is**, as some that
+are sold do, loses what is written beyond or puts it over what was before: it stops there, and says it.
+
 After copying, everything is read again **from the drive**, not from the memory, and compared with the image: content, links, owners, permissions and capabilities. If something is
-not the same, it stops and says that the drive may be failing. If what cannot be read is the image, it says that instead: what has to be changed is not the drive. What is written afterwards (the configuration, the loader) is not compared: at the end the
-file system is checked. While it copies and checks it shows how much is done, in MB.
+not the same, it stops and says that the drive may be failing. If what cannot be read is the image, it says that instead: what has to be changed is not the drive. What is made afterwards (the configuration, what the node
+starts with, the loader, the data of the node) is read again too at the end, with everything unmounted, and both file systems are checked. What it mounts is seen by nobody else, so no service of the installer keeps the drive in use; if anything does, it says what, and that the drive is not to blame. While it copies and checks it shows how much is done, in MB.
 
 ## Drives of the system
 
@@ -94,6 +103,18 @@ file system is checked. While it copies and checks it shows how much is done, in
 
 ZFS stays out of the first image.
 
+### Without a mirror
+
+If the drive of the system fails, the node does not start, and the machines that were only on it are lost. Until there is a mirror:
+
+- **A server with a RAID card can make the mirror itself**, in the settings of the card and before installing. The installer then sees one drive.
+  When one of the two fails, the card is the one that knows: Oxhive does not say it, so turn on the warnings of the card or of the server. The
+  RAID that some motherboards offer without a card needs a driver of the system, and does not count: the installer sees two drives.
+- **Backups on another drive or on another computer**, as [PROTECTION.md](PROTECTION.md) explains. A second drive in the same server is not enough by
+  itself: a fire or a theft takes both. With the backups, install the node again on a new drive and restore the machines.
+- **With several nodes, high availability** starts the machines on another one, if their disks are on a [shared drive](STORAGE.md).
+- A mirror does not replace the backups: what is deleted by mistake is deleted on both drives.
+
 ## Without questions
 
 A file `oxhive.toml` on a drive with the label `OXHIVE` answers them, such as a USB drive or a second CD. It is never brought from the network.
@@ -101,6 +122,7 @@ A file `oxhive.toml` on a drive with the label `OXHIVE` answers them, such as a 
 ```toml
 language = "en"
 keyboard = "us"
+timezone = "Europe/Madrid"          # as the system calls them, or "UTC". It has to be said
 name = "node1"
 # Of `admin` on the page: what `oxhive-vm hash-password` writes. A password in clear is refused.
 password_hash = '$argon2id$...'
@@ -167,15 +189,49 @@ drive and gives it what is its own. So nothing is downloaded while installing, a
 
 `packages.tsv`, beside the image and inside it, has each package with its version and its source.
 
+**QEMU is at least `1:10.0.10+ds-0+deb13u1`**, and the build stops with an older one. From that package of Debian 13 on (upstream 10.0.9) it has the
+correction of a fault that loses data without an error: a disk that is copied while its machine writes could lack a write made as the copy began. With the
+day of now in `packaging/iso/day` it is `1:10.0.13+ds-0+deb13u1`. The archive of security updates of Debian 13 has an older one, `1:10.0.2`, so on a node
+the usual archive (`trixie main`) has to stay in `/etc/apt/sources.list`, as the image leaves it.
+
+The kernel and its `initrd` are in the image only once, outside of the compressed system: with them the image starts, and `install.py` copies them to
+`/boot` of the node, reads them again from the drive, and makes there the `initrd` of that node. The kernel stays as Debian signed it.
+
+### What is left out
+
+A node does not have these files, and does not get them back with an update: the list is in the node, for `dpkg`, in `/etc/dpkg/dpkg.cfg.d/oxhive`
+([left-out.cfg](../packaging/iso/left-out.cfg) here). All of them together were 70 MB of the image and 134 MB of the 824 that the system took, besides the second kernel.
+
+| What | Why | What stays |
+|---|---|---|
+| Manuals (`man`, `info`), documents and translations of the packages | Nothing of a node reads them, and there is not even a program to show the manuals. They are at [manpages.debian.org](https://manpages.debian.org) | **Every licence** and the notices that some of them ask to keep, and our own documents |
+| Drivers of sound | A server has nobody listening | The common part, that some drivers of laptops and of USB ask for |
+| Cameras and television | The same | What the drivers of screens and of touch panels share with them |
+| Wireless and Bluetooth, with their firmware | A server is on a cable | |
+| Sensors of laboratories and telephones (`iio`) | They are not in a server | What clocks and boards share with them |
+| Drivers that the kernel itself calls not finished (`staging`) | Most are for cameras, wireless and sensors, and do not work without what is above | |
+
+Nothing of screens, network by cable, InfiniBand, storage, USB or file systems is left out.
+
+- **Giving a sound card or a wireless card to a machine does not need its driver in the node**: `vfio-pci` takes it, and the driver is that of the guest.
+  It is what follows from how `vfio` works; it has not been tried with a real card on this image.
+- To have something back: take its lines out of that file and install its package again, `apt-get install --reinstall NAME`. For the drivers NAME is
+  `linux-image-` followed by what `uname -r` says; for their firmware, `firmware-realtek`.
+- `dpkg --verify` says that these files are missing. It is expected. What it says of any other file is not.
+
+**The image has a limit, 320 MB.** Over it the build fails, and says which packages have grown since the list of `packaging/iso/weights.tsv`. Whoever makes it larger
+changes the limit in `build.sh`, that list and this line, and says why.
+
 ### Rules of whoever makes or gives out an image
 
 What a script can check, the build checks, and it fails.
 
 | Rule | Who checks it |
 |---|---|
-| Only packages of `main`, our own, and the four of firmware below, unchanged | The build, by their names and their sums |
+| Only packages of `main`, our own, and the four of firmware below. Every file that stays is as it came; some [are left out](#what-is-left-out) | The build, by their names and their sums |
 | The loaders and the kernel are those that Debian gives, signed and unchanged. No kernel of ours. Secure Boot goes on working | The build compares them with their sums |
-| Every package keeps its licence, in `/usr/share/doc`, in the image and in the node. An image without those files must not be given out | The build |
+| Every package keeps its licence, in `/usr/share/doc`, in the image and in the node, with the files that a licence names. An image without those files must not be given out | The build |
+| What is left out is not there, and no driver that stays asks for one that is not | The build |
 | No module of ZFS, neither built nor to be built | The build |
 | **The sources**: beside each image that is given out, the exact sources of every package in it (`.dsc`, `.orig`, `.debian`), kept at least three years after its last download. [Debian says](https://www.debian.org/CD/vendors/legal) that pointing at its servers is not enough | The build fails if one cannot be had; `sources.sh` downloads them, with the exact packages of the firmware, which has no source. Keeping them is up to a person |
 | "Debian" is not in the name, the file, the boot menu, a logo or a domain. "Based on Debian 13" can be said, with "Debian is a registered trademark of Software in the Public Interest, Inc. Oxhive is not affiliated with or endorsed by Debian" | The trial looks at the menu. A person, at the rest |
@@ -193,7 +249,7 @@ The image and the node have **four packages of firmware that are not free**: `fi
 `firmware-realtek`. They are programs that run inside some cards, which their makers give without the source. Without them those cards do not work, and a server that has
 no other one could not be installed. Everything else is free software.
 
-- They come from the `non-free-firmware` of Debian, unchanged, each one with its licence in `/usr/share/doc`. `README.txt` and `packages.tsv`, in the image, name them.
+- They come from the `non-free-firmware` of Debian, each one with its licence, and each file as it came in `/usr/share/doc`. `README.txt` and `packages.tsv`, in the image, name them.
 - **The node updates them with the rest, and nothing else that is not free can come in by itself**: `/etc/apt/preferences.d/oxhive-firmware` only allows
   those four names. Whoever needs another one adds its name there.
 - Some of them have conditions besides keeping the notice: see [for a lawyer](#for-a-lawyer).
@@ -209,7 +265,7 @@ What each one is for, and which ones stay out:
 |---|---|---|---|
 | `firmware-bnx2`, **included** | Broadcom NetXtreme II of 1 Gb (5706, 5708, 5709), common in older servers | No network | Read: the unchanged binary, with its notice |
 | `firmware-bnx2x`, **included** | Broadcom and QLogic of 10 Gb (57710, 57711, 57712, 578xx) | No network | Read: the same one |
-| `firmware-realtek`, **included** | Realtek of 1 Gb and 2.5 Gb (8111/8168, 8125), common in small computers. It also has wireless and Bluetooth | Some do not start; many work, but without corrections of the maker | Read: the unchanged binary, with its notice |
+| `firmware-realtek`, **included** | Realtek of 1 Gb and 2.5 Gb (8111/8168, 8125), common in small computers. Its files for sound, wireless and Bluetooth are left out | Some do not start; many work, but without corrections of the maker | Read: the unchanged binary, with its notice |
 | `firmware-intel-misc` | `ice` of Intel (E810) of 25 Gb and more, some very old ones of 100 Mb, Omni-Path and accelerators | `ice` works with fewer functions | Read for the cards: the unchanged binary, with its notice, without taking it apart. Two files of `ice`, only together with products of Intel. **Not read** for the accelerators, which come in the same package |
 | `firmware-qlogic`, **included** | Fibre Channel of QLogic and Brocade, and Ethernet of QLogic of 25 Gb and more (`qed`) | No storage or network by them | Read: with its notice. One, only together with products of QLogic |
 | `firmware-netronome` | Netronome Agilio | No network | Read, and **better not**: it binds whoever installs or uses it to an agreement, forbids putting it under a licence that asks for its source, and has rules of export |
@@ -233,15 +289,29 @@ restarts without the image, the page answers over HTTPS with the fingerprint of 
 
 | Trial | What has to happen |
 |---|---|
-| UEFI, UEFI with Secure Boot, and BIOS | It works |
+| UEFI, UEFI with Secure Boot, and BIOS | It works, with its own kernel in `/boot`, that of its package, and without what is left out |
+| The packages of a node updated with those of today, with the kernel, with Secure Boot | What is left out does not come back, the kernel is that of its package, and the node restarts with it and works. **Written, not run yet** |
+| A clock that is three hours late | The network corrects it, and until then it is not said to be in time. The hour shown is that of its time zone. **Written, not run yet** |
+| The keeper of an installed node, with its real SSH, clock and firewall | It chooses a time zone, closes a port and changes how SSH lets people in, and all of it is undone when nobody confirms it. **Written, not run yet** |
 | With the questions in text, by the keyboard | It works. The drive with something on it is not accepted with a wrong answer |
-| A drive with something on it, without `erase` | It stops and the drive is the same, byte by byte |
+| A drive that is connected while the list is on the screen, with graphics and in text | It is seen by itself. **Written, not run yet** |
+| A drive of exactly 16 GiB, and one with a sector less | It works, with at least 1 GiB free for the system and for the machines. The other one is refused, and is the same. **Written, not run yet** |
+| Encrypted disks, with a TPM made of software: after pulling the plug, after another TPM takes its place, and in a node that never had one | It opens alone with its TPM; with another one only with the recovery key, and then the node is told to use the new one. Without a TPM that way is refused, and it waits for the passphrase or the recovery key. The recovery key is written nowhere. **Written, not run yet** |
+| A node that the image of an earlier version installed | It gets the version of today with a machine running, goes back without anything of the new one staying, and gets it again. Its settings are the same. **Written, not run yet** |
+| A drive with something on it, without `erase`: data that is not recognised, a file system without a table of partitions, a file system in a partition, part of a group of LVM, half of a RAID | It stops, says what would be lost, and the drive is the same, byte by byte. **The last three: written, not run yet** |
 | A drive that is not there, two with the same serial number, one that is too small, an answer that is not known | The same |
 | The drive of the installer named in the file | It is refused |
 | With a card without a cable | It installs, and the last screen says that there is no address. With a cable, the page answers without restarting |
 | Power cut before accepting | Nothing was written |
 | Power cut at 15 moments while it installs | It does not start halfway: either it installs again from the beginning, or it works. The other drives are the same |
 | Power cut at 8 moments of the first start, while the keys are made | It works after the next one, with whole keys |
+| From a USB stick, onto a drive that is NVMe, SAS, behind a RAID card, USB or virtio, with BIOS; NVMe, SAS, USB, and NVMe and SAS with sectors of 4096 bytes, with UEFI; NVMe of 4096 and USB with Secure Boot | It works, and another drive with something on it is the same. **Written, not run yet** |
+| Sectors of 4096 bytes with BIOS, or the USB stick of the installer itself, of the size of the image and of 32 GiB | It is refused, with nothing written. **Written, not run yet** |
+| Oxhive on both drives of one computer, SATA and NVMe | Each one starts, with the other there and without it, and does not change it. **Written, not run yet** |
+| A drive with less than it says, that begins again at its half, that gives errors, or that stops keeping what is written at seven moments | It stops and says it: it never ends well. **Written, not run yet** |
+| Power cut at 14 moments while it installs, and one when it says that it is done, **losing also what the drive had only in its memory** | As above, and after "done" nothing is missing. **Written, not run yet** |
+| The same at 12 moments of the first start, while the keys are made, without anything more and with a part of it | It works after the next one, with whole keys. **Written, not run yet** |
+| The same after making and deleting machines and snapshots on the page | What the page said that was done is there. **Written, not run yet** |
 | Several computers build it from the same commit | The same image, bit by bit. Seen in five computers at once. Each build also lists its files with their sums (`contents.py`), to find what changes the day that it is not |
 | Two nodes from the same image | Different certificates, SSH keys and identities |
 | Looking for the password in the logs and the whole new drive | It is not in clear anywhere |
@@ -250,11 +320,17 @@ restarts without the image, the page answers over HTTPS with the fingerprint of 
 | An update of Oxhive on a node installed so (`trial_node.py update`) | A machine goes on running while the version changes, comes back by hand, and comes back by itself from one that does not work. With 6 power cuts in the middle, the node starts with the files of one version |
 | A machine that moves between QEMU 8.2 and 10.0, in both directions | Turned off, it moves and starts in both, with BIOS, with UEFI, and with Secure Boot and TPM. Running, it is refused **before** moving, saying why (`trial_node.py move`) |
 
+In the other trials with power cuts, the test machine is ended by force: what its system had not written yet is lost, but not what it had written without telling the drive to keep it.
+Those that say so repeat what QEMU noted of each write, without those that the drive had not been told to keep, or with a part of them by chance.
+
 The last one is about nodes with different systems. The check exists (`incompatible`, in `manager/migrate.rs`): a running
 machine needs the same QEMU or a later one, and exactly the same one if its processor is `max`, as each version may
 understand that in its own way. **Today all of them are `max`**, so none moves while it runs between nodes with different
 versions of QEMU, not even towards the later one. That also limits changing the version of the system node by node without turning
 machines off: it would need fixed models of processor, which do not exist yet.
+
+The images of before 26 December 2026, which were never published, did not see the partitions of the drives. They still asked before erasing a drive with
+partitions, but they said that its table was empty.
 
 ## Before one can be given out
 
@@ -271,6 +347,22 @@ The image installs, starts and works in test machines, with UEFI, Secure Boot an
 | The questions [for a lawyer](#for-a-lawyer) | A lawyer |
 | Whoever reports a security problem needs an address, and somebody has to make a new image when the system has serious corrections: the one of a fixed day gets old | The owner |
 
+### The trials that a change does not wait for
+
+`ci` runs with each change. These five take long or need something of their own, so they run once a week, and by hand. **No image and no
+package is given out until the five have passed on the very commit that it is made from**, as well as `ci` and `iso`:
+
+| Workflow | What it tries |
+| --- | --- |
+| `asked` | Drives that fill up, a real TPM, what needs root, long histories of the shared storage, and going back to a version of before |
+| `every` | Moves of machines cut at every point, and not only at the main ones |
+| `far-page` | The second copy in S3-compatible storage, from the page and against a server that is not ours |
+| `containers` | Real containers with images from the internet, and the three programs together |
+| `pools` | Disks on real pools of LVM and ZFS, also full ones |
+
+They are started with `gh workflow run NAME --ref BRANCH`, and `gh run list --commit COMMIT` says how each one ended. One that is red, or that
+did not run on that commit, stops it: what passed on the commit before says nothing of this one.
+
 ## For a lawyer
 
 Nobody with that knowledge has looked at any of this. What has to be asked before an image is given out, in the words of the licences (text of Debian for version 20250410-2):
@@ -281,10 +373,13 @@ Nobody with that knowledge has looked at any of this. What has to be asked befor
 2. **`cbfw-*.bin`, `ct2fw-*.bin` and `ctfw-*.bin`, of `firmware-qlogic`**: "QLogic grants permission to use and redistribute these firmware files for use with
    QLogic BR-series devices, but not as a part of the Linux kernel or in any other form which would require these files themselves to be covered by the
    terms of the GNU General Public License." In the image they are files of their own, as in Debian; the ones that a node needs to start also go in its `initrd`, next to programs under the GPL.
-3. **Part of `firmware-realtek`** (`rtl8153*`, `rtl8156*`, Bluetooth and wireless): "No reverse engineering, decompilation, or disassembly of this software is
+3. **Part of `firmware-realtek`** (`rtl8153*`, `rtl8156*`, Bluetooth and wireless, which are left out of the image but not of its package): "No reverse engineering, decompilation, or disassembly of this software is
    permitted", and a licence of patents that only covers the software alone or "in combination with an operating system licensed under an approved Open Source license".
 4. Whether keeping the exact packages of the firmware beside the image is enough, as there is no source of them to give.
 5. Whether the notice about Debian, and the folder `EFI/debian` that its signed loader needs, are right.
+6. **The libraries for the TPM** (`libtss2-*`, version 4.1.3-1.2, with the source of Debian). The code is under BSD-2-Clause and the packaging of Debian, `debian/*`, under GPL-3.
+   The same `copyright` file has a notice of the Trusted Computing Group without saying which files it is for: "Redistributions in binary form must reproduce the above copyright
+   licenses". Whether giving out that `copyright` file inside the image, and the source beside it, is enough for the three.
 
 ## To be decided
 

@@ -52,7 +52,7 @@ fn tunnel(from: usize, to: usize) -> String {
 }
 
 fn frame(iif: &str, oif: &str, mac: String, ip: &str, body: Body) -> Frame {
-    Frame { bridge: "oxb-red".into(), iif: iif.into(), oif: oif.into(), mac, ip: ip.into(), body, state: "new" }
+    Frame { bridge: "oxb-red".into(), iif: iif.into(), oif: oif.into(), mac, ip: ip.into(), to: None, body, state: "new" }
 }
 
 fn tap(d: &Desired) -> String {
@@ -96,6 +96,36 @@ fn between_nodes_only_what_the_rules_say_and_nobody_as_another() {
     // On waking up at another node, it is heard everywhere; with a false card, nowhere.
     assert!(leaves("", 1, &Body::Announce) && !leaves("", 9, &Body::Announce));
     assert!(!leaves("fe80::1", 1, &Body::Other));
+}
+
+/// Its own node and the one where it arrives both look at it, so one of them is enough.
+#[test]
+fn what_leaves_a_machine_is_looked_at_on_both_nodes() {
+    let with = |i: usize, to: Value| {
+        let mut d = on(i);
+        let Kind::Shared(s) = &mut d.networks[0].kind else { panic!() };
+        s.exits = serde_json::from_value(json!([{ "name": "x", "from": "web", "to": to, "services": ["tcp/5432"] }])).unwrap();
+        s.rules.push(serde_json::from_value(json!({ "name": "all", "from": { "group": "web" }, "to": "db", "services": ["tcp/1-65535"] })).unwrap());
+        d.validate().unwrap();
+        d
+    };
+    let nft = |d: &Desired| Nft::parse(&compile(d, &d.nodes[0].name).unwrap().rules.render());
+    for (to, there) in [(json!({ "group": "db" }), true), (json!({ "cidr": "10.9.0.2" }), true), (json!({ "cidr": "10.9.0.3" }), false)] {
+        let (a, b) = (with(0, to.clone()), with(1, to));
+        let send = |port, state| {
+            let f = Frame { to: Some((mac(2), "10.9.0.2".into())), state, ..frame(&tap(&a), &tunnel(0, 1), mac(1), "10.9.0.1", Body::Ip("tcp", 40000, port)) };
+            [nft(&a).crosses(&f), nft(&b).crosses(&Frame { iif: tunnel(1, 0), oif: tap(&b), ..f })]
+        };
+        assert_eq!(send(5432, "new"), [there; 2]);
+        assert_eq!(send(22, "new"), [false; 2]);
+        assert_eq!(send(22, "established"), [true; 2]);
+    }
+    // To the one that gives the addresses, always.
+    let a = with(0, json!({ "group": "db" }));
+    let (gm, gi) = a.networks[0].giver().unwrap();
+    for (from, to) in [("0.0.0.0", "255.255.255.255".to_string()), ("10.9.0.1", gi.to_string())] {
+        assert!(nft(&a).crosses(&Frame { to: Some((gm.to_string(), to)), ..frame(&tap(&a), "oxd-red", mac(1), from, Body::Ip("udp", 68, 67)) }));
+    }
 }
 
 #[test]

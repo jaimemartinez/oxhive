@@ -4,12 +4,17 @@
 //! would open them: the headers are read here first, and QEMU is always told the format.
 
 use super::backup::{Busy, Job, blocking};
+use super::origin::{Kept, is_backup_name};
 use super::template::Copy;
 use super::*;
 use crate::model::Bus;
 use crate::seed::NewGuest;
 use anyhow::{bail, ensure};
+use ends::End;
 use std::io::{Read, Seek, SeekFrom};
+
+mod ends;
+pub(crate) use ends::disc as disc_cut;
 
 const KINDS: [&str; 8] = [".qcow2", ".img", ".raw", ".vmdk", ".vdi", ".vhd", ".vhdx", ".ova"];
 const MAX_OVF: u64 = 1 << 20;
@@ -40,6 +45,22 @@ pub struct NewImport {
     /// One for all the disks or one for each; if empty, the data folder.
     #[serde(default)]
     pub locations: Vec<Option<String>>,
+    /// Only to rescue what there is of an image that is cut short: what is missing becomes zeros. Without it, it is refused.
+    #[serde(default)]
+    pub missing_as_zeros: bool,
+    /// If nobody says it, like the image.
+    #[serde(default)]
+    pub encrypted: Option<bool>,
+}
+
+/// How each upload ends, while its length and its date are the same.
+#[derive(Default)]
+pub(super) struct Looks(Mutex<BTreeMap<String, (u64, std::time::SystemTime, Look)>>);
+
+#[derive(Clone)]
+enum Look {
+    Going,
+    Done(Value),
 }
 
 /// A file, or a piece of one.
@@ -58,6 +79,8 @@ struct Machine {
     uefi: bool,
     /// File that holds each disk, if any, and its declared size.
     disks: Vec<(Option<String>, u64)>,
+    /// How long each file was when it was made, if it says so.
+    lengths: BTreeMap<String, u64>,
     own: Own,
 }
 
@@ -72,7 +95,7 @@ struct Own {
 }
 
 /// What another platform says of a machine whose disks come apart.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Facts {
     pub name: String,
     pub cores: u32,
@@ -90,7 +113,7 @@ impl Facts {
     fn machine(&self) -> Machine {
         let system = self.windows.then_some(crate::model::System::Windows);
         let own = Own { arch: None, bus: Some(self.bus), system, secure_boot: self.secure_boot, tpm: self.tpm };
-        Machine { name: Some(self.name.clone()), cores: Some(self.cores), memory_mib: Some(self.memory_mib), uefi: self.uefi, disks: vec![], own }
+        Machine { name: Some(self.name.clone()), cores: Some(self.cores), memory_mib: Some(self.memory_mib), uefi: self.uefi, disks: vec![], lengths: BTreeMap::new(), own }
     }
 
     /// Whether it could be a machine here.
@@ -108,6 +131,31 @@ struct Plan {
     disks: Vec<Option<(&'static str, Part)>>,
     /// The files that the archive gives the sum of: algorithm, sum and which one.
     sums: Vec<(Sum, Vec<u8>, String, Part)>,
+    /// The disks were made here for this machine: they are moved instead of copied where that is possible.
+    ours: bool,
+    /// The memory of the firmware that it had, for what it starts from.
+    vars: Option<Vec<u8>>,
+    /// One that a node of Oxhive encrypted.
+    locked: Option<oxhive_keys::tag::Head>,
+}
+
+/// Of a backup that was opened when it arrived.
+fn opened(dir: &Path) -> anyhow::Result<Plan> {
+    let facts = Kept::open(dir).context("it is not whole")?.facts;
+    let one = |n| {
+        let part = Part::whole(&Kept::disk(dir, n))?;
+        anyhow::Ok(Some((part.driver(false, false)?, part)))
+    };
+    let disks = (0..facts.sizes.len()).map(one).collect::<anyhow::Result<_>>()?;
+    Ok(Plan { machine: facts.machine(), sizes: facts.sizes, disks, sums: vec![], ours: true, vars: Kept::vars(dir), locked: None })
+}
+
+/// Whether a file can go from one to the other without being copied.
+fn same_drive(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    return matches!((a.metadata(), b.metadata()), (Ok(a), Ok(b)) if std::os::unix::fs::MetadataExt::dev(&a) == std::os::unix::fs::MetadataExt::dev(&b));
+    #[cfg(not(unix))]
+    return a.components().next() == b.components().next();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -182,7 +230,7 @@ pub(super) fn remove_partial_uploads(dir: &Path) -> std::io::Result<()> {
     for f in std::fs::read_dir(dir)? {
         let path = f?.path();
         if path.extension().is_some_and(|x| x == "part") {
-            let _ = std::fs::remove_file(path);
+            let _ = if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
         }
     }
     Ok(())
@@ -207,13 +255,17 @@ impl Part {
         if self.at == 0 {
             return format!("driver={driver},file.driver=file,file.filename={file}");
         }
-        // Read in place, inside the OVA.
-        format!("driver={driver},file.driver=raw,file.offset={},file.size={},file.file.driver=file,file.file.filename={file}", self.at, self.len)
+        // Read in place, inside the OVA. QEMU only takes whole sectors, and one that was cut may end in the middle of one: there the
+        // archive goes on with zeros until the next.
+        format!("driver={driver},file.driver=raw,file.offset={},file.size={},file.file.driver=file,file.file.filename={file}", self.at, self.len.next_multiple_of(512))
     }
 
     /// The QEMU driver for this image, once it is certain that it needs no other file.
-    fn driver(&self, may_be_raw: bool) -> anyhow::Result<&'static str> {
+    fn driver(&self, may_be_raw: bool, may_be_locked: bool) -> anyhow::Result<&'static str> {
         let mut head = self.read(0, 1024)?;
+        if let Some(short) = ends::stub(&head, self.len) {
+            bail!("{short}");
+        }
         head.resize(1024, 0);
         let be32 = |at: usize| u32::from_be_bytes(head[at..at + 4].try_into().unwrap());
         let be64 = |at: usize| u64::from_be_bytes(head[at..at + 8].try_into().unwrap());
@@ -223,7 +275,7 @@ impl Part {
             let version = be32(4);
             ensure!((2..=3).contains(&version), "unsupported qcow2 version");
             ensure!(be64(8) == 0 && be32(16) == 0, ALONE);
-            ensure!(be32(32) == 0, "the image is encrypted");
+            ensure!(be32(32) == 0 || may_be_locked, "the image is encrypted");
             // Dirty, compression type and extended L2. The rest, such as an external data file, is refused.
             ensure!(version == 2 || be64(72) & !(1 | 8 | 16) == 0, "the image is damaged, needs another file or uses unknown features");
             return Ok("qcow2");
@@ -264,7 +316,7 @@ impl Part {
         let mut at = 0;
         loop {
             let h = self.read(at, 512)?;
-            ensure!(h.len() == 512, "the OVA is incomplete");
+            ensure!(h.len() == 512, "the OVA is incomplete: it does not have its end. The copy or the upload was probably cut: bring it again from the original");
             if h.iter().all(|b| *b == 0) {
                 return Ok(out);
             }
@@ -272,7 +324,8 @@ impl Part {
             ensure!(number(&h[148..156]) == Some(sum), "the OVA is damaged");
             let len = number(&h[124..136]).context("the OVA is damaged")?;
             at += 512;
-            let end = at.checked_add(len).filter(|e| *e <= self.len).context("the OVA is incomplete")?;
+            let end = at.checked_add(len).context("the OVA is damaged")?;
+            ensure!(end <= self.len, "the OVA is incomplete: at least {} bytes are missing. The copy or the upload was probably cut: bring it again from the original", end - self.len);
             let part = Part { path: self.path.clone(), at: self.at + at, len };
             match h[156] {
                 b'0' | 0 => {
@@ -300,8 +353,14 @@ impl Part {
     fn plan(&self, name: &str) -> anyhow::Result<Plan> {
         let lower = name.to_ascii_lowercase();
         if !lower.ends_with(".ova") {
-            let driver = self.driver(lower.ends_with(".img") || lower.ends_with(".raw"))?;
-            return Ok(Plan { machine: Machine::default(), sizes: vec![], disks: vec![Some((driver, self.clone()))], sums: vec![] });
+            let locked = if self.at == 0 { keys::head(&self.path)? } else { None };
+            ensure!(locked.as_ref().is_none_or(|h| h.luks && h.tag.is_some()), "the image is encrypted, and not by Oxhive");
+            let driver = match self.driver(lower.ends_with(".img") || lower.ends_with(".raw"), locked.is_some()) {
+                // The fixed ones say what they are at the end, and nowhere else.
+                Err(e) if lower.ends_with(".vhd") && self.len > 0 && e.to_string().contains("not recognised") => bail!("every VHD says what it is at its end, and this one does not: the copy or the upload was probably cut. Bring it again from the original"),
+                r => r?,
+            };
+            return Ok(Plan { machine: Machine::default(), sizes: vec![], disks: vec![Some((driver, self.clone()))], sums: vec![], ours: false, vars: None, locked });
         }
         let files = self.archive()?;
         let mut ovf = files.iter().filter(|(n, _)| n.to_ascii_lowercase().ends_with(".ovf"));
@@ -317,7 +376,7 @@ impl Part {
                 continue;
             };
             let (_, part) = files.iter().find(|(n, _)| n == href).with_context(|| format!("the OVA does not contain {href:?}"))?;
-            disks.push(Some((part.driver(false).with_context(|| format!("{href:?}"))?, part.clone())));
+            disks.push(Some((part.driver(false, false).with_context(|| format!("{href:?}"))?, part.clone())));
         }
         let mut sums = vec![];
         for (_, m) in files.iter().filter(|(n, p)| n.to_ascii_lowercase().ends_with(".mf") && p.len <= MAX_OVF) {
@@ -332,13 +391,45 @@ impl Part {
                 }
             }
         }
-        Ok(Plan { machine, sizes: vec![], disks, sums })
+        Ok(Plan { machine, sizes: vec![], disks, sums, ours: false, vars: None, locked: None })
     }
 }
 
-/// Whether a machine could be made from it, as far as its beginning says.
-pub fn looks_whole(path: &Path, name: &str) -> anyhow::Result<()> {
-    Part::whole(path)?.plan(name).map(drop)
+impl Plan {
+    /// Whether all its disks are there: the worst that is known of any of them.
+    fn end(&self, stop: &dyn Fn() -> bool) -> anyhow::Result<End> {
+        let mut out = End::Whole;
+        for (i, disk) in self.disks.iter().enumerate() {
+            let Some((driver, part)) = disk else { continue };
+            let was = self.machine.disks.get(i).and_then(|(href, _)| self.machine.lengths.get(href.as_ref()?));
+            match ends::look(part, driver, stop)? {
+                End::Whole | End::Unknown | End::Beyond if was.is_some_and(|w| *w > part.len) => return Ok(ends::told(part.len, *was.unwrap())),
+                End::Whole => {}
+                End::Beyond => out = End::Beyond,
+                End::Unknown if out == End::Whole => out = End::Unknown,
+                End::Unknown => {}
+                short => return Ok(short),
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Whether a machine could be made from it. With `ends` also whether it has its end, which nobody knows if there is no sum.
+pub fn looks_whole(path: &Path, name: &str, ends: bool) -> anyhow::Result<()> {
+    let plan = Part::whole(path)?.plan(name)?;
+    match if ends { plan.end(&|| false)? } else { End::Whole } {
+        End::Short(s) => bail!("{s}"),
+        _ => Ok(()),
+    }
+}
+
+/// For the page: whether it is whole, cut short, or something that cannot be used.
+fn seen(path: &Path, name: &str) -> Value {
+    match Part::whole(path).map_err(Into::into).and_then(|p| p.plan(name)).and_then(|p| p.end(&|| false)) {
+        Ok(end) => end.view(),
+        Err(e) => json!({ "state": "unusable", "problem": format!("{e:#}") }),
+    }
 }
 
 /// A number of a tar header: octal, or binary when it does not fit.
@@ -415,7 +506,9 @@ fn describe(xml: &str) -> anyhow::Result<Machine> {
             Some(r) => {
                 let file = all("File").find(|f| attr(*f, "id").as_ref() == Some(&r)).context("the OVF names a file that it does not describe")?;
                 ensure!(attr(file, "compression").is_none_or(|c| c == "identity") && attr(file, "chunkSize").is_none(), "the OVA uses compressed or split files");
-                Some(attr(file, "href").context("the OVF describes a file without a name")?)
+                let href = attr(file, "href").context("the OVF describes a file without a name")?;
+                m.lengths.extend(attr(file, "size").and_then(|s| s.parse().ok()).map(|s| (href.clone(), s)));
+                Some(href)
             }
         };
         m.disks.push((href, size));
@@ -445,18 +538,48 @@ impl Manager {
         self.data.join("import")
     }
 
-    pub fn images(&self) -> Result<Vec<Value>> {
+    /// How it ends. It may have large tables in a slow drive: nobody waits long for it, and it is there the next time.
+    async fn look_of(self: &Arc<Self>, name: &str, path: PathBuf, meta: &std::fs::Metadata, until: tokio::time::Instant) -> Value {
+        let (len, at) = (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH));
+        {
+            let mut all = self.looks.0.lock().unwrap();
+            match all.get(name) {
+                Some((l, a, Look::Done(v))) if (*l, *a) == (len, at) => return v.clone(),
+                Some((l, a, Look::Going)) if (*l, *a) == (len, at) => return Value::Null,
+                _ => all.insert(name.into(), (len, at, Look::Going)),
+            };
+        }
+        let (m, name) = (self.clone(), name.to_string());
+        let work = tokio::task::spawn_blocking(move || {
+            // Also if it panics: what is left is another try.
+            let v = std::panic::catch_unwind(|| seen(&path, &name)).unwrap_or_else(|_| json!({ "state": "unusable", "problem": "the image is damaged" }));
+            m.looks.0.lock().unwrap().insert(name, (len, at, Look::Done(v.clone())));
+            v
+        });
+        tokio::time::timeout_at(until, work).await.ok().and_then(|r| r.ok()).unwrap_or_default()
+    }
+
+    pub async fn images(self: &Arc<Self>) -> Result<Vec<Value>> {
         let busy = self.imports.lock().unwrap().clone();
+        // For all of them together.
+        let until = tokio::time::Instant::now() + Duration::from_secs(1);
         let mut out = BTreeMap::new();
         for f in std::fs::read_dir(self.import_dir())? {
             let f = f?;
             let name = f.file_name().to_string_lossy().into_owned();
             // It may have just been deleted.
             if let (Ok(()), Ok(meta)) = (check_image_name(&name), f.metadata()) {
-                let value = json!({ "name": name, "size": meta.len(), "progress": busy.get(&name).map(|b| b.view()) });
+                let end = self.look_of(&name, f.path(), &meta, until).await;
+                let value = json!({ "name": name, "size": meta.len(), "progress": busy.get(&name).map(|b| b.view()), "end": end });
                 out.insert(name, value);
+            } else if is_backup_name(&name)
+                && let Some(backup) = Self::backup_view(&f.path())
+            {
+                let size: u64 = std::fs::read_dir(f.path())?.flatten().filter_map(|d| d.metadata().ok()).map(|m| m.len()).sum();
+                out.insert(name.clone(), json!({ "name": name, "size": size, "progress": busy.get(&name).map(|b| b.view()), "backup": backup }));
             }
         }
+        self.looks.0.lock().unwrap().retain(|n, _| out.contains_key(n));
         Ok(out.into_values().collect())
     }
 
@@ -466,13 +589,23 @@ impl Manager {
         if path.is_file() { Ok(path) } else { Err(Error::not_found("That image does not exist")) }
     }
 
+    /// An image, or the folder of a backup.
+    fn upload(&self, name: &str) -> Result<PathBuf> {
+        if !is_backup_name(name) {
+            return self.image(name);
+        }
+        let path = self.import_dir().join(name);
+        if path.is_dir() { Ok(path) } else { Err(Error::not_found("That backup does not exist")) }
+    }
+
     pub fn delete_image(&self, name: &str) -> Result<()> {
-        let path = self.image(name)?;
+        let path = self.upload(name)?;
         let busy = self.imports.lock().unwrap();
         if busy.contains_key(name) {
             return Err(Error::conflict("A machine is being made from that image: wait for it or cancel it"));
         }
-        Ok(std::fs::remove_file(path)?)
+        if path.is_dir() { std::fs::remove_dir_all(path)? } else { std::fs::remove_file(path)? }
+        Ok(())
     }
 
     pub fn cancel_import(&self, name: &str) -> Result<()> {
@@ -485,7 +618,7 @@ impl Manager {
 
     /// Makes a machine from an uploaded image, which is deleted once it is no longer needed.
     pub async fn import_image(self: &Arc<Self>, name: String, new: NewImport) -> Result<u32> {
-        let path = self.image(&name)?;
+        let path = self.upload(&name)?;
         let busy = Busy::new(Job::Import);
         {
             let mut list = self.imports.lock().unwrap();
@@ -500,10 +633,28 @@ impl Manager {
             self.pick_id(Some(id))?;
         }
         let (file, stem) = (path.clone(), name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s).to_string());
-        let plan = blocking(move || Part::whole(&file)?.plan(&name)).await.map_err(|e| Error::bad(format!("Cannot import it: {e:#}")))?;
+        let waits = busy.clone();
+        let plan = blocking(move || {
+            let mut plan = if file.is_dir() { opened(&file)? } else { Part::whole(&file)?.plan(&name)? };
+            match plan.end(&|| waits.cancelled())? {
+                End::Short(s) if !new.missing_as_zeros => bail!("{s}"),
+                // It is said in the machine too: whoever opens it later was not here.
+                End::Short(s) => {
+                    // What is cut cannot have the sum of the whole one.
+                    plan.sums.clear();
+                    Ok((plan, format!("Made from an image that was not whole, with zeros for what was missing. When it was imported: {s}."), false))
+                }
+                // If it was cut, the image is all that there is to compare with, so it is not deleted.
+                End::Beyond => Ok((plan, "Made from an image that was not looked at whole when it was imported, because of its size, so a cut could not be ruled out. The image was kept.".into(), true)),
+                End::Whole | End::Unknown => Ok((plan, String::new(), false)),
+            }
+        });
+        let (plan, note, keep) = plan.await.map_err(|e| Error::bad(format!("Cannot import it: {e:#}")))?;
 
-        let id = self.make_of(plan, &stem, new, &busy).await?;
-        let _ = std::fs::remove_file(path);
+        let id = self.make_of(plan, &stem, new, note, &busy).await?;
+        if !keep {
+            let _ = if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
+        }
         Ok(id)
     }
 
@@ -540,17 +691,22 @@ impl Manager {
         if let Some(id) = new.id {
             self.pick_id(Some(id))?;
         }
+        let waits = busy.clone();
         let disks = blocking(move || {
             let one = |f: &PathBuf| {
                 let raw = f.extension().is_some_and(|e| e.eq_ignore_ascii_case("img") || e.eq_ignore_ascii_case("raw"));
                 let part = Part::whole(f)?;
-                anyhow::Ok(Some((part.driver(raw)?, part)))
+                let driver = part.driver(raw, false)?;
+                if let End::Short(s) = ends::look(&part, driver, &|| waits.cancelled())? {
+                    bail!("{}: {s}", f.file_name().unwrap_or_default().to_string_lossy());
+                }
+                anyhow::Ok(Some((driver, part)))
             };
             files.iter().map(one).collect::<anyhow::Result<Vec<_>>>()
         }).await.map_err(|e| Error::bad(format!("Cannot import it: {e:#}")))?;
         busy.done.store(0, Ordering::Relaxed);
         busy.total.store(0, Ordering::Relaxed);
-        self.make_of(Plan { machine: facts.machine(), sizes: facts.sizes, disks, sums: vec![] }, "", new, busy).await
+        self.make_of(Plan { machine: facts.machine(), sizes: facts.sizes, disks, sums: vec![], ours: false, vars: None, locked: None }, "", new, String::new(), busy).await
     }
 
     fn settings_of(&self, machine: &Machine, stem: &str, new: &NewImport) -> Result<Settings> {
@@ -578,13 +734,20 @@ impl Manager {
         }
         settings.validate()?;
         self.check_security(&settings)?;
+        settings.settle_give_back(None, self.without_returns().is_empty())?;
         Ok(settings)
     }
 
     /// With the turn of the copies.
-    async fn make_of(self: &Arc<Self>, plan: Plan, stem: &str, new: NewImport, busy: &Arc<Busy>) -> Result<u32> {
-        let settings = self.settings_of(&plan.machine, stem, &new)?;
+    async fn make_of(self: &Arc<Self>, mut plan: Plan, stem: &str, new: NewImport, note: String, busy: &Arc<Busy>) -> Result<u32> {
+        let mut settings = self.settings_of(&plan.machine, stem, &new)?;
+        if !note.is_empty() {
+            settings.note = [note, std::mem::take(&mut settings.note)].join("\n").trim_end().into();
+            settings.validate()?;
+        }
         let arm = settings.arch() == Arch::Aarch64;
+        let opens = self.key_of(0, plan.locked.take())?;
+        let encrypted = new.encrypted.unwrap_or(opens.is_some());
         let sums = plan.sums;
         { let busy = busy.clone(); blocking(move || verify(&sums, &busy)).await.map_err(|e| Error::bad(format!("Cannot import it: {e:#}")))?; }
         let bus = new.bus.or(plan.machine.own.bus).unwrap_or(if arm { Bus::Virtio } else { Bus::Sata });
@@ -595,12 +758,13 @@ impl Manager {
         };
         storage::check_choice(&new.locations, plan.disks.len())?;
         let dir = self.building()?;
-        let (mut copies, mut disks, mut files) = (vec![], vec![], vec![]);
+        let (mut copies, mut disks, mut files, mut moves) = (vec![], vec![], vec![], vec![]);
+        let here = plan.ours && same_drive(&self.import_dir(), &dir.0);
         for (i, d) in plan.disks.iter().enumerate() {
             let source = d.as_ref().map(|(driver, part)| part.options(driver));
             let size = match &source {
                 None => plan.machine.disks[i].1,
-                Some(source) => self.image_size(source).await?,
+                Some(source) => self.image_size(source, opens.is_some()).await?,
             };
             if let Some(there) = plan.sizes.get(i).copied().flatten()
                 && there.div_ceil(1 << 30) != size.div_ceil(1 << 30)
@@ -610,37 +774,61 @@ impl Manager {
             }
             // Our disks are measured in whole GiB: it grows up to the next one.
             let location = storage::choice(&new.locations, i).cloned().flatten();
-            let disk = NewDisk { size_gib: size.div_ceil(1 << 30), bus, location };
+            let disk = NewDisk { size_gib: size.div_ceil(1 << 30), bus, location, encrypted: Some(encrypted) };
             disk.at(None).validate()?;
-            let file = self.allot(&dir.0, i, &settings.name, disk.size_gib, disk.location.as_deref()).await?;
-            copies.extend(source.map(|source| Copy { to: file.path.clone(), source, size }));
+            let file = self.allot(&dir.0, i, &settings.name, disk.size_gib, disk.location.as_deref(), encrypted).await?;
+            let key = if encrypted { Some(self.new_key(disk.location.as_deref()).await?) } else { None };
+            // What is encrypted is written again: as it is, it has no key.
+            if let (true, false, None, Some((_, part))) = (here, encrypted, &disk.location, d) {
+                moves.push(part.path.clone());
+            } else {
+                moves.push(file.path.clone());
+                match source {
+                    Some(source) => copies.push(Copy { to: file.path.clone(), source, size, opens: opens.clone(), key }),
+                    None => self.create_image(&file.path, Some(disk.size_gib << 30), None, key).await?,
+                }
+            }
             disks.push(disk.at(file.place.clone()));
             files.push(file);
         }
 
         self.copy_images(&copies, &dir.0, busy).await?;
-        for ((from, disk), file) in plan.disks.iter().zip(&disks).zip(&files) {
+        // What was uploaded is deleted afterwards.
+        self.compare_images(&copies, &dir.0, busy).await?;
+        for ((from, disk), now) in plan.disks.iter().zip(&disks).zip(&moves) {
             if from.is_none() {
-                self.create_image(&file.path, Some(disk.size_gib << 30), None).await?;
                 continue;
             }
-            let (path, size) = (&file.path, format!("{}G", disk.size_gib));
-            qemu::img(&self.tools, ["resize".as_ref(), "-q".as_ref(), "-f".as_ref(), "qcow2".as_ref(), path.as_os_str(), size.as_ref()]).await?;
+            let (drive, size) = (self.drive(0, now.clone()).await?, format!("{}G", disk.size_gib));
+            self.img_kept(&drive, ["resize".as_ref(), "-q".as_ref(), "-f".as_ref(), "qcow2".as_ref(), drive.path.as_os_str(), size.as_ref()]).await?;
         }
-        let mut vm = Vm { id: 0, identity: None, settings, disks, detached: vec![], shape: None, address_of: None, template: false, guest, next: None, isolated: None, devices: vec![] };
+        if let Some(vars) = plan.vars.filter(|_| settings.firmware == Firmware::Uefi && !arm) {
+            let mut new = qemu::template(&self.firmware(&settings)?.1)?;
+            if boot_entries::carry(&vars, &mut new) {
+                write_atomic(&qemu::vars_path(&dir.0), &new)?;
+            }
+        }
+        if let Some(id) = new.id {
+            self.pick_id(Some(id))?;
+        }
+        // The last thing: up to here, whatever fails leaves the backup as it was.
+        for (now, file) in moves.iter().zip(&files).filter(|(now, file)| **now != file.path) {
+            std::fs::rename(now, &file.path)?;
+        }
+        let mut vm = Vm { id: 0, identity: None, settings, disks, detached: vec![], shape: None, address_of: None, template: false, guest, next: None, isolated: None, devices: vec![], clock: None };
         vm.seat_new();
-        vm.shape = self.shape_for(&vm.settings);
+        vm.shape = self.shape_for(&vm);
         self.adopt_new(dir, vm, new.id).await
     }
 
     /// Virtual size, once QEMU also agrees that the image needs no other file.
-    async fn image_size(&self, source: &str) -> Result<u64> {
+    async fn image_size(&self, source: &str, locked: bool) -> Result<u64> {
         let info = qemu::img(&self.tools, ["info", "--output=json", "--image-opts", source]);
         // A malicious header could keep it busy for a long time.
         let out = tokio::time::timeout(Duration::from_secs(60), info).await.map_err(|_| Error::bad("Reading the image takes too long"))??;
         let info: Value = serde_json::from_str(&out)?;
         let external = !info["backing-filename"].is_null() || !info["format-specific"]["data"]["data-file"].is_null();
-        if external || info["encrypted"] == true {
+        if external || (info["encrypted"] == true) != locked {
             return Err(Error::bad("Cannot import it: the image is encrypted or depends on another file"));
         }
         match info["virtual-size"].as_u64() {
@@ -652,7 +840,7 @@ impl Manager {
 
 #[cfg(test)]
 mod tests {
-    use super::super::backup::tests::Lab;
+    use super::super::{backup::tests::Lab, storage::tests::message};
     use super::*;
 
     const MIB: usize = 1 << 20;
@@ -764,6 +952,7 @@ mod tests {
             let vm = lab.0.0.entry(id).unwrap().vm();
             assert_eq!((vm.settings.name.as_str(), &vm.disks[0]), (name.rsplit_once('.').unwrap().0, &Disk { size_gib: 1, bus: Bus::Sata, ..Default::default() }));
             assert!(!path.exists(), "the upload is no longer needed");
+            assert_eq!(vm.settings.gives_back(), cfg!(target_os = "linux"), "as any other new one");
             lab.0.0.delete(id).await.unwrap();
         }
     }
@@ -783,7 +972,13 @@ mod tests {
         assert_eq!((s.name.as_str(), s.cores, s.memory_mib, s.firmware), ("Old-server--2-", 1, 512, Firmware::Uefi));
         assert_eq!(vm.disks.iter().map(|d| d.size_gib).collect::<Vec<_>>(), [1, 2], "in the order of the machine, not of the list");
         lab.0.0.start(id).await.unwrap();
+        assert_eq!(lab.0.0.entry(id).unwrap().qmp("query-balloon", None).await.is_ok(), cfg!(target_os = "linux"));
         lab.0.0.stop(id).await.unwrap();
+        // One that could not be moved running to a node with an earlier version is made without it.
+        lab.0.0.nodes.pair(crate::nodes::Peer { name: "older".into(), fingerprint: "a".repeat(64), address: None }).unwrap();
+        std::fs::write(lab.upload("again.ova"), &ova).unwrap();
+        let id = lab.import("again.ova", json!({ "name": "again" })).await.unwrap();
+        assert!(!lab.0.0.entry(id).unwrap().vm().settings.gives_back());
 
         let ovf = |from: &str, to: &str| {
             assert!(OVF.contains(from), "{from}");
@@ -837,7 +1032,7 @@ mod tests {
         lab.img(&["create", "-q", "-f", "vmdk", "-b", &path("base.vmdk"), "-F", "vmdk", &path("c.vmdk")]).await;
         // QEMU sees it too, if our own look at the header ever missed it.
         let source = Part::whole(&lab.upload("c.vmdk")).unwrap().options("vmdk");
-        assert!(lab.0.0.image_size(&source).await.unwrap_err().message.contains("depends on another"));
+        assert!(lab.0.0.image_size(&source, false).await.unwrap_err().message.contains("depends on another"));
         assert!(lab.refused("c.vmdk").await.contains("depends on another"));
         std::fs::write(path("d.vmdk"), format!("# Disk DescriptorFile\nversion=1\ncreateType=\"monolithicFlat\"\nRW 131072 FLAT \"{secret}\" 0\n")).unwrap();
         assert!(lab.refused("d.vmdk").await.contains("only describes"));
@@ -852,6 +1047,120 @@ mod tests {
         trick[63] = 4;
         std::fs::write(path("f.vhd"), &trick).unwrap();
         assert!(lab.refused("f.vhd").await.contains("depends on another"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_machine_of_another_platform_does_not_come_with_a_disk_that_is_cut() {
+        let lab = Images::new().await;
+        let facts = Facts { name: "there".into(), cores: 1, memory_mib: 64, uefi: false, secure_boot: false, tpm: false, windows: false, bus: Bus::Sata, sizes: vec![None, None] };
+        let (one, two) = (lab.convert(&["-O", "qcow2"], "one.qcow2").await, lab.convert(&["-O", "qcow2"], "two.qcow2").await);
+        let whole = std::fs::read(&two).unwrap();
+        std::fs::write(&two, &whole[..whole.len() / 2]).unwrap();
+        let bring = async || lab.0.0.clone().import_disks(vec!["one.qcow2".into(), "two.qcow2".into()], facts.clone(), serde_json::from_value(json!({})).unwrap(), Default::default()).await;
+        let e = bring().await.err().unwrap().message;
+        assert!(e.contains("two.qcow2: ") && e.contains("probably cut"), "{e}");
+        assert!(one.exists() && two.exists(), "they stay, to bring the other one again");
+        std::fs::write(&two, &whole).unwrap();
+        lab.check(bring().await.unwrap()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_disk_that_is_not_equal_to_its_image_is_not_taken_for_good() {
+        let lab = Images::new().await;
+        let m = &lab.0.0;
+        let (from, to, dir) = (lab.0.1.join("sample.raw"), lab.0.1.join("made.qcow2"), lab.0.1.clone());
+        let copy = [Copy { to: to.clone(), source: format!("driver=raw,file.driver=file,file.filename={}", qemu::esc(&from)), size: from.metadata().unwrap().len(), opens: None, key: None }];
+        let busy = Busy::new(Job::Import);
+        m.copy_images(&copy, &dir, &busy).await.unwrap();
+        assert_eq!(busy.view()["comparing"], Value::Null);
+        m.compare_images(&copy, &dir, &busy).await.unwrap();
+        let v = busy.view();
+        assert!(v["comparing"] == true && v["done"] == v["total"], "{v}");
+        busy.cancel();
+        assert!(message(m.compare_images(&copy, &dir, &busy)).await.contains("cancelled"));
+        // One that has something else.
+        std::fs::remove_file(&to).unwrap();
+        m.create_image(&to, Some(copy[0].size), None, None).await.unwrap();
+        assert!(message(m.compare_images(&copy, &dir, &Busy::new(Job::Import))).await.contains("not equal"));
+        assert!(from.exists() && !dir.join("copy.pid").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_that_is_cut_short_is_refused_unless_it_is_asked_for() {
+        let lab = Images::new().await;
+        let cut = async |options: &[&str], name: &str, by: &dyn Fn(&[u8]) -> usize| {
+            let path = lab.convert(options, name).await;
+            let all = std::fs::read(&path).unwrap();
+            std::fs::write(&path, &all[..by(&all)]).unwrap();
+        };
+        let end = async || lab.0.0.images().await.unwrap()[0]["end"].clone();
+        for (options, name) in [(&["-O", "qcow2"][..], "a.qcow2"), (&["-O", "qcow2"], "a.img"), (&["-O", "qcow2", "-c"], "b.qcow2"), (&["-O", "vmdk"], "c.vmdk"), (&["-O", "vmdk", "-o", "subformat=streamOptimized"], "d.vmdk"),
+            (&["-O", "vdi"], "e.vdi"), (&["-O", "vpc", "-o", "force_size=on"], "f.vhd"), (&["-O", "vpc", "-o", "subformat=fixed,force_size=on"], "g.vhd"), (&["-O", "vhdx"], "h.vhdx")] {
+            cut(options, name, &|b| b.len() / 2).await;
+            let seen = end().await;
+            assert!(seen["state"] == "short" || name == "g.vhd" && seen["state"] == "unusable", "{name}: {seen}");
+            let e = lab.refused(name).await;
+            assert!(e.starts_with("Cannot import it: ") && e.contains("probably cut"), "{name}: {e}");
+        }
+        // The disk of an OVA that was already cut when it was packed.
+        cut(&["-O", "vmdk"], "x.vmdk", &|b| b.len() - 70_000).await;
+        let disk = std::fs::read(lab.upload("x.vmdk")).unwrap();
+        std::fs::remove_file(lab.upload("x.vmdk")).unwrap();
+        let ova = tar(&[("old.ovf", OVF.as_bytes()), ("old server-disk1.vmdk", &disk)]);
+        std::fs::write(lab.upload("old.ova"), &ova).unwrap();
+        assert!(lab.refused("old.ova").await.contains("the image is cut short"));
+        // And one that is cut itself, with how much.
+        std::fs::write(lab.upload("old.ova"), &ova[..ova.len() - 5000]).unwrap();
+        assert!(lab.refused("old.ova").await.contains("bytes are missing"));
+        // Or whole, but not as long as the description says that it was.
+        let _ = lab.convert(&["-O", "vmdk"], "x.vmdk").await;
+        let disk = std::fs::read(lab.upload("x.vmdk")).unwrap();
+        std::fs::remove_file(lab.upload("x.vmdk")).unwrap();
+        for (more, good) in [(0, true), (4096, false)] {
+            let ovf = OVF.replace("ovf:size=\"1\"", &format!("ovf:size=\"{}\"", disk.len() + more));
+            std::fs::write(lab.upload("old.ova"), tar(&[("old.ovf", ovf.as_bytes()), ("old server-disk1.vmdk", &disk)])).unwrap();
+            assert_eq!(looks_whole(&lab.upload("old.ova"), "old.ova", true).is_ok(), good);
+        }
+        assert!(lab.refused("old.ova").await.contains("at least 4 KiB of"));
+        // Of a raw one only its sectors are known.
+        std::fs::write(lab.upload("r.raw"), vec![7; MIB]).unwrap();
+        assert_eq!(end().await, json!({ "state": "unknown" }));
+        std::fs::write(lab.upload("r.raw"), vec![7; MIB - 1]).unwrap();
+        assert_eq!(end().await["missing"], 1);
+        assert!(lab.refused("r.raw").await.contains("1 byte of 1.0 MiB"));
+
+        // Asked for in so many words, what is there is rescued, and the machine says it.
+        cut(&["-O", "qcow2"], "a.qcow2", &|b| b.len() - MIB).await;
+        assert!(lab.import("a.qcow2", json!({})).await.unwrap_err().message.contains("at least 1.0 MiB"));
+        let id = lab.import("a.qcow2", json!({ "missing_as_zeros": true })).await.unwrap();
+        let vm = lab.0.0.entry(id).unwrap().vm();
+        assert!(vm.settings.note.starts_with("Made from an image that was not whole"), "{}", vm.settings.note);
+        let out = lab.0.1.join("out.raw");
+        lab.img(&["convert", "-f", "qcow2", "-O", "raw", disk_path(&lab.0.0.vm_dir(id), 0).to_str().unwrap(), out.to_str().unwrap()]).await;
+        let out = Part::whole(&out).unwrap().read(0, 5 * MIB).unwrap();
+        assert!(out[3 * MIB..4 * MIB].iter().all(|b| *b == 7) && out[4 * MIB..5 * MIB].iter().all(|b| *b == 0));
+        // Also of an OVA: its sums are of the whole one, and what comes after the disk in it is not taken for the disk.
+        cut(&["-O", "vmdk"], "x.vmdk", &|b| b.len() - 70_000).await;
+        let disk = std::fs::read(lab.upload("x.vmdk")).unwrap();
+        std::fs::remove_file(lab.upload("x.vmdk")).unwrap();
+        assert!(!disk.len().is_multiple_of(512));
+        let sums = format!("SHA256(old server-disk1.vmdk)= {}\n", "0".repeat(64));
+        let ova = tar(&[("old.ovf", OVF.as_bytes()), ("old.mf", sums.as_bytes()), ("old server-disk1.vmdk", &disk), ("notes.txt", &[9; MIB])]);
+        std::fs::write(lab.upload("old.ova"), &ova).unwrap();
+        assert!(lab.import("old.ova", json!({})).await.unwrap_err().message.contains("the image is cut short"));
+        let id = lab.import("old.ova", json!({ "missing_as_zeros": true })).await.unwrap();
+        assert!(lab.0.0.entry(id).unwrap().vm().settings.note.starts_with("Made from an image that was not whole"));
+        let out = lab.0.1.join("ova.raw");
+        lab.img(&["convert", "-f", "qcow2", "-O", "raw", disk_path(&lab.0.0.vm_dir(id), 0).to_str().unwrap(), out.to_str().unwrap()]).await;
+        let out = Part::whole(&out).unwrap().read(0, 6 * MIB).unwrap();
+        assert!(out[3 * MIB..5 * MIB - (128 << 10)].iter().all(|b| *b == 7) && out[5 * MIB - (64 << 10)..].iter().all(|b| *b == 0));
+        assert!(out.iter().all(|b| [0, 7].contains(b)), "something of the next file is in the disk");
+        // One that is whole says nothing, whoever asks for it.
+        lab.convert(&["-O", "qcow2"], "b.qcow2").await;
+        assert_eq!(end().await, json!({ "state": "whole" }));
+        let id = lab.import("b.qcow2", json!({ "missing_as_zeros": true })).await.unwrap();
+        assert_eq!(lab.0.0.entry(id).unwrap().vm().settings.note, "");
+        lab.check(id).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -889,7 +1198,7 @@ mod tests {
         assert!(lab.import("x.qcow2", json!({})).await.unwrap_err().message.contains("already"));
         drop(turn);
         assert!(task.await.unwrap().unwrap_err().message.contains("cancelled"));
-        assert_eq!(lab.0.0.images().unwrap()[0]["name"], "x.qcow2");
+        assert_eq!(lab.0.0.images().await.unwrap()[0]["name"], "x.qcow2");
         std::fs::write(path("y.img.part"), b"x").unwrap();
         Lab::open(&lab.0.1);
         assert!(!lab.upload("y.img.part").exists() && lab.upload("x.qcow2").exists());

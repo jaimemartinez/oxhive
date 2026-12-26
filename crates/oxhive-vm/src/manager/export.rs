@@ -10,6 +10,7 @@ use super::*;
 use crate::tasks::now;
 use anyhow::{bail, ensure};
 use axum::body::Bytes;
+use futures_util::StreamExt;
 use oxhive_backup::nbd;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -117,6 +118,7 @@ impl Outgoing {
             taken.fetch_add(piece.as_ref().map_or(0, |b| b.len() as u64), Ordering::SeqCst);
             Some((piece, (from, taken)))
         })
+        .fuse()
     }
 }
 
@@ -393,10 +395,12 @@ impl Manager {
         e.require_idle()?;
         // Its disks are those of a system that has not finished with them, and the rest of it is in its memory.
         e.require_awake().map_err(|x| if e.is_suspended() { Error::conflict("This machine is suspended, and its memory does not travel: its disks alone would be as after a power cut. Resume it first, and shut it down too if its disks have to be at rest") } else { x })?;
+        e.require_joined_or_new()?;
         let vm = e.vm();
         if vm.disks.is_empty() {
             return Err(Error::bad("The machine has no disks to export"));
         }
+        vm.require_open("they cannot be exported yet: the file would have them without encryption")?;
         match new.disk {
             Some(_) if new.format == FileFormat::Ova => return Err(Error::bad("An OVA has the whole machine: for a single disk, choose qcow2 or raw")),
             Some(d) if d >= vm.disks.len() => return Err(Error::not_found("That disk does not exist")),
@@ -413,7 +417,7 @@ impl Manager {
 
         let Some(rt) = e.runtime() else {
             drop(op);
-            let images: Vec<_> = self.drives(&vm).await?.into_iter().map(|d| d.path).collect();
+            let images = self.drives(&vm).await?;
             let (helper, address): (Helper, _) = self.helper(&self.vm_dir(id), &images, false).await?;
             let done = self.give_out(&vm, new, address, &x, visits, &|| true).await;
             let closed = helper.close().await;
@@ -521,7 +525,6 @@ impl Manager {
 mod tests {
     use super::super::backup::tests::Lab;
     use super::*;
-    use futures_util::StreamExt;
 
     const MIB: usize = 1 << 20;
     type Task = tokio::task::JoinHandle<Result<String>>;
@@ -630,7 +633,7 @@ mod tests {
 
     async fn raw_of(lab: &Lab, id: u32, disk: usize) -> Got {
         let (from, to) = (disk_path(&lab.0.vm_dir(id), disk), lab.1.join(format!("check-{id}-{disk}.raw")));
-        qemu::img(&lab.0.tools, ["convert".as_ref(), "-O".as_ref(), "raw".as_ref(), from.as_os_str(), to.as_os_str()]).await.unwrap();
+        qemu::img(&lab.0.tools, ["convert".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-O".as_ref(), "raw".as_ref(), from.as_os_str(), to.as_os_str()]).await.unwrap();
         Got { size: std::fs::metadata(&to).unwrap().len(), path: to, sum: String::new() }
     }
 
@@ -692,7 +695,7 @@ mod tests {
         assert_eq!(std::str::from_utf8(list[2].1).unwrap(), want);
         for (i, name) in [(0, "a.qcow2"), (1, "b.qcow2")] {
             std::fs::write(lab.1.join(name), list[i].1).unwrap();
-            qemu::img(&m.tools, ["compare".as_ref(), lab.1.join(name).as_os_str(), disk_path(&m.vm_dir(100), i).as_os_str()]).await.unwrap();
+            qemu::img(&m.tools, ["compare".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-F".as_ref(), "qcow2".as_ref(), lab.1.join(name).as_os_str(), disk_path(&m.vm_dir(100), i).as_os_str()]).await.unwrap();
         }
         for (v, why) in [(json!({ "format": "ova", "disk": 0 }), "whole machine"), (json!({ "format": "raw", "disk": 2 }), "does not exist")] {
             assert!(begin(&lab, v).await.unwrap().unwrap_err().message.contains(why));

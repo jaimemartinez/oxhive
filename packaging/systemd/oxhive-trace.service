@@ -1,0 +1,46 @@
+# Follows one packet and captures what goes by the card of one machine, when a person asks and for a short time. Its
+# socket starts it. It leaves no rule behind: the kernel deletes them when it ends, however it ends.
+[Unit]
+Description=Oxhive traffic of machines
+Documentation=file:///usr/share/doc/oxhive/README.md
+After=oxhive-trace.socket
+Requires=oxhive-trace.socket
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/lib/oxhive/oxhive-trace serve
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+Restart=on-failure
+RestartSec=5
+
+# Not root: a user that only exists while it runs, with what it takes to mark packets and to see them.
+DynamicUser=yes
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_PACKET
+IPAddressDeny=any
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+TasksMax=64
+MemoryMax=128M

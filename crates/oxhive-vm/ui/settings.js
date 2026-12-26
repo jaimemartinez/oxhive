@@ -4,8 +4,9 @@ import { api, attempt, btn, bytes, field, h, mib, openDialog, plural, run, selec
 import { fitTo, isArm } from "./arm.js";
 import { fleet } from "./nodes.js";
 import { namedFields, networkNames, readNamed } from "./networks.js";
+import { encryptField } from "./encryption.js";
 import { locationField, readLocation } from "./storage.js";
-import { readResources, resourceGroup } from "./resources.js";
+import { RETURNS, readResources, resourceGroup } from "./resources.js";
 import { changePlan } from "./change.js";
 import { mayStart } from "./devices.js";
 import { readSeen, seenFields } from "./guest-tools.js";
@@ -17,7 +18,7 @@ export const group = (title, ...content) => h("fieldset", {}, h("legend", {}, ti
 
 const MAX_CARDS = 8;
 /** One network card. Every card repeats the same field names, so `readCards` gets them in order. */
-function cardFields(card, mac, bridges, names, remove) {
+function cardFields(card, bridges, names) {
   const mode = select("Connection", "net", [["user", "NAT"], ...(names.length || card.mode === "named" ? [["named", "Network"]] : []), ...(bridges ? [["bridge", "Bridge"]] : [])], card.mode);
   const forwards = field("Published ports", "forwards", {
     required: false, placeholder: "2222:22, 8000:80", pattern: "\\s*(\\d+:\\d+\\s*(,\\s*\\d+:\\d+\\s*)*)?", title: "host:guest pairs separated by commas",
@@ -29,23 +30,29 @@ function cardFields(card, mac, bridges, names, remove) {
   const sync = () => { forwards.hidden = choice.value !== "user"; bridge.hidden = choice.value !== "bridge"; own.hidden = choice.value !== "named"; };
   choice.addEventListener("change", sync);
   sync();
-  const title = h("span", { class: "grow" });
-  const el = h("div", { class: "card", role: "group" }, h("div", { class: "line" }, title, h("span", { class: "muted num" }, mac ?? "New address"), btn("Remove", () => remove(el), "plain")),
-    h("input", { type: "hidden", name: "slot", value: card.slot ?? "" }), mode, forwards, bridge, own);
-  el.rename = (n) => { title.textContent = `Card ${n}`; el.setAttribute("aria-label", `Network card ${n}`); };
-  return el;
+  return [h("input", { type: "hidden", name: "slot", value: card.slot ?? "" }), mode, forwards, bridge, own];
 }
 
-export function networkGroup(cards, macs, bridges, names) {
+export const networkGroup = (cards, macs, bridges, names) => cardGroup(cards, (c) => cardFields(c, bridges, names), (c, i) => macs[i], () => ({ mode: "user" }), MAX_CARDS);
+
+/** The network cards of a machine or of a container, one below another. `fields` makes the inside of one, and
+ * `mac` is what is said of its address. `fresh` is what a new one begins with, or nothing if there is no other to add. */
+export function cardGroup(cards, fields, mac, fresh, most) {
   const list = h("div", { class: "cards" }), none = h("p", { class: "muted" }, "Not connected");
-  const add = btn("Add card", () => { list.append(make({ mode: "user" })); count(); list.lastChild.querySelector("select").focus(); });
-  const make = (card, mac) => cardFields(card, mac, bridges, names, (el) => { el.remove(); count(); add.focus(); });
+  const add = btn("Add card", () => { list.append(make(fresh(list))); count(); list.lastChild.querySelector("select").focus(); });
+  function make(card, i = -1) {
+    const title = h("span", { class: "grow" });
+    const el = h("div", { class: "card", role: "group" }, h("div", { class: "line" }, title, h("span", { class: "muted num" }, mac(card, i) ?? "New address"), btn("Remove", () => { el.remove(); count(); add.focus(); }, "plain")), fields(card));
+    el.rename = (n) => { title.textContent = `Card ${n}`; el.setAttribute("aria-label", `Network card ${n}`); };
+    return el;
+  }
   function count() {
     [...list.children].forEach((el, i) => el.rename(i + 1));
     none.hidden = list.children.length > 0;
-    add.disabled = list.children.length >= MAX_CARDS;
+    add.disabled = list.children.length >= most || !fresh(list);
   }
-  list.append(...cards.map((c, i) => make(c, macs[i])));
+  list.append(...cards.map(make));
+  list.addEventListener("change", count);
   count();
   return group("Network", list, none, h("div", {}, add));
 }
@@ -77,10 +84,11 @@ export function autostartGroup(rule) {
   sync();
   return group("Automatic start", on, more);
 }
-const readAutostart = (f) => (f.get("autostart") ? { order: Number(f.get("order")), delay_secs: Number(f.get("delay")) } : null);
+export const readAutostart = (f) => (f.get("autostart") ? { order: Number(f.get("order")), delay_secs: Number(f.get("delay")) } : null);
 
 /** In GiB, as people say it. The server counts in MiB, and with four decimals the same ones come back. */
 const memoryField = (mib) => field("Memory", "memory", { type: "number", min: 0.0625, max: 1024, step: "any", value: Math.round((mib / 1024) * 1e4) / 1e4 }, "GiB");
+const giveField = (on) => select("Its free memory", "give_back", [["on", "Goes back to the node"], ["", "Stays with the machine"]], on ? "on" : "");
 export const sizeFields = (s, node, disk) => [
   field("Processor", "cores", { type: "number", min: 1, max: 128, value: s?.cores ?? 2 }, `cores, of ${node.cores}`),
   withUnit(memoryField(s?.memory_mib ?? 2048), `GiB, ${bytes(Math.max(0, node.memory_total - node.memory_used))} free of ${bytes(node.memory_total)}`),
@@ -101,7 +109,7 @@ const words = (text) => [...new Set(text.split(",").map((t) => t.trim()).filter(
 /** Written with commas, with the ones in use at hand so that the same thing is not called two ways. */
 export function tagsField(tags, label = "Tags") {
   const el = field(label, "tags", { required: false, value: tags.join(", "), placeholder: "web, production", autocomplete: "off" }), input = el.querySelector("input");
-  const known = [...new Set(fleet.vms().flatMap((v) => v.settings.tags ?? []))].sort((a, b) => a.localeCompare(b, "en", { numeric: true })).slice(0, 12);
+  const known = [...new Set(fleet.guests().flatMap((v) => v.tags ?? v.settings.tags ?? []))].sort((a, b) => a.localeCompare(b, "en", { numeric: true })).slice(0, 12);
   const list = h("div", { class: "line picks", role: "group", "aria-label": "Tags in use" });
   const draw = () => list.replaceChildren(...known.map((t) => btn(t, (e) => {
     const now = words(input.value), at = known.indexOf(t);
@@ -114,7 +122,7 @@ export function tagsField(tags, label = "Tags") {
   draw();
   return [el, known.length > 0 && list];
 }
-const readTags = (f) => words(f.get("tags") ?? "");
+export const readTags = (f) => words(f.get("tags") ?? "");
 /** Adds or takes away tags of several machines at once. */
 export const tagAll = (vms) => openDialog(`Tags of ${plural(vms.length, "machine")}`, [
   tagsField([], "Tags"), select("What to do", "how", [["add", "Add them"], ["remove", "Take them away"]], "add")], "Save", async (f) => {
@@ -129,16 +137,16 @@ export function readSettings(f, old) {
   return {
     name: f.get("name"), cores: Number(f.get("cores")), memory_mib: Math.round(Number(f.get("memory")) * 1024),
     iso: f.get("iso") || null, boot: f.get("boot"), firmware: f.get("firmware"), tags: readTags(f), ...(f.get("note")?.trim() && { note: f.get("note").replaceAll("\r\n", "\n").trim() }),
-    networks: readCards(f), autostart: readAutostart(f), ...readSecurity(f, old), screen: readSeen(f), ...readResources(f),
+    networks: readCards(f), autostart: readAutostart(f), ...readSecurity(f, old), screen: readSeen(f), ...readResources(f), ...(f.has("give_back") && { give_back: f.get("give_back") === "on" }),
     // A new machine says which Windows, to propose what it needs.
     system: f.has("system") ? (/^(win|server)/.test(f.get("system")) ? "windows" : "other") : old?.system ?? "other",
   };
 }
 
-export const diskFields = (N, size) => [
+export const diskFields = (N, size, encrypt = false) => [
   size && field("Size", "size", { type: "number", min: 1, max: 16384, value: size }, "GiB"),
-  select("Connected as", "bus", [["virtio", "VirtIO, fastest"], ["sata", "SATA, most compatible"]], "virtio"), locationField(N)];
-export const readDisk = (f) => ({ size_gib: Number(f.get("size")), bus: f.get("bus"), location: readLocation(f) });
+  select("Connected as", "bus", [["virtio", "VirtIO, fastest"], ["sata", "SATA, most compatible"]], "virtio"), locationField(N), encrypt && encryptField(N)].filter(Boolean);
+export const readDisk = (f) => ({ size_gib: Number(f.get("size")), bus: f.get("bus"), location: readLocation(f), ...(f.get("encrypted") ? { encrypted: true } : {}) });
 
 const saveVm = (vm, settings, wait) => run(`${vm.url}${wait ? "?at=next-start" : ""}`, { method: "PUT", body: settings });
 /** What was going to change at the next start is forgotten. */
@@ -162,11 +170,16 @@ export const editVm = (vm) => attempt((async () => {
   const note = h("textarea", { name: "note", rows: 3, maxlength: 2000, class: "prose", placeholder: "Who to ask, what it is for" });
   note.value = now.note ?? "";
   const plan = live && changePlan(vm, (f) => readSettings(f, s));
+  // Said and not prevented: the machine may be about to go to a larger node.
+  const tooBig = h("div", { class: "hints", role: "status" }), size = () => {
+    const { cores, memory } = form.elements;
+    tooBig.textContent = [Number(cores.value) > node.cores && `The node has ${plural(node.cores, "core")}, less than that.`, memory.value * 2 ** 30 > node.memory_total && `The node has ${bytes(node.memory_total)} of memory: with more than that it will not start.`].filter(Boolean).join(" ");
+  };
   const { form } = openDialog(`Settings of ${now.name}`, [
     group("Machine", field("Name", "name", { maxlength: 63, ...NAME, value: now.name, autocomplete: "off" }), tagsField(now.tags ?? []), h("label", { class: "tall" }, h("span", {}, "Note"), note)),
     autostartGroup(now.autostart),
     vm.suspended && h("p", { class: "next" }, h("b", {}, "It is suspended."), " What you change below is kept, and used when it starts from zero."),
-    group("Size", sizeFields(s, node)),
+    group("Size", ...sizeFields(s, node), tooBig, node.memory_returns && !s.arch && [giveField(s.give_back), h("p", { class: "muted" }, RETURNS)]),
     resourceGroup(vm),
     !s.arch && group("System", select("System inside", "system", [["other", "Linux, BSD or another"], ["windows", "Windows"]], s.system ?? "other"),
       h("p", { class: "muted" }, "Windows is told that it runs in a virtual machine, and so it costs the node less. Other systems need nothing here.")),
@@ -177,5 +190,7 @@ export const editVm = (vm) => attempt((async () => {
   ], "Save", (f) => (plan ? plan.save(readSettings(f, s)) : saveVm(vm, readSettings(f, s))), { wide: true });
   if (isArm(now)) fitTo(form, true);
   needMemory(form, s);
+  form.addEventListener("input", size);
+  size();
   if (plan) plan.follow(form);
 })());

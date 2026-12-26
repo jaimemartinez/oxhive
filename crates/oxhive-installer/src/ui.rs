@@ -13,10 +13,30 @@ pub struct Begin {
     keyboard: String,
     keyboards: Vec<(String, String)>,
     steps: Vec<(String, String)>,
+    zones: Zones,
     password_least: usize,
 }
 
+/// The time zones in sight, and the one that is chosen or proposed.
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct Zones {
+    zone: String,
+    proposed: bool,
+    rows: Vec<Zone>,
+    more: usize,
+    /// Why there are no rows.
+    nothing: String,
+}
+
 #[derive(Deserialize, Clone, Debug)]
+pub struct Zone {
+    id: String,
+    name: String,
+    now: String,
+    far: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct Part {
     size: u64,
     size_text: String,
@@ -24,7 +44,7 @@ pub struct Part {
     label: String,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct Drive {
     id: String,
     size: u64,
@@ -54,6 +74,7 @@ pub struct Plan {
     plan: String,
     name: String,
     keyboard: String,
+    zone: String,
     network: String,
     card: Card,
     drive: Drive,
@@ -99,6 +120,7 @@ const DNS: usize = 4;
 const NAME: usize = 5;
 const PASSWORD: usize = 6;
 const AGAIN: usize = 7;
+const PLACE: usize = 8;
 
 const WIDE: f32 = 680.0;
 const NORMAL: Style = Style(15.0, false, TEXT);
@@ -114,10 +136,12 @@ pub struct Ui {
     /// The first drive that is seen, if they do not all fit.
     first: usize,
     fit: usize,
+    /// One came or went, and they have not been asked for since then.
+    changed: bool,
     cards: Vec<Card>,
     card: usize,
     fixed: bool,
-    fields: [String; 8],
+    fields: [String; 9],
     clear: bool,
     plan: Option<Plan>,
     step: String,
@@ -142,6 +166,7 @@ impl Ui {
             drive: None,
             first: 0,
             fit: 1,
+            changed: false,
             cards: vec![],
             card: 0,
             fixed: false,
@@ -169,6 +194,19 @@ impl Ui {
         with["ask"] = json!(what);
         self.asked.push_back(what);
         self.out.push(with);
+    }
+
+    /// By itself only where they are seen: what was accepted is looked at again before writing anything.
+    pub fn drives_changed(&mut self) {
+        self.changed = true;
+        self.look_again();
+    }
+
+    fn look_again(&mut self) {
+        if self.changed && self.at == At::Drive && self.asked.is_empty() {
+            self.changed = false;
+            self.ask("drives", json!({}));
+        }
     }
 
     /// The questions of the page, if they are there and not only the page without them.
@@ -217,10 +255,14 @@ impl Ui {
                 // With the usual keyboard of the language, unless one was chosen: install.py knows.
                 self.begin = serde_json::from_value(ok).map_err(wrong)?;
             }
+            "keyboard" | "zones" | "zone" => self.begin.zones = serde_json::from_value(ok).map_err(wrong)?,
             "drives" => {
-                self.drives = serde_json::from_value(ok).map_err(wrong)?;
-                // None is chosen for anybody.
-                (self.drive, self.first) = (None, 0);
+                let new: Vec<Drive> = serde_json::from_value(ok).map_err(wrong)?;
+                // None is chosen for anybody. What a person chose stays when another one comes or goes, if it is the same in everything.
+                let was = self.drive.take().and_then(|d| self.drives.get(d));
+                self.drive = new.iter().position(|d| Some(d) == was);
+                self.first = self.drive.map_or(0, |d| d.saturating_sub(self.fit.saturating_sub(1)));
+                self.drives = new;
                 self.fields[WORDS].clear();
             }
             "accept" => self.ask("cards", json!({})),
@@ -243,6 +285,7 @@ impl Ui {
             "leave" => self.over = true,
             _ => {}
         }
+        self.look_again();
         Ok(())
     }
 
@@ -260,13 +303,15 @@ impl Ui {
             At::Review => Stop::Back,
             At::Progress | At::Ready | At::Stopped => Stop::Next,
         };
+        self.look_again();
     }
 
     /// In the order of the Tab key.
     fn stops(&self) -> Vec<Stop> {
         use Stop::*;
         let mut s = match self.at {
-            At::Language => vec![List(0), List(1), Field(PROBE)],
+            At::Language if self.begin.zones.rows.is_empty() => vec![List(0), List(1), Field(PLACE), Field(PROBE)],
+            At::Language => vec![List(0), List(1), Field(PLACE), List(2), Field(PROBE)],
             At::Drive => vec![List(0)],
             At::NotEmpty => vec![Field(WORDS)],
             At::Network if self.fixed => vec![List(0), List(1), Field(ADDRESS), Field(GATEWAY), Field(DNS)],
@@ -286,7 +331,7 @@ impl Ui {
     fn may_go_on(&self) -> bool {
         self.asked.is_empty()
             && match self.at {
-                At::Language => !self.begin.languages.is_empty(),
+                At::Language => !self.begin.zones.zone.is_empty(),
                 At::Drive => self.drive.is_some(),
                 At::NotEmpty => !self.fields[WORDS].trim().is_empty(),
                 At::Network => !self.cards.is_empty() && (!self.fixed || !self.fields[ADDRESS].is_empty()),
@@ -313,8 +358,8 @@ impl Ui {
         self.why.clear();
         match self.at {
             At::Language => {
+                self.changed = true;
                 self.go(At::Drive);
-                self.ask("drives", json!({}));
             }
             At::Drive => match self.drive.and_then(|d| self.drives.get(d)) {
                 Some(d) if d.asks_for.is_some() => {
@@ -371,7 +416,8 @@ impl Ui {
         let of = |all: &[(String, String)], now: &str| ((0..all.len()).collect(), all.iter().position(|x| x.0 == now));
         match (self.at, list) {
             (At::Language, 0) => of(&self.begin.languages, &self.begin.language),
-            (At::Language, _) => of(&self.begin.keyboards, &self.begin.keyboard),
+            (At::Language, 1) => of(&self.begin.keyboards, &self.begin.keyboard),
+            (At::Language, _) => ((0..self.begin.zones.rows.len()).collect(), self.begin.zones.rows.iter().position(|z| z.id == self.begin.zones.zone)),
             (At::Drive, _) => ((0..self.drives.len()).filter(|d| self.drives[*d].refused.is_empty()).collect(), self.drive),
             (At::Network, 0) => ((0..self.cards.len()).collect(), Some(self.card)),
             (At::Network, _) => (vec![0, 1], Some(self.fixed as usize)),
@@ -389,9 +435,13 @@ impl Ui {
                 let id = self.begin.languages[row].0.clone();
                 self.ask("language", json!({"language": id}));
             }
-            (At::Language, _) => {
+            (At::Language, 1) => {
                 self.begin.keyboard = self.begin.keyboards[row].0.clone();
                 self.ask("keyboard", json!({"keyboard": self.begin.keyboard}));
+            }
+            (At::Language, _) => {
+                let id = self.begin.zones.rows[row].id.clone();
+                self.ask("zone", json!({"zone": id}));
             }
             (At::Drive, _) => {
                 self.drive = Some(row);
@@ -408,6 +458,7 @@ impl Ui {
     }
 
     pub fn key(&mut self, k: Key) {
+        let place = self.fields[PLACE].clone();
         let stops = self.stops();
         let here = stops.iter().position(|s| *s == self.focus);
         let step = |by: usize| match here {
@@ -418,7 +469,10 @@ impl Ui {
             (Key::Tab, _) => self.focus = step(1).unwrap_or(self.focus),
             (Key::BackTab, _) => self.focus = step(stops.len().max(1) - 1).unwrap_or(self.focus),
             (Key::Escape, _) => self.back(),
-            (Key::F5, _) if self.at == At::Drive && self.asked.is_empty() => self.ask("drives", json!({})),
+            (Key::F5, _) if self.at == At::Drive && self.asked.is_empty() => {
+                self.drive = None;
+                self.ask("drives", json!({}))
+            }
             (Key::F2, _) if self.at == At::Access => self.clear = !self.clear,
             (Key::Up | Key::Down, Stop::List(l)) => {
                 let (rows, now) = self.rows(l);
@@ -440,6 +494,10 @@ impl Ui {
             }
             (Key::Enter, Stop::Back) => self.back(),
             (Key::Enter, Stop::Next) => self.next(),
+            (Key::Enter, Stop::Field(PLACE)) if self.asked.is_empty() && self.begin.zones.rows.len() == 1 => {
+                self.choose(2, 0);
+                self.focus = Stop::List(2);
+            }
             (Key::Enter, _) if self.may_go_on() && self.at != At::Language => self.next(),
             // To what is missing, and never to the button that goes back.
             (Key::Enter, _) => self.focus = step(1).filter(|s| *s != Stop::Back).unwrap_or(self.focus),
@@ -452,6 +510,9 @@ impl Ui {
             (Key::Erase, Stop::Field(f)) => drop(self.fields[f].pop()),
             (Key::EraseAll, Stop::Field(f)) => self.fields[f].clear(),
             _ => {}
+        }
+        if self.fields[PLACE] != place {
+            self.ask("zones", json!({"text": self.fields[PLACE]}));
         }
     }
 
@@ -554,6 +615,7 @@ impl Ui {
         let refused = self.drives.iter().filter(|d| !d.refused.is_empty()).count();
         let hint: String = match self.at {
             _ if !self.asked.is_empty() => self.t("One moment…", "Un momento…").into(),
+            At::Language if self.begin.zones.zone.is_empty() => self.t("Choose a time zone to go on. UTC is one of them.", "Elige una zona horaria para seguir. UTC es una de ellas.").into(),
             At::Language => self.t("Arrows to choose, Tab to move, Enter to go on", "Flechas para elegir, Tab para moverse, Intro para seguir").into(),
             At::Drive if self.drive.is_none() && refused < self.drives.len() => self.t("Choose a drive to go on. Look again: F5", "Elige un disco para seguir. Volver a mirar: F5").into(),
             At::Drive => self.t("Look again: F5", "Volver a mirar: F5").into(),
@@ -636,16 +698,43 @@ impl Ui {
     }
 
     fn draw_language(&mut self, c: &mut Canvas, x: f32, y: f32) {
-        let y = self.title(c, x, y, self.t("Language and keyboard", "Idioma y teclado"), self.t("The keyboard is also that of the console of this server.", "El teclado es también el de la consola de este servidor."));
+        let y = self.title(c, x, y, self.t("Language, keyboard and time zone", "Idioma, teclado y zona horaria"), self.t("The keyboard is also that of the console of this server. The automatic backups begin at their hour in this time zone.", "El teclado es también el de la consola de este servidor. Las copias automáticas empiezan a su hora en esta zona horaria."));
         let half = (WIDE - 18.0) / 2.0;
         let names = |all: &[(String, String)]| all.iter().map(|n| n.1.clone()).collect::<Vec<_>>();
         let (languages, keyboards) = (names(&self.begin.languages), names(&self.begin.keyboards));
         c.text(x, y, self.t("Language", "Idioma"), LABEL);
         c.text(x + half + 18.0, y, self.t("Keyboard", "Teclado"), LABEL);
-        self.choices(c, rect(x, y + 14.0, half, 0.0), 0, &languages);
+        let under = self.choices(c, rect(x, y + 14.0, half, 0.0), 0, &languages) + 22.0;
         let end = self.choices(c, rect(x + half + 18.0, y + 14.0, half, 0.0), 1, &keyboards);
-        let label = self.t("Try it here before you write a password", "Pruébalo aquí antes de escribir una contraseña");
-        self.field(c, rect(x, end + 20.0, WIDE, 0.0), label, PROBE);
+        let below = self.draw_zones(c, rect(x, under, half, 0.0));
+        let label = self.t("Try the keyboard here before you write a password", "Prueba aquí el teclado antes de escribir una contraseña");
+        self.field(c, rect(x, (end + 20.0).max(below), WIDE, 0.0), label, PROBE);
+    }
+
+    fn draw_zones(&mut self, c: &mut Canvas, r: Rect) -> f32 {
+        let y = self.field(c, r, self.t("Time zone", "Zona horaria"), PLACE) - 8.0;
+        if self.fields[PLACE].is_empty() {
+            c.text(r.x + 15.0, r.y + 41.0, self.t("Write a city or a country", "Escribe una ciudad o un país"), Style(15.0, false, FAINT));
+        }
+        let z = self.begin.zones.clone();
+        if z.rows.is_empty() {
+            return c.paragraph(r.x, y + 12.0, r.w, &z.nothing, Style(14.0, false, BAD)) + 8.0;
+        }
+        // With the sign of less, that is wider than a hyphen.
+        let hours: Vec<_> = z.rows.iter().map(|z| if z.far == z.id { z.now.clone() } else { format!("{} {}", z.now, z.far.replace('-', "\u{2212}")) }).collect();
+        let names: Vec<_> = z.rows.iter().zip(&hours).map(|(z, h)| c.short(&z.name, NORMAL, r.w - 74.0 - c.wide(h, SMALL))).collect();
+        let end = self.choices(c, rect(r.x, y, r.w, 0.0), 2, &names);
+        for (n, h) in hours.iter().enumerate() {
+            c.text(r.x + r.w - 14.0 - c.wide(h, SMALL), y + 18.0 + 36.0 * n as f32, h, SMALL);
+        }
+        let note = if z.proposed {
+            self.t("Proposed because of the keyboard. Write another place to change it.", "Propuesta por el teclado. Escribe otro lugar para cambiarla.").into()
+        } else if z.more > 0 {
+            format!("{} {}", z.more, self.t("more: write more of the name.", "más: escribe más del nombre."))
+        } else {
+            self.t("This is the hour there now, if the clock of this computer is right.", "Es la hora que es allí ahora, si el reloj de este equipo va bien.").into()
+        };
+        c.paragraph(r.x, end + 16.0, r.w, &note, SMALL) + 6.0
     }
 
     fn icon(&self, c: &mut Canvas, d: &Drive, x: f32, y: f32, color: Color) {
@@ -797,7 +886,9 @@ impl Ui {
     }
 
     fn draw_not_empty(&mut self, c: &mut Canvas, x: f32, y: f32) {
-        let mut y = self.title(c, x, y, self.t("This drive is not empty", "Este disco no está vacío"), self.t("If you go on, all of this is lost, and it cannot be recovered.", "Si sigues, todo esto se pierde y no se puede recuperar."));
+        let doubt = self.drive.and_then(|d| self.drives.get(d)).is_some_and(|d| d.asks_for.as_deref() == Some("whole"));
+        let title = if doubt { self.t("Is it this drive?", "¿Es este disco?") } else { self.t("This drive is not empty", "Este disco no está vacío") };
+        let mut y = self.title(c, x, y, title, self.t("If you go on, all of this is lost, and it cannot be recovered.", "Si sigues, todo esto se pierde y no se puede recuperar."));
         let Some(d) = self.drive.and_then(|d| self.drives.get(d)).cloned() else { return };
         let top = y;
         self.one_drive(c, rect(x, y, WIDE, Self::high(&d)), &d, None);
@@ -813,7 +904,7 @@ impl Ui {
             y += 38.0;
         }
         c.border(rect(x, top, WIDE, y - top), 10.0, 1.0, LINE);
-        let label = if d.serial.is_empty() { self.t("Write its size, as above", "Escribe su tamaño, como aparece arriba") } else { self.t("Write the last four characters of its serial number", "Escribe los cuatro últimos caracteres de su número de serie") };
+        let label = if doubt { self.t("Write all of its serial number", "Escribe su número de serie completo") } else if d.serial.is_empty() { self.t("Write its size, as above", "Escribe su tamaño, como aparece arriba") } else { self.t("Write the last four characters of its serial number", "Escribe los cuatro últimos caracteres de su número de serie") };
         self.field(c, rect(x, y + 24.0, 220.0, 0.0), label, WORDS);
     }
 
@@ -908,7 +999,7 @@ impl Ui {
     fn draw_review(&mut self, c: &mut Canvas, x: f32, y: f32) {
         let mut y = self.title(c, x, y, self.t("Nothing has been written yet", "Todavía no se ha escrito nada"), self.t("This is what will be done. You can still go back.", "Esto es lo que se hará. Todavía puedes volver atrás."));
         let Some(p) = self.plan.clone() else { return };
-        for (name, value, more) in [(self.t("Name", "Nombre"), &p.name, None), (self.t("Network", "Red"), &p.network, Some(format!("{}, {}, {}", p.card.port, p.card.mac, p.card.name))), (self.t("Keyboard", "Teclado"), &p.keyboard, None)] {
+        for (name, value, more) in [(self.t("Name", "Nombre"), &p.name, None), (self.t("Network", "Red"), &p.network, Some(format!("{}, {}, {}", p.card.port, p.card.mac, p.card.name))), (self.t("Keyboard", "Teclado"), &p.keyboard, None), (self.t("Time zone", "Zona horaria"), &p.zone, None)] {
             c.text(x, y, name, Style(15.0, false, MUTED));
             y = c.paragraph(x + 130.0, y, WIDE - 130.0, value, NORMAL);
             if let Some(m) = more {

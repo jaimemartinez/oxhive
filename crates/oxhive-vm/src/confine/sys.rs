@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
 
@@ -42,6 +42,27 @@ pub(crate) fn hold_alone(file: &File) -> io::Result<()> {
         }
     }
     Err(io::ErrorKind::WouldBlock.into())
+}
+
+/// The same file with this number, which the program that follows inherits. Nobody else may have it.
+pub(super) fn place(fd: OwnedFd, number: i32) -> io::Result<OwnedFd> {
+    if fd.as_raw_fd() == number {
+        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::empty())?;
+        return Ok(fd);
+    }
+    // SAFETY: what had that number, if anything, is ours and is not used again.
+    if unsafe { libc::dup2(fd.as_raw_fd(), number) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: it was just made, and has no other owner.
+    Ok(unsafe { OwnedFd::from_raw_fd(number) })
+}
+
+/// For the program, of what was inherited.
+pub(super) fn leave_open(fd: i32) -> Result<()> {
+    // SAFETY: the same.
+    ensure!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } == 0, io::Error::last_os_error());
+    Ok(())
 }
 
 /// Opens an interface that already exists and belongs to us, as QEMU would.

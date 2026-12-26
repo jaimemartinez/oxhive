@@ -53,7 +53,7 @@ export async function exportVm(vm) {
 
 /** For the menu of a machine. */
 export const exportAction = (vm) => (vm.export ? { label: "Cancel export", icon: "stop", run: () => cancel(vm) }
-  : { label: "Export…", icon: "save", why: !vm.disks.length ? "It has no disks" : vm.backup ? "Wait for its backup" : vm.clone ? "Wait for its copy" : vm.disk_move ? "Wait until its disk is moved" : vm.suspended && "It is suspended, and its memory would stay here: resume it first", run: () => attempt(exportVm(vm)) });
+  : { label: "Export…", icon: "save", why: !vm.disks.length ? "It has no disks" : vm.disks.some((d) => d.encrypted) ? "Its disks are encrypted, and that cannot be done with them yet" : vm.backup ? "Wait for its backup" : vm.clone ? "Wait for its copy" : vm.disk_move ? "Wait until its disk is moved" : vm.suspended && "It is suspended, and its memory would stay here: resume it first", run: () => attempt(exportVm(vm)) });
 
 export function exportPanel() {
   const el = h("section", { class: "panel", hidden: true });

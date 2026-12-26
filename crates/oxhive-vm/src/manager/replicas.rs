@@ -155,6 +155,7 @@ impl Manager {
         if e.vm().disks.is_empty() {
             return Err(Error::bad("The machine has no disks to copy"));
         }
+        e.vm().require_open("they cannot be copied to another site yet")?;
         // Another node of the cluster would start it without asking the other site.
         if self.is_protected(id) {
             return Err(Error::conflict("High availability protects this machine, and its other nodes do not know about the other site: take that protection away first"));
@@ -191,6 +192,11 @@ impl Manager {
 
     pub(super) fn replicated(&self) -> Vec<u32> {
         self.replicas().unwrap_or_default().into_keys().collect()
+    }
+
+    /// Without knowing, it fails.
+    pub(super) fn is_replicated(&self, id: u32) -> Result<bool> {
+        Ok(self.replicas()?.contains_key(&id))
     }
 
     /// Without knowing, it can.
@@ -387,6 +393,14 @@ impl Manager {
                 out.push(json!({ "subject": format!("late-{id}"), "title": format!("The copy of machine {} in the other site is late", name(id)), "detail": detail }));
             }
         }
+        if self.backup_policy().every_hours.is_some()
+            && let Some((before, seen)) = self.first.waits()
+        {
+            let there = if seen { "those of before are" } else { "nobody could look at those of before," };
+            let detail = format!("They are kept in {} now, and {there} in {}. In Backups, bring them, or leave them and begin here from nothing.", self.first.dir.display(), before.display());
+            out.push(json!({ "subject": "waits", "title": "No automatic backup is being made", "detail": detail, "critical": true }));
+        }
+        out.extend(self.hours_notices());
         let copy = self.copies.seen.lock().unwrap().clone();
         if self.second_place().is_some() && ["absent", "error"].iter().any(|s| copy["state"] == *s) {
             out.push(json!({ "subject": "second-copy", "title": "The second copy of the backups is not available", "detail": copy["message"].as_str().unwrap_or("The reason is not known") }));

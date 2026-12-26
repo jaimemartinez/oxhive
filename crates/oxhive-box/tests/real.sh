@@ -10,7 +10,7 @@ command -v runc >/dev/null || sudo apt-get install -y -qq runc >/dev/null
 # Docker closes the way out to whatever is not its own.
 sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
 sudo nft flush ruleset
-sudo modprobe -a loop dm_mod dm_snapshot || { sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" >/dev/null; sudo modprobe -a loop dm_mod dm_snapshot; }
+packaging/trial/modules.sh loop dm_mod dm_snapshot
 uname -r; runc --version | head -1; systemctl --version | head -1; df -h / | tail -1
 # `real.sh whole`: with the server and the module of networks, asked through the API.
 if [ "${1:-}" = whole ]; then
@@ -31,4 +31,4 @@ read -r test module <<<"$built"
 sudo install -d -m 755 /var/tmp/oxhive-box-tests /var/tmp/oxhive-box-tests/bin
 sudo install -m 755 "$test" /var/tmp/oxhive-box-tests/bin/real
 sudo install -m 755 "$module" /var/tmp/oxhive-box-tests/bin/oxhive-box
-sudo env OXHIVE_BOX_TEST=1 OXHIVE_BOX_DIR=/var/tmp/oxhive-box-tests OXHIVE_BOX_PROGRAM=/var/tmp/oxhive-box-tests/bin/oxhive-box OXHIVE_BOX_IMAGES="${OXHIVE_BOX_IMAGES:-}" RUST_BACKTRACE=1 /var/tmp/oxhive-box-tests/bin/real --test-threads 1 --nocapture "$@"
+sudo env OXHIVE_BOX_DIR=/var/tmp/oxhive-box-tests OXHIVE_BOX_PROGRAM=/var/tmp/oxhive-box-tests/bin/oxhive-box OXHIVE_BOX_IMAGES="${OXHIVE_BOX_IMAGES:-system:debian/trixie nginx}" RUST_BACKTRACE=1 /var/tmp/oxhive-box-tests/bin/real --ignored --test-threads 1 --nocapture "$@"

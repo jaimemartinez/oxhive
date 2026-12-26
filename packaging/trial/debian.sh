@@ -2,13 +2,31 @@
 # Installs the package in a clean Debian with systemd, in a container that is deleted after, and looks at it working.
 # Needs docker and root. Only for a computer that is thrown away: the container has all the privileges.
 #
-#   packaging/trial/debian.sh DEB [IMAGE]
+#   packaging/trial/debian.sh DEB [IMAGE] [ssh-first]
+#
+# SSH is installed after Oxhive or, with ssh-first, before: the service that repairs its settings meets another node.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 deb=$(realpath "$1")
 image=${2:-debian:13}
+order=${3:-}
 name=oxhive-trial-$$
-trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+# What the services said goes away with the container.
+finish() {
+    local r=$?
+    if [ "$r" != 0 ]; then
+        echo "---- failed: the services of the container ----"
+        docker exec "$name" sh -c '
+            systemctl --no-pager --failed
+            systemctl show -p Id,ActiveState,SubState,Result,NRestarts,ExecMainCode,ExecMainStatus oxhive-keeper "oxhive-keeper-undo-*"
+            systemctl status --no-pager --full -n 0 oxhive-keeper "oxhive-keeper-undo-*"
+            journalctl --no-pager -o short-precise -n 300 -u oxhive-keeper -u "oxhive-keeper-undo-*"
+            journalctl --no-pager -n 60 -p warning' 2>&1 || true
+    fi
+    docker rm -f "$name" >/dev/null 2>&1 || true
+    exit "$r"
+}
+trap finish EXIT
 # The container has no modules: what drives.py looks for has to be there before.
 modprobe scsi_debug dev_size_mb=16 2>/dev/null || true
 docker run -d --name "$name" --privileged --cgroupns=private --tmpfs /run --tmpfs /tmp "$image" \
@@ -24,9 +42,14 @@ docker exec "$name" rm -f /usr/sbin/policy-rc.d
 docker cp "$deb" "$name:/root/oxhive.deb"
 docker cp "$here/installed.py" "$name:/root/"
 docker cp "$here/drives.py" "$name:/root/"
+docker cp "$here/setup.py" "$name:/root/"
+ssh() { docker exec -e DEBIAN_FRONTEND=noninteractive "$name" apt-get install -qy --no-install-recommends openssh-server unattended-upgrades nftables iproute2; }
+[ "$order" != ssh-first ] || ssh
 docker exec -e DEBIAN_FRONTEND=noninteractive "$name" apt-get install -qy /root/oxhive.deb
 docker exec "$name" python3 /root/installed.py --throwaway
 docker exec "$name" python3 /root/drives.py --throwaway
+[ "$order" = ssh-first ] || ssh
+docker exec "$name" python3 /root/setup.py --throwaway
 # Port 80 for the authority of the certificate: it is off, it leads to Oxhive, and it leaves with the package.
 cat >"${TMPDIR:-/tmp}/$name.py" <<'EOF'
 import os, socketserver
