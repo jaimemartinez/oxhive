@@ -6,7 +6,7 @@
 use crate::clock::Ms;
 use crate::core::{Action, Core, Done, Reply, Weak};
 use crate::driver::{Ask, Failure, Got, Local, Off, State};
-use crate::model::{Answer, COORDINATOR, Left, Machine, Settings, Wanted, machine_key, node_key};
+use crate::model::{Answer, COORDINATOR, Left, Locked, Machine, Settings, Wanted, machine_key, node_key};
 use crate::shared::{Capacity, Consensus, Heard, LeaseView, NodeView, Record, Say, Snapshot};
 use crate::simulated::{Host, hand_over, machine};
 use oxhive_cluster::model::{Command, Data, NodeSpec, Outcome, PublicKey};
@@ -1644,6 +1644,55 @@ fn what_a_person_asks_of_one_that_was_left_is_done() {
             let m = w.record(1);
             assert!(w.copies(1) == [1] && m.armed && m.running.is_some() && m.left.is_none(), "{m:?}");
         }
+    }
+}
+
+/// The server keeps the locks of the node that died for longer than five failed starts take.
+#[test]
+fn a_disk_that_stays_locked_is_no_failed_start() {
+    let mut w = quiet();
+    let (died, ends) = (w.t, w.t + 400_000);
+    // By the clock of each node, which begins at a number of its own and may be 1 % away.
+    for n in 0..w.nodes.len() {
+        let until = w.clock(n) + 400_000;
+        w.hosts.get_mut(&(n as u64 + 1)).unwrap().locked = [(1, until)].into();
+    }
+    w.crash(0);
+    let (mut tried, mut others) = (BTreeSet::new(), None);
+    while w.t < ends - 5_000 {
+        w.until(w.t + 100);
+        let m = w.record(1);
+        assert!(w.copies(1).is_empty() && !m.gave_up && m.attempts <= 1, "{m:?}");
+        tried.extend(m.claim);
+        if others.is_none() && (2..=MACHINES).all(|m| w.copies(m).len() == 1) {
+            others = Some(w.t - died);
+        }
+        let long = m.locked == Some(Locked::Long);
+        // From the first refusal, some 20 s after it died.
+        assert!(!long || w.t > died + 300_000, "too soon to call it long");
+        assert!(long || w.t < died + 380_000, "nobody is told: {m:?}");
+        let warned = w.nodes[1].ha.as_ref().unwrap().status(w.clock(1)).warnings.iter().any(|x| x.contains("m1 (1) does not start"));
+        assert!(!long || warned || w.t < died + 380_000);
+    }
+    assert!(others.is_some_and(|t| t < 60_000), "it holds up the others: {others:?}");
+    assert!(tried.len() > 25, "{}", tried.len());
+    // About as soon as it is free, and nothing is left of it. Two answers lost in a row would cost a lease more.
+    w.prompt = true;
+    w.until(ends + 20_000);
+    let m = w.record(1);
+    assert!(w.copies(1).len() == 1 && m.running.is_some() && m.locked.is_none(), "{m:?}");
+}
+
+/// One node has its own copy, which nobody has open: it does not wait for the lock of the others.
+#[test]
+fn it_starts_where_the_disk_is_not_locked() {
+    for free in 2..=5 {
+        let mut w = quiet();
+        let never = u64::MAX / 2;
+        w.hosts.iter_mut().filter(|(n, _)| **n != free).for_each(|(_, h)| h.locked = [(1, never)].into());
+        w.crash(0);
+        w.until(w.t + 60_000);
+        assert_eq!(w.copies(1), [free], "{:?}", w.record(1));
     }
 }
 

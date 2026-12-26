@@ -47,6 +47,7 @@ const ABOUT: &[(&str, &str)] = &[
     ("GET /networks", "The virtual networks and what they are waiting for. Only their names for whoever sees some machines"),
     ("POST /networks/preview", "What a change of the networks would do, without doing it"),
     ("POST /networks/explain", "Whether a machine may reach another one, and why"),
+    ("GET /networks/services", "Services that several machines give together: where each one is, and which machines answer"),
     ("GET /networks/talks", "Who talks to whom, and how much. It is counted from the first question until a minute after the last one"),
     ("GET /modules", "The modules, as the supervisor sees them"),
     ("GET /drives", "The drives of the node and how they are, with the reason when it is not known"),
@@ -70,7 +71,28 @@ const ABOUT: &[(&str, &str)] = &[
     ("POST /advice/refresh", "Look again now at one machine or at everything"),
     ("GET /vms", "The machines: settings, state and use"),
     ("GET /vms/{id}", "A machine: settings, state and use"),
-    ("GET /vms/{id}/links", "The template of a machine, or the machines linked to it"),
+    ("GET /vms/{id}/links", "The template of a machine, or the machines linked to it; and the one that it was copied from while it ran, or the copies that share its disks"),
+    ("GET /actions", "The rules that do something at an hour ([how](SCHEDULE.md)) or when something happens ([how](REACTIONS.md)): those that whoever asks may touch, with their next dates and how the last times went. Also the events that there are, and the destinations that whoever asks may use"),
+    ("POST /actions", "Make a rule. Not with a token nor from another node"),
+    ("POST /actions/preview", "The next dates of a rule, the machines that it would touch, those that it would not and the rules that say something else at the same minute. Of one that waits for something, how many of the last tasks it would have acted on. Nothing is saved"),
+    ("PUT /actions/{rule}", "Change a rule, and answer for it from then on. Not with a token nor from another node"),
+    ("DELETE /actions/{rule}", "Delete a rule"),
+    ("POST /actions/{rule}/pause", "Pause a rule or go on with it, from its next time. Going on is not done with a token nor from another node"),
+    ("POST /actions/{rule}/skip", "Leave out the next time of a rule, or do it after all"),
+    ("POST /actions/{rule}/dismiss", "Dismiss what is said of the last time of a rule"),
+    ("POST /actions/{rule}/try", "Send the message of a rule, marked as a test. Nothing is done to a machine. Not with a token nor from another node"),
+    ("PUT /alerts/destinations/{name}/everyone", "Say whether everybody who makes rules may send messages to a destination, or only administrators"),
+    ("GET /catalogue", "The cards that whoever asks may use, with their sizes and their longest time ([how](SELF-SERVICE.md)). To administrators of everything, all of them, with where the machines of each project go"),
+    ("PUT /catalogue/{offer}", "Write a card of the catalogue. What was asked for with the one that there was has to be asked for again. Not with a token nor from another node"),
+    ("DELETE /catalogue/{offer}", "Take a card away. The machines made from it stay as they are. Not with a token nor from another node"),
+    ("GET /requests", "What whoever asks has asked for, and what they decide about, with its price. Also the machines that have an end"),
+    ("POST /requests", "Ask for a machine of a card. It is made at once if nobody has to approve it, and otherwise it waits up to 7 days. Not with a token nor from another node"),
+    ("POST /requests/price", "What a card would cost in a month, and whether it fits in the project. What has no price is null, and it is said"),
+    ("POST /requests/longer", "Ask for a later end for a machine, also once it has ended. Not with a token nor from another node"),
+    ("DELETE /requests/{request}", "Take back what one asked for, while it waits"),
+    ("POST /requests/{request}/approve", "Say yes to what somebody else asked for. It is made once, if they may still ask for it, their card is the same and it fits. Not with a token nor from another node"),
+    ("POST /requests/{request}/refuse", "Say no, with the reason that whoever asked reads. Not with a token nor from another node"),
+    ("GET /vms/{id}/actions", "What the rules will do next with a machine"),
     ("GET /vms/{id}/snapshots", "The snapshots of a machine. `automatic` are those made by a rule, which deletes them"),
     ("GET /snapshot-rule", "When automatic snapshots are made and which stay, the machines with a rule of their own, and those that get none until there is free space, with what could be deleted"),
     ("PUT /snapshot-rule", "Change the rule of every machine without one of its own"),
@@ -95,7 +117,8 @@ const ABOUT: &[(&str, &str)] = &[
     ("GET /origins/{origin}/machines/{machine}", "What a machine has there, what does not come and what will be different"),
     ("POST /origins/{origin}/machines/{machine}", "Bring it: its disks come from there, if it gives them, or from images that are already in this node, one for each"),
     ("POST /origins/{origin}/machines/{machine}/cancel", "Stop bringing it"),
-    ("GET /imports", "The images that were uploaded to import, and those being converted"),
+    ("POST /imports/look", "What there is in a backup of Proxmox VE and how much its disks may take, from its beginning, before uploading the rest"),
+    ("GET /imports", "The images and backups of Proxmox VE that were uploaded to import, and those being converted"),
     ("GET /shares", "The network drives that the node keeps connected, without asking their servers. `user` is the number of the user that writes there"),
     ("POST /shares", "Connect a network drive, NFS 4, SMB 3, iSCSI or NVMe over TCP, and make it a storage location with that name. For one that is there, it changes its user and password. The password is never answered"),
     ("POST /shares/examine", "What is in an iSCSI or NVMe drive, without changing it: `nothing`, `ours` (with the `node` that did not leave it well) or `other`. To erase it, its `seal` has to be given back"),
@@ -103,6 +126,8 @@ const ABOUT: &[(&str, &str)] = &[
     ("PUT /storage/{name}/safe-writes", "What a person knows of a network drive: whether its server confirms a write only when it is on its drive (`yes`, `no`, `unknown`)"),
     ("GET /storage", "The storage locations, with their space. Only their names for whoever sees some machines"),
     ("GET /backups", "The backups and how they are made. `repositories.drives` has the drives that the system mounts, with their units, and in `hard_lines` the lines of the service that keep it from starting without the drive of the backups"),
+    ("GET /backups/{backup}/earlier", "What deleting all the backups of the machine that this one is of, which was deleted here, would do: which would go, which stay and why, and the bytes that they take and that would be freed"),
+    ("DELETE /backups/{backup}/earlier", "Delete them. The last one that is whole stays until the machine that has the number now has a verified one of its own"),
     ("GET /backups/{backup}/files", "The file systems in the disks of a backup, and what is wrong with each one"),
     ("GET /backups/{backup}/files/{volume}", "A folder inside a backup. Without `node`, the first one of the file system; with `find`, only the names that contain it"),
     ("GET /backups/{backup}/files/{volume}/{node}", "A file inside a backup, as it was"),
@@ -151,6 +176,8 @@ const ABOUT: &[(&str, &str)] = &[
 
 const GROUPS: &[(&str, &[&str])] = &[
     ("Machines", &["/vms", "/snapshot-rule"]),
+    ("Rules", &["/actions"]),
+    ("Catalogue", &["/catalogue", "/requests"]),
     ("Containers", &["/containers"]),
     ("Backups", &["/backups"]),
     ("Other sites", &["/sites", "/plans"]),
@@ -384,7 +411,7 @@ impl Code {
     fn routes(&self) -> Vec<Route> {
         let mut out = vec![];
         for (file, from, to) in [("api.rs", "let private = Router::new()", ".merge(watch::bridge())"), ("watch.rs", "pub fn bridge()", "\n}"), ("ha_api.rs", "pub fn bridge()", "\n}"), ("folders_api.rs", "pub fn bridge()", "\n}"), ("export_api.rs", "pub fn bridge()", "\n}"), ("origin_api.rs", "pub fn bridge()", "\n}"),
-            ("advice.rs", "pub fn bridge()", "\n}"), ("care.rs", "pub fn bridge()", "\n}"), ("devices.rs", "pub fn bridge()", "\n}"), ("downloads.rs", "pub fn bridge()", "\n}"), ("manager/shares.rs", "pub(crate) fn bridge()", "\n}"), ("logs.rs", "pub fn bridge()", "\n}"), ("updates.rs", "pub fn bridge()", "\n}"), ("vpn_api.rs", "pub fn bridge()", "\n}"), ("snapshots_api.rs", "pub fn bridge()", "\n}"), ("containers.rs", "pub fn router()", "\n}")] {
+            ("advice.rs", "pub fn bridge()", "\n}"), ("care.rs", "pub fn bridge()", "\n}"), ("devices.rs", "pub fn bridge()", "\n}"), ("downloads.rs", "pub fn bridge()", "\n}"), ("manager/shares.rs", "pub(crate) fn bridge()", "\n}"), ("logs.rs", "pub fn bridge()", "\n}"), ("updates.rs", "pub fn bridge()", "\n}"), ("vpn_api.rs", "pub fn bridge()", "\n}"), ("snapshots_api.rs", "pub fn bridge()", "\n}"), ("actions_api.rs", "pub fn bridge()", "\n}"), ("requests_api.rs", "pub fn bridge()", "\n}"), ("copies_api.rs", "pub fn bridge()", "\n}"), ("containers.rs", "pub fn router()", "\n}")] {
             let text = &self.0[file];
             let text = &text[text.find(from).unwrap()..];
             for r in text[..text.find(to).unwrap()].split(".route").skip(1) {
@@ -440,7 +467,9 @@ impl Code {
         let near = |f: &str| f != BOXES || ["containers.rs", BOXES].contains(&file);
         let all: Vec<&String> = self.0.keys().filter(|f| near(f) && good(f)).collect();
         let imported = |f: &&&String| {
-            let module = f.trim_end_matches(".rs").split('/').next().unwrap();
+            // By the end of its path if it is next to `file`, and by the beginning from anywhere else.
+            let path = f.trim_end_matches(".rs");
+            let module = path.strip_prefix(&format!("{}/", file.trim_end_matches(".rs"))).unwrap_or(path).split('/').next().unwrap();
             self.0[file].split("use ").skip(1).map(|u| u.split(';').next().unwrap()).any(|u| u.contains(&format!("{module}::")) && u.contains(name))
         };
         let from = all.iter().find(|f| **f == file).or_else(|| all.iter().find(imported)).or(all.first().filter(|_| all.len() == 1));
@@ -523,6 +552,9 @@ impl Book<'_> {
             "String" | "PathBuf" => json!({ "type": "string" }),
             "Ipv4Addr" => json!({ "type": "string", "format": "ipv4" }),
             "IpAddr" => json!({ "type": "string" }),
+            "Hour" => json!({ "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" }),
+            "Day" => json!({ "type": "string", "format": "date" }),
+            "Days" => json!({ "type": "array", "items": { "type": "integer", "minimum": 1, "maximum": 7 }, "minItems": 1 }),
             "bool" => json!({ "type": "boolean" }),
             "u8" => json!({ "type": "integer", "minimum": 0, "maximum": u8::MAX }),
             "u16" => json!({ "type": "integer", "minimum": 0, "maximum": u16::MAX }),
@@ -617,6 +649,9 @@ impl Book<'_> {
             "String" | "PathBuf" => "text".into(),
             "Ipv4Addr" => "IPv4 address".into(),
             "IpAddr" => "IP address".into(),
+            "Hour" => "hour, like `08:00`".into(),
+            "Day" => "date, like `2030-01-31`".into(),
+            "Days" => "list of days, from 1 (Monday) to 7 (Sunday)".into(),
             "bool" => "yes or no".into(),
             "u8" | "u16" | "u32" | "u64" | "usize" => "number".into(),
             "Value" => "anything".into(),
@@ -684,6 +719,7 @@ fn needs(need: &Need) -> String {
         Need::Session => "Only from the browser".into(),
         Need::Users => "Administrator, only from the browser".into(),
         Need::Some(r) => format!("{}, with what they see", role(r)),
+        Need::Person(r) => format!("{}, with what they see, and only from the browser", role(r)),
         Need::Node(r) | Need::FromVm(r) => format!("{} of all", role(r)),
         Need::Create(r) => format!("{} of all, or whoever may create machines in a project", role(r)),
         Need::Here(r) => format!("{} of all. Not from another node", role(r)),

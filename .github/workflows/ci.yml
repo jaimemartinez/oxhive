@@ -1,101 +1,81 @@
-name: ci
+# The case of the chapter of containers, with a public image: its orders and the page.
+name: box-case
 on:
   push:
-    branches: [main, 'test/**']
-  pull_request:
+    branches: ['test/**']
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: box-case-${{ github.ref }}
+  cancel-in-progress: true
 env:
-  CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_TEST_DEBUG: 0
   RUST: 1.100.1
 jobs:
-  lint:
-    runs-on: ubuntu-latest
+  rehearsal:
+    # What the case expects of the image itself, without Oxhive, in five minutes.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
-      - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
-      - name: The page opens with each permission alone
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
-      - name: What a new machine proposes for each disc
-        run: node crates/oxhive-vm/tests/tools/discs.mjs
-      - name: An action that cannot be used says why
-        run: node crates/oxhive-vm/tests/tools/menus.mjs
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
-    name: linux ${{ matrix.name }}
-    steps:
-      - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: Hardware virtualization, if there is
-        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      # Some tests start the programs themselves, which `--lib` alone does not build.
-      - if: matrix.name == 'manager'
-        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
-      - if: matrix.name == 'modules'
-        run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
-        env:
-          OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
-      - name: The first start of a machine, as cloud-init understands it
-        if: matrix.name == 'manager'
+      - run: node --check packaging/trial/containers.mjs && bash -n crates/oxhive-box/tests/guide.sh && bash -n crates/oxhive-box/tests/real.sh && python3 -m py_compile crates/oxhive-box/tests/whole.py
+      - name: The image does what the chapter says
         run: |
-          for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
-            docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
-          done
-      - name: Real network traffic in namespaces
-        if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
-      - name: Machines that the kernel ends for lack of memory
-        if: matrix.name == 'modules'
-        run: sudo CI=true python3 crates/oxhive-vm/tests/real/no_memory.py target/debug/oxhive-vm target/debug/oxhive-node
-  # A Linux that is writing leaves in every format, is cut, comes back, and then the drive gets full.
-  export:
+          set -euo pipefail
+          IMAGE=gitea/gitea:28.5.0-rootless PASS=$(openssl rand -hex 16)
+          docker pull -q "$IMAGE"
+          docker image inspect "$IMAGE" | jq '.[0] | {Size, Config: (.Config | {User, ExposedPorts, Volumes, Entrypoint, Cmd, WorkingDir})}'
+          docker image inspect "$IMAGE" | jq -e '.[0].Config | (.ExposedPorts | keys) == ["2222/tcp", "3000/tcp"] and (.Volumes | keys) == ["/etc/gitea", "/var/lib/gitea"] and .User == "1000:1000"'
+          docker network create --subnet 198.51.100.0/24 shop
+          docker run -d --name web --network shop -p 3000:3000 -e GITEA__server__ROOT_URL=http://127.0.0.1:3000/ -e GITEA__database__DB_TYPE=postgres -e GITEA__database__HOST=198.51.100.20:5432 \
+            -e GITEA__database__NAME=gitea -e GITEA__database__USER=gitea -e "GITEA__database__PASSWD=$PASS" -e "GITEA__security__SECRET_KEY=$(openssl rand -hex 32)" \
+            -e GITEA__security__INSTALL_LOCK=true -e GITEA__service__DISABLE_REGISTRATION=true "$IMAGE"
+          sleep 15
+          docker logs web 2>&1 | tail -n 20
+          docker logs web 2>&1 | grep -F 'ORM engine initialization attempt #1/10'
+          docker run -d --name db --network shop --ip 198.51.100.20 -e POSTGRES_USER=gitea -e POSTGRES_DB=gitea -e "POSTGRES_PASSWORD=$PASS" postgres:16
+          for _ in $(seq 60); do [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/api/healthz)" = 200 ] && break; sleep 2; done
+          curl -fsS -m 30 http://127.0.0.1:3000/api/healthz
+          docker exec web gitea admin user create --admin --username shop --email shop@example.com --random-password >made 2>&1 || { cat made; exit 1; }
+          sed "s/password is '.*'/password is '(taken out)'/" made
+          FIRST=$(sed -n "s/.*generated random password is '\([^']*\)'.*/\1/p" made)
+          printf 'user = "shop:%s"\n' "$FIRST" >who
+          curl -fsS -K who -H 'Content-Type: application/json' http://127.0.0.1:3000/api/v1/user/repos -d '{"name":"tasks"}' | jq .full_name
+          curl -fsS -K who -H 'Content-Type: application/json' http://127.0.0.1:3000/api/v1/repos/shop/tasks/issues -d '{"title":"Before the backup"}' | jq .title
+          curl -fsS http://127.0.0.1:3000/api/v1/repos/shop/tasks/issues | jq '.[].title'
+          curl -fsS http://127.0.0.1:3000/user/login | grep -E 'id="(user_name|password)"'
+          docker exec web grep -c '^PASSWD' /etc/gitea/app.ini
+          docker stop db >/dev/null
+          sleep 5
+          # It may say so or stay silent: what a reader must not find is that it is well.
+          said=$(curl -sS -m 30 -w ' %{http_code}\n' http://127.0.0.1:3000/api/healthz 2>&1) || true
+          echo "without its database: $said"
+          case "$said" in *' 200') echo "it says that it is well without its database"; exit 1 ;; esac
+          docker start db >/dev/null
+          for n in $(seq 60); do [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/api/healthz)" = 200 ] && break; sleep 2; done
+          curl -fsS -m 30 http://127.0.0.1:3000/api/healthz >/dev/null && echo "with its database again: after $n tries"
+  page:
+    needs: rehearsal
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
-      - run: >
-          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends
-          qemu-system-x86 qemu-utils ovmf swtpm busybox-static eject cpio grub-pc-bin grub-common genisoimage
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: KVM
-        run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm
-      - run: cargo build --locked -p oxhive-vm --bin oxhive-vm
-      # The kernel of the runner may have its drives and cards as modules; this one has them inside.
-      - name: The guest
-        run: |
-          set -eux
-          mkdir "$RUNNER_TEMP/kernel" && cd "$RUNNER_TEMP/kernel"
-          name=$(apt-cache depends linux-image-generic | grep -om1 'linux-image-[0-9][^ ]*-generic')
-          apt-get download "$name" && dpkg -x "$name"_*.deb .
-          bash "$GITHUB_WORKSPACE/crates/oxhive-vm/tests/tools/small-guest.sh" boot/vmlinuz-* "$RUNNER_TEMP/guest.iso"
-          ls -l "$RUNNER_TEMP/guest.iso"
-      - name: The trial
-        run: python3 crates/oxhive-vm/tests/real/export.py target/debug/oxhive-vm "$RUNNER_TEMP/guest.iso" "$RUNNER_TEMP/out" --drive
-      - name: How much memory it takes
-        run: python3 crates/oxhive-vm/tests/real/export_memory.py target/debug/oxhive-vm 1024 4096 16
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: |
+          rustup toolchain install $RUST --profile minimal && rustup default $RUST
+          bash crates/oxhive-box/tests/real.sh page
+      - if: always()
+        run: sudo chmod -R a+rX /var/tmp/oxhive-pictures 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: pictures-case, path: /var/tmp/oxhive-pictures, if-no-files-found: ignore, retention-days: 5 }
+  orders:
+    needs: rehearsal
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          rustup toolchain install $RUST --profile minimal && rustup default $RUST
+          bash crates/oxhive-box/tests/real.sh guide

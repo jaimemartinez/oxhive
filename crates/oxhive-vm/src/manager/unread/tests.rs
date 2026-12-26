@@ -164,6 +164,27 @@ async fn other_damaged_files_only_stop_their_machine() {
 }
 
 #[tokio::test]
+async fn a_migration_that_cannot_be_written_down_only_stops_its_machine() {
+    let lab = Lab::new().await;
+    let vm: Value = serde_json::from_slice(&std::fs::read(config_of(&lab)).unwrap()).unwrap();
+    let file = lab.1.join("moves/abc.json");
+    let record = json!({ "id": "abc", "node": "n", "stage": "received", "vm": vm, "live": true, "resume": false, "hooked": false, "runtime": null }).to_string();
+    // Nobody can write where the new record goes first.
+    std::fs::create_dir_all(lab.1.join("moves/abc.tmp")).unwrap();
+    std::fs::write(&file, &record).unwrap();
+    let m = Lab::open(&lab.1);
+    let u = m.entry(100).unwrap().unread().expect("it waits");
+    assert!(u.why.contains("cannot be written") && u.cure.contains("Free space"), "{u}");
+    assert!(m.is_lost("abc"), "neither yes nor no to the other node");
+    no(m.start(100).await);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), record);
+    std::fs::remove_dir(lab.1.join("moves/abc.tmp")).unwrap();
+    let m = Lab::open(&lab.1);
+    assert!(!m.is_lost("abc"));
+    assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap()["stage"], "refused");
+}
+
+#[tokio::test]
 async fn high_availability_does_not_take_it_for_one_that_is_gone() {
     let lab = Lab::new().await;
     let identity = lab.0.ha_list()["machines"][0]["identity"].as_str().unwrap().to_string();
@@ -250,7 +271,7 @@ fn a_version_says_all_that_it_understands() {
     for c in CHOICES {
         assert!(all.iter().filter(|w| w.starts_with(&format!("{c}="))).count() > 1 && all.contains(c), "{c}: {all:?}");
     }
-    for w in ["name", "autostart.delay_secs", "networks.mode=user", "networks.mac", "networks.forwards.guest", "disks.size_gib", "disks.place", "resources.cpu_limit", "folders.name", "folders.write", "suspended"] {
+    for w in ["name", "autostart.delay_secs", "networks.mode=user", "networks.mac", "networks.forwards.guest", "disks.size_gib", "disks.place", "resources.cpu_limit", SERVICES, "folders.name", "folders.write", "suspended"] {
         assert!(all.contains(w), "{w}: {all:?}");
     }
     assert!(all.iter().all(|w| !w.contains(['?', ' ', ',']) && w.is_ascii()), "{all:?}");
@@ -271,6 +292,15 @@ async fn it_is_known_which_ones_an_earlier_version_would_not_read() {
     }
     let before: Vec<String> = now.iter().filter(|w| *w != "resources.importance=background" && !w.starts_with("folders")).cloned().collect();
     assert!(m.too_new_for(&before).is_empty());
+    // What is written beside is read, but does not count.
+    let r = json!({ "importance": "critical", "network_limit": 100 });
+    let s = Settings { resources: Some(serde_json::from_value(r).unwrap()), ..m.entry(100).unwrap().vm().settings };
+    m.update(100, s, false).await.unwrap();
+    assert!(m.plainer_for(&now).is_empty() && m.held_by(&now).is_empty());
+    let few: Vec<String> = now.iter().filter(|w| !["resources.network_limit", "give_back"].contains(&w.as_str())).cloned().collect();
+    assert!(m.too_new_for(&few).is_empty() && m.held_by(&few).is_empty());
+    assert_eq!(m.plainer_for(&few), [json!({ "id": 100, "name": "lab" })]);
+
     m.entry(100).unwrap().vm.write().unwrap().settings.folders = Some(vec![crate::model::SharedFolder { name: "media".into(), write: false }]);
     assert!(m.too_new_for(&now).is_empty() && m.too_new_for(&before) == [json!({ "id": 100, "name": "lab" })]);
     // One that knows nothing of suspending would start it from its disks, and of folders would not read it.

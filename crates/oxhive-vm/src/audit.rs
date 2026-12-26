@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
@@ -307,6 +307,17 @@ fn sync_folder(_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// That these bytes are in the drive, and not only in the memory of the system, as far as the system lets go of what it has there.
+fn read_back(file: &mut File, bytes: &[u8]) -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    rustix::fs::fadvise(&*file, 0, None, rustix::fs::Advice::DontNeed)?;
+    let mut there = vec![];
+    file.rewind()?;
+    file.read_to_end(&mut there)?;
+    ensure!(there == bytes, "the drive says that it has the log, and does not have it");
+    Ok(())
+}
+
 /// A file as it was opened once.
 struct Paper {
     file: File,
@@ -388,25 +399,39 @@ impl Log {
         Ok(())
     }
 
-    /// Writes once more, in its place, what may have been dropped after an error. Never over something else.
-    fn rewrite(&mut self) -> anyhow::Result<()> {
+    /// Writes once more what may have been dropped after an error. Never over something else.
+    ///
+    /// In a new file, which takes the place of the other once the drive has it. If the blocks that failed are only written again,
+    /// ext4 can say that all is well and go on taking them for empty: it did not note that they have something when the error
+    /// came, and does not look at that again.
+    fn rewrite(&mut self, dir: &Path) -> anyhow::Result<()> {
         let Some(a) = &self.again else { return Ok(()) };
-        match File::options().read(true).write(true).open(&a.path) {
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            file => {
-                let mut file = file?;
-                let mut there = vec![];
-                file.seek(SeekFrom::Start(a.at))?;
-                (&file).take(a.bytes.len() as u64).read_to_end(&mut there)?;
-                // What was dropped reads as zeros, or is past the end.
-                if file.metadata()?.len() >= a.at && there.iter().zip(&a.bytes).all(|(b, ours)| b == ours || *b == 0) {
-                    file.seek(SeekFrom::Start(a.at))?;
-                    file.write_all(&a.bytes)?;
-                    file.sync_data()?;
-                }
-            }
+        let mut all = match std::fs::read(&a.path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            all => all?,
+        };
+        let at = a.at as usize;
+        // What was dropped reads as zeros, or is past the end.
+        if all.len() < at || !all[at..].iter().zip(&a.bytes).all(|(b, ours)| b == ours || *b == 0) {
+            return Ok(());
         }
-        Ok(())
+        let end = all.len().min(at + a.bytes.len());
+        all.splice(at..end, a.bytes.iter().copied());
+        let new = a.path.with_extension("new");
+        let written = (|| {
+            let mut file = File::options().read(true).write(true).create(true).truncate(true).open(&new)?;
+            like_parent(&new, 0o600)?;
+            file.write_all(&all)?;
+            file.sync_all()?;
+            read_back(&mut file, &all)
+        })();
+        if written.is_err() {
+            // It may be the room that is missing.
+            let _ = std::fs::remove_file(&new);
+        }
+        written?;
+        std::fs::rename(&new, &a.path)?;
+        Ok(sync_folder(dir)?)
     }
 
     /// Goes on where the last file ends, whatever state a crash left it in.
@@ -415,9 +440,13 @@ impl Log {
             std::fs::create_dir_all(dir)?;
             like_parent(dir, 0o700)?;
         }
-        self.rewrite()?;
+        self.rewrite(dir)?;
         let known = Some(self.head.clone()).filter(|h| h.seq > 0).or_else(|| Head::read(dir));
         let list = files(dir)?;
+        // Of one that ended while it wrote the last one again.
+        if let Some((_, last)) = list.last() {
+            let _ = std::fs::remove_file(last.with_extension("new"));
+        }
         let (mut last, mut changed, mut tail, mut since, mut closed, mut whole) = (None, false, vec![], now(), true, vec![]);
         for (i, (_, path)) in list.iter().enumerate().rev() {
             let bytes = std::fs::read(path)?;
@@ -1027,6 +1056,10 @@ impl Job {
             *self.entry.lock().unwrap() = Some(entry);
         }
         self.context.clone().run(work).await
+    }
+
+    pub fn noted(&self, key: &str) -> Option<Value> {
+        self.context.notes.lock().unwrap().get(key).cloned()
     }
 
     pub async fn finish(&self, outcome: Outcome, code: Option<u16>, task: u64) {

@@ -16,6 +16,38 @@
 use super::*;
 use crate::nfs::{self, Identity};
 
+/// What QEMU asks a drive of the network for each disk when it is told to go on: 5 locks, 5 looks at who has them,
+/// 5 reads and its size. Counted with QEMU 8.2 and 11.1.
+const REQUESTS: f64 = 16.0;
+
+/// Ms that a drive takes to answer, with a new file of ours: nobody else has it open.
+fn time_a_request(file: &Path) -> std::io::Result<f64> {
+    const TIMES: u32 = 5;
+    let f = std::fs::File::options().read(true).write(true).create_new(true).open(file)?;
+    let _gone = Proof(vec![file.into()]);
+    let mut all = vec![];
+    for i in 0..TIMES {
+        // A server that lends the file to this node leaves the locks to it, but it has to be asked for a name.
+        let t = Instant::now();
+        let _ = std::fs::symlink_metadata(file.with_extension(i.to_string()));
+        let name = t.elapsed();
+        #[cfg(unix)]
+        let lock = {
+            use rustix::fs::{FlockOperation::{NonBlockingLockExclusive, NonBlockingUnlock}, fcntl_lock};
+            let t = Instant::now();
+            fcntl_lock(&f, NonBlockingLockExclusive)?;
+            fcntl_lock(&f, NonBlockingUnlock)?;
+            t.elapsed() / 2
+        };
+        #[cfg(not(unix))]
+        let lock = Duration::ZERO;
+        all.push(name.max(lock));
+    }
+    drop(f);
+    all.sort();
+    Ok(all[all.len() / 2].as_secs_f64() * 1e3)
+}
+
 /// The files that show the target that it sees the same. They go when the move has begun, or if it does not.
 pub(super) struct Proof(Vec<PathBuf>);
 
@@ -24,6 +56,36 @@ impl Drop for Proof {
         let files = std::mem::take(&mut self.0);
         // The drive may not answer.
         std::thread::spawn(move || files.iter().for_each(|f| drop(std::fs::remove_file(f))));
+    }
+}
+
+const REOPENED: &str = "reopened.json";
+
+/// For each way, when the last moves were and the ms that each disk took to open. In seconds since 1970.
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct Reopened(BTreeMap<String, Vec<(u64, f64)>>);
+
+impl Reopened {
+    const MOVES: usize = 10;
+    const DAYS: u64 = 30;
+
+    fn read(file: &Path) -> Self {
+        std::fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    pub(super) fn add(&mut self, way: String, now: u64, ms: f64) {
+        self.0.retain(|_, l| l.last().is_some_and(|(t, _)| Self::counts(*t, now)));
+        let list = self.0.entry(way).or_default();
+        list.push((now, ms));
+        list.drain(..list.len().saturating_sub(Self::MOVES));
+    }
+
+    fn counts(at: u64, now: u64) -> bool {
+        now.saturating_sub(at) < Self::DAYS * 86_400
+    }
+
+    pub(super) fn worst(&self, way: &str, now: u64) -> f64 {
+        self.0.get(way).into_iter().flatten().filter(|(t, _)| Self::counts(*t, now)).map(|(_, ms)| *ms).fold(0.0, f64::max)
     }
 }
 
@@ -93,6 +155,66 @@ impl Manager {
             }
         }
         Ok(vm.disks)
+    }
+
+    /// What the other node says, or nothing if it cannot.
+    pub(super) async fn reopening_at(&self, peer: &Peer, offer: &Offer) -> f64 {
+        let ask = async {
+            let mut link = self.nodes.connect(peer).await.ok()?;
+            if !link.knows(REOPEN).await {
+                return None;
+            }
+            serde_json::from_value::<Option<f64>>(link.try_ask(&Ask::Reopen { offer: offer.clone() }, Duration::from_secs(20)).await.ok()?.ok()?).ok()?
+        };
+        ask.await.filter(|ms| ms.is_finite() && *ms >= 0.0).unwrap_or_default()
+    }
+
+    /// An estimate, by how each location answers now: QEMU opens one disk after another, and asks one thing at a time.
+    pub(super) async fn reopening(&self, offer: &Offer) -> Option<f64> {
+        let (mut each, mut all) = (BTreeMap::new(), 0.0);
+        for d in self.places_here(offer).await.ok()? {
+            let location = d.place?.location;
+            if !each.contains_key(&location) {
+                let site = self.storage.site(Some(&location)).ok()?;
+                self.free_in(&site).await.ok()?;
+                let file = site.disks().join(self.storage.server()).join(format!("move-{}", crate::auth::random_hex(16).ok()?));
+                let took = storage::aside(storage::PATIENCE, move || time_a_request(&file)).await?.ok()?;
+                #[cfg(test)]
+                let took = tests::lag(&self.data).unwrap_or(took);
+                each.insert(location.clone(), took);
+            }
+            all += each[&location] * REQUESTS;
+        }
+        Some(all)
+    }
+
+    /// The way of a machine to another node: what opening its disks there takes depends on both.
+    fn way(node: &str, vm: &Vm) -> String {
+        let places: std::collections::BTreeSet<_> = vm.disks.iter().filter_map(|d| d.place.as_ref()).map(|p| p.location.as_str()).collect();
+        format!("{node} {}", places.into_iter().collect::<Vec<_>>().join(","))
+    }
+
+    /// Writes down how long the other node really took, for the next ones. If it cannot, only what is measured before each move is known.
+    pub(super) async fn note_reopening(&self, node: &str, vm: &Vm, took: Duration) {
+        let (file, way, each) = (self.data.join(REOPENED), Self::way(node, vm), took.as_secs_f64() * 1e3 / vm.disks.len().max(1) as f64);
+        let write = move || {
+            // Two machines that go at the same time.
+            static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _one = ONE.lock().unwrap();
+            let mut all = Reopened::read(&file);
+            all.add(way, crate::tasks::now(), each);
+            write_atomic(&file, &serde_json::to_vec(&all)?)
+        };
+        if let Err(e) = blocking(write).await {
+            eprintln!("Warning: could not write down how long the disks took to open at the other node: {e:#}");
+        }
+    }
+
+    /// The longest of the last moves there, and not their average: one measure just before does not see a drive that stalls now and then.
+    pub(super) async fn worst_reopening(&self, node: &str, vm: &Vm) -> f64 {
+        let (file, way) = (self.data.join(REOPENED), Self::way(node, vm));
+        let worst = blocking(move || Ok(Reopened::read(&file).worst(&way, crate::tasks::now()))).await.unwrap_or(0.0);
+        worst * vm.disks.len() as f64
     }
 
     pub(super) fn name_on_nfs(&self) -> Option<Identity> {

@@ -57,7 +57,7 @@ one per hour.
 |---|---|
 | Moving to another node | Without copying the disks they go along. If the disks are copied it is refused while there are snapshots, as before, so the dialog says so before turning the rule on |
 | High availability | The node that runs the machine makes them, with its own general rule |
-| Rule of one machine | Stays in its node, as the one of its backups does. Where it moves to, the general one counts |
+| Rule of one machine | Goes with it, as the one of its backups does: see [PROTECTION.md](PROTECTION.md#a-machine-that-changes-node) |
 | Backup, restore, copy, clone | They are of the current disks: snapshots are not in them. Restoring over a machine keeps its identity, so its rule goes on |
 | Template | It does not run, so it gets none |
 | Disk added later | The earlier snapshots are not of all the disks. They do not count for the rule and are not deleted by it |
@@ -143,7 +143,7 @@ was tried with 8.2.2 and 11.1.4, and not yet with 10.0.
 
 Returning turns the machine into a suspended one, with the disks and the memory of the snapshot, and
 starts it. The file of the memory is read whole first, with the machine still running, and if it is damaged
-nothing is changed. Then it is read again to load it, and only that and its disks have the machine off:
+nothing is changed. Nor if a disk is missing, its own or the one of the template to which it is linked. Then it is read again to load it, and only that and its disks have the machine off:
 the task says both times. Reading it once would end the machine before knowing whether it can return. What is
 to be done is noted before touching anything, so after a cut it is finished, and the
 machine stays suspended at that instant until somebody starts it. Restoring only the disks is noted in the

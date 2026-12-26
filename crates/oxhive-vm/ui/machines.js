@@ -4,7 +4,7 @@
 import { suspendAction } from "./snapshots.js";
 import { api, ask, attempt, bytes, date, duration, field, h, openDialog, pct, plural, run, state, vmState } from "./lib.js";
 import { why } from "./access.js";
-import { allow, can, everywhere, limitTo, me } from "./users.js";
+import { allow, can, everywhere, isBox, limitTo, me } from "./users.js";
 import { adopt, fleet, reached } from "./nodes.js";
 import { migrateAction, moveLabel } from "./migrate.js";
 import { menuWaits } from "./guest-tools.js";
@@ -20,7 +20,7 @@ import { editVm, post } from "./settings.js";
 export const go = (hash) => { location.hash = hash; };
 /** Also of a container, whose numbers are above those of the machines. */
 export const nameOf = (id, N) => (N.vms.find((v) => v.id === id) ?? N.containers.data?.find((c) => c.id === id))?.settings.name;
-export const placeOf = (id, N) => `${N.link}/${id > 1_000_000 ? "containers" : "vm"}/${id}`;
+export const placeOf = (id, N) => `${N.link}/${isBox(id) ? "containers" : "vm"}/${id}`;
 /** Its name and, if there are several nodes, where it is. */
 export const fullName = (v) => `${v.settings.name}${fleet.several() ? ` on ${v.home.name}` : ""}`;
 export const memoryShare = (v) => (v.memory_used / (v.settings.memory_mib * 2 ** 20)) * 100;
@@ -97,7 +97,7 @@ function actionsHere(vm) {
       stop: { label: "Force stop…", icon: "stop", danger: true, run: () => forceStop([vm]) } }),
     ...(waiting(vm) && { stop: { label: "Cancel automatic start", icon: "stop", run: () => attempt(power(vm, "stop")) } }),
     backup: vm.backup ? { label: "Cancel backup", icon: "stop", run: () => attempt(api(`${vm.url}/backups/cancel`, { method: "POST" })) }
-      : { label: "Back up now", icon: "save", why: !vm.disks.length && "It has no disks", run: () => backUp(vm) },
+      : { label: "Back up now", icon: "save", why: !vm.disks.length ? "It has no disks" : vm.sharing && "It shares its disks with another", run: () => backUp(vm) },
     trim: trimAction(vm),
     ...(everywhere("administrator", "vm-migrate") && { migrate: migrateAction(vm) }),
     edit: { label: "Settings…", icon: "edit", why: vm.template && "Turn it back into a machine first", run: () => editVm(vm) },

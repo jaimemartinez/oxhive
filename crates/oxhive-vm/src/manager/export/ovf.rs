@@ -40,7 +40,7 @@ fn item(out: &mut String, fields: &[(&str, &str)], more: &str) {
 fn network(n: &Network) -> String {
     match n {
         Network::User { .. } => "NAT".into(),
-        Network::Bridge { bridge } => bridge.clone(),
+        Network::Bridge { bridge, .. } => bridge.clone(),
         Network::Named { network, .. } => network.clone(),
     }
 }

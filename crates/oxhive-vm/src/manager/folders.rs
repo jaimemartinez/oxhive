@@ -80,6 +80,8 @@ impl Entry {
         let (Some(rt), seen) = (self.runtime(), self.folders.lock().unwrap()) else { return vec![] };
         let say = |(g, s): (&Given, &State)| match s {
             State::Working => None,
+            State::Slow => Some(format!("What the machine asked of the folder {} has not finished a step for 15 seconds. Its drive may be only slow. The rest goes on", g.name)),
+            State::Lost => Some(format!("What the machine asked of the folder {} has not finished a step for 2 minutes. Its drive may be very slow, or may have lost it. The rest goes on. Look at the drive that it is on", g.name)),
             State::Stuck => Some(format!("The folder {} does not answer, and what the machine asks of it waits. The rest goes on. Look at the drive that it is on", g.name)),
             State::Ended => Some(format!("What serves the folder {} has ended, and the machine does not have it any more. The rest goes on. It comes back when the machine is shut down and started again", g.name)),
         };
@@ -142,6 +144,8 @@ impl Manager {
             Some("Folders of the node are not available yet in machines for ARM (aarch64)".into())
         } else if e.ha.is_marked() {
             Some("This machine is protected by high availability, and in another node it would not have its folders: remove its protection first".into())
+        } else if e.is_apart() {
+            Some("This copy is not connected to its networks yet, because it may be taken for the original: connect it first".into())
         } else if vm.isolated.is_some() {
             Some("This machine is isolated until somebody decides that it can be connected: do that first".into())
         } else {
@@ -213,7 +217,7 @@ impl Manager {
     }
 
     /// How they go. `answers`: whether QEMU does. One that waits for a folder that does not move is
-    /// let go of it: the machine matters more.
+    /// let go of it: the machine matters more. Not of one that may be only slow.
     pub(super) async fn look_at_folders(&self, e: &Entry, given: &[Given], answers: bool) {
         if given.is_empty() || e.folders.lock().unwrap().at.is_some_and(|t| t.elapsed() < EVERY) {
             return;
@@ -228,11 +232,11 @@ impl Manager {
                 eprintln!("Warning: what serves the folder {} to machine {} has ended", g.name, e.vm().id);
             }
         }
-        let stuck: Vec<_> = given.iter().zip(&states).filter(|(_, s)| !answers && **s == State::Stuck).map(|(g, _)| g.clone()).collect();
+        let stuck: Vec<_> = given.iter().zip(&states).filter(|(_, s)| !answers && matches!(s, State::Stuck | State::Lost)).map(|(g, _)| g.clone()).collect();
         seen.states = states;
         drop(seen);
         for g in &stuck {
-            eprintln!("Warning: machine {} does not answer and its folder {} does not either: it is taken away from it", e.vm().id, g.name);
+            eprintln!("Warning: machine {} does not answer and its folder {} does not move: it is taken away from it", e.vm().id, g.name);
         }
         self.close_folders(stuck);
     }

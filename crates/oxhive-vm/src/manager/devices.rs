@@ -185,6 +185,11 @@ impl Entry {
         }
     }
 
+    /// Its memory stays where it is while it has one, so the node would get nothing of what its system gave back.
+    pub(super) fn has_card(&self) -> bool {
+        self.vm().devices.iter().any(|d| CARDS.contains(&d.slot))
+    }
+
     /// Bytes done and total of the memory that it is setting aside for its cards.
     pub(super) fn aside(&self) -> Option<(u64, u64)> {
         let all = self.devices.aside.load(Ordering::SeqCst) << 20;
@@ -711,7 +716,7 @@ mod tests {
         what("Drive");
         m.update(100, first(m), false).await.unwrap();
         let file: Value = serde_json::from_str(&kept()).unwrap();
-        assert_eq!((&file["settings"]["boot"], &file["later"]), (&json!("disk"), &json!({ "now": { "given_first": true } })));
+        assert_eq!((&file["settings"]["boot"], &file["later"]["now"]["given_first"]), (&json!("disk"), &json!(true)));
         assert_eq!((m.entry(100).unwrap().vm().settings.boot, json!(m.view(100).unwrap())["settings"]["boot"].clone()), (Boot::Device, json!("device")));
         let copy = m.clone_vm(100, serde_json::from_value(json!({ "name": "copy" })).unwrap()).await.unwrap();
         assert!(m.entry(copy).unwrap().vm().devices.is_empty());

@@ -88,7 +88,7 @@ async fn places(e: &Entry) -> Vec<String> {
 async fn content(m: &Manager, file: &Path, at: u64) -> u8 {
     use std::io::{Read, Seek, SeekFrom};
     let raw = m.data.join(format!("{}.raw", crate::auth::random_hex(4).unwrap()));
-    qemu::img(&m.tools, ["convert".as_ref(), "-O".as_ref(), "raw".as_ref(), file.as_os_str(), raw.as_os_str()]).await.unwrap();
+    qemu::img(&m.tools, ["convert".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-O".as_ref(), "raw".as_ref(), file.as_os_str(), raw.as_os_str()]).await.unwrap();
     let mut f = std::fs::File::open(&raw).unwrap();
     f.seek(SeekFrom::Start(at)).unwrap();
     let mut b = [0];
@@ -120,6 +120,7 @@ async fn a_disk_comes_and_goes_while_it_runs() {
     let e = m.entry(100).unwrap();
     m.add_disk(100, new_disk()).await.unwrap();
     assert_eq!(numbers(&m, 100), (vec![0, 1, 2], vec![]));
+    assert_eq!((&view(&m, 100)["serials"][1], &view(&m, 100)["serials"][2]), (&Value::Null, &json!("disk2")), "what it is called inside");
     lab.guest(2, "write -P 7 0 1M").await;
     // Those that cannot, and why.
     assert!(message(m.detach_disk(100, 0, true)).await.contains("first disk"));
@@ -394,6 +395,117 @@ async fn a_gift_survives_dying_at_any_step() {
     }
 }
 
+/// Does one step with the disks of a machine and stays there until the whole computer is without power: see
+/// `tests/real/suspended_cut.py`. In the points that are not of `dies`, the person has already been told that it is done.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "only run by the trial that cuts the power"]
+async fn held_with_its_disks_until_the_power_goes() {
+    let said = std::env::var("OXHIVE_CUT").expect("where to stay, and where the disk is");
+    let (point, place) = said.split_once(' ').unwrap();
+    // `die` keeps it for as long as the program lasts.
+    let point: &'static str = point.to_string().leak();
+    let place = (place != "data").then_some(place);
+    let new = || NewDisk { size_gib: 1, location: place.map(Into::into), ..Default::default() };
+    let d = Drives::new().await;
+    let m = d.lab.0.clone();
+    let mut other = if point == "created" { 0 } else { d.machine("other", &[None]).await };
+    m.start(100).await.unwrap();
+    if !["created", "added", "plugged"].contains(&point) {
+        m.add_disk(100, new()).await.unwrap();
+        // As a system that writes a file and is told that it is kept.
+        d.lab.guest(2, "write -P 5 0 1M").await;
+        d.lab.guest(2, "flush").await;
+    }
+    let obeys = Obeys::new(&m.entry(100).unwrap());
+    if point == "gave" || GIFT.contains(&point) {
+        m.detach_disk(100, 2, false).await.unwrap();
+    }
+    // Only what comes now is looked at.
+    assert!(std::process::Command::new("sync").status().unwrap().success());
+    match point {
+        "created" => other = d.machine("other", &[place]).await,
+        "added" => m.add_disk(100, new()).await.unwrap(),
+        "detached" => m.detach_disk(100, 2, false).await.unwrap(),
+        "gave" => m.attach_disk(100, 2, Some(other)).await.unwrap(),
+        _ => {
+            die(point);
+            let dead = match point {
+                "plugged" => m.add_disk(100, new()).await,
+                "unplugged" => m.detach_disk(100, 2, false).await,
+                _ => m.attach_disk(100, 2, Some(other)).await,
+            };
+            assert_eq!(dead.unwrap_err().message, "dead", "{point}");
+        }
+    }
+    drop(obeys);
+    println!("HELD {point} {other} {}", d.lab.1.display());
+    std::future::pending::<()>().await;
+}
+
+/// With what the one before said, once the power is back.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "only run by the trial that cuts the power"]
+async fn its_disks_after_the_power_is_back() {
+    let said = std::env::var("OXHIVE_CUT").expect("what was said before the cut");
+    let mut words = said.splitn(3, ' ');
+    let mut next = || words.next().expect("the point, the other machine and the folder");
+    let (point, other, data) = (next(), next().parse::<u32>().unwrap(), PathBuf::from(next()));
+    let drives = data.with_extension("drives");
+    let m = Lab::open(&data);
+    m.adopt().await;
+    let (mine, its) = (numbers(&m, 100), numbers(&m, other));
+    println!("the machine has {mine:?} and the other one {its:?}");
+    assert!(m.entries().iter().all(|e| e.runtime().is_none()), "nothing runs after a power cut");
+    assert!(!data.join("handing.json").exists());
+    m.clean_leftovers().await;
+
+    // Each file is there once and is of exactly one machine, and it is a disk.
+    let mut known: Vec<_> = m.entries().iter().map(|e| e.vm()).flat_map(|v| v.every_disk().map(|(n, disk)| m.file_of(v.id, n, disk).unwrap()).collect::<Vec<_>>()).collect();
+    let (mut all, mut folders) = (vec![], vec![data.join("vms"), drives.clone()]);
+    while let Some(dir) = folders.pop() {
+        for f in std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()) {
+            if f.is_dir() { folders.push(f) } else if f.extension().is_some_and(|x| x == "qcow2") { all.push(f) }
+        }
+    }
+    known.sort();
+    all.sort();
+    assert_eq!(known, all);
+    for f in &known {
+        let said = Command::new("qemu-img").args(["check", "-f", "qcow2"]).arg(f).output().await.unwrap();
+        // 3: some of its space was asked for and not used yet, which is what a power cut leaves in any image.
+        assert!(matches!(said.status.code(), Some(0 | 3)), "{}: {}", f.display(), String::from_utf8_lossy(&said.stderr));
+    }
+
+    let whole = |detached: &[u8], disks: &[u8]| (disks.to_vec(), detached.to_vec());
+    match point {
+        "created" => assert_eq!((&mine, &its), (&whole(&[], &[0, 1]), &whole(&[], &[0]))),
+        "added" => assert_eq!((&mine, &its), (&whole(&[], &[0, 1, 2]), &whole(&[], &[0]))),
+        "plugged" | "detached" => assert_eq!((&mine, &its), (&whole(&[2], &[0, 1]), &whole(&[], &[0]))),
+        // Nobody was told yet, so either of them.
+        "unplugged" => assert!(mine == whole(&[2], &[0, 1]) || mine == whole(&[], &[0, 1, 2]), "{mine:?}"),
+        "gave" => assert_eq!((&mine, &its), (&whole(&[], &[0, 1]), &whole(&[], &[0, 1]))),
+        _ => assert_eq!((&mine, &its), (&whole(&[], &[0, 1]), &whole(&[1], &[0]))),
+    }
+    let (owner, number) = if point == "gave" || GIFT.contains(&point) { (other, 1) } else { (100, 2) };
+    if !["created", "added", "plugged"].contains(&point) {
+        let vm = m.entry(owner).unwrap().vm();
+        let file = vm.every_disk().find(|(n, _)| *n == number).map(|(n, disk)| m.file_of(owner, n, disk).unwrap()).unwrap();
+        for at in [0, (1 << 20) - 1] {
+            assert_eq!(content(&m, &file, at).await, 5, "what its system had been told was kept");
+        }
+    }
+    // And they can be used.
+    for (id, loose) in [(100, mine.1), (other, its.1)] {
+        for n in loose {
+            m.attach_disk(id, n.into(), None).await.unwrap();
+        }
+        m.start(id).await.unwrap();
+        m.stop(id).await.unwrap();
+    }
+    std::fs::remove_dir_all(&data).unwrap();
+    std::fs::remove_dir_all(&drives).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_disk_in_use_is_not_taken_out_without_being_sure() {
     let (lab, agent) = (Lab::new().await, Agent::new(Mood::Good).await);
@@ -484,6 +596,21 @@ async fn settings_change_now_or_wait_and_it_says_which() {
     let vm = e.vm();
     assert_eq!((vm.settings.networks.iter().map(|c| c.slot.unwrap()).collect::<Vec<_>>(), vm.next.is_none()), (vec![0, 2], true));
     assert_eq!(places(&e).await.iter().filter(|p| p.contains("net")).count(), 2);
+
+    // Its network is not there: the card stays where it was.
+    #[cfg(target_os = "linux")]
+    {
+        let _obeys = Obeys::new(&e);
+        let (before, mut s) = (e.vm().settings.networks, e.vm().settings);
+        s.networks[1].network = serde_json::from_value(json!({ "mode": "bridge", "bridge": "nothing0" })).unwrap();
+        let said = message(m.change(100, s.clone())).await;
+        assert!(said.contains("goes on as it was"), "{said}");
+        let slots = |all: &[crate::model::Card]| all.iter().map(|c| (c.slot, c.network.clone())).collect::<Vec<_>>();
+        assert_eq!((slots(&e.vm().settings.networks), slots(&e.vm().next.unwrap().networks)), (slots(&before), slots(&s.networks)));
+        assert_eq!(places(&e).await.iter().filter(|p| p.contains("net")).count(), 2);
+        m.update(100, Settings { networks: before, ..s }, true).await.unwrap();
+        assert!(e.vm().next.is_none());
+    }
     let was = places(&e).await;
     m.stop(100).await.unwrap();
     m.start(100).await.unwrap();
@@ -775,6 +902,7 @@ async fn updating_moves_no_device_of_the_machines_there_were() {
     let mut old = Vm { shape: None, ..e.vm() };
     old.disks.iter_mut().for_each(|d| (d.seat, d.number) = (None, None));
     old.settings.networks.iter_mut().for_each(|c| c.seat = None);
+    old.settings.give_back = None;
     m.save(&e, old.clone()).unwrap();
     let before = root_bus(&m, &old).await;
     m.start(100).await.unwrap();
@@ -805,14 +933,31 @@ async fn one_started_by_an_earlier_version_changes_at_its_next_start() {
     m.stop(100).await.unwrap();
 }
 
+#[test]
+fn a_few_blocks_that_the_guest_cannot_empty_are_not_a_fault() {
+    assert!(given_enough(0, 0) && given_enough(0, 6) && given_enough(256, 272));
+    assert!(!given_enough(0, 18) && !given_enough(256, 254) && !given_enough(256, 0), "more than those, or less than it was given");
+}
+
+/// Its agent turns them on, so there is nothing to do inside.
+#[test]
+fn new_processors_are_only_warned_about_without_an_agent() {
+    let vm: Vm = serde_json::from_value(json!({ "id": 100, "disks": [], "shape": { "cores": 8 }, "settings": { "name": "a", "cores": 1, "memory_mib": 64 } })).unwrap();
+    let rt = Runtime { status: "running".into(), ..serde_json::from_value(json!({ "pid": 1, "qmp": { "tcp": 1 } })).unwrap() };
+    let new = Settings { cores: 2, ..vm.settings.clone() };
+    let said = |agent| differences(&vm, &new, true, Some(&rt), &[], agent).remove(0).text;
+    assert_eq!(said(true), "2 cores instead of 1");
+    assert!(said(false).contains("without the guest agent"), "{}", said(false));
+}
+
 /// What is not said here would be saved and never reach the machine, without a word.
 #[test]
 fn whoever_adds_a_setting_says_what_it_does_to_a_running_machine() {
     let vm: Vm = serde_json::from_value(json!({ "id": 100, "disks": [], "settings": { "name": "a", "cores": 1, "memory_mib": 64 } })).unwrap();
     let old = vm.settings.clone();
     // Without `..`, so that a new one does not compile until it is here.
-    let Settings { name: _, cores, memory_mib, arch: _, iso: _, firmware: _, boot: _, secure_boot, tpm, networks: _, autostart: _, screen, system: _, tags: _, note: _, resources: _, folders } = old.clone();
-    let of = |s: Settings| differences(&vm, &s, true, None, &[]).len();
+    let Settings { name: _, cores, memory_mib, arch: _, iso: _, firmware: _, boot: _, secure_boot, tpm, networks: _, autostart: _, screen, system: _, tags: _, note: _, resources: _, give_back: _, folders } = old.clone();
+    let of = |s: Settings| differences(&vm, &s, true, None, &[], false).len();
     for (what, new) in [
         ("cores", Settings { cores: cores + 1, ..old.clone() }),
         ("memory", Settings { memory_mib: memory_mib + 64, ..old.clone() }),

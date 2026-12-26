@@ -9,7 +9,7 @@ import { everywhere } from "./users.js";
 const KINDS = [["proxmox", "Proxmox VE"], ["vsphere", "VMware ESXi or vCenter"]];
 const NEEDS = {
   proxmox: ["An account that only reads is enough: the role PVEAuditor over /. With an API token, write it as reader@pve!name, and its secret as the password.",
-    "Proxmox VE does not give disks to such an account. Export them there to files, upload the files to this page, and then each one is chosen for its disk."],
+    "For one machine it is easier to close this and upload its backup to this page (.vma.zst), made there in Backup, Backup now: it needs no account and brings everything in one file.", "Proxmox VE does not give disks to an account that only reads. Export them there to files, upload the files to this page, and then each one is chosen for its disk."],
   vsphere: ["The Read-only role is enough to see what there is. For the disks to come by themselves, the account also needs the permission “vApp, Export”.",
     "Only the disks of a machine that is off can be read, and nobody switches it off from here."],
 };
@@ -62,7 +62,7 @@ export function originPanel(S, images) {
 
   async function look(m) {
     const [d, names] = await Promise.all([api(url(m)), images(), readyStorage(S)]);
-    const files = names.filter((i) => !i.name.toLowerCase().endsWith(".ova") && !i.progress).map((i) => i.name);
+    const files = names.filter((i) => !i.backup && !i.name.toLowerCase().endsWith(".ova") && !i.progress).map((i) => i.name);
     const label = (x) => [x.name, x.size && bytes(x.size)].filter(Boolean).join(", ");
     const name = m.name.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[^A-Za-z0-9]+/, "").slice(0, 63);
     const ready = !d.why_not && (d.fetch || files.length >= d.disks.length);

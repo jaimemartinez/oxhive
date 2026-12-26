@@ -300,6 +300,12 @@ impl Service {
         json!({ "settings": i.settings, "costs": i.costs, "alerts": self.watch.join("api.addr").exists() })
     }
 
+    /// Nothing without a single price.
+    pub fn price(&self, sizes: &[crate::cost::Size]) -> Option<crate::cost::Prices> {
+        let i = self.inner();
+        Some(crate::cost::price(i.costs.as_ref()?, &i.facts, &i.settings, sizes))
+    }
+
     pub fn set(&self, s: Settings) -> Result<(), String> {
         s.check()?;
         let mut i = self.inner();

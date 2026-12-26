@@ -1,6 +1,6 @@
 """The three programs together, with real containers and a real network.
 
-whole.py FOLDER_OF_THE_PROGRAMS WORK_FOLDER: oxhive-vm runs as a user without privileges and is asked
+whole.py FOLDER_OF_THE_PROGRAMS WORK_FOLDER [guide | page]: oxhive-vm runs as a user without privileges and is asked
 only through its API; oxhive-box and oxhive-net run as root. It needs the internet for the images, and a
 computer that is thrown away afterwards (see real.sh, which calls it).
 """
@@ -216,6 +216,9 @@ def application(image):
     assert SECRET not in json.dumps(call("GET", "/containers")), "the secret is told"
     assert SECRET not in subprocess.run(["ps", "axww"], capture_output=True, text=True).stdout, "the secret is in the list of processes"
     before = look(id)["started"]
+    good("POST", "/containers/volumes/site/resize", {"size_gib": 2})
+    assert next(v for v in call("GET", "/containers/volumes") if v["name"] == "site")["size_gib"] == 2
+    assert page() and look(id)["started"] == before, "it was stopped to grow its volume"
     die("box", "vm")
     assert page(), "the page goes on without us"
     begin("vm")
@@ -224,6 +227,7 @@ def application(image):
     begin("box")
     until("it is found again", lambda: look(id)["state"] == "running")
     assert look(id)["started"] == before
+    networks(lambda i: i.update(groups=i.get("groups", []) + [{"name": n, "vms": [f"vm-{id}"]} for n in ("kept", "gone")]))
     good("POST", f"/containers/{id}/backups")
     backup = next(b for b in call("GET", "/backups")["items"] if b["vm"] == id)
     assert backup["container"] and backup["of"] == "own" and backup["verified"]["damaged"] == 0, backup
@@ -231,6 +235,7 @@ def application(image):
     good("POST", f"/backups/{backup['id']}/restore", {})
     twin = next(c for c in boxes() if c["settings"]["name"].startswith("web-restored"))
     assert twin["settings"]["mounts"][0]["volume"].startswith("site-restored") and not twin["settings"]["networks"][0]["ports"], twin
+    assert twin["was_in"] is None, "a copy beside the original is not to be put in its groups"
     assert page(), "the original was touched"
     pid = json.load(open(f"{RUN}/b/{id}/made.json"))["pid"]
     os.kill(pid, signal.SIGKILL)
@@ -238,9 +243,15 @@ def application(image):
     good("POST", f"/containers/{id}/power/shutdown")
     good("DELETE", f"/containers/{id}")
     good("DELETE", "/containers/volumes/site")
+    networks(lambda i: i.update(groups=[g for g in i["groups"] if g["name"] != "gone"]))
     good("POST", f"/backups/{backup['id']}/restore", {})
     new = next(c for c in boxes() if c["settings"]["name"] == "web")
     assert new["id"] != id and new["missing"] == ["TOKEN"], new
+    # It is only remembered: no rule lets it in, and the group that is gone is not made again.
+    groups = call("GET", "/networks")["data"]["intent"]["groups"]
+    assert new["was_in"] == ["kept", "gone"] and not any(f"vm-{new['id']}" in g["vms"] or g["name"] == "gone" for g in groups), (new, groups)
+    call("POST", f"/containers/{new['id']}/groups/forget")
+    assert look(new["id"])["was_in"] is None
     assert "TOKEN" in task("POST", f"/containers/{new['id']}/power/start")
     found = subprocess.run(["grep", "-rlF", SECRET, f"{WORK}/vm", f"{WORK}/log"], capture_output=True, text=True).stdout
     assert not found, f"the secret is written in {found}"
@@ -257,12 +268,47 @@ def attempt(part, image):
         return False
 
 
+def guide():
+    """The case of the guide, asked with a token as whoever reads it does."""
+    token = call("POST", "/account/tokens", {"password": password, "name": "guide", "days": 1, "access": {"role": "administrator", "vms": None}})
+    given = next(v for v in token.values() if isinstance(v, str) and v.startswith("oxh_"))
+    folder(f"{WORK}/guide", 0o700)
+    return subprocess.run(["bash", os.path.join(os.path.dirname(os.path.abspath(__file__)), "guide.sh")], cwd=f"{WORK}/guide", env={**os.environ, "OXHIVE": f"http://127.0.0.1:{PORT}", "TOKEN": given}).returncode == 0
+
+
+def pressed():
+    """The same case, as the chapter tells it: in the page. The passwords go by its input."""
+    route = json.loads(subprocess.run(["ip", "-4", "-json", "route", "get", "192.0.2.1"], capture_output=True, text=True, check=True).stdout)
+    how = {"url": f"http://127.0.0.1:{PORT}", "password": password, "image": "gitea/gitea:28.5.0-rootless", "site": f"http://{route[0]['prefsrc']}:3000"}
+    trial = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../packaging/trial/containers.mjs")
+    # What goes between the web and its database, and when the rules change: it is told only if something fails.
+    seen = open(f"{WORK}/wire", "w+")
+    watch = [subprocess.Popen(order, stdout=seen, stderr=subprocess.STDOUT, start_new_session=True) for order in (
+        ["tcpdump", "-lnei", "any", "-tttt", "arp or (tcp port 5432 and tcp[tcpflags] & (tcp-syn|tcp-rst) != 0)"],
+        ["sh", "-c", "nft monitor ruleset | grep --line-buffered -E '(add|delete|flush|destroy) table|dport 5432' | while IFS= read -r l; do echo \"$(date -u '+%F %T.%N') RULES $l\"; done"])]
+    try:
+        well = subprocess.run(["node", trial, "case"], input=json.dumps(how), text=True, env={**os.environ, "SHOTS": "/var/tmp/oxhive-pictures"}).returncode == 0
+    finally:
+        for w in watch:
+            os.killpg(w.pid, signal.SIGTERM)
+            w.wait()
+    if not well:
+        seen.seek(0)
+        print("--- between the web and its database\n", "".join(seen.readlines()[-300:]), flush=True)
+    return well
+
+
 worked = False
 try:
     subprocess.run([*vm, "passwd"], input=password + "\n", text=True, check=True, capture_output=True)
     begin("net", "box", "vm")
     until("the server answers", signed_in)
-    worked = all([attempt(network, "alpine:3.21"), attempt(names, "alpine:3.21"), attempt(application, "nginx:alpine")])
+    if sys.argv[3:] == ["guide"]:
+        worked = guide()
+    elif sys.argv[3:] == ["page"]:
+        worked = pressed()
+    else:
+        worked = all([attempt(network, "alpine:3.21"), attempt(names, "alpine:3.21"), attempt(application, "nginx:alpine")])
 finally:
     if not worked:
         for c in subprocess.run(["sh", "-c", f"ls -d {WORK}/box/boxes/*/log"], capture_output=True, text=True).stdout.split():

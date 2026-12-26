@@ -1,4 +1,10 @@
+#[cfg(not(test))]
+#[macro_use]
+#[path = "../../oxhive-supervisor/src/shared/say.rs"]
+mod say;
+
 pub mod access;
+pub mod actions_api;
 pub mod access_api;
 pub mod advice;
 pub mod agent;
@@ -9,8 +15,10 @@ pub mod arm;
 pub mod audit;
 pub mod audit_api;
 pub mod auth;
+pub mod calendar;
 mod care;
 pub mod confine;
+mod confined;
 pub mod containers;
 pub mod vpn;
 pub mod vpn_api;
@@ -19,6 +27,7 @@ pub mod disc;
 pub mod directory;
 pub mod directory_api;
 pub mod error;
+mod given;
 mod groups;
 pub mod guard;
 mod folders_api;
@@ -54,6 +63,7 @@ pub mod screen;
 pub mod serial;
 pub mod seed;
 pub mod shared;
+mod copies_api;
 mod snapshots_api;
 pub mod tasks;
 pub mod tls;
@@ -62,6 +72,7 @@ pub mod users;
 pub mod users_api;
 mod rollout;
 mod updates;
+mod requests_api;
 pub use rollout::open as open_rollouts;
 pub mod users_totp;
 pub mod watch;

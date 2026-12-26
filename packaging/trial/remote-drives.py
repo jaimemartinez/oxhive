@@ -9,7 +9,7 @@ nvme, the last two only with their modules) and an smbd that
 is started here with a configuration of its own (smb). `twins` begins two small machines with the kernel of
 this one and the same host name, and looks at the locks of a machine that runs in one of them. `product` does the same through the API of oxhive-vm, with a
 machine that has its disk there. Without parts, those whose programs are here. It ends with 0 if all went well."""
-import glob, argparse, http.client, json, os, pwd, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import glob, argparse, http.client, json, os, pwd, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, uuid
 
 P = "oxtrial"
 SERVER, NODE, OTHER = "10.213.77.2", "10.213.77.1", "10.213.77.3"
@@ -91,7 +91,10 @@ class Helper:
 
     def go(self):
         # `ip netns exec` also gives its own view of the file systems, so the second one is looked at from inside.
-        self.p = start(self.name, f"{A.bin}/oxhive-shares", "serve", "--user", USER, "--run-dir", self.run, "--dir", self.dir, ns=self.ns)
+        # With no more than what its service has.
+        unit = open(f"{os.path.dirname(os.path.abspath(__file__))}/../systemd/oxhive-shares.service").read()
+        caps = re.search(r"^CapabilityBoundingSet=(.*)$", unit, re.M)[1].split()
+        self.p = start(self.name, "setpriv", "--no-new-privs", "--bounding-set", ",".join(["-all", *("+" + c.removeprefix("CAP_").lower() for c in caps)]), f"{A.bin}/oxhive-shares", "serve", "--user", USER, "--run-dir", self.run, "--dir", self.dir, ns=self.ns)
         for _ in range(200):
             try:
                 if self.look():
@@ -665,6 +668,19 @@ def blocks(kind, target, password):
     sh("umount", folder)
     n.go()
     check(n.until("san", "connected", 90), kind, "connects it again by itself")
+    # The kernel takes its device away with the file system mounted, and that mount never works again.
+    source = lambda: n.as_user(f"print([l.split()[0] for l in open('/proc/mounts') if l.split()[1]=={folder!r}][-1:])").strip("[]'")
+    was = source()
+    if kind == "nvme":
+        at = "/sys/kernel/config/nvmet/subsystems/nqn.2024-01.com.example:oxtrial/namespaces/1"
+        for k, v in (("enable", "0"), ("device_uuid", str(uuid.uuid4())), ("enable", "1")):
+            write(f"{at}/{k}", v)
+    else:
+        write(f"/sys/class/block/{os.path.basename(was)}/device/delete", "1")
+    t, r = time.time(), False
+    while time.time() - t < 150 and not (r := os.path.basename(source()) in os.listdir("/sys/class/block") and n.as_user(verify, 60) == "True"):
+        time.sleep(1)
+    check(r, kind, f"a drive whose device was taken away is connected again by itself and whole, {time.time() - t:.0f} s, before {was} and now {source()}", n.state_of("san"))
     # With something that was not asked to be written out, which has to wait and not be lost.
     n.as_user(f"open({folder!r}+'/waits','wb').write(b'7'*300000)")
     cut(True)
@@ -972,7 +988,6 @@ def product():
     check(place().get("ready"), f"product has it back {time.time() - t:.0f} s after the cut")
     check(a.call("GET", "/vms/100")[1]["status"] == "running", "product: the machine went on")
     a.done("POST", "/vms/100/power/stop")
-    a.done("POST", "/vms/100/power/kill")
     time.sleep(2)
     r = a.done("DELETE", "/vms/100")
     check(r == "", "product deletes the machine", r)
