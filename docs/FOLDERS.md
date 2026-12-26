@@ -17,6 +17,16 @@ Then they are chosen on the page of each machine, *Folders of the node*. Each on
 file and the page say that it can be written. Inside a Linux, `mount -t virtiofs NAME /mnt`. Windows needs WinFsp and the
 VirtIO-FS service of the VirtIO drivers; that has not been tried.
 
+For a Linux to mount it each time that it starts, in its `/etc/fstab`:
+
+```
+NAME /mnt virtiofs nofail 0 0
+```
+
+With `nofail` it also starts where the folder is not there, as in a copy or a restored machine that comes without any.
+Without it, a system with systemd stops at boot and waits for somebody at its screen. When the folder is not there, what is written in `/mnt` ends
+in the disk of the guest: a service that needs the folder says so with `RequiresMountsFor=/mnt`, and does not start without it.
+
 ## Who may do it
 
 It takes a permission over the whole node, *Share folders of the node with machines*, because what is in them is of the node
@@ -25,7 +35,8 @@ and whoever has the machine reads it. Whoever can only configure the machine nei
 What is accepted is accepted for one machine in one node, and it is written apart from its settings, in
 `folders.json`. A copy, a restored backup or a machine that arrives from another node wants the same names,
 where they may be other folders with other things. So it does not start until somebody with the permission saves which ones it
-may see. An isolated machine, one that is run straight from a backup and one that another site takes over come without any.
+may see. A copy of a running machine, an isolated machine, one that is run straight from a backup and one that another
+site takes over come without any.
 
 ## What is lost
 
@@ -36,9 +47,9 @@ It is said in the same place where they are chosen.
 | Moving it while it runs | Refused. Shut down, it can move, and in the other node its folders have to be accepted |
 | High availability | A machine with folders cannot be protected, and a protected one cannot have them |
 | More memory without restarting | From the next start |
-| Snapshots and backups | They work, without what is in the folders. |
-
-Snapshots here never have the memory of the machine, so nothing is lost there.
+| Suspending it, and snapshots with its memory | Refused: `virtiofsd` keeps a part of its own (what is open), and QEMU cannot write it down with the memory. Its folders are taken away first, and it is shut down and started |
+| Going back to a snapshot with memory of when it had none | It works. It goes on without them, and has them again when it starts from zero |
+| Snapshots of the disks, and backups | They work, without what is in the folders. An export says it too |
 
 ## How it is confined
 

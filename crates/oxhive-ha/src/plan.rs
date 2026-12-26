@@ -2,6 +2,8 @@
 
 use crate::model::{Answer, Settings};
 use oxhive_placement as engine;
+use oxhive_placement::promise::{self, Promise, Room};
+use oxhive_placement::rules::{Book, Kind, Rule};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,6 +13,7 @@ pub struct World {
     pub nodes: BTreeMap<u64, Site>,
     /// Those that run, or are about to, and where.
     pub machines: BTreeMap<Key, Load>,
+    pub rules: Book,
 }
 
 /// Protected machines have the same number everywhere. The others only mean something on their node.
@@ -31,14 +34,111 @@ pub struct Site {
 
 #[derive(Clone, Debug)]
 pub struct Load {
+    /// The rules name it by this.
+    pub identity: String,
     pub cpu: u64,
     pub memory_mib: u64,
     pub node: Option<u64>,
+    pub promise: Promise,
+    /// Where it is going: until it is known, it may be on either.
+    pub moving: Option<u64>,
 }
 
 impl World {
-    /// Node for `key` among those `allowed` accepts, or why there is none.
+    /// Where each machine counts for the rules. One whose node receives nothing, because it is gone or being
+    /// emptied, is still to be placed: it is no obstacle, and whoever comes later looks at it.
+    fn at(&self, identity: &str) -> Option<u64> {
+        let on = self.machines.values().find(|m| m.identity == identity)?.node?;
+        self.nodes.get(&on).is_some_and(|n| n.closed.is_none()).then_some(on)
+    }
+
+    /// The rules that `key` on `node` would go against.
+    pub fn against(&self, key: Key, node: u64) -> Vec<&Rule> {
+        let Some(m) = self.machines.get(&key) else { return vec![] };
+        let soon = |i: &str| self.machines.values().find(|m| m.identity == i).and_then(|m| m.moving);
+        let clash = |r: &&Rule| r.against(&m.identity, node, &|i| self.at(i)) || r.kind == Kind::Apart && r.against(&m.identity, node, &soon);
+        self.rules.rules.iter().filter(clash).collect()
+    }
+
+    /// Why it may not be there, although that leaves it off.
+    pub fn forbids(&self, key: Key, node: u64) -> Result<(), String> {
+        let rule = self.against(key, node).into_iter().find(|r| r.must && r.kind != Kind::Together);
+        rule.map_or(Ok(()), |r| Err(format!("the rule “{}” does not allow it", r.name)))
+    }
+
+    /// Whether those that go together with it, and are still to be placed, would not fit there too.
+    fn cramped(&self, key: Key, node: u64, s: &Settings) -> bool {
+        let Some(m) = self.machines.get(&key) else { return false };
+        let company = self.rules.company(&m.identity, true);
+        if company.len() < 2 {
+            return false;
+        }
+        let (mut cpu, mut memory) = (0u64, 0u64);
+        for o in self.machines.values().filter(|o| o.node == Some(node) || company.contains(&o.identity[..]) && self.at(&o.identity).is_none()) {
+            (cpu, memory) = (cpu.saturating_add(o.cpu), memory.saturating_add(o.memory_mib));
+        }
+        self.nodes.get(&node).is_none_or(|n| cpu > n.cpu.saturating_mul(s.cpu_overcommit) || memory > n.memory_mib)
+    }
+
+    /// Node for `key` among those `allowed` accepts, or why there is none. What must be is met or there is
+    /// none, except being together, which is never worth a machine that is off. Then, the one that goes
+    /// against the fewest rules. One where what the machines were guaranteed is kept goes before
+    /// the rest, but being off is worse than not having it.
     pub fn place(&self, key: Key, s: &Settings, allowed: &dyn Fn(u64) -> Result<(), String>) -> Result<u64, String> {
+        let passed = std::cell::Cell::new(false);
+        let keeps = |n| {
+            allowed(n)?;
+            if self.keeps(key, n) { Ok(()) } else { passed.set(true); Err(String::new()) }
+        };
+        let found = self.place_by_rules(key, s, &keeps);
+        if found.is_err() && passed.get() { self.place_by_rules(key, s, allowed) } else { found }
+    }
+
+    /// Whether `node` could keep what it has promised, and this too.
+    fn keeps(&self, key: Key, node: u64) -> bool {
+        let (Some(site), Some(new)) = (self.nodes.get(&node), self.machines.get(&key)) else { return true };
+        let load = |m: &Load| promise::Load { memory_mib: m.memory_mib, promise: m.promise };
+        let others: Vec<_> = self.machines.iter().filter(|(k, m)| **k != key && m.node == Some(node)).map(|(_, m)| load(m)).collect();
+        Room::of(site.cpu, site.memory_mib).check(&others, &load(new)).is_empty()
+    }
+
+    fn place_by_rules(&self, key: Key, s: &Settings, allowed: &dyn Fn(u64) -> Result<(), String>) -> Result<u64, String> {
+        if self.rules.rules.is_empty() {
+            return self.fit(key, s, allowed);
+        }
+        let cost = |n: u64| {
+            let (must, rest): (Vec<_>, Vec<_>) = self.against(key, n).into_iter().partition(|r| r.must);
+            (must.len() + usize::from(self.cramped(key, n, s)), rest.len())
+        };
+        let costs: BTreeMap<u64, (usize, usize)> = self.nodes.keys().map(|n| (*n, cost(*n))).collect();
+        let may = |n: u64| allowed(n).and_then(|()| self.forbids(key, n));
+        // The engine says how it fits; which of them is better for the rules is tried from the best.
+        for most in costs.values().collect::<BTreeSet<_>>() {
+            if let Ok(n) = self.fit(key, s, &|n| if costs[&n] <= *most { may(n) } else { Err(String::new()) }) {
+                return Ok(n);
+            }
+        }
+        self.fit(key, s, &may)
+    }
+
+    /// Whether it would fit on that node with what is there, and why not. The rules are not looked at.
+    pub fn fits(&self, key: Key, node: u64, s: &Settings) -> Result<(), String> {
+        let mut w = self.clone();
+        w.nodes.retain(|n, _| *n == node);
+        w.fit(key, s, &|_| Ok(())).map(drop).map_err(|e| e.strip_prefix(&format!("{}: ", self.name(node))).map(Into::into).unwrap_or(e))
+    }
+
+    /// What to tell of a machine that goes to a node against some rule, or nothing.
+    pub fn regrets(&self, key: Key, node: u64) -> String {
+        let names: Vec<_> = self.against(key, node).iter().map(|r| format!("“{}”", r.name)).collect();
+        match names.len() {
+            0 => String::new(),
+            1 => format!("the rule {} is not met there", names[0]),
+            _ => format!("the rules {} are not met there", names.join(", ")),
+        }
+    }
+
+    fn fit(&self, key: Key, s: &Settings, allowed: &dyn Fn(u64) -> Result<(), String>) -> Result<u64, String> {
         let mut why = vec![];
         let mut nodes = vec![];
         for (id, n) in &self.nodes {
@@ -95,7 +195,7 @@ impl World {
 
     pub fn put(&mut self, key: Key, node: u64) {
         if let Some(m) = self.machines.get_mut(&key) {
-            m.node = Some(node);
+            (m.node, m.moving) = (Some(node), None);
         }
     }
 
@@ -129,13 +229,34 @@ pub struct Step {
     pub why: String,
 }
 
+/// A machine that is shut down.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Stops {
+    pub id: u32,
+    pub name: String,
+}
+
+/// A machine of which something is not known yet. It is asked again. Until it is known, or a person says what to do
+/// with it, nothing begins.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Doubt {
+    pub id: u32,
+    pub name: String,
+    pub text: String,
+    /// Where it could start if a person decides to shut it down.
+    pub start_on: Option<String>,
+}
+
 /// What would happen, or why it is refused. Nothing has been touched yet.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Plan {
     pub node: u64,
     pub accepted: bool,
+    /// Those that are shut down. Refused unless a person accepts it apart.
+    pub stops: Vec<Stops>,
     /// In order, one at a time.
     pub steps: Vec<Step>,
+    pub undecided: Vec<Doubt>,
     /// What cannot be moved, and why. It cannot be overridden.
     pub blockers: Vec<String>,
     /// Refused unless a person accepts them.
@@ -154,6 +275,8 @@ pub struct Mover {
     pub live: BTreeMap<u64, Answer>,
     /// Whether it could be started there, for protected machines.
     pub start: BTreeMap<u64, Answer>,
+    /// A person accepted that it is shut down, also if it is not known whether it could be moved.
+    pub stop: bool,
 }
 
 /// Largest first, because the small ones are easier to fit in what is left.
@@ -175,16 +298,48 @@ pub fn drain(mut world: World, node: u64, mut movers: Vec<Mover>, s: &Settings) 
             (None, _) | (_, None) => Ok(()),
             (Some(a), Some(b)) => Err(format!("it cannot be moved running ({a}) nor started there ({b})")),
         };
+        // RULE: what is not known is never a no, or a slow answer would shut a machine down.
+        let unknown = |a: Option<&Answer>| a.is_none_or(|a| a.late);
+        let perhaps = |answers: &BTreeMap<u64, Answer>, w: &World| {
+            let to = w.place(m.key, s, &|n| if unknown(answers.get(&n)) { Ok(()) } else { Err(String::new()) }).ok()?;
+            let why = w.nodes.iter().filter(|(n, x)| x.closed.is_none() && unknown(answers.get(n)));
+            let why = why.map(|(n, x)| format!("{}: {}", x.name, no(answers.get(n)).unwrap_or_default()));
+            Some((to, why.collect::<Vec<_>>().join("; ")))
+        };
         let protected = matches!(m.key, Key::Protected(_));
         let first = world.place(m.key, s, &live).map(|n| (n, How::Live, String::new()));
+        let doubt = if first.is_ok() {
+            None
+        } else if let Some((to, why)) = perhaps(&m.live, &world).filter(|_| !(m.stop && protected)) {
+            Some((to, format!("whether {} ({}) can be moved without stopping it ({why})", m.name, m.id)))
+        } else if protected && world.place(m.key, s, &any).is_err() {
+            perhaps(&m.start, &world).map(|(to, why)| (to, format!("whether {} ({}) could start on another node ({why})", m.name, m.id)))
+        } else {
+            None
+        };
+        if let Some((to, text)) = doubt {
+            let start = |n| no(m.start.get(&n)).map_or(Ok(()), Err);
+            let start_on = protected.then(|| world.place(m.key, s, &start).ok()).flatten().map(|n| world.name(n));
+            plan.undecided.push(Doubt { id: m.id, name: m.name.clone(), text, start_on });
+            // Its room is kept for it.
+            world.put(m.key, to);
+            continue;
+        }
         let choice = if protected { first.or_else(|e| world.place(m.key, s, &any).map(|n| (n, How::Restart, e))) } else { first };
         match choice {
             Ok((to, how, why)) => {
+                let regrets = world.regrets(m.key, to);
+                if !regrets.is_empty() {
+                    plan.warnings.push(format!("{} ({}) would go to {}: {regrets}", m.name, m.id, world.name(to)));
+                }
                 world.put(m.key, to);
                 let there = world.name(to);
                 let text = match how {
                     How::Live => format!("move {} ({}) to {there} without stopping it", m.name, m.id),
-                    How::Restart => format!("shut down {} ({}) and start it on {there}", m.name, m.id),
+                    How::Restart => {
+                        plan.stops.push(Stops { id: m.id, name: m.name.clone() });
+                        format!("shut down {} ({}) and start it on {there}", m.name, m.id)
+                    }
                 };
                 plan.steps.push(Step { id: m.id, protected, to, how, text, why });
             }
@@ -225,16 +380,17 @@ mod tests {
 
     fn world() -> World {
         let site = |n: &str| Site { name: n.into(), cpu: 4, memory_mib: 100, closed: None };
-        let load = |m, n| Load { cpu: 1, memory_mib: m, node: Some(n) };
+        let load = |i: &str, m, n| Load { identity: i.into(), cpu: 1, memory_mib: m, node: Some(n), moving: None, promise: Promise::default() };
         World {
+            rules: Default::default(),
             nodes: [(1, site("a")), (2, site("b")), (3, site("c"))].into(),
-            machines: [(Key::Protected(1), load(60, 1)), (Key::Protected(2), load(50, 1)), (Key::Other(2, 1), load(45, 2))].into(),
+            machines: [(Key::Protected(1), load("p1", 60, 1)), (Key::Protected(2), load("p2", 50, 1)), (Key::Other(2, 1), load("o1", 45, 2))].into(),
         }
     }
 
     fn mover(id: u32, live: &[(u64, bool)], start: &[(u64, bool)]) -> Mover {
         let answers = |l: &[(u64, bool)]| l.iter().map(|(n, y)| (*n, if *y { Answer::yes() } else { Answer::no("no disk") })).collect();
-        Mover { key: Key::Protected(id), id, name: format!("m{id}"), live: answers(live), start: answers(start) }
+        Mover { key: Key::Protected(id), id, name: format!("m{id}"), live: answers(live), start: answers(start), stop: false }
     }
 
     #[test]
@@ -247,6 +403,35 @@ mod tests {
     }
 
     #[test]
+    fn a_guarantee_chooses_the_node_but_keeps_nothing_off() {
+        let (mut w, s) = (world(), Settings::default());
+        w.nodes.values_mut().for_each(|n| n.memory_mib = 1000);
+        let but = |n| if n == 1 { Err("no".to_string()) } else { Ok(()) };
+        // 360 can be promised on each.
+        let promised = |cpu| Promise { cpu, memory_mib: 0 };
+        let free = w.place(Key::Protected(1), &s, &but).unwrap();
+        for (other, chosen) in [(2, 3), (3, 2)] {
+            let mut w = w.clone();
+            w.machines.get_mut(&Key::Protected(1)).unwrap().promise = promised(200);
+            w.machines.insert(Key::Other(other, 9), Load { identity: "other".into(), cpu: 1, memory_mib: 1, node: Some(other), moving: None, promise: promised(161) });
+            assert_eq!(w.place(Key::Protected(1), &s, &but), Ok(chosen));
+            // With nowhere to keep it, the same node as without it.
+            w.machines.insert(Key::Other(chosen, 9), Load { identity: "chosen".into(), cpu: 1, memory_mib: 1, node: Some(chosen), moving: None, promise: promised(161) });
+            assert!(w.place(Key::Protected(1), &s, &but).is_ok());
+        }
+        w.machines.get_mut(&Key::Protected(1)).unwrap().promise = promised(10_000);
+        assert_eq!(w.place(Key::Protected(1), &s, &but), Ok(free));
+        // Memory: 744 can be promised, and one that asks for nothing does not take what another one was promised.
+        w.machines.insert(Key::Other(free, 9), Load { identity: "free".into(), cpu: 1, memory_mib: 690, node: Some(free), moving: None, promise: Promise { cpu: 0, memory_mib: 5 } });
+        w.machines.get_mut(&Key::Protected(1)).unwrap().promise = Promise::default();
+        assert_eq!(w.place(Key::Protected(1), &s, &but), Ok(5 - free));
+        assert_eq!(w.place(Key::Protected(1), &s, &|n| if n == free { Ok(()) } else { Err(String::new()) }), Ok(free));
+        // And the reasons are the ones of always.
+        let e = world().place(Key::Protected(1), &s, &|n| if n == 2 { Ok(()) } else { Err("its disk is not there".into()) }).unwrap_err();
+        assert_eq!(e, "a: its disk is not there; c: its disk is not there; b: 5 MiB of memory short");
+    }
+
+    #[test]
     fn drains_in_order_or_explains() {
         let s = Settings::default();
         let yes = [(2, true), (3, true)];
@@ -254,12 +439,129 @@ mod tests {
         assert!(p.blockers.is_empty(), "{:?}", p.blockers);
         assert_eq!(p.steps.iter().map(|x| (x.id, x.to, x.how)).collect::<Vec<_>>(), [(1, 3, How::Live), (2, 2, How::Live)]);
         // The second one can only be restarted, and only where the first one leaves no room.
-        let p = drain(world(), 1, vec![mover(1, &yes, &[]), mover(2, &[], &[(3, true)])], &s);
+        let p = drain(world(), 1, vec![mover(1, &yes, &[]), mover(2, &[(2, false), (3, false)], &[(2, false), (3, true)])], &s);
         assert_eq!(p.steps.len(), 1);
         assert_eq!(
             p.blockers,
-            ["m2 (2) cannot leave a: b: it cannot be moved running (it has not answered yet) nor started there (it has not answered yet); c: 10 MiB of memory short"]
+            ["m2 (2) cannot leave a: b: it cannot be moved running (no disk) nor started there (no disk); c: 10 MiB of memory short"]
         );
+    }
+
+    /// Whatever is known of the rest: an answer that did not come decides nothing.
+    #[test]
+    fn what_is_not_known_shuts_nothing_down() {
+        let s = Settings::default();
+        let late = || Answer { late: true, ..Answer::no("it does not answer in time") };
+        let asked = |live: Vec<(u64, Answer)>, start: Vec<(u64, Answer)>, stop| {
+            let m = Mover { key: Key::Protected(2), id: 2, name: "m2".into(), live: live.into_iter().collect(), start: start.into_iter().collect(), stop };
+            drain(world(), 1, vec![m], &s)
+        };
+        let one = |live, start| asked(live, start, false);
+        let (yes, no) = (Answer::yes, || Answer::no("no disk"));
+        for live in [vec![(2, late()), (3, no())], vec![(2, no()), (3, late())], vec![(2, late()), (3, late())], vec![(2, no())], vec![]] {
+            let p = one(live, vec![(2, yes()), (3, yes())]);
+            assert!(p.steps.is_empty() && p.stops.is_empty() && p.blockers.is_empty() && p.undecided.len() == 1 && p.undecided[0].text.contains("can be moved without stopping it") && p.undecided[0].start_on.is_some(), "{p:?}");
+        }
+        // A person says that it is shut down all the same. If it can be moved, it is moved.
+        let p = asked(vec![(2, late()), (3, late())], vec![(2, yes()), (3, yes())], true);
+        assert!(p.undecided.is_empty() && p.steps[0].how == How::Restart, "{p:?}");
+        let p = asked(vec![(2, late()), (3, yes())], vec![(2, yes()), (3, yes())], true);
+        assert!(p.stops.is_empty() && p.steps[0].how == How::Live, "{p:?}");
+        // Another node is known to take it.
+        let p = one(vec![(2, late()), (3, yes())], vec![]);
+        assert!(p.undecided.is_empty() && p.steps[0].how == How::Live && p.steps[0].to == 3, "{p:?}");
+        // It is known that it has to stop, and not where it could start.
+        let p = one(vec![(2, no()), (3, no())], vec![(2, late()), (3, no())]);
+        assert!(p.steps.is_empty() && p.blockers.is_empty() && p.undecided[0].text == "whether m2 (2) could start on another node (b: it does not answer in time)" && p.undecided[0].start_on.is_none(), "{p:?}");
+        let p = one(vec![(2, no()), (3, no())], vec![(2, late()), (3, yes())]);
+        assert!(p.steps[0].how == How::Restart && p.stops == [Stops { id: 2, name: "m2".into() }], "{p:?}");
+        // Neither would do where there is no room for it.
+        let p = drain(world(), 1, vec![mover(1, &[(3, true)], &[]), Mover { key: Key::Protected(2), id: 2, name: "m2".into(), live: [(2, no()), (3, late())].into(), start: [(2, no()), (3, no())].into(), stop: false }], &s);
+        assert!(p.undecided.is_empty() && p.blockers.len() == 1, "{p:?}");
+    }
+
+    fn rule(kind: Kind, must: bool, machines: &[&str], nodes: &[u64]) -> Rule {
+        let machines = machines.iter().map(|m| (m.to_string(), m.to_string())).collect();
+        Rule { id: "r".into(), name: "R".into(), kind, must, machines, nodes: nodes.iter().copied().collect() }
+    }
+
+    #[test]
+    fn rules_choose_and_forbid() {
+        let s = Settings::default();
+        // From a node that is gone, with nothing else anywhere.
+        let place = |rules: Vec<Rule>, id: u32, put: Option<(u32, u64)>, only: &[u64]| {
+            let mut w = world();
+            w.rules.rules = rules;
+            w.machines.remove(&Key::Other(2, 1));
+            w.nodes.get_mut(&1).unwrap().closed = Some("it does not answer".into());
+            if let Some((o, n)) = put {
+                w.put(Key::Protected(o), n);
+            }
+            w.place(Key::Protected(id), &s, &|n| if only.contains(&n) { Ok(()) } else { Err("no disk".into()) })
+        };
+        let apart = |must| vec![rule(Kind::Apart, must, &["p1", "p2"], &[])];
+        for must in [true, false] {
+            for there in [2, 3] {
+                // The one that was placed just before counts, and the dead node does not.
+                assert_eq!(place(apart(must), 1, Some((2, there)), &[2, 3]), Ok(5 - there));
+            }
+        }
+        // 60 and 50 do not fit together in 100: here they do.
+        let small = |rules| {
+            let mut w = world();
+            w.rules.rules = rules;
+            w.machines.clear();
+            for (i, n) in [(1, 1), (2, 2)] {
+                w.machines.insert(Key::Protected(i), Load { identity: format!("p{i}"), cpu: 1, memory_mib: 10, node: Some(n), moving: None, promise: Promise::default() });
+            }
+            w.nodes.get_mut(&1).unwrap().closed = Some("it does not answer".into());
+            w.place(Key::Protected(1), &s, &|n| if n == 2 { Ok(()) } else { Err("no disk".into()) })
+        };
+        assert_eq!(small(apart(false)), Ok(2), "a preference leaves nothing off");
+        // While the other one moves, it counts on both nodes.
+        let mut w = world();
+        w.rules.rules = apart(true);
+        w.machines.get_mut(&Key::Protected(2)).unwrap().moving = Some(3);
+        assert_eq!([1, 2, 3].map(|n| w.forbids(Key::Protected(1), n).is_ok()), [false, true, false]);
+        let e = small(apart(true)).unwrap_err();
+        assert!(e.contains("b: the rule “R” does not allow it"), "{e}");
+        assert_eq!(place(vec![rule(Kind::Only, true, &["p1"], &[3])], 1, None, &[2, 3]), Ok(3));
+        assert_eq!(place(vec![rule(Kind::Never, false, &["p1"], &[2])], 1, None, &[2, 3]), Ok(3));
+        assert!(place(vec![rule(Kind::Never, true, &["p1"], &[2])], 1, None, &[2]).is_err());
+        // Together even with "must", they start apart if both do not fit in one.
+        assert_eq!(place(vec![rule(Kind::Together, true, &["p1", "p2"], &[])], 1, Some((2, 2)), &[2, 3]), Ok(3));
+    }
+
+    #[test]
+    fn those_that_go_together_look_for_room_for_all() {
+        let s = Settings::default();
+        let mut w = world();
+        w.nodes.get_mut(&1).unwrap().closed = Some("it does not answer".into());
+        w.nodes.get_mut(&3).unwrap().memory_mib = 120;
+        w.machines.insert(Key::Other(2, 1), Load { identity: "o1".into(), cpu: 1, memory_mib: 0, node: Some(2), moving: None, promise: Promise::default() });
+        w.machines.insert(Key::Other(3, 1), Load { identity: "o2".into(), cpu: 1, memory_mib: 5, node: Some(3), moving: None, promise: Promise::default() });
+        w.rules.rules = vec![rule(Kind::Together, true, &["p1", "p2"], &[])];
+        for first in [1, 2] {
+            let mut w = w.clone();
+            assert_eq!(w.place(Key::Protected(first), &s, &|_| Ok(())), Ok(3), "in b there is no room for both");
+            w.put(Key::Protected(first), 3);
+            assert_eq!(w.place(Key::Protected(3 - first), &s, &|_| Ok(())), Ok(3));
+        }
+    }
+
+    #[test]
+    fn maintenance_does_not_go_against_what_must_be() {
+        let s = Settings::default();
+        let yes = [(2, true), (3, true)];
+        let plan = |must| {
+            let mut w = world();
+            w.rules.rules = vec![rule(Kind::Only, must, &["p1"], &[1])];
+            drain(w, 1, vec![mover(1, &yes, &yes)], &s)
+        };
+        let p = plan(true);
+        assert!(p.steps.is_empty() && p.blockers[0].contains("the rule “R” does not allow it"), "{p:?}");
+        let p = plan(false);
+        assert!(p.steps.len() == 1 && p.blockers.is_empty() && p.warnings[0].contains("the rule “R” is not met there"), "{p:?}");
     }
 
     #[test]

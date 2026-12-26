@@ -185,6 +185,87 @@ async fn restarts_a_hung_module_without_killing_its_children() {
     assert_eq!(knock(&d.read("grandchild")), "alive");
 }
 
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test(flavor = "multi_thread")]
+async fn one_that_works_without_answering_is_waited_for() {
+    let d = Dir::new();
+    let mut c = config(vec![with_health(module("a", &["busy".into(), d.arg("hang", "hang")]))]);
+    c.policy.slow_secs = 4.0;
+    let s = Supervisor::start(c, &d.0).unwrap();
+    until("running", || get(&s, "a").state == State::Running).await;
+    let pid = get(&s, "a").pid;
+    std::fs::write(d.0.join("hang"), "").unwrap();
+    until("slow", || get(&s, "a").silent_since.is_some()).await;
+    // Well after it would have been taken for hung.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let m = get(&s, "a");
+    assert!(m.pid == pid && m.healthy == Some(false) && m.last_exit.is_none(), "{m:?}");
+    std::fs::remove_file(d.0.join("hang")).unwrap();
+    until("back", || get(&s, "a").healthy == Some(true)).await;
+    let m = get(&s, "a");
+    assert!(m.pid == pid && m.restarts == 0 && m.silent_since.is_none(), "{m:?}");
+    // But not for ever.
+    let t = Instant::now();
+    std::fs::write(d.0.join("hang"), "").unwrap();
+    until("restarted", || get(&s, "a").last_exit.is_some()).await;
+    let why = get(&s, "a").last_exit.unwrap();
+    assert!(why.contains("hung (it was working, but it has not answered for") && t.elapsed() > Duration::from_millis(3500), "{why} {:?}", t.elapsed());
+    s.shutdown().await;
+}
+
+/// The leases of the machines do not wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_availability_is_not_waited_for() {
+    let d = Dir::new();
+    let mut m = with_health(module("ha", &["busy".into(), d.arg("hang", "hang")]));
+    m.command = d.0.join(format!("oxhive-ha{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(fake(), &m.command).unwrap();
+    let mut c = config(vec![m]);
+    c.policy.slow_secs = 1000.0;
+    let s = Supervisor::start(c, &d.0).unwrap();
+    until("running", || get(&s, "ha").state == State::Running).await;
+    std::fs::write(d.0.join("hang"), "").unwrap();
+    until("restarted", || get(&s, "ha").last_exit.is_some()).await;
+    s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_short_of_memory_gives_its_modules_time() {
+    let d = Dir::new();
+    let pressure = d.0.join("pressure");
+    let short = |full: &str| std::fs::write(&pressure, format!("some avg10=95.00 avg60=9.00 avg300=1.00 total=9\nfull avg10={full} avg60=9.00 avg300=1.00 total=9\n")).unwrap();
+    let start = |secs| {
+        let mut c = config(vec![with_health(module("slow", &["deaf".into(), d.arg("hang", "hang")]))]);
+        (c.policy.stop_grace_secs, c.policy.starved_secs, c.policy.pressure) = (0.3, secs, pressure.clone());
+        Supervisor::start(c, &d.0).unwrap()
+    };
+    short("60.00");
+    let s = start(60.0);
+    until("running", || get(&s, "slow").state == State::Running).await;
+    let old = get(&s, "slow").pid;
+    std::fs::write(d.0.join("hang"), "").unwrap();
+    until("seen", || get(&s, "slow").healthy == Some(false)).await;
+    // Five times what it takes without that.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let m = get(&s, "slow");
+    assert_eq!((m.pid, m.restarts, m.healthy), (old, 0, Some(false)));
+
+    // There is memory again and it goes on without answering: it was hung.
+    short("0.00");
+    until("restarted", || get(&s, "slow").restarts > 0).await;
+    std::fs::remove_file(d.0.join("hang")).unwrap();
+    s.shutdown().await;
+
+    // Nor is it waited for without end.
+    short("60.00");
+    let s = start(1.0);
+    until("running", || get(&s, "slow").state == State::Running).await;
+    std::fs::write(d.0.join("hang"), "").unwrap();
+    until("restarted", || get(&s, "slow").restarts > 0).await;
+    std::fs::remove_file(d.0.join("hang")).unwrap();
+    s.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn clean_and_forced_stop() {
     let d = Dir::new();

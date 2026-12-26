@@ -72,6 +72,7 @@ export function freeSpace(N, name = null) {
     list.length ? h("ul", { class: "plan" }, list) : h("p", {}, "No machine has disks there."),
     h("ul", { class: "plan" }, (l?.unused ?? []).some((v) => v.ours) && row("Volumes without a machine", plural((l.unused ?? []).filter((v) => v.ours).length, "volume"), btn("Look…", (e) => close(e, () => unused(N, l)), "plain")),
       row("Old backups", N.backups.beside_machines ? "They are on the same drive as the machines" : "Only if they are on that same drive", look(`${N.link}/backups`)),
+      !name && N.containers?.state === "ok" && row("Images and volumes of containers", "Those that no container uses, if they are on that same drive", look(`${N.link}/containers/images`)),
       row("Installation discs and images", "Those that are no longer used", look(`${N.link}/isos`)))], "Done", () => {}, { wide: true, only: true });
 }
 

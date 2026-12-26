@@ -38,7 +38,7 @@ fi
 dpkg --validate-version "$version"
 
 # oxhive-store is experimental and nothing uses its program yet, so it is not installed.
-binaries=(oxhive oxhive-vm oxhive-watch oxhive-advice oxhive-cluster oxhive-ha oxhive-placement oxhive-net oxhive-node oxhive-shares oxhive-update oxhive-volumes oxhive-folders oxhive-box oxhive-backup oxhive-far)
+binaries=(oxhive oxhive-vm oxhive-watch oxhive-advice oxhive-cluster oxhive-ha oxhive-balance oxhive-placement oxhive-net oxhive-front oxhive-node oxhive-devices oxhive-shares oxhive-update oxhive-volumes oxhive-folders oxhive-box oxhive-backup oxhive-far)
 for b in "${binaries[@]}"; do
     [ -x "$bin_dir/$b" ] || { echo "$bin_dir/$b is missing: run cargo build --release first" >&2; exit 1; }
 done
@@ -54,7 +54,7 @@ for b in "${binaries[@]}"; do
 done
 # The supervisor looks for the modules next to its real file.
 ln -s ../lib/oxhive/oxhive "$root/usr/bin/oxhive"
-for unit in oxhive.service oxhive-acme.service oxhive-acme.socket oxhive-machines.service oxhive-net.service oxhive-node.service oxhive-screen.service oxhive-shares.service oxhive-update.service oxhive-volumes.service oxhive-folders.service oxhive-box.service; do
+for unit in oxhive.service oxhive-acme.service oxhive-acme.socket oxhive-front.service oxhive-machines.service oxhive-net.service oxhive-node.service oxhive-devices.socket oxhive-devices.service oxhive-screen.service oxhive-shares.service oxhive-update.service oxhive-volumes.service oxhive-folders.service oxhive-box.service; do
     install -D -m 0644 "$here/systemd/$unit" "$root/usr/lib/systemd/system/$unit"
 done
 install -m 0755 "$here/screen/oxhive-screen" "$root/usr/lib/oxhive/oxhive-screen"
@@ -97,9 +97,9 @@ Version: $version
 Architecture: $(dpkg --print-architecture)
 Maintainer: Oxhive contributors <oxhive@localhost>
 Installed-Size: $size
-Depends: $libs, adduser, ca-certificates, init-system-helpers, qemu-system-x86, qemu-utils
+Depends: $libs, adduser, ca-certificates, init-system-helpers, qemu-system-x86 (>= 1:8.2), qemu-utils, tzdata
 Recommends: ovmf, smartmontools, swtpm
-Suggests: qemu-system-arm, qemu-efi-aarch64, iproute2, nftables, lvm2, thin-provisioning-tools, zfsutils-linux, runc, dmsetup, xz-utils, virtiofsd
+Suggests: qemu-system-arm (>= 1:8.2), qemu-efi-aarch64, iproute2, nftables, lvm2, thin-provisioning-tools, zfsutils-linux, runc, dmsetup, xz-utils, virtiofsd
 Section: admin
 Oxhive-Data: $data
 Oxhive-Store-Data: $store

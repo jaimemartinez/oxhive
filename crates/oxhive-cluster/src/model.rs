@@ -18,6 +18,13 @@ pub const MAX_RECORD: usize = 64 * 1024;
 pub const MAX_RECORDS: usize = 8192;
 /// All of them together: the state is rewritten and may be sent whole.
 pub const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
+/// The record with the nodes that were taken out for ever. A removal is a record and not an entry of its own, so that
+/// every version can apply it.
+pub const REMOVED: &str = "cluster-removed";
+/// The record that says which log this is, for the disks that two clusters may see.
+pub const LOG: &str = "cluster-log";
+/// Machines are leased under names that begin so.
+pub const MACHINE_LEASE: &str = "ha-vm-";
 pub const MIN_DURATION: Duration = Duration::from_secs(1);
 pub const MAX_DURATION: Duration = Duration::from_secs(600);
 
@@ -148,6 +155,59 @@ pub struct Record {
     pub version: u64,
 }
 
+/// A node that was removed. Its key tells who it is if it comes back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gone {
+    pub id: u64,
+    pub name: String,
+    pub key: PublicKey,
+    pub by: String,
+    /// Unix seconds, by the clock of the leader.
+    pub at: u64,
+}
+
+/// The record `cluster-log`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LogName {
+    pub id: String,
+    /// It goes on from another log, that others may still have. The version of the record is where it begins.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alone: Option<Alone>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Alone {
+    pub by: String,
+    /// Unix seconds.
+    pub at: u64,
+}
+
+impl LogName {
+    pub fn new(alone: Option<Alone>) -> Self {
+        Self { id: to_hex(&crate::identity::random_bytes::<16>()), alone }
+    }
+}
+
+/// What removing a node would do to the majority, and why it cannot be done.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Removal {
+    pub votes: usize,
+    pub votes_after: usize,
+    /// Of those that would be left.
+    pub answering: usize,
+    /// Whether it does itself.
+    pub answers: bool,
+    /// It is refused only because it has to be emptied first.
+    pub busy: bool,
+    /// Names of the ones that do not answer, whose version is not known.
+    pub off: Vec<String>,
+    /// Removed ones still take a place each.
+    pub places_taken: usize,
+    pub places: usize,
+    pub refused: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Command {
     Register { data: NodeSpec, key: PublicKey },
@@ -264,6 +324,79 @@ impl Data {
             },
             Command::Record { key, value, expect } => self.record(index, key, value.as_deref(), *expect),
         }
+    }
+
+    /// Which log this is. Empty if only earlier versions have led it.
+    pub fn log(&self) -> LogName {
+        self.records.get(LOG).and_then(|r| serde_json::from_str(&r.value).ok()).unwrap_or_default()
+    }
+
+    /// Of a log that has no name, or that begins from another one.
+    pub fn name_log(&self, name: &LogName) -> Command {
+        let value = serde_json::to_string(name).expect("text and numbers");
+        Command::Record { key: LOG.into(), value: Some(value), expect: self.records.get(LOG).map_or(0, |r| r.version) }
+    }
+
+    pub fn gone(&self) -> Vec<Gone> {
+        // Only this module writes it.
+        self.records.get(REMOVED).and_then(|r| serde_json::from_str(&r.value).ok()).unwrap_or_default()
+    }
+
+    /// The nodes there are, without the ones removed: no entry of the log deletes those from `nodes`.
+    pub fn present(&self) -> BTreeMap<u64, NodeInfo> {
+        let gone = self.gone();
+        self.nodes.iter().filter(|(id, _)| !gone.iter().any(|g| g.id == **id)).map(|(id, n)| (*id, n.clone())).collect()
+    }
+
+    /// Judged with the ones removed before, whether they still vote or not. `held`: whether a lease has not ended yet.
+    pub fn removal(&self, node: u64, voters: &BTreeSet<u64>, answers: impl Fn(u64) -> bool, held: impl Fn(&Lease) -> bool) -> Removal {
+        let present = self.present();
+        let votes = voters.iter().filter(|v| present.contains_key(v)).count();
+        let left: Vec<u64> = voters.iter().copied().filter(|v| *v != node && present.contains_key(v)).collect();
+        let answering = left.iter().filter(|v| answers(**v)).count();
+        let name = |id: u64| present.get(&id).map_or(format!("node {id}"), |n| n.data.name.clone());
+        let mut busy = false;
+        let refused = if !present.contains_key(&node) {
+            Some(if self.nodes.contains_key(&node) { "that node was already removed".into() } else { format!("there is no node {node}") })
+        } else if left.is_empty() {
+            Some(format!("{} is the only one that votes", name(node)))
+        } else if answering * 2 <= left.len() {
+            let quiet: Vec<_> = left.iter().filter(|v| !answers(**v)).map(|v| name(*v)).collect();
+            Some(format!("without {} there would be {} that vote, and only {answering} would answer, which is not a majority. No answer from {}", name(node), left.len(), quiet.join(", ")))
+        } else if answers(node) && self.leases.values().any(|l| l.node == node && l.vm.starts_with(MACHINE_LEASE) && held(l)) {
+            busy = true;
+            Some(format!("{} still has protected machines: it has to be emptied first", name(node)))
+        } else if answers(node) && let Some(m) = self.without_lease(node) {
+            busy = true;
+            Some(format!("{m} runs on {} without being protected, because it is being moved or is about to be protected, and nobody else would start it: wait until that ends, and empty the node first", name(node)))
+        } else {
+            None
+        };
+        let off = present.values().filter(|n| n.id != node && !answers(n.id)).map(|n| n.data.name.clone()).collect();
+        Removal { votes, votes_after: left.len(), answering, answers: answers(node), busy, off, places_taken: self.nodes.len() - present.len(), places: MAX_NODES, refused }
+    }
+
+    /// A machine of high availability that runs there and has no lease, as while it is moved. Nobody starts it elsewhere, so if its node
+    /// left now it would be left to nobody.
+    fn without_lease(&self, node: u64) -> Option<String> {
+        let of = |r: &Record| serde_json::from_str::<serde_json::Value>(&r.value).ok().filter(|m| m["target"] == node && m["armed"] == false && !m["running"].is_null());
+        let m = self.records.iter().filter(|(k, _)| k.starts_with(MACHINE_LEASE)).find_map(|(_, r)| of(r))?;
+        Some(m["name"].as_str().unwrap_or("a protected machine").into())
+    }
+
+    /// Written over the version that was read, so that of two at once the second is judged again.
+    pub fn remove(&self, node: u64, by: &str, at: u64) -> Option<Command> {
+        self.remove_all(&[node], by, at)
+    }
+
+    pub fn remove_all(&self, nodes: &[u64], by: &str, at: u64) -> Option<Command> {
+        let mut gone = self.gone();
+        for node in nodes {
+            let n = self.nodes.get(node)?;
+            gone.push(Gone { id: *node, name: n.data.name.clone(), key: n.key, by: by.chars().filter(|c| !c.is_control()).take(64).collect(), at });
+        }
+        let value = serde_json::to_string(&gone).ok()?;
+        Some(Command::Record { key: REMOVED.into(), value: Some(value), expect: self.records.get(REMOVED).map_or(0, |r| r.version) })
     }
 
     fn register(&mut self, index: u64, data: &NodeSpec, key: PublicKey, voters: &BTreeSet<u64>) -> Outcome {
@@ -385,6 +518,41 @@ mod tests {
         assert!(!e.nodes.contains_key(&3));
         assert!(matches!(register(&mut e, 10, 2, &[1, 9]), Outcome::Rejection(_)));
         assert!(matches!(register(&mut e, 11, 1, &[1, 9]), Outcome::Rejection(_)));
+    }
+
+    #[test]
+    fn a_removal_is_judged_with_those_before() {
+        let mut e = Data::default();
+        for i in 1..=5 {
+            register(&mut e, i, i as u8, &[]);
+        }
+        let voters: BTreeSet<u64> = (1..=5).collect();
+        let judge = |e: &Data, node, up: &[u64]| e.removal(node, &voters, |n| up.contains(&n), |_| true);
+        assert_eq!(judge(&e, 5, &[1, 2, 3]).refused, None);
+        assert!(judge(&e, 1, &[1, 2, 3]).refused.unwrap().contains("not a majority"));
+        assert!(judge(&e, 9, &[1, 2, 3]).refused.is_some());
+        let (first, second) = (e.remove(5, "ana", 7).unwrap(), e.remove(4, "luis", 7).unwrap());
+        assert!(matches!(e.apply(10, &first, &voters), Outcome::Record(_)));
+        assert!(matches!(e.apply(11, &second, &voters), Outcome::Rejection(_)), "it has not seen the first");
+        // Although 5 still votes.
+        let r = judge(&e, 4, &[1, 2, 3]);
+        assert_eq!((r.votes, r.votes_after, r.answering, r.refused), (4, 3, 3, None));
+        assert!(judge(&e, 5, &[1, 2, 3]).refused.unwrap().contains("already"));
+        assert_eq!(e.present().len(), 4);
+        // One that answers has to be empty.
+        e.apply(12, &Command::Grant { vm: "ha-vm-1".into(), node: 2, duration_ms: 1000, expired: None }, &voters);
+        assert!(judge(&e, 2, &[1, 2, 3, 4]).refused.unwrap().contains("emptied"));
+        assert_eq!(judge(&e, 2, &[1, 3, 4]).refused, None);
+        // Also of one without a lease, as while it is moved.
+        let mut put = |i, expect, armed: bool| {
+            let value = serde_json::json!({ "name": "db", "target": 3, "armed": armed, "running": 9 }).to_string();
+            assert_eq!(e.apply(i, &Command::Record { key: "ha-vm-2".into(), value: Some(value), expect }, &voters), Outcome::Record(i));
+            [&[1, 2, 3, 4][..], &[1, 2, 4]].map(|up| judge(&e, 3, up))
+        };
+        let [up, lost] = put(13, 0, false);
+        assert!(up.busy && up.refused.unwrap().starts_with("db runs on n3 without being protected"));
+        assert_eq!(lost.refused, None);
+        assert_eq!(put(14, 13, true).map(|r| r.refused), [None, None]);
     }
 
     #[test]

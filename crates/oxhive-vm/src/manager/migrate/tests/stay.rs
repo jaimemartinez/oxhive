@@ -3,13 +3,13 @@
 
 use super::*;
 
-struct Shared {
-    lab: Lab,
+pub(super) struct Shared {
+    pub(super) lab: Lab,
     folder: PathBuf,
 }
 
 impl Shared {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let lab = Lab::new();
         let folder = lab.a.data.with_extension("shared");
         std::fs::create_dir(&folder).unwrap();
@@ -22,7 +22,7 @@ impl Shared {
         Self { lab, folder }
     }
 
-    fn trip(&self) -> Trip {
+    pub(super) fn trip(&self) -> Trip {
         Trip { disks: Some(Disks::Stay), ..self.lab.trip() }
     }
 
@@ -82,6 +82,65 @@ fn a_running_machine_moves_and_its_disks_stay() {
     // It is of that node in everything, also to delete it.
     s.lab.b.run(s.lab.b.m().delete(VM)).unwrap();
     until("its disks are gone", || { s.lab.b.run(s.lab.b.m().clean_leftovers()); s.files().is_empty() });
+}
+
+/// Of 4 GiB, 64 MiB of it full, at 100 MiB/s, with drives that take 1.5 s in both nodes. Nothing is checked, it is to be read.
+#[test]
+#[ignore = "a measurement"]
+fn what_a_large_idle_machine_waits_for() {
+    for (slow, when) in [(false, None), (true, Some(When::LastSecond)), (true, None)] {
+        let lab = Lab::new();
+        let copied = idle_move(&lab, Trip { limit_mib: Some(100), ..lab.trip() }, NOISE, 4096, (slow, slow), when).0;
+        let s = Shared::new();
+        let shared = idle_move(&s.lab, Trip { limit_mib: Some(100), ..s.trip() }, NOISE, 4096, (slow, slow), when).0;
+        println!("4 GiB, slow drives {slow}, recorded {when:?}: copied {copied} ms, shared {shared} ms");
+    }
+}
+
+/// How long a loss of power in both nodes would leave to a person, with 1 Gbit/s, copied disks and 1424 of 1536 MiB full.
+#[test]
+#[ignore = "a measurement"]
+fn how_long_a_move_stays_promised() {
+    let mut full = NOISE.to_vec();
+    full[0x2b..0x2f].copy_from_slice(&[0, 0, 0, 0x16]);
+    for _ in 0..3 {
+        let lab = Lab::new();
+        idle_move(&lab, Trip { limit_mib: Some(118), ..lab.trip() }, &full, 1536, (false, false), None);
+    }
+}
+
+#[test]
+fn the_worst_of_the_last_moves_there_is_what_counts() {
+    use super::super::stay::Reopened;
+    let (mut r, day) = (Reopened::default(), 86_400);
+    r.add("n nas".into(), 0, 5000.0);
+    r.add("n nas".into(), 20 * day, 1355.0);
+    r.add("n nas".into(), 20 * day, 390.0);
+    r.add("m nas".into(), 20 * day, 47.0);
+    assert_eq!((r.worst("n nas", 20 * day), r.worst("n nas", 31 * day), r.worst("m nas", 31 * day), r.worst("x nas", day)), (5000.0, 1355.0, 47.0, 0.0));
+    (0..10).for_each(|_| r.add("n nas".into(), 31 * day, 80.0));
+    assert_eq!(r.worst("n nas", 31 * day), 80.0, "after ten good ones the bad one is forgotten");
+}
+
+#[test]
+fn what_the_disks_took_to_open_is_told_before_the_next_move() {
+    let s = Shared::new();
+    s.lab.start();
+    let (m, to) = (s.lab.a.m().clone(), s.lab.b_print());
+    let vm = m.entry(VM).unwrap().vm();
+    let ask = || s.lab.a.run(m.check_migration(VM, &to, None, Some(Disks::Stay))).unwrap();
+    assert!(ask()["reopen_ms"].as_u64().unwrap() < 1355, "{}", ask());
+    s.lab.a.run(m.note_reopening(&to, &vm, Duration::from_millis(1355)));
+    assert!(ask()["reopen_ms"].as_u64().unwrap() >= 1355, "{}", ask());
+    let (state, text) = s.lab.result(s.lab.launch(Trip { pause_ms: Some(300), ..s.trip() }));
+    assert!(state == State::Error && text.contains("by the last moves there"), "{text}");
+    // Who asks for nothing goes all the same, and what it really took is noted too.
+    let file = s.lab.a.data.join("reopened.json");
+    let noted = || std::fs::read_to_string(&file).unwrap().matches('[').count();
+    let had = noted();
+    let (state, text) = s.lab.result(s.lab.launch(s.trip()));
+    assert_eq!(state, State::Ok, "{text}");
+    assert_eq!(noted(), had + 1);
 }
 
 #[test]
@@ -161,6 +220,168 @@ fn nodes_without_power_need_nobody_to_decide() {
     for p in ["source armed*", "source ready*", "source handed", "target resumed"] {
         fault(p, PowerBoth, SourceOff);
     }
+}
+
+#[test]
+fn what_the_drive_takes_to_open_the_disks_is_part_of_the_pause() {
+    let s = Shared::new();
+    s.lab.start();
+    let look = || s.lab.a.run(s.lab.a.m().check_migration(VM, &s.lab.b_print(), None, Some(Disks::Stay))).unwrap();
+    let r = look();
+    assert!(r["reasons"] == json!([]) && r["reopen_ms"].as_u64().is_some_and(|ms| ms < 200), "{r}");
+    LAG.lock().unwrap().push((s.lab.b.data.clone(), 20.0));
+    assert_eq!(look()["reopen_ms"], 640, "two disks");
+    let err = s.lab.a.run(s.lab.a.m().migrate(VM, Trip { pause_ms: Some(700), ..s.trip() })).unwrap_err().message;
+    assert!(err.contains("640 ms to open its disks") && err.contains("Allow at least 820"), "{err}");
+    assert!(s.lab.a.m().entry(VM).unwrap().require_here().is_ok());
+    // Nobody chose how long.
+    let (state, text) = s.lab.result(s.lab.launch(Trip { pause_ms: None, ..s.trip() }));
+    LAG.lock().unwrap().retain(|(d, _)| *d != s.lab.b.data);
+    assert_eq!(state, State::Ok, "{text}");
+    s.lab.settled();
+    until("what it was measured with is gone", || {
+        let servers = std::fs::read_dir(s.folder.join("oxhive-disks")).unwrap().flatten();
+        servers.flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten()).all(|f| !f.file_name().to_string_lossy().starts_with("move-"))
+    });
+}
+
+const GOOD: &[u8] = b"QFI\xfb";
+const BAD: &[u8] = b"XXXX";
+
+/// Its header, which is what QEMU looks at when it opens it.
+fn head(file: &Path, what: &[u8]) {
+    use std::io::Write;
+    let mut f = std::fs::File::options().write(true).open(file).unwrap();
+    f.write_all(what).unwrap();
+    f.sync_all().unwrap();
+}
+
+/// Takes a move to where the machine is already of the target, and spoils some of its disks. Also what they all had.
+fn spoiled(s: &Shared, which: &[usize], point: &'static str) -> (u64, Vec<PathBuf>, Vec<Vec<u8>>, Gate) {
+    let gate = s.lab.b.gate("target owned");
+    let id = s.lab.launch(s.trip());
+    s.lab.reaches(&gate, id);
+    let files: Vec<_> = s.files().into_iter().map(|f| f.0).collect();
+    let had = files.iter().map(|f| std::fs::read(f).unwrap()).collect();
+    which.iter().for_each(|i| head(&files[*i], BAD));
+    let next = s.lab.b.gate(point);
+    gate.open.send_replace(true);
+    s.lab.reaches(&next, id);
+    assert_eq!(s.lab.running(), 0, "it runs without a disk");
+    which.iter().for_each(|i| head(&files[*i], GOOD));
+    (id, files, had, next)
+}
+
+/// Also the disks that its QEMU had opened well before the bad one are as they were, byte by byte.
+#[test]
+fn a_machine_that_loses_a_disk_on_arrival_goes_on_at_the_source_with_its_memory() {
+    for which in [&[1][..], &[0], &[0, 1]] {
+        let s = Shared::new();
+        s.lab.start();
+        let before = s.lab.a.number();
+        let old = s.lab.a.qemu().unwrap().pid;
+        let (id, files, had, gate) = spoiled(&s, which, "target refused");
+        assert!(s.lab.b.qemu().is_none(), "its QEMU is still there");
+        assert!(files.iter().zip(&had).all(|(f, b)| std::fs::read(f).unwrap() == *b), "{which:?}: the target changed a disk");
+        gate.open.send_replace(true);
+        let (state, told) = s.lab.result(id);
+        assert!(state == State::Error && told.contains("The other node could not start the machine: QEMU could not open disk ") && told.contains("goes on at this node"), "{told}");
+        assert!(std::ptr::eq(s.lab.settled(), &s.lab.a));
+        assert_eq!(s.lab.a.qemu().map(|q| q.pid), Some(old), "it is not the same one, with its memory");
+        s.lab.check_clean(&s.lab.a);
+        s.lab.check_numbers(&s.lab.a, before);
+    }
+}
+
+/// The record is on the disk before anybody is told: without it, the target would believe that the machine is its own.
+#[test]
+fn a_target_that_gave_it_back_does_not_forget_it_without_power() {
+    let mut s = Shared::new();
+    s.lab.start();
+    let before = s.lab.a.number();
+    let (id, .., gate) = spoiled(&s, &[1], "target refused");
+    s.lab.b.lose_power();
+    gate.open.send_replace(true);
+    s.lab.b.open();
+    s.lab.result(id);
+    assert!(std::ptr::eq(s.lab.settled(), &s.lab.a));
+    until("it goes on", || s.lab.running() == 1);
+    s.lab.check_numbers(&s.lab.a, before);
+}
+
+/// Until it is written down nobody knows that it did not run, so it counts as if it had.
+#[test]
+fn a_target_that_forgets_that_it_did_not_run_keeps_it_off() {
+    for power in [false, true] {
+        let mut s = Shared::new();
+        s.lab.start();
+        let before = s.lab.a.number();
+        let (id, .., gate) = spoiled(&s, &[1], "target failed");
+        if power { s.lab.b.lose_power() } else { s.lab.b.kill() }
+        gate.open.send_replace(true);
+        s.lab.b.open();
+        s.lab.result(id);
+        assert!(std::ptr::eq(s.lab.settled(), &s.lab.b), "power {power}");
+        assert_eq!(s.lab.running(), 0, "power {power}");
+        s.lab.check_disk(&s.lab.b, before);
+    }
+}
+
+/// The source would lose the disk as the target did, and with it the only memory that is left.
+#[test]
+fn the_source_waits_with_its_memory_for_a_disk_that_cannot_be_read() {
+    let s = Shared::new();
+    s.lab.start();
+    let before = s.lab.a.number();
+    let (id, files, _, gate) = spoiled(&s, &[1], "target refused");
+    head(&files[1], BAD);
+    gate.open.send_replace(true);
+    let (state, told) = s.lab.result(id);
+    assert!(state == State::Error && told.contains("cannot be read") && told.contains("Go on here"), "{told}");
+    let a = &s.lab.a;
+    let view = || a.m().nodes_view()["moves"][0].clone();
+    assert!(view()["decide"] == true && view()["stage"] == "kept", "{}", view());
+    let (old, mid) = (a.qemu().unwrap().pid, view()["id"].as_str().unwrap().to_string());
+    // It tries by itself meanwhile, and a person too.
+    std::thread::sleep(RETRY * 3);
+    assert!(a.run(a.m().decide(&mid, true)).is_err_and(|e| e.message.contains("cannot be read")));
+    assert_eq!((a.qemu().map(|q| q.pid), s.lab.running()), (Some(old), 0));
+    head(&files[1], GOOD);
+    until("it goes on by itself", || s.lab.running() == 1);
+    assert_eq!(a.qemu().map(|q| q.pid), Some(old));
+    assert!(std::ptr::eq(s.lab.settled(), a));
+    s.lab.check_numbers(a, before);
+}
+
+/// QEMU does not open again a disk that failed it once, but accepts the next `cont`. Here the server of the target
+/// is another one since it asked, and does not know what the first answer was.
+#[test]
+fn a_machine_that_lost_a_disk_on_arrival_does_not_run_without_it() {
+    let mut s = Shared::new();
+    s.lab.start();
+    let (gate, before) = (s.lab.b.gate("target owned"), s.lab.a.number());
+    let id = s.lab.launch(s.trip());
+    s.lab.reaches(&gate, id);
+    let all: Vec<_> = s.files().into_iter().map(|f| f.0).collect();
+    let write = |what: &[u8]| all.iter().for_each(|f| head(f, what));
+    s.lab.b.kill();
+    write(BAD);
+    gate.open.send_replace(true);
+    s.lab.b.open();
+    let lost = || s.lab.b.m().view(VM).ok().and_then(|v| v.lost);
+    until("it is known that it lost a disk", || { assert_ne!(s.lab.b.run(s.lab.b.status()).as_deref(), Some("running")); lost().is_some() });
+    let (state, told) = s.lab.result(id);
+    assert!(state == State::Error && told.contains("It moved, but it is off at b: QEMU could not open disk "), "{told}");
+    // The drive is well again.
+    write(GOOD);
+    assert!(std::ptr::eq(s.lab.settled(), &s.lab.b));
+    assert_eq!(s.lab.running(), 0);
+    let why = lost().unwrap();
+    assert!(why.contains("could not open disk ") && s.lab.b.m().view(VM).unwrap().status == "stopped", "{why}");
+    s.lab.b.run(s.lab.b.m().start(VM)).unwrap();
+    assert_eq!(lost(), None);
+    s.lab.b.run(s.lab.b.m().stop(VM)).unwrap();
+    s.lab.check_disk(&s.lab.b, before);
 }
 
 /// Stops the move at a point of the target, and that node goes down.
@@ -313,6 +534,11 @@ fn two_nodes_that_an_nfs_server_takes_for_one_do_not_share_disks() {
     assert!(v["stay"].is_null() && v["reasons"] == json!([]) && v["why_copied"].as_str().is_some_and(|w| w.contains("both are called one")), "{v}");
     let v = ask(&name("one"), &name("one"), Some(Disks::Stay));
     assert!(v["reasons"].to_string().contains("both are called one"), "{v}");
+    // Maintenance asks this.
+    let m = s.lab.a.m();
+    let peer = m.nodes.peer(&s.lab.b_print()).unwrap().name;
+    let v = s.lab.a.run(m.ha_can_move(VM, &peer));
+    assert!(v["yes"] == false && v["why"].as_str().unwrap().contains("both are called one"), "{v}");
     // Nor if nobody looked before.
     s.lab.start();
     let e = s.lab.a.run(s.lab.a.m().migrate(VM, s.trip())).unwrap_err();

@@ -97,6 +97,8 @@ const LOOK: Duration = Duration::from_secs(3);
 const SILENT: u32 = 200;
 const TO_UPDATE: u32 = 1200;
 const TO_EMPTY: u32 = 2400;
+/// How many plans are asked for while something is not known. Each one already waits 20 s for it.
+const TO_DECIDE: u32 = 15;
 
 type Step<T = ()> = std::result::Result<T, String>;
 
@@ -124,6 +126,8 @@ async fn maintenance(n: &impl Net, node: &Option<String>) -> Step<Option<(u64, O
         Some("ok") => {
             let d = &v["ha"]["data"];
             let id = d["node"].as_u64().ok_or("the answer of its high availability is not understood")?;
+            // RULE: until it has read the cluster it says that nothing is in maintenance, and that is not an end.
+            if id == 0 { return Err("its high availability has just started and has not read the cluster yet".into()) }
             Ok(Some((id, d["maintenance"][id.to_string()]["phase"].as_str().map(str::to_owned))))
         }
         _ => Err(format!("its high availability does not answer: {}", v["ha"]["message"].as_str().unwrap_or("?"))),
@@ -185,12 +189,33 @@ async fn one(n: &impl Net, r: &mut Rollout, i: usize) -> Step {
 
 async fn empty(n: &impl Net, r: &mut Rollout, i: usize) -> Step {
     let node = r.nodes[i].node.clone();
-    let Some((_, phase)) = maintenance(n, &node).await? else { return Ok(()) };
+    let mut left = 20;
+    let known = loop {
+        match maintenance(n, &node).await {
+            Err(_) if left > 0 => left -= 1,
+            r => break r?,
+        }
+        n.wait(LOOK).await;
+    };
+    let Some((_, phase)) = known else { return Ok(()) };
     if phase.is_none() {
-        let plan = n.ask(&node, Method::POST, "/ha/plan", None).await?;
-        let texts = |k: &str| plan[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
-        let no = [texts("blockers"), texts("risks")].concat();
-        if !no.is_empty() { return Err(format!("it cannot be emptied: {}", no.join(". "))) }
+        let mut left = TO_DECIDE;
+        let plan = loop {
+            let plan = n.ask(&node, Method::POST, "/ha/plan", None).await?;
+            let texts = |k: &str| plan[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
+            let no = [texts("blockers"), texts("risks")].concat();
+            if !no.is_empty() { return Err(format!("it cannot be emptied: {}", no.join(". "))) }
+            let unknown: Vec<&str> = plan["undecided"].as_array().into_iter().flatten().filter_map(|d| d["text"].as_str()).collect();
+            if unknown.is_empty() { break plan }
+            left -= 1;
+            if left == 0 { return Err(format!("it cannot be emptied, because it is not known {}", unknown.join(", nor "))) }
+            n.wait(LOOK).await;
+        };
+        // RULE: nobody is asked here whether a machine may stop. The steps say it in every version, also those without `stops`.
+        let stops: Vec<&str> = plan["steps"].as_array().into_iter().flatten().filter(|s| s["how"] == "restart").filter_map(|s| s["text"].as_str()).collect();
+        if !stops.is_empty() {
+            return Err(format!("machines would have to be shut down to empty it, and an update of all the nodes does not do that: {}. Empty it on its own page, where that is accepted, and begin again", stops.join(". ")));
+        }
         // Before, so that it is known after a cut. Ending one that did not begin does no harm.
         r.nodes[i].ours = true;
         to(n, r, i, Stage::Emptying)?;
@@ -454,7 +479,13 @@ mod tests {
         breaks: bool,
         maintenance: Option<&'static str>,
         blockers: Vec<&'static str>,
+        /// It would shut a machine down.
+        stops: bool,
+        /// Plans in which something is not known yet.
+        late: u32,
         lost: bool,
+        /// Looks until its high availability has read the cluster.
+        blank: u32,
     }
 
     #[derive(Default)]
@@ -484,17 +515,26 @@ mod tests {
                 "/updates" => {
                     if o.phase == "restarting" {
                         if o.left > 0 { o.left -= 1; return Err(No { status: None, message: "restarting".into() }) }
-                        if o.breaks { o.phase = "returned".into() } else { (o.phase, o.installed, o.ready) = ("done".into(), "2".into(), false) }
+                        if o.breaks { o.phase = "returned".into() } else { (o.phase, o.installed, o.ready, o.blank) = ("done".into(), "2".into(), false, 2) }
                     }
                     json!({ "state": "ok", "data": { "installed": { "version": o.installed, "data": 1 }, "ready": o.ready.then(|| json!({ "version": "2", "data": 1 })), "keys": 1, "job": { "phase": o.phase, "why": "x" } } })
+                }
+                "/ha" if o.blank > 0 => {
+                    o.blank -= 1;
+                    json!({ "ha": { "state": "ok", "data": { "node": 0, "maintenance": {} } } })
                 }
                 "/ha" => {
                     let seen = o.maintenance;
                     if seen == Some("draining") { o.maintenance = Some("ready") }
                     json!({ "ha": { "state": "ok", "data": { "node": 1, "maintenance": seen.map_or(json!({}), |p| json!({ "1": { "phase": p } })) } } })
                 }
-                "/ha/plan" => json!({ "id": "p", "blockers": o.blockers, "risks": [] }),
-                "/ha/maintenance" => { o.maintenance = Some("draining"); Value::Null }
+                "/ha/plan" => {
+                    let late = o.late > 0;
+                    o.late = o.late.saturating_sub(1);
+                    let steps = if o.stops { json!([{ "id": 1, "how": "restart", "text": "shut down db (1) and start it on b" }]) } else { json!([]) };
+                    json!({ "id": "p", "blockers": o.blockers, "risks": [], "steps": steps, "undecided": if late { json!([{ "id": 1, "text": "whether db (1) can be moved" }]) } else { json!([]) } })
+                }
+                "/ha/maintenance" => { (o.maintenance, o.blank) = (Some("draining"), 1); Value::Null }
                 "/ha/maintenance/1" => { o.maintenance = None; Value::Null }
                 "/updates/start" => {
                     if !o.ready { return Err(no(409, "it is not there")) }
@@ -546,6 +586,24 @@ mod tests {
         assert_eq!(starts, ["a", "b", "me"]);
     }
 
+    /// Its high availability restarts with the update, and at first it says that nothing is in maintenance.
+    #[tokio::test]
+    async fn an_answer_of_before_reading_the_cluster_ends_no_maintenance() {
+        let (f, mut r) = world(|w| {
+            let a = w.nodes.get_mut("a").unwrap();
+            (a.maintenance, a.blank, a.installed) = (Some("ready"), 3, "2".into());
+        });
+        (r.nodes[0].stage, r.nodes[0].ours) = (Stage::Ending, true);
+        one(&f, &mut r, 0).await.unwrap();
+        assert!(!r.nodes[0].ours && f.0.lock().unwrap().nodes["a"].maintenance.is_none());
+        // Nor while it is emptied, and with one that never reads it nothing begins.
+        f.0.lock().unwrap().nodes.get_mut("b").unwrap().blank = 3;
+        empty(&f, &mut r, 1).await.unwrap();
+        assert_eq!(f.0.lock().unwrap().nodes["b"].maintenance, Some("ready"));
+        f.0.lock().unwrap().nodes.get_mut("me").unwrap().blank = u32::MAX;
+        assert!(empty(&f, &mut r, 2).await.unwrap_err().contains("has not read the cluster yet") && !r.nodes[2].ours);
+    }
+
     #[tokio::test]
     async fn stops_at_the_first_problem() {
         let (f, r) = world(|w| w.nodes.get_mut("b").unwrap().breaks = true);
@@ -558,6 +616,16 @@ mod tests {
         let (f, r) = world(|w| w.nodes.get_mut("a").unwrap().blockers = vec!["db cannot move"]);
         let r = run(&f, r).await.unwrap();
         assert!(r.nodes[0].why.as_ref().unwrap().contains("db cannot move") && f.0.into_inner().unwrap().nodes["a"].maintenance.is_none(), "{r:?}");
+
+        // Nobody accepted here that a machine stops, nor is what is not known taken for that.
+        let (f, r) = world(|w| w.nodes.get_mut("a").unwrap().stops = true);
+        let r = run(&f, r).await.unwrap();
+        assert!(r.nodes[0].why.as_ref().unwrap().contains("shut down db (1)") && !f.0.into_inner().unwrap().log.iter().any(|l| l.ends_with("/ha/maintenance")), "{r:?}");
+        let (f, r) = world(|w| w.nodes.get_mut("a").unwrap().late = u32::MAX);
+        let r = run(&f, r).await.unwrap();
+        assert!(r.nodes[0].why.as_ref().unwrap().contains("not known whether db (1) can be moved") && !f.0.into_inner().unwrap().log.iter().any(|l| l.ends_with("/ha/maintenance")), "{r:?}");
+        let (f, r) = world(|w| w.nodes.get_mut("a").unwrap().late = 3);
+        assert_eq!(run(&f, r).await.unwrap().state, How::Done);
     }
 
     #[tokio::test]
