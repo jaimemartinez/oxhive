@@ -2,6 +2,7 @@
 // for whoever manages the users.
 
 import { api, ask, btn, bytes, date, field, h, openDialog, plural, state } from "./lib.js";
+import { unlessChanged } from "./together.js";
 import { table } from "./widgets.js";
 import { copyButton } from "./steps.js";
 import { fileFor, newKeys } from "./wireguard.js";
@@ -104,7 +105,7 @@ export function devicesPage(S) {
   const line = (k, ...c) => h("div", {}, h("dt", {}, k), h("dd", {}, c));
   const notes = h("ul", { class: "notes" }), panel = h("section", { class: "panel" }), open = h("section"), tools = h("div", { class: "tools" });
   const load = async () => { last = Date.now(); v = await api("/vpn"); draw(); };
-  const save = async (settings) => { try { late(await api("/vpn/settings", { method: "PUT", body: settings })); } finally { await load(); } };
+  const save = async (settings) => { try { late(await unlessChanged(v.revision, () => {})((q) => api(`/vpn/settings${q}`, { method: "PUT", body: settings }))); } finally { await load(); } };
 
   const edit = (on) => {
     const s = v.settings;

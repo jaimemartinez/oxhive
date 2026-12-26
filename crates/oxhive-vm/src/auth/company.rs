@@ -6,6 +6,7 @@
 //! keeps its access and its password, and the company account is just another way in.
 
 use super::*;
+use crate::manager::careful::still;
 use crate::audit::{Actor, Audit, Draft, Open, Outcome, actions};
 use crate::vpn::Kin;
 use crate::directory::{DirectorySettings, Look};
@@ -250,6 +251,7 @@ impl Auth {
     /// is changing them.
     pub fn set_company(&self, config: Option<Config>, by: &Identity) -> Result<()> {
         let mut s = self.state();
+        still(&self.oidc.shown()?)?;
         self.oidc.save(config)?;
         s.sessions.retain(|k, x| x.by != Some(By::Company) || Some(k) == by.session.as_ref());
         s.doubt(Kin::Provider);
@@ -261,6 +263,7 @@ impl Auth {
     /// The same as with the provider.
     pub fn set_directory(&self, config: Option<DirectorySettings>, by: &Identity) -> Result<()> {
         let mut s = self.state();
+        still(&self.directory.shown()?)?;
         self.directory.save(config)?;
         s.sessions.retain(|k, x| x.by != Some(By::Directory) || Some(k) == by.session.as_ref());
         s.doubt(Kin::Directory);

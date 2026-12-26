@@ -306,6 +306,25 @@ fn what_a_drive_that_failed_dropped_is_written_again() {
 }
 
 #[test]
+fn what_another_process_left_halfway_to_a_drive_that_fails_is_written_again() {
+    let lab = Lab::new();
+    let a = lab.open();
+    (0..20).for_each(|i| act(&a, &format!("n{i}")));
+    {
+        let mut log = a.log();
+        let path = log.current.take().unwrap().path;
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, vec![0; bytes.len()]).unwrap();
+        log.again = Some(Again { path, at: 0, bytes });
+    }
+    act(&a, "zoe");
+    a.close();
+    let r = lab.report();
+    assert!(r.sound() && r.torn == 0, "{r:?}");
+    assert!(std::fs::read_dir(&a.dir).unwrap().all(|f| f.unwrap().path().extension().is_none_or(|e| e != "new")));
+}
+
+#[test]
 fn many_at_once_wait_for_the_drive_and_each_one_is_there() {
     let lab = Lab::new();
     let a = lab.open();
@@ -362,6 +381,11 @@ fn hostile_names_stay_in_their_place() {
     assert_eq!(clean("a\r\nb\0\u{1b}[31m"), "a\\u{d}\\u{a}b\\u{0}\\u{1b}[31m");
     assert_eq!(clean("ana\u{202e}nimda\u{200b}"), "ana\\u{202e}nimda\\u{200b}");
     assert_eq!(clean("x oxh_0123"), "(hidden)");
+    assert_eq!(clean("https://ana:pass@word@store.example/x"), "https://(hidden)@store.example/x");
+    assert_eq!(clean("not to ana:hunter2@registry.example/app:1, but later"), "not to (hidden)@registry.example/app:1, but later");
+    for kept in ["ana@node-2", "ssh://ana@192.0.2.9:22", "registry.example:5000/app:1", &format!("app:1@sha256:{}", "ab".repeat(32))] {
+        assert_eq!(clean(kept), kept);
+    }
     assert_eq!(clean(&"ñ".repeat(5000)).chars().count(), MAX_TEXT + 1);
     assert_eq!(plain(&json!({ "a": 1 })), None);
     assert_eq!(plain(&json!([1, "a\nb", { "x": 1 }, [2, "c\n", null], []])), Some(json!([1, "a\\u{a}b", "2, c\\u{a}", "none"])));
@@ -375,7 +399,7 @@ fn hostile_names_stay_in_their_place() {
 
 /// Not a test of anything: `cargo test --release -- --ignored --nocapture cost`.
 #[test]
-#[ignore]
+#[ignore = "only measures"]
 fn cost() {
     let lab = Lab::new();
     let a = lab.open();

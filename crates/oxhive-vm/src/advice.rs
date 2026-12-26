@@ -2,6 +2,7 @@
 //! that only opens a few doors, and the bridge that takes its answers to the browser. It never
 //! does anything here: what it advises is asked for by a person, through the usual routes.
 
+use crate::manager::careful::{has_looked, mark, still};
 use crate::api::App;
 use crate::auth::Identity;
 use crate::error::{Error, Result};
@@ -44,12 +45,10 @@ pub fn reader(app: &App, headers: &HeaderMap, method: &str, path: &str) -> Optio
 pub fn bridge() -> Router<App> {
     Router::new()
         .route("/advice", get(async |State(a): State<App>| Json(show(&a, "/v1/advice").await)))
-        .route("/advice/costs", get(async |State(a): State<App>| Json(show(&a, "/v1/costs").await)))
+        .route("/advice/costs", get(async |State(a): State<App>| Json(costs(&a).await)))
         .route("/advice/report", get(report))
         .route("/advice/what-if", post(what_if))
-        .route("/advice/settings", put(async |State(a): State<App>, Json(s): Json<Value>| {
-            change(a, "change the prices and groups of the costs".into(), "PUT", "/v1/settings".into(), s).await
-        }))
+        .route("/advice/settings", put(set_costs))
         .route("/advice/refresh", post(refresh))
         .route("/advice/{key}/dismiss", post(dismiss).delete(async |State(a): State<App>, Path(key): Path<String>| {
             change(a, format!("bring back the advice {}", clean(&key)?), "DELETE", format!("/v1/advice/{}/dismiss", clean(&key)?), Value::Null).await
@@ -75,6 +74,32 @@ fn reach(app: &App) -> Result<(SocketAddr, String)> {
     Ok(access(app).ok_or_else(|| Error::not_found("The advice module is not running"))??)
 }
 
+/// With the revision of its settings, which the module does not know about.
+async fn costs(app: &App) -> Value {
+    let mut v = show(app, "/v1/costs").await;
+    if let Some(revision) = v.pointer("/data/settings").map(mark) {
+        v["data"]["revision"] = revision.into();
+    }
+    v
+}
+
+async fn set_costs(State(app): State<App>, Json(s): Json<Value>) -> Result<(StatusCode, Json<Value>)> {
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let (addr, token) = reach(&app)?;
+    Ok(app.run("change the prices and groups of the costs", None, |_| async move {
+        let _one = ONE.lock().await;
+        if has_looked() {
+            let (status, reply) = call(addr, "GET", "/v1/costs", &token, "", Duration::from_secs(5)).await?;
+            if !(200..300).contains(&status) {
+                return Err(refused(status, &reply));
+            }
+            still(&serde_json::from_slice::<Value>(&reply)?["settings"])?;
+        }
+        let (status, reply) = call(addr, "PUT", "/v1/settings", &token, &s.to_string(), Duration::from_secs(5)).await?;
+        if (200..300).contains(&status) { Ok(()) } else { Err(refused(status, &reply)) }
+    }))
+}
+
 async fn show(app: &App, path: &str) -> Value {
     match access(app) {
         None => json!({ "state": "absent" }),
@@ -88,6 +113,13 @@ fn refused(status: u16, reply: &[u8]) -> Error {
     let message = serde_json::from_slice::<Value>(reply).ok().and_then(|v| v["message"].as_str().map(str::to_owned));
     let status = if status == 400 { StatusCode::BAD_REQUEST } else { StatusCode::BAD_GATEWAY };
     Error { status, message: message.unwrap_or_else(|| "The advice module did not understand it".into()) }
+}
+
+/// What machines of some sizes would cost. Nothing if the module is not there, or is of before it knew.
+pub(crate) async fn price(app: &App, sizes: &Value) -> Option<Value> {
+    let (addr, token) = access(app)?.ok()?;
+    let (status, reply) = call(addr, "POST", "/v1/price", &token, &sizes.to_string(), Duration::from_secs(5)).await.ok()?;
+    if status == 200 { serde_json::from_slice(&reply).ok() } else { None }
 }
 
 /// It changes nothing, so it answers at once and is not a task.

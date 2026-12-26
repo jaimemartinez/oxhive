@@ -1,6 +1,7 @@
 // The snapshots of a machine, the rule that makes and deletes them, and suspending it.
 
 import { api, ask, attempt, btn, bytes, date, duration, field, h, openDialog, plural, run, select } from "./lib.js";
+import { unlessChanged } from "./together.js";
 import { menuButton } from "./widgets.js";
 import { beyond, can } from "./users.js";
 import { reached } from "./nodes.js";
@@ -14,7 +15,7 @@ const WHY = {
 };
 const every = (n) => (n === 1 ? "every hour" : n === 24 ? "every day" : n % 24 === 0 ? `every ${n / 24} days` : `every ${plural(n, "hour")}`);
 export const snapshotText = (r) => (r?.every_hours ? `One ${every(r.every_hours)}, keeping ${keepText(r.keep)}` : "None are made by themselves");
-const nameOf = (x) => (x.automatic ? "Automatic" : x.name);
+const nameOf = (x) => (x.automatic ? "Automatic" : x.copies == null ? x.name : "What its copies share");
 const ago = (s) => (s < 3600 ? "now" : s < 172800 ? `${plural(Math.round(s / 3600), "hour")} ago` : s < 5184000 ? `${plural(Math.round(s / 86400), "day")} ago` : s < 63072000 ? `${plural(Math.round(s / 2629800), "month")} ago` : `${plural(Math.round(s / 31557600), "year")} ago`);
 
 const readRule = (f) => ({ every_hours: f.get("every") ? Number(f.get("every")) : null, keep: readKeep(f) });
@@ -59,15 +60,17 @@ function ruleFields(rule, previewUrl, vmName) {
 /** For every machine without one of its own. */
 async function editGeneral(S, vmName, after) {
   const r = await api(`${S.base}/snapshot-rule`);
+  const keep = unlessChanged(r.revision, async () => (await api(`${S.base}/snapshot-rule`)).revision);
   openDialog("Automatic snapshots", [...ruleFields(r.rule, `${S.base}/snapshot-rule/preview`, vmName), h("p", { class: "muted" }, "For every machine without a rule of its own.")],
-    "Save", async (f) => { await run(`${S.base}/snapshot-rule`, { method: "PUT", body: readRule(f) }); after(); }, { wide: true });
+    "Save", async (f) => { await keep((q) => run(`${S.base}/snapshot-rule${q}`, { method: "PUT", body: readRule(f) })); after(); }, { wide: true });
 }
 
 function editOwn(url, name, r) {
   const own = r.rule, box = h("div", { class: "fields inner", hidden: !own }, ruleFields(own ?? r.general, `${url}/snapshot-rule/preview`));
   const which = select("Rule", "which", [["", `The general one: ${snapshotText(r.general).replace(/^./, (x) => x.toLowerCase())}`], ["own", "One of its own"]], own ? "own" : "");
   which.addEventListener("change", (e) => { box.hidden = !e.target.value; });
-  openDialog(`Automatic snapshots of ${name}`, [which, box], "Save", (f) => run(`${url}/snapshot-rule`, { method: "PUT", body: { rule: f.get("which") ? readRule(f) : null } }), { wide: true });
+  const keep = unlessChanged(r.revision, async () => (await api(`${url}/snapshot-rule`)).revision);
+  openDialog(`Automatic snapshots of ${name}`, [which, box], "Save", (f) => keep((q) => run(`${url}/snapshot-rule${q}`, { method: "PUT", body: { rule: f.get("which") ? readRule(f) : null } })), { wide: true });
 }
 
 const SHOWN = 6;
@@ -90,11 +93,11 @@ export function snapshotsPanel(S, id) {
       const again = m.brings?.length ? `It will have again what was taken away from it since: ${m.brings.join("; ")}. ` : "";
       ask(`Return to ${called(x)}`, `The machine goes on running from ${date(x.created)}, with the memory, disks and settings of that instant. ${again}Everything since then is lost, and its connections will have closed. If it had a guest agent then, its clock is put right. If not, it goes on from that date until its own system sets it, and meanwhile logins, certificates and databases in it may fail. ${off ? "" : `Its ${bytes(m.bytes)} of memory are checked first, and the machine goes on running meanwhile. Then it is off while they are loaded. `}Writing them took ${duration(m.seconds)}: ${off ? "checking them and loading them may each take" : "each of the two may take"} about as long, or more if the drive is busier.`, "Return", () => run(`${one(x)}/rollback?memory=true`, { method: "POST" }));
     })());
-    const one = (x) => `${url}/snapshots/${encodeURIComponent(x.name)}`, called = (x) => (x.automatic ? `the one of ${date(x.created)}` : x.name);
+    const one = (x) => `${url}/snapshots/${encodeURIComponent(x.name)}`, called = (x) => (x.automatic || x.copies != null ? `the one of ${date(x.created)}` : x.name);
     const items = (x) => [
       x.memory && { label: "Return to it, running…", icon: "play", why: no || template || asleep || (x.memory.lost && `Its memory cannot be used: ${x.memory.lost}`), run: () => back(x) },
       { label: x.memory ? "Restore only its disks…" : "Restore…", icon: "reset", why: no || template || asleep || (!off && "Shut it down first"), run: () => ask(`Restore ${called(x)}`, `The disks return to that point and everything written since then is lost.${snapshotNote(vm)}`, "Restore", () => post(`${one(x)}/rollback`)) },
-      { label: "Delete…", icon: "trash", danger: true, why: no || template || asleep, run: () => ask(`Delete ${called(x)}`, "Only the snapshot is deleted: the current disks do not change.", "Delete", () => run(one(x), { method: "DELETE" })) },
+      { label: "Delete…", icon: "trash", danger: true, why: no || template || asleep || (x.copies > 0 && "Its copies use it: separate them first"), run: () => ask(`Delete ${called(x)}`, `Only the snapshot is deleted: the current disks do not change.${x.copies == null || off ? "" : " The machine stops meanwhile: nothing noticeable with small disks, and some seconds for each 100 GiB written in them. With the machine off it goes by itself."}`, "Delete", () => run(one(x), { method: "DELETE" })) },
     ].filter(Boolean);
     const w = rule?.waiting, made = rule?.rule ?? rule?.general;
     // One after another: each one changes the same tables.
@@ -107,7 +110,7 @@ export function snapshotsPanel(S, id) {
       w && h("div", { class: "alert-text" }, h("p", {}, `No automatic ones have been made since ${date(w.since)}: only ${bytes(w.free)} are free in ${w.place}. ${w.go.length ? `Deleting the ${plural(w.go.length, "oldest one", "oldest ones")} ${w.freed === null ? "would free some" : `would free about ${bytes(w.freed)}`}${w.enough ? "" : ", which is not enough"}.` : "There are no old automatic ones to delete."}${w.by_hand ? ` There ${w.by_hand === 1 ? "is 1 made by hand, which only a person deletes" : `are ${w.by_hand} made by hand, which only a person deletes`}.` : ""}`),
         w.go.length > 0 && h("div", { class: "line" }, btn("Delete them…", clear, "plain", { why: no || template || asleep }))),
       rule?.kept && h("p", { class: "alert-text" }, `${rule.kept}.`),
-      shown.length ? h("ul", {}, shown.map((x) => h("li", {}, h("span", { class: "grow" }, nameOf(x), h("small", {}, `${date(x.created)}${x.memory ? x.memory.lost ? ", with a memory that cannot be used" : `, with ${bytes(x.memory.bytes)} of memory` : ""}`)), menuButton(() => items(x), `Actions for ${called(x)}`)))) : h("p", { class: "muted" }, "None yet"),
+      shown.length ? h("ul", {}, shown.map((x) => h("li", {}, h("span", { class: "grow" }, nameOf(x), h("small", {}, `${date(x.created)}${x.memory ? x.memory.lost ? ", with a memory that cannot be used" : `, with ${bytes(x.memory.bytes)} of memory` : ""}${x.copies == null ? "" : x.copies ? `, used by ${plural(x.copies, "copy", "copies")}` : ", no copy uses it any more"}`)), menuButton(() => items(x), `Actions for ${called(x)}`)))) : h("p", { class: "muted" }, "None yet"),
       newest.length > SHOWN && btn(all ? "Show fewer" : `Show all ${newest.length}`, () => { all = !all; draw(vm); }, "plain"),
       made && vm.disks.length > 0 && h("p", { class: "muted" }, `${snapshotText(made)}${rule.next && !w ? off ? ". The next one, as soon as it runs" : `. The next one, on ${date(rule.next)}` : ""}. `, can("administrator", "vm-configure", id) && reached(S) && !vm.template && !vm.unread && btn("Change…", () => editOwn(url, name, rule), "plain")),
       held > 1000 && h("p", { class: "muted" }, `The last one stopped the machine for ${(held / 1000).toFixed(1)} s, taking or deleting it. That grows with what its disks have written.`),

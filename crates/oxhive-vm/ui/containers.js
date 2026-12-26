@@ -2,13 +2,18 @@
 
 import { api, ask, attempt, btn, bytes, date, fail, field, h, icon, mib, openDialog, pct, plural, run, select, state, usedOf } from "./lib.js";
 import { menuButton, meter, table } from "./widgets.js";
-import { beyond, can, everywhere } from "./users.js";
+import { can, everywhere, less, lessHere } from "./users.js";
+import { saveContainer, saveTags } from "./together.js";
 import { usagePanel } from "./usage.js";
+import { autostartGroup, cardGroup, readAutostart, readTags, tagsField } from "./settings.js";
+import { startRule } from "./machines.js";
 import { backupMenu, checked, progress } from "./backups.js";
 
 const NAME = { maxlength: 63, pattern: "[A-Za-z0-9][A-Za-z0-9.\\-]*", title: "Letters, digits, dot or hyphen", autocomplete: "off", spellcheck: "false" };
 const url = (N, id) => `${N.base}/containers/${id}`;
 const post = (path, body) => run(path, { method: "POST", ...(body && { body }) });
+/** What a volume has inside, as its container sees it. Only while it runs, and if its module measures it. */
+const roomOf = (c, name) => { const v = c?.usage?.volumes?.[name]; return v ? `${bytes(v.used)} of ${bytes(v.size)}` : null; };
 const all = (N) => (N.containers?.state === "ok" ? N.containers.data : []);
 const bytes64 = (b) => Uint8Array.from(atob(b), (c) => c.charCodeAt(0));
 const to64 = (text) => btoa(Array.from(new TextEncoder().encode(text), (b) => String.fromCharCode(b)).join(""));
@@ -44,7 +49,20 @@ export function endedText(c) {
   if (e.out_of_memory) return `It ran out of memory: it may use ${mib(c.settings.memory_mib)}`;
   if (e.signal) return `It ended because of signal ${e.signal}`;
   if (e.code) return `It ended by itself with code ${e.code}. Its output usually says why`;
-  return e.code === 0 ? null : "It ended while nobody was looking";
+  return e.code === 0 ? null : "It ended, and how is not known: nobody was looking, or the process that stays with it had been replaced";
+}
+/** It goes on, but not all of its programs do. */
+const shortText = (c) => {
+  const n = c.state === "running" ? c.usage?.short : 0;
+  return n ? `It ran out of memory: it may use ${mib(c.settings.memory_mib)}. ${n === 1 ? "One of its programs was" : `${n} of its programs were`} ended since it started, and what was being done was lost. Give it more memory` : null;
+};
+/** What is lost because the process that stays with it ended alone. The container is the same and goes on. */
+function replacedText(c) {
+  const r = c.state === "stopped" ? null : c.replaced;
+  if (!r) return null;
+  const lost = r.console_lost ? "What this system says in its console is lost until it starts again" : null;
+  if (r.missing) return `Nobody keeps what it writes now, and if it writes much it stops and waits. The process that did it ended alone, and another one could not take its place: ${r.missing}. It is tried again by itself${lost ? `. ${lost}` : ""}`;
+  return `The process that stays with it ended alone, and another one took its place at ${date(r.at)}. ${lost ?? "What it writes goes on being kept"}. When it ends, how it ended will not be known, until it starts again`;
 }
 /** It ended by itself and the node starts it again, each time after a longer wait. */
 const comesBack = (c) => c.state === "stopped" && !c.busy && c.settings.restart && !!c.ended && !c.ended.asked && !c.missing.length;
@@ -63,7 +81,7 @@ const netName = (n) => (n.mode === "nat" ? "NAT" : n.network);
 export const containerRows = (N) => all(N).map((c) => ({
   kind: "container", id: c.id, key: `${N.name}/c${c.id}`, name: c.settings.name, href: `${N.link}/containers/${c.id}`, status: c.state, problem: problem(c),
   cores: c.settings.cpu / 100, memory_mib: c.settings.memory_mib, memory_used: c.usage?.memory ?? null, cpu_percent: c.usage?.cpu_percent ?? null, disk_gib: c.settings.disk_gib,
-  settings: c.settings, network: [...new Set(c.settings.networks.map(netName))].join(", ") || "Not connected", address: c.address ?? c.held?.[0]?.address ?? null, started: c.started, tags: [], home: N, container: c,
+  settings: { ...c.settings, tags: c.tags ?? [] }, network: [...new Set(c.settings.networks.map(netName))].join(", ") || "Not connected", address: c.address ?? c.held?.[0]?.address ?? null, started: c.started, tags: c.tags ?? [], home: N, container: c,
 }));
 
 /** What a person has to know of them, next to what there is to know of the machines. */
@@ -72,12 +90,13 @@ export function containerSigns(N) {
   if (c?.state === "error") return [{ key: "containers", level: "warn", title: "The state of the containers is not known", detail: `${c.message ?? "The module does not answer"}. Those that were running go on.`, act: { label: "Open services", href: `${N.link}/modules` } }];
   return containerRows(N).filter((r) => r.problem).map((r) => {
     const s = r.container, wanted = s.settings.restart || s.settings.autostart, what = r.status === "paused" ? "waits" : s.missing.length ? "cannot start" : "ended";
-    return { key: `container:${r.key}`, level: what === "ended" && wanted ? "bad" : "warn", title: `${r.name} ${what}`, detail: `${r.problem}.`, act: { label: "Open", href: r.href } };
+    return { key: `container:${r.key}`, level: what === "ended" && wanted ? "bad" : "warn", title: `Container ${r.name} ${what}`, detail: `${r.problem}.`, act: { label: "Open", href: r.href } };
   });
 }
 
-/** Whether one can be made there. */
-export const mayContain = (N) => everywhere() && everywhere("administrator", "vm-create") && N.containers?.state === "ok";
+/** Why none can be made there, if so, and whether one can. */
+const noContainer = (N) => lessHere("administrator", "vm-create") ?? (!everywhere() ? "You see only some machines, and this is for those who see the whole node" : N.containers?.state === "ok" ? undefined : "The module of the containers does not answer");
+export const mayContain = (N) => !noContainer(N);
 
 const rowMenu = (r) => [{ label: "Open", icon: "open", run: () => { location.hash = r.href; } }, ...containerActions(r)];
 
@@ -100,9 +119,9 @@ export function boxList(nodes) {
   });
   const el = h("section", { "aria-label": "Containers", hidden: true }, h("div", { class: "bar" }, h("h2", {}, "Containers")), note, list.el);
   // Those of the node of the page come with the rest of it. Of the others, one that does not answer stays as it was.
-  const ask = (N) => { N.boxed = Date.now(); api(`${N.base}/containers`, { signal: AbortSignal.timeout(8000) }).then((c) => { N.containers = c; }).catch(() => {}); };
+  const look = (N) => { N.boxed = Date.now(); api(`${N.base}/containers`, { signal: AbortSignal.timeout(8000) }).then((c) => { N.containers = c; }).catch(() => {}); };
   return { el, update() {
-    for (const N of nodes()) if (N.base && N.state === "ok" && Date.now() - (N.boxed ?? 0) > 10000) ask(N);
+    for (const N of nodes()) if (N.base && N.state === "ok" && Date.now() - (N.boxed ?? 0) > 10000) look(N);
     const all = rows(), broken = nodes().find((N) => N.containers?.state === "error");
     el.hidden = !all.length && !broken;
     // What it does not answer now is not that there are none.
@@ -117,18 +136,18 @@ export function boxList(nodes) {
 export function containerActions(row) {
   const c = row.container, N = row.home, at = url(N, c.id), on = c.state !== "stopped", why = c.busy ? `It is ${c.busy}` : undefined;
   const power = (action) => () => attempt(post(`${at}/power/${action}`));
-  const allowed = (role, what) => can(role, what, c.id), turn = allowed("operator", "vm-power");
+  const lacks = (role, what) => less(role, what, c.id) ?? undefined, turn = lacks("operator", "vm-power"), copies = lacks("operator", "vm-backup"), edits = lacks("administrator", "vm-configure");
   return [
-    turn && !on && { label: "Start", icon: "play", why: c.missing.length ? "One of its secrets has no value: write it in its settings" : why, run: power("start") },
-    turn && c.state === "running" && { label: "Shut down", icon: "power", why: c.busy === "stopping" ? why : undefined, run: power("shutdown") },
-    turn && comesBack(c) && { label: "Leave it stopped", icon: "stop", run: power("stop") },
-    turn && c.state === "running" && { label: "Restart", icon: "reset", why, run: power("restart") },
-    allowed("operator", "vm-backup") && (c.backup ? { label: "Cancel backup", icon: "stop", run: () => attempt(api(`${at}/backups/cancel`, { method: "POST" })) } : { label: "Back up now", icon: "save", why, run: () => attempt(post(`${at}/backups`)) }),
-    allowed("administrator", "vm-configure") && { label: "Settings…", icon: "edit", why, run: () => attempt(editContainer(N, c)) },
-    everywhere("administrator", "vm-clone") && { label: "Copy…", icon: "plus", why, run: () => copyBox(N, c) },
-    // Never refused: one that starts again and again has to be stoppable at any moment.
-    turn && (on || c.busy === "starting") && { label: "Force stop…", icon: "stop", danger: true, run: () => ask(`Force stop ${c.settings.name}`, "Its programs end at once: anything unsaved is lost.", "Force stop", () => post(`${at}/power/stop`)) },
-    allowed("administrator", "vm-delete") && { label: "Delete…", icon: "trash", danger: true, why: on ? "Shut it down first" : why, run: () => removeBox(N, c) },
+    !on && { label: "Start", icon: "play", why: turn ?? (c.missing.length ? "One of its secrets has no value: write it in its settings" : why), run: power("start") },
+    c.state === "running" && { label: "Shut down", icon: "power", why: turn ?? (c.busy === "stopping" ? why : undefined), run: power("shutdown") },
+    comesBack(c) && { label: "Leave it stopped", icon: "stop", why: turn, run: power("stop") },
+    c.state === "running" && { label: "Restart", icon: "reset", why: turn ?? why, run: power("restart") },
+    c.backup ? { label: "Cancel backup", icon: "stop", why: copies, run: () => attempt(api(`${at}/backups/cancel`, { method: "POST" })) } : { label: "Back up now", icon: "save", why: copies ?? why, run: () => attempt(post(`${at}/backups`)) },
+    { label: "Settings…", icon: "edit", why: edits ?? why, run: () => attempt(editContainer(N, c)) },
+    { label: "Copy…", icon: "plus", why: lessHere("administrator", "vm-clone") ?? why, run: () => copyBox(N, c) },
+    // Never refused for what it is doing: one that starts again and again has to be stoppable at any moment.
+    (on || c.busy === "starting") && { label: "Force stop…", icon: "stop", danger: true, why: turn, run: () => ask(`Force stop ${c.settings.name}`, "Its programs end at once: anything unsaved is lost.", "Force stop", () => post(`${at}/power/stop`)) },
+    { label: "Delete…", icon: "trash", danger: true, why: lacks("administrator", "vm-delete") ?? (on ? "Shut it down first" : why), run: () => removeBox(N, c) },
   ].filter(Boolean);
 }
 
@@ -165,6 +184,20 @@ const input = (name, label, props) => h("input", { name, "aria-label": label, pl
 const pick = (name, label, options, value) => { const s = h("select", { name, "aria-label": label }, options.map(([v, t]) => h("option", { value: v }, t))); s.value = value ?? options[0]?.[0]; return s; };
 const rowsOf = (form, kind) => [...form.querySelectorAll(`[data-kind="${kind}"]`)].map((r) => (n) => r.querySelector(`[name="${n}"]`));
 
+/** The name of the volume of each folder: that of the container and the end of the folder. Two folders that end the same
+ * (/var/lib/gitea and /etc/gitea) take the whole of theirs, so that one can tell which is which. */
+function volumeNames(name, paths) {
+  const parts = paths.map((p) => p.split("/").filter(Boolean)), ends = parts.map((p) => p.at(-1)), used = new Set();
+  return paths.map((path, i) => {
+    const whole = ends.filter((e) => e === ends[i]).length > 1;
+    const base = [name, ...(whole ? parts[i] : [ends[i]])].join("-").replace(/[^A-Za-z0-9.-]/g, "-");
+    let made = base.slice(0, 60);
+    for (let n = 2; used.has(made); n++) made = `${base.slice(0, 57)}-${n}`;
+    used.add(made);
+    return [path, made];
+  });
+}
+
 const portRow = (p = { host: "", guest: "", protocol: "tcp", open: false }) => h("div", { class: "parts", "data-kind": "port" },
   input("host", "Port of the node", { type: "number", min: 1, max: 65535, required: true, value: p.host }), h("span", { class: "muted" }, "to"),
   input("guest", "Port in the container", { type: "number", min: 1, max: 65535, required: true, value: p.guest }),
@@ -177,28 +210,40 @@ const mountRow = (volumes) => (m = { volume: "", path: "", read_only: false }) =
   pick("volume", "Volume", volumes.map((v) => [v, v]), m.volume || volumes[0]), h("span", { class: "muted" }, "at"), input("path", "Folder, such as /data", { required: true, pattern: "/.+", value: m.path }),
   h("label", { class: "check" }, h("input", { type: "checkbox", name: "read_only", checked: m.read_only }), "Read only"));
 
-/** The fields of its network. `names` are the networks of the node. */
-function netFields(card, names) {
-  const any = everywhere("administrator", "network-use") || everywhere("administrator", "vm-create"), nat = card?.mode === "nat" || any;
-  const mode = select("Network", "net", [...(nat ? [["nat", "NAT, reaches out from the address of the node"]] : []), ...names.map((n) => [`n:${n}`, `Network ${n}`]), ["", "Not connected"]], !card ? "" : card.mode === "nat" ? "nat" : `n:${card.network}`);
-  const ports = several("Published ports", "Publish a port", card?.ports ?? [], portRow);
-  const address = h("div", {}, field("Address", "address", { required: false, value: card?.address ?? "", placeholder: "Given by the network, if it gives them" }));
+/** At most one with NAT, and one in each network. */
+const MOST_CARDS = 4;
+/** The network cards of one. `names` are the networks of the node. */
+function netFields(cards, names) {
+  const nat = everywhere("administrator", "network-use") || everywhere("administrator", "vm-create");
+  const fresh = (list) => {
+    const used = [...list.querySelectorAll("[name=net]")].map((s) => s.value);
+    if (nat && !used.includes("nat")) return { mode: "nat", ports: [] };
+    const free = names.find((n) => !used.includes(`n:${n}`));
+    return free && { mode: "named", network: free };
+  };
+  return cardGroup(cards, (c) => cardFields(c, names), (c) => (c.mode === "nat" ? "" : c.mac), fresh, MOST_CARDS);
+}
+function cardFields(card, names) {
+  const any = everywhere("administrator", "network-use") || everywhere("administrator", "vm-create"), nat = card.mode === "nat" || any;
+  const away = card.mode === "named" && !names.includes(card.network) ? [[`n:${card.network}`, `Network ${card.network} (not available)`]] : [];
+  const mode = select("Connection", "net", [...(nat ? [["nat", "NAT, reaches out from the address of the node"]] : []), ...away, ...names.map((n) => [`n:${n}`, `Network ${n}`])], card.mode === "nat" ? "nat" : `n:${card.network}`);
+  const ports = several("Published ports", "Publish a port", card.ports ?? [], portRow);
+  const address = h("div", {}, field("Address", "address", { required: false, value: card.address ?? "", placeholder: "Given by the network, if it gives them" }));
   // Only who changes every container fixes addresses. Another may keep the one there was.
   const fixes = everywhere("administrator", "vm-configure"), at = address.querySelector("input");
   at.readOnly = !fixes;
-  const show = () => { const v = mode.querySelector("select").value; ports.hidden = v !== "nat"; at.disabled = address.hidden = !v.startsWith("n:") || (!fixes && !(card?.address && v === `n:${card.network}`)); ports.querySelectorAll("input, select").forEach((i) => { i.disabled = ports.hidden; }); };
+  const show = () => { const v = mode.querySelector("select").value; ports.hidden = v !== "nat"; at.disabled = address.hidden = !v.startsWith("n:") || (!fixes && !(card.address && v === `n:${card.network}`)); ports.querySelectorAll("input, select").forEach((i) => { i.disabled = ports.hidden; }); };
   mode.addEventListener("change", show);
   show();
   // What there is may stay, but another port is of the node.
   ports.inert = !any;
-  return [mode, address, ports, !any && nat && h("p", { class: "muted" }, "Changing its ports needs a role that may use every network.")];
+  return h("div", { class: "cards", "data-kind": "card" }, mode, address, ports, !any && nat && h("p", { class: "muted" }, "Changing its ports needs a role that may use every network."));
 }
-function readNet(f, form) {
-  const v = f.get("net");
-  if (!v) return [];
-  if (v.startsWith("n:")) return [{ mode: "named", network: v.slice(2), address: f.get("address")?.trim() || null }];
-  return [{ mode: "nat", ports: rowsOf(form, "port").map((r) => ({ host: Number(r("host").value), guest: Number(r("guest").value), protocol: r("protocol").value, open: r("open").value === "1" })) }];
-}
+const readNet = (form) => [...form.querySelectorAll("[data-kind=card]")].map((el) => {
+  const v = el.querySelector("[name=net]").value;
+  if (v !== "nat") return { mode: "named", network: v.slice(2), address: el.querySelector("[name=address]").value.trim() || null };
+  return { mode: "nat", ports: rowsOf(el, "port").map((r) => ({ host: Number(r("host").value), guest: Number(r("guest").value), protocol: r("protocol").value, open: r("open").value === "1" })) };
+});
 const readEnv = (form) => rowsOf(form, "env").map((r) => {
   const secret = r("secret").checked, value = r("value").value;
   // Without a value, a secret keeps the one it had.
@@ -220,22 +265,26 @@ export async function editContainer(N, c) {
   const s = c.settings, whole = everywhere() && everywhere("administrator", "vm-configure");
   const [names, volumes] = await Promise.all([networksOf(N), whole ? api(`${N.base}/containers/volumes`) : s.mounts.map((m) => ({ name: m.volume, of: c.id }))]);
   const free = volumes.filter((v) => v.of === null || v.of === c.id).map((v) => v.name);
-  if (s.networks.length > 1) { fail(new Error("It has several networks: change it through the API")); return; }
   let form;
   const content = h("div", { class: "fields inner" },
-    field("Name", "name", { ...NAME, value: s.name }), ...sizes({ ...s, least: s.disk_gib }),
-    netFields(s.networks[0], names),
+    field("Name", "name", { ...NAME, value: s.name }), tagsField(c.tags ?? []), ...sizes({ ...s, least: s.disk_gib }),
+    // A thread counts as one, as the kernel counts them.
+    field("Processes", "tasks", { type: "number", min: 16, max: 32768, value: s.tasks }, "at most, with their threads"),
+    netFields(s.networks, names),
     c.image.kind === "app" && field("Command", "command", { required: false, value: words(s.command), placeholder: words([...c.image.run.entrypoint, ...c.image.run.command]) || "What the image says" }),
     several("Variables", "Add a variable", s.env.map((e) => ({ ...e, known: !c.missing.includes(e.name) })), envRow),
     free.length || s.mounts.length ? several("Volumes", "Use a volume", s.mounts, mountRow(free)) : whole && h("p", { class: "muted" }, "To keep data apart from the container, create a volume in Container images."),
-    h("label", { class: "check" }, h("input", { type: "checkbox", name: "auto", checked: Boolean(s.autostart) }), "Start with the node"),
+    autostartGroup(s.autostart),
     h("label", { class: "check" }, h("input", { type: "checkbox", name: "restart", checked: s.restart }), "Start again if it ends by itself"),
-    c.state !== "stopped" && h("p", { class: "muted" }, "Processor and memory change at once. The rest, when it starts again."));
+    c.state !== "stopped" && h("p", { class: "muted" }, "Processor, memory and the limit of processes change at once. The rest, when it starts again."));
   openDialog(`Settings of ${s.name}`, content, "Save", async (f) => {
     form = content.closest("form");
-    await run(url(N, c.id), { method: "PUT", body: { ...s, name: f.get("name"), ...readSizes(f), networks: readNet(f, form), command: c.image.kind === "app" ? cut(f.get("command")) : [],
+    const tags = readTags(f);
+    // First, because it says at once whether they may.
+    if (JSON.stringify(tags) !== JSON.stringify(c.tags ?? [])) await saveTags(url(N, c.id), tags, c.tags ?? [], c.revision === undefined);
+    await saveContainer(url(N, c.id), c, { ...s, name: f.get("name"), ...readSizes(f), tasks: Number(f.get("tasks")), networks: readNet(form), command: c.image.kind === "app" ? cut(f.get("command")) : [],
       env: readEnv(form), mounts: rowsOf(form, "mount").map((r) => ({ volume: r("volume").value, path: r("path").value, read_only: r("read_only").checked })),
-      autostart: f.get("auto") ? s.autostart ?? { order: 0, delay_secs: 0 } : null, restart: Boolean(f.get("restart")) } });
+      autostart: readAutostart(f), restart: Boolean(f.get("restart")) });
   }, { wide: true });
 }
 
@@ -309,12 +358,12 @@ export async function newContainer(N) {
       openDialog("Containers cannot run on this node yet", h("ul", { class: "notes" }, s.problems.map((p) => h("li", {}, p))), "Close", () => {});
       return;
     }
-    chooseImage(N, "New container", "Continue", (i) => attempt(settle(N, i)), images);
+    chooseImage(N, "New container", "Continue", (i) => attempt(settle(N, i, s.warnings)), images);
   } catch (e) { fail(e); }
 }
 
 /** The second step: what the image asks for is proposed, because it is what is forgotten and then lost. */
-async function settle(N, image) {
+async function settle(N, image, warnings) {
   if (!image) throw new Error("The image is no longer on the node");
   const names = await networksOf(N), taken = new Set(all(N).map((c) => c.settings.name));
   let name = short(image.name).split("/").filter(Boolean)[image.kind === "system" ? 0 : short(image.name).split("/").length - 1].replace(/[:@].*$/, "").replace(/[^A-Za-z0-9.-]/g, "-") || "container";
@@ -324,30 +373,31 @@ async function settle(N, image) {
   const app = image.kind === "app", keeps = everywhere("administrator", "storage-manage") && everywhere("administrator", "vm-configure");
   const doing = h("p", { class: "muted", role: "status" });
   const content = h("div", { class: "fields inner" },
-    field("Name", "name", { ...NAME, value: name }), ...sizes({ cpu: 100, memory_mib: 512, disk_gib: Math.max(4, Math.ceil((image.size * 4) / 2 ** 30)) }),
-    netFields({ mode: "nat", ports }, names),
+    field("Name", "name", { ...NAME, value: name }), tagsField([]), ...sizes({ cpu: 100, memory_mib: 512, disk_gib: Math.max(4, Math.ceil((image.size * 4) / 2 ** 30)) }),
+    // Before it is made: afterwards it would be known by losing it.
+    warnings.map((w) => h("p", { class: "muted" }, w)),
+    netFields([{ mode: "nat", ports }], names),
     keeps && image.run.volumes.length > 0 && h("fieldset", {}, h("legend", {}, h("strong", {}, "Data that should outlive it")), image.run.volumes.map((v) => h("label", { class: "check" }, h("input", { type: "checkbox", name: "keep", value: v, checked: true }), `Keep ${v} in a volume`)),
       field("Size of each", "volume", { type: "number", min: 1, max: 16384, value: 8 }, "GiB")),
     !keeps && image.run.volumes.length > 0 && h("p", { class: "muted" }, `Its data in ${image.run.volumes.join(", ")} is lost when the container is deleted: your role does not include volumes, which would keep it.`),
     app && field("Command", "command", { required: false, placeholder: words([...image.run.entrypoint, ...image.run.command]) || "The image does not say one" }),
     several("Variables", "Add a variable", [], envRow),
-    h("label", { class: "check" }, h("input", { type: "checkbox", name: "auto", checked: true }), "Start with the node"),
+    autostartGroup({ order: 0, delay_secs: 0 }),
     app && h("label", { class: "check" }, h("input", { type: "checkbox", name: "restart", checked: true }), "Start again if it ends by itself"),
     h("label", { class: "check" }, h("input", { type: "checkbox", name: "now", checked: true }), "Start it now"), doing);
   const { dlg } = openDialog(`New container from ${short(image.name)}`, content, "Create", async (f) => {
-    const form = content.closest("form"), name = f.get("name"), mounts = [];
-    const settings = { name, ...readSizes(f), networks: readNet(f, form), env: readEnv(form), command: app ? cut(f.get("command")) : [], mounts, autostart: f.get("auto") ? { order: 0, delay_secs: 0 } : null, restart: Boolean(f.get("restart")) };
+    const form = content.closest("form"), name = f.get("name"), mounts = [], tags = readTags(f);
+    const settings = { name, ...readSizes(f), networks: readNet(form), env: readEnv(form), command: app ? cut(f.get("command")) : [], mounts, autostart: readAutostart(f), restart: Boolean(f.get("restart")) };
     const made = [];
     doing.textContent = "Copying the image to its disk. This goes on if you close it.";
     doing.scrollIntoView({ block: "nearest" });
     try {
-      for (const path of f.getAll("keep")) {
-        const volume = `${name}-${path.split("/").filter(Boolean).at(-1)}`.replace(/[^A-Za-z0-9.-]/g, "-").slice(0, 60);
-        await post(`${N.base}/containers/volumes`, { name: volume, size_gib: Number(f.get("volume")) });
+      for (const [path, volume] of volumeNames(name, f.getAll("keep"))) {
+        await post(`${N.base}/containers/volumes`, { name: volume, size_gib: Number(f.get("volume")), tags });
         made.push(volume);
         mounts.push({ volume, path, read_only: false });
       }
-      await post(`${N.base}/containers`, { settings, image: image.digest });
+      await post(`${N.base}/containers`, { settings, image: image.digest, tags });
     } catch (e) {
       // They are empty, and made a moment ago for this one.
       for (const v of made) await run(`${N.base}/containers/volumes/${v}`, { method: "DELETE" }).catch(() => {});
@@ -495,12 +545,15 @@ export function containerPage(N, id) {
     status.replaceChildren(label(c));
     const main = a.find((x) => x.label === "Start" || x.label === "Shut down");
     tools.replaceChildren(...[main && btn([icon(main.icon), main.label], main.run, main.label === "Start" ? "primary" : "", { why: main.why }), a.length > 0 && menuButton(() => containerActions({ container: find(), home: N }).filter((x) => x.label !== main?.label))].filter(Boolean));
-    const notes = [problem(c), comesBack(c) && !c.ended.problem && "It is going to be started again by itself, each time after a longer wait. Leave it stopped if you do not want that", c.pending && "Some changes wait until it starts again"].filter(Boolean);
-    why.replaceChildren(...notes.map((n) => h("li", {}, n)));
+    const notes = [problem(c), replacedText(c), shortText(c), comesBack(c) && !c.ended.problem && "It is going to be started again by itself, each time after a longer wait. Leave it stopped if you do not want that", c.pending && "Some changes wait until it starts again"].filter(Boolean);
+    // Whoever may change the firewall puts it back; the others at least know why nobody reaches it.
+    const left = c.was_in && h("li", {}, "It was restored, and is not in the groups of the firewall where it was: their rules do not reach it. ",
+      c.was_in.length ? h("a", { href: `${N.link}/networks` }, "Put it back in Networks") : "Whoever manages the networks can put it back.");
+    why.replaceChildren(...notes.map((n) => h("li", {}, n)), left || "");
     about.replaceChildren(panel("Container", edit && btn("Edit", edit.run, "plain", { why: edit.why })), lines([
       ["Image", h("span", { title: c.image.digest }, short(c.image.name))], ["Processor", cores(s.cpu)], ["Memory", mib(s.memory_mib)],
-      ["Disk", c.usage?.disk_size ? `${bytes(c.usage.disk_used)} of ${s.disk_gib} GiB` : `${s.disk_gib} GiB`],
-      s.command.length > 0 && ["Command", h("code", {}, words(s.command))], ["Starts with the node", s.autostart ? "Yes" : "No"], c.image.kind === "app" && ["If it ends", s.restart ? "Starts again" : "Stays stopped"],
+      c.tags?.length > 0 && ["Tags", c.tags.join(", ")], ["Disk", c.usage?.disk_size ? `${bytes(c.usage.disk_used)} of ${s.disk_gib} GiB` : `${s.disk_gib} GiB`],
+      s.command.length > 0 && ["Command", h("code", {}, words(s.command))], ["Processes", c.usage?.tasks == null ? `${s.tasks} at most` : `${c.usage.tasks} of ${s.tasks}`], ["Automatic start", s.autostart ? startRule(s.autostart) : "No"], c.image.kind === "app" && ["If it ends", s.restart ? "Starts again" : "Stays stopped"],
       ...s.env.map((e) => [e.name, e.secret ? h("span", { class: "muted" }, c.missing.includes(e.name) ? "Missing" : "Secret") : e.value]),
     ]));
     const where = N.base ? null : location.hostname;
@@ -509,8 +562,8 @@ export function containerPage(N, id) {
       return [`Port ${p.host}${p.protocol === "udp" ? " (UDP)" : ""}`, [web ? h("a", { href: `http://${where}:${p.host}/`, target: "_blank", rel: "noopener noreferrer" }, `to ${p.guest}`) : `to ${p.guest}`, h("small", {}, p.open ? "Everybody" : "Only this node")]];
     })] : held(c, n)))) : h("p", { class: "muted" }, "Not connected"));
     data.hidden = !s.mounts.length;
-    data.replaceChildren(panel("Volumes"), h("ul", {}, s.mounts.map((m) => h("li", {}, h("span", { class: "grow" }, m.volume, h("small", {}, `${m.path}${m.read_only ? ", read only" : ""}`))))));
-    const no = !can("operator", "vm-snapshot", id) ? beyond("operator", "vm-snapshot") : c.busy ? `It is ${c.busy}` : undefined;
+    data.replaceChildren(panel("Volumes"), h("ul", {}, s.mounts.map((m) => h("li", {}, h("span", { class: "grow" }, m.volume, h("small", {}, `${m.path}${m.read_only ? ", read only" : ""}`)), c.usage && h("small", {}, roomOf(c, m.volume) ?? "Use not known")))));
+    const no = less("operator", "vm-snapshot", id) ?? (c.busy ? `It is ${c.busy}` : undefined);
     const take = () => openDialog("Take snapshot", [field("Name", "name", { ...NAME, maxlength: 40, placeholder: "before-upgrade" }), h("p", { class: "muted" }, `Of its disk${s.mounts.length ? ", not of its volumes" : ""}. It may go on running.`)], "Take", (f) => post(`${at}/snapshots`, { name: f.get("name") }));
     const items = (x) => {
       const one = `${at}/snapshots/${encodeURIComponent(x.name)}`;
@@ -548,7 +601,7 @@ export function containerPage(N, id) {
       const inside = c.state === "running" && c.image.kind === "system";
       const best = term && (inside || !log) ? "term" : "log";
       if (names.length && (!tab || (inside && !chosen && tab !== best))) choose(best);
-      const now = JSON.stringify([c.state, c.settings, c.busy, c.ended, c.address, c.held, c.missing, c.pending, c.snapshots, c.backup, c.usage && Math.round(c.usage.disk_used / 2 ** 24), N.backups.items.filter((b) => b.vm === id && (b.of ?? "own") === "own").map((x) => [x.id, x.verified, x.copy])]);
+      const now = JSON.stringify([c.state, c.replaced, c.settings, c.tags, c.busy, c.ended, c.address, c.held, c.missing, c.pending, c.was_in, c.snapshots, c.backup, c.usage?.short, c.usage && [c.usage.disk_used, ...Object.values(c.usage.volumes ?? {}).map((v) => v.used)].map((n) => Math.round(n / 2 ** 24)), N.backups.items.filter((b) => b.vm === id && (b.of ?? "own") === "own").map((x) => [x.id, x.verified, x.copy])]);
       if (now !== key) { key = now; draw(c); }
       if (tab === "term") term?.set(c.state === "running", "The container is not running");
       if (tab === "log") await log?.update().catch(() => {});
@@ -560,7 +613,7 @@ export function containerPage(N, id) {
 // ---- Images and volumes of a node ----
 
 export function containerImagesPage(N) {
-  const fetches = everywhere("administrator", "images-manage"), stores = everywhere("administrator", "storage-manage"), notes = h("ul", { class: "notes" }), now = h("div", { class: "bulk", role: "status", hidden: true });
+  const lacks = lessHere("administrator", "images-manage"), full = lessHere("administrator", "storage-manage"), fetches = !lacks, notes = h("ul", { class: "notes" }), now = h("div", { class: "bulk", role: "status", hidden: true });
   const nameOf = (id) => all(N).find((c) => c.id === id)?.settings.name ?? `Container ${id}`;
   let images = [], volumes = [];
   const load = async () => {
@@ -577,7 +630,7 @@ export function containerImagesPage(N) {
       { id: "used", label: "Containers", hide: "medium", value: (i) => i.boxes.map(nameOf).join(", ") },
       { id: "pulled", label: "Downloaded", hide: "medium", value: (i) => i.pulled, cell: (i) => date(i.pulled) },
       { id: "size", label: "Size", num: true, value: (i) => i.size, cell: (i) => bytes(i.size) },
-      { id: "act", label: "", value: () => 0, cell: (i) => (mayContain(N) || fetches) && menuButton(() => [mayContain(N) && { label: "New container…", icon: "plus", run: () => attempt(settle(N, i)) }, fetches && { label: "Delete…", icon: "trash", danger: true, run: () => remove(i) }].filter(Boolean), `Actions for ${short(i.name)}`) },
+      { id: "act", label: "", value: () => 0, cell: (i) => menuButton(() => [{ label: "New container…", icon: "plus", why: noContainer(N), run: () => attempt(settle(N, i)) }, { label: "Delete…", icon: "trash", danger: true, why: lacks, run: () => remove(i) }], `Actions for ${short(i.name)}`) },
     ],
     empty: () => h("p", {}, fetches ? "Download a system or an application to make containers from it." : "There are no images yet."),
   });
@@ -586,22 +639,35 @@ export function containerImagesPage(N) {
     await run(`${N.base}/containers/volumes/${encodeURIComponent(v.name)}`, { method: "DELETE" });
     await load();
   }, { danger: true });
+  const tagVolume = (v) => openDialog(`Tags of volume ${v.name}`, [tagsField(v.tags ?? []), h("p", { class: "muted" }, "In a project, its size counts as disk.")], "Save", async (f) => {
+    await saveTags(`${N.base}/containers/volumes/${encodeURIComponent(v.name)}`, readTags(f), v.tags ?? [], v.revision === undefined);
+    await load();
+  });
+  const grow = (v) => openDialog(`Grow volume ${v.name}`, [h("p", {}, "It grows while its container runs, and what is in it stays. It cannot be made smaller afterwards."),
+    field("New size", "size", { type: "number", min: v.size_gib + 1, max: 16384, value: Math.min(16384, v.size_gib + 10) }, "GiB")], "Grow", async (f) => {
+    await post(`${N.base}/containers/volumes/${encodeURIComponent(v.name)}/resize`, { size_gib: Number(f.get("size")) });
+    await load();
+  });
+  const inside = (v) => roomOf(all(N).find((c) => c.id === v.of), v.name);
   const kept = table({
     label: "Volumes", id: (v) => v.name, sort: "name",
     columns: [
       { id: "name", label: "Name", value: (v) => v.name },
       { id: "of", label: "Container", value: (v) => (v.of === null ? "" : nameOf(v.of)), cell: (v) => (v.of === null ? h("span", { class: "muted" }, "None") : h("a", { href: `${N.link}/containers/${v.of}` }, nameOf(v.of))) },
       { id: "used", label: "Stored", num: true, value: (v) => v.used, cell: (v) => bytes(v.used) },
+      { id: "inside", label: "Used", hide: "narrow", value: (v) => inside(v) ?? "", cell: (v) => inside(v) ?? h("span", { class: "muted", title: "It is measured while its container runs" }, "Not known") },
+      { id: "tags", label: "Tags", hide: "narrow", value: (v) => (v.tags ?? []).join(", "), cell: (v) => (v.tags ?? []).join(", ") },
       { id: "size", label: "Size", num: true, value: (v) => v.size_gib, cell: (v) => `${v.size_gib} GiB` },
-      { id: "act", label: "", value: () => 0, sig: (v) => `${v.of}`, cell: (v) => stores && btn("Delete…", () => drop(v), "plain", { why: v.of === null ? undefined : `It is of ${nameOf(v.of)}: take it away from it first, in its settings` }) },
+      { id: "act", label: "", value: () => 0, sig: (v) => `${v.of} ${v.size_gib}`, cell: (v) => menuButton(() => [{ label: "Tags…", icon: "edit", why: full, run: () => tagVolume(v) }, { label: "Grow…", icon: "plus", why: full ?? (v.size_gib < 16384 ? undefined : "It has the largest size there is"), run: () => grow(v) },
+        { label: "Delete…", icon: "trash", danger: true, why: full ?? (v.of === null ? undefined : `It is of ${nameOf(v.of)}: take it away from it first, in its settings`), run: () => drop(v) }], `Actions for ${v.name}`) },
     ],
     empty: () => h("p", {}, "A volume keeps data apart from a container, so it outlives it."),
   });
-  const add = () => openDialog("New volume", [field("Name", "name", NAME), field("Size", "size", { type: "number", min: 1, max: 16384, value: 8 }, "GiB")], "Create", async (f) => { await post(`${N.base}/containers/volumes`, { name: f.get("name"), size_gib: Number(f.get("size")) }); await load(); });
+  const add = () => openDialog("New volume", [field("Name", "name", NAME), field("Size", "size", { type: "number", min: 1, max: 16384, value: 8 }, "GiB"), tagsField([])], "Create", async (f) => { await post(`${N.base}/containers/volumes`, { name: f.get("name"), size_gib: Number(f.get("size")), tags: readTags(f) }); await load(); });
   let turns = 0;
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Container images"), h("p", { class: "muted" }, "What containers are made from, and the volumes that keep their data")),
-      h("div", { class: "tools" }, stores && btn("New volume", add), fetches && btn([icon("plus"), "Download image"], () => chooseImage(N, "Download image", "Download", () => attempt(load())), "primary"))),
+      h("div", { class: "tools" }, btn("New volume", add, "", { why: full }), btn([icon("plus"), "Download image"], () => chooseImage(N, "Download image", "Download", () => attempt(load())), "primary", { why: lacks }))),
     notes, now, list.el, h("h2", { class: "box-title" }, "Volumes"), kept.el],
     async update() {
       const s = await api(`${N.base}/containers/status`);
@@ -609,7 +675,7 @@ export function containerImagesPage(N) {
       if (notes.dataset.key !== say.join()) { notes.dataset.key = say.join(); notes.replaceChildren(...say.map((w) => h("li", {}, w))); }
       const p = s.pulling, was = !now.hidden;
       now.hidden = !p;
-      if (p) now.replaceChildren(h("span", {}, `Downloading ${short(p.reference)}, ${p.total ? `${pct((p.done / p.total) * 100)} of ${bytes(p.total)}` : bytes(p.done)}`), going(p), h("span", { class: "grow" }), fetches && btn("Cancel", () => attempt(api(`${N.base}/containers/images/cancel`, { method: "POST" })), "plain"));
+      if (p) now.replaceChildren(h("span", {}, `Downloading ${short(p.reference)}, ${p.total ? `${pct((p.done / p.total) * 100)} of ${bytes(p.total)}` : bytes(p.done)}`), going(p), h("span", { class: "grow" }), fetches ? btn("Cancel", () => attempt(api(`${N.base}/containers/images/cancel`, { method: "POST" })), "plain") : "");
       if (was && !p || turns++ % 4 === 0) await load();
     },
   };

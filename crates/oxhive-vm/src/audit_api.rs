@@ -5,6 +5,7 @@ use crate::audit::actions::{self, Action, Class};
 use crate::audit::{self, Actor, Audit, Doing, Draft, Entry, Head, Machine, Outcome, clean, plain, verify};
 use crate::auth::{Auth, Identity, Login, WRONG_CODE};
 use crate::error::{Error, Result};
+use crate::join::Joined;
 use crate::manager::Manager;
 use crate::remote::{Forward, Unsettled};
 use crate::users::Company;
@@ -16,8 +17,8 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use futures_util::stream;
-use serde::Deserialize;
+use futures_util::{StreamExt, stream};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::net::{IpAddr, SocketAddr};
 use std::ops::ControlFlow;
@@ -168,8 +169,11 @@ impl Asked<'_> {
             Ok(r) => r,
             Err(res) => return res,
         };
+        crate::traffic::only_known(&self.app.manager, action, far, &mut draft.fields);
+        only_nodes(action, &mut draft.fields);
+        self.only_there(action, far, &mut draft.fields);
         if let Some(to) = draft.fields.get("node").and_then(Value::as_str).filter(|_| far) {
-            let to = self.app.manager.nodes.name(to);
+            let to = self.app.manager.nodes.known(to);
             draft = draft.field("to", to);
         }
         let within = !anyone || audit.allows(&format!("account {}", self.origin()));
@@ -202,8 +206,11 @@ impl Asked<'_> {
     }
 }
 
+/// What is told of a panic. The versions of before say it with these words too: see `rollout::taken`.
+pub(crate) const BROKEN: &str = "Internal failure";
+
 fn broken() -> Response {
-    Error { status: StatusCode::INTERNAL_SERVER_ERROR, message: "Internal failure".into() }.into_response()
+    Error { status: StatusCode::INTERNAL_SERVER_ERROR, message: BROKEN.into() }.into_response()
 }
 
 pub fn outcome(status: StatusCode) -> Outcome {
@@ -211,6 +218,43 @@ pub fn outcome(status: StatusCode) -> Outcome {
         StatusCode::FORBIDDEN => Outcome::Refused,
         s if s.is_client_error() || s.is_server_error() => Outcome::Failed,
         _ => Outcome::Ok,
+    }
+}
+
+impl Asked<'_> {
+    /// The same where a place, an image or a user of here is named. Another node writes its own, and here it is not known what it has.
+    fn only_there(&self, action: &Action, far: bool, fields: &mut Map<String, Value>) {
+        let manager = &self.app.manager;
+        for (name, v) in fields.iter_mut() {
+            let there = |s: &str| match name.as_str() {
+                "location" | "locations" | "disks.*.location" | "grants.*.on.location" => !far && manager.is_location(s),
+                "iso" | "settings.iso" => !far && manager.is_iso(s),
+                "person" => self.app.auth.exists(s),
+                "name" if action.path.starts_with("/users/{name}") => self.app.auth.exists(s),
+                _ => true,
+            };
+            let not = |v: &Value| v.as_str().is_some_and(|s| !there(s));
+            match v {
+                Value::Array(l) => l.iter_mut().filter(|v| not(v)).for_each(|v| *v = crate::nodes::NOT_KNOWN.into()),
+                v if not(v) => *v = crate::nodes::NOT_KNOWN.into(),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Where a node is named, only what can be one stays.
+fn only_nodes(action: &Action, fields: &mut Map<String, Value>) {
+    let several = action.path.starts_with("/networks/shared") || action.path == "/updates/nodes";
+    // In a cluster they are numbers.
+    let one = |v: &Value| v.as_str().is_none_or(|s| crate::nodes::is_fingerprint(s) || s.parse::<u16>().is_ok());
+    for (name, v) in fields.iter_mut() {
+        match (name.as_str(), v) {
+            ("node" | "fingerprint", v) if !one(v) => *v = crate::nodes::NOT_KNOWN.into(),
+            ("nodes" | "members" | "change.members", Value::Array(l)) if several => l.iter_mut().filter(|v| !one(v)).for_each(|v| *v = crate::nodes::NOT_KNOWN.into()),
+            ("nodes" | "members" | "change.members", v) if several && !one(v) => *v = crate::nodes::NOT_KNOWN.into(),
+            _ => {}
+        }
     }
 }
 
@@ -396,6 +440,19 @@ pub fn forget_vm(audit: &Arc<Audit>, auth: &Auth, id: u32) -> Result<()> {
     done
 }
 
+/// The network service took it out of its groups, so that the next one with its number is not let in.
+pub fn left_groups(audit: &Arc<Audit>, id: u32, name: Option<String>, groups: Vec<String>) {
+    let machine = Machine { id, name: name.map(|n| clean(&n)) };
+    let draft = Draft { vm: Some(machine), ..Draft::new(actions::LEFT, Actor::System) };
+    audit.begin_now(draft.field("groups", groups), true).finish_now(Outcome::Ok, None, None, Map::new());
+}
+
+/// The same in a network between nodes, where the groups have cards.
+pub fn cards_left_groups(audit: &Arc<Audit>, network: String, groups: Vec<String>, cards: Vec<String>) {
+    let draft = Draft::new(actions::TIDIED, Actor::System).field("name", network).field("cards", cards).field("groups", groups);
+    audit.begin_now(draft, true).finish_now(Outcome::Ok, None, None, Map::new());
+}
+
 // ---- Routes ----
 
 #[derive(Clone, Default, Deserialize)]
@@ -422,7 +479,7 @@ impl Filter {
         let is = |f: &Option<String>, t: &dyn Fn(&str) -> bool| f.as_deref().is_none_or(t);
         let of_vm = |v: &str| {
             let own = e.vm.as_ref().is_some_and(|m| m.id.to_string() == v || m.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(v)));
-            own || e.fields.get("new").is_some_and(|n| n.as_u64().is_some_and(|n| v.parse() == Ok(n)))
+            own || e.fields.get("new").is_some_and(|n| crate::tasks::numbers(n).iter().any(|n| v.parse() == Ok(*n)))
         };
         let has = |q: &str| {
             let q = q.to_lowercase();
@@ -506,6 +563,102 @@ pub async fn sign_ins(State(app): State<App>) -> Result<Json<Value>> {
     Ok(Json(items.into()))
 }
 
+/// How far back it is looked for who changed something.
+const LOOKED: usize = 50_000;
+/// They may leave a machine with other settings without saying which.
+const WHOLE: &[&str] = &["snapshot.restore", "vm.restored_back", "vm.connect", "backup.put_back", "vm.delete", "container.snapshot_restore", "container.delete"];
+
+/// What was changed by two people.
+#[derive(Clone, Copy)]
+pub enum Of<'a> {
+    Machine(u32),
+    Container(u32),
+    Rule(&'a str),
+}
+
+/// The answer when both changed the same: nothing is saved, and all that is needed to decide goes in it.
+pub async fn clashes(app: &App, of: Of<'_>, joined: &Joined, now: impl Serialize, all: impl Serialize) -> Option<(StatusCode, Json<Value>)> {
+    let why = joined.why_not()?;
+    let clashes = with_who(app, of, &joined.clashes, |c| (c.field, &c.of, &c.theirs)).await;
+    Some((StatusCode::CONFLICT, Json(json!({ "error": why, "clashes": clashes, "theirs": theirs(app, of, joined).await, "now": now, "joined": all }))))
+}
+
+/// What others changed and stays.
+pub async fn theirs(app: &App, of: Of<'_>, joined: &Joined) -> Vec<Value> {
+    with_who(app, of, &joined.theirs, |t| (t.field, &t.of, &t.now)).await
+}
+
+/// Each change of a machine, with who made it and when, if whoever asks may know: the audit log is not for everybody, but
+/// everybody may know what they did. When the log does not say it for sure, nothing is said.
+async fn with_who<T: Serialize>(app: &App, of: Of<'_>, all: &[T], about: impl Fn(&T) -> (&'static str, &Value, &Value)) -> Vec<Value> {
+    let mut left: Vec<_> = all.iter().enumerate().map(|(i, x)| { let (field, of, now) = about(x); (i, field, crate::join::mark(field, of), now.clone()) }).collect();
+    let mut out: Vec<Value> = all.iter().map(|x| json!(x)).collect();
+    if left.is_empty() {
+        return out;
+    }
+    let me = crate::users_api::me();
+    let every = me.access.may(crate::access::Permission::AuditView, crate::access::What::Node);
+    let who = me.user.clone();
+    let mine = move |a: &Actor| match a {
+        Actor::User { user } | Actor::Token { user, .. } => *user == who,
+        Actor::Node { .. } => a.label() == who,
+        _ => false,
+    };
+    // Containers and rules are written there with what their route calls them.
+    let (vm, named) = match of {
+        Of::Machine(id) => (Some(id), None),
+        Of::Container(id) => (Some(id), Some(("container.", "id", id.to_string()))),
+        Of::Rule(id) => (None, Some(("rule.", "rule", id.to_string()))),
+    };
+    let found = alone(&app.tasks.audit, move |audit| {
+        let (mut found, mut count, mut this) = (vec![], 0, false);
+        audit.read(|e| {
+            count += 1;
+            let other = e.fields.get("new").is_some_and(|n| vm.is_some_and(|vm| crate::tasks::numbers(n).contains(&vm)));
+            let own = match &named {
+                Some((kind, key, id)) => e.action.starts_with(*kind) && e.fields.get(*key).and_then(Value::as_str) == Some(id.as_str()),
+                None => e.vm.as_ref().is_some_and(|m| Some(m.id) == vm) || e.action == "backup.put_back",
+            };
+            if count > LOOKED || left.is_empty() || other || own && e.result != "refused" && WHOLE.contains(&e.action.as_str()) {
+                return ControlFlow::Break(());
+            }
+            if !own || e.result == "refused" {
+                return ControlFlow::Continue(());
+            }
+            // What it changes is only written at its end. The first one of whoever asks is this same request.
+            if e.result == "running" {
+                let first = !this && e.actor.as_ref().is_some_and(&mine);
+                this = true;
+                return if first { ControlFlow::Continue(()) } else { ControlFlow::Break(()) };
+            }
+            let did = |field: &str, mark: &str| match e.action.as_str() {
+                "vm.disc" => field == "iso",
+                "vm.security" => ["secure_boot", "tpm"].contains(&field),
+                _ => e.fields.get("changed").and_then(Value::as_array).is_some_and(|l| l.iter().any(|x| x == mark)),
+            };
+            left.retain(|(i, field, mark, now)| {
+                if !did(field, mark) {
+                    return true;
+                }
+                // What it wrote has to be what is there. If not, something else changed it later. Of these the log does not keep the value.
+                let same = e.fields.get(*field).is_none_or(|v| ["tags", "networks", "autostart", "note"].contains(field) || v == now);
+                if let Some(actor) = e.actor.as_ref().filter(|_| same) {
+                    found.push((*i, actor.label(), mine(actor), e.ended.unwrap_or(e.at)));
+                }
+                false
+            });
+            ControlFlow::Continue(())
+        })?;
+        Ok(found)
+    }).await;
+    for (i, by, yours, at) in found.unwrap_or_default().into_iter().filter(|f| every || f.2) {
+        out[i]["by"] = by.into();
+        out[i]["yours"] = yours.into();
+        out[i]["at"] = at.into();
+    }
+    out
+}
+
 fn utc(at: u64) -> String {
     let t = time::OffsetDateTime::from_unix_timestamp(at as i64).unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
     format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", t.year(), t.month() as u8, t.day(), t.hour(), t.minute(), t.second())
@@ -553,7 +706,7 @@ pub async fn export(State(app): State<App>, Query(f): Query<Filter>) -> Result<R
         });
         let _ = tx.blocking_send(done.map(|()| part).map_err(std::io::Error::other));
     });
-    let body = Body::from_stream(stream::unfold(rx, async |mut rx| rx.recv().await.map(|part| (part, rx))));
+    let body = Body::from_stream(stream::unfold(rx, async |mut rx| rx.recv().await.map(|part| (part, rx))).fuse());
     Ok(([(header::CONTENT_TYPE, mime), (header::CONTENT_DISPOSITION, name)], body).into_response())
 }
 

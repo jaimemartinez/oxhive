@@ -1,6 +1,7 @@
 // Folders of the node that a machine sees from inside. What is lost with them is said where they are chosen.
 
-import { api, btn, h, openDialog, run } from "./lib.js";
+import { api, btn, h, openDialog } from "./lib.js";
+import { saveFolders } from "./together.js";
 import { beyond, everywhere } from "./users.js";
 
 const may = () => everywhere("administrator", "folder-share");
@@ -22,7 +23,7 @@ async function edit(vm) {
   const gone = seen.wanted.filter((f) => !seen.folders.some((x) => x.name === f.name)), rows = [...seen.folders, ...gone];
   const why = seen.why_not ?? (!seen.folders.length ? seen.missing ?? "The administrator of this node has not allowed any folder" : null);
   if (!rows.length || (seen.why_not && !now.size)) {
-    openDialog(`Folders of the node for ${vm.settings.name}`, [h("p", {}, `${why}.`), !seen.why_not && [h("p", { class: "muted" }, "Which ones can be shared is written in the node itself, in /etc/oxhive/folders.toml, and not here. After that, in a terminal of the node:"),
+    openDialog(`Folders of the node for ${vm.settings.name}`, [h("p", {}, `${why.split(". To turn it on")[0]}.`), !seen.why_not && [h("p", { class: "muted" }, "Which ones can be shared is written in the node itself, in /etc/oxhive/folders.toml, and not here. After that, in a terminal of the node:"),
       h("pre", {}, `sudo systemctl ${!seen.user ? "enable --now" : "restart"} oxhive-folders`)]], "Close", () => {}, { only: true });
     return;
   }
@@ -39,7 +40,7 @@ async function edit(vm) {
       "Its snapshots and backups do not include what is in the folders.",
     ].map((t) => h("li", {}, t))),
     vm.suspended ? h("p", {}, "It is suspended: this counts once it starts from zero, not when it goes on.") : vm.status !== "stopped" && h("p", {}, "It is running: this counts from its next start."),
-  ], "Save", (f) => run(`${vm.url}/folders`, { method: "PUT", body: { folders: f.getAll("folder").map((name) => ({ name, write: f.has(`write-${name}`) })) } }), { wide: true });
+  ], "Save", (f) => saveFolders(vm, f.getAll("folder").map((name) => ({ name, write: f.has(`write-${name}`) })), seen.wanted), { wide: true });
 }
 
 /** The panel of the page of a machine. */

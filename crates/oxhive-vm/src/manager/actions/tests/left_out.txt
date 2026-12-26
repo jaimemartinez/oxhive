@@ -1,0 +1,106 @@
+accept a network between nodes
+actions.rs
+add disk
+add storage location {}
+advice.rs
+api.rs
+ask for an HTTPS certificate
+attach disk {index}
+automatic test restore
+bring the backups of the previous repository
+carry out the plan {name}
+change a network between nodes
+change automatic backups
+change automatic snapshots
+change automatic test restores
+change disc
+change how long the backups stay
+change initial configuration
+change its automatic snapshots
+change networks
+change the kind of disk {index}
+change the prices and groups of the costs
+choose a version of a network between nodes
+configure
+connect network drive {}
+copy backups to the second repository
+copy to
+copy to the other site all the time
+create a network between nodes
+create container {}
+create encrypted backup repository
+create linked machine
+create snapshot {}
+create user {name} from the company account
+create user {name} from the directory
+create volume {}
+delete a container image
+delete backup {backup}
+delete detached disk {index}
+delete second copy {backup}
+delete snapshot
+delete the backups of the earlier machine of {backup}
+delete snapshot {name}
+delete unused volume {}
+delete volume {name}
+detach disk {index}
+disconnect network drive {}
+download {name}
+eject disc
+end
+ended.rs
+forget its memory
+give a device
+give a machine back to its site
+give up the machine of a migration
+give {} until {}
+go back to before the restore
+go on with a plan that was cut
+grow disk
+grow volume {name}
+keep the machine of a migration
+keep the network change
+keep the restored machine
+leave a network between nodes
+leave the backups of the previous repository where they are
+let node {name} manage this one as {}
+link own user to a company account
+look for signs of an attack in the backups
+make {} from the catalogue
+move disk {index}
+move for maintenance
+pair with node {}
+pause
+protect backup {backup}
+receive machine
+release unused space
+remove storage location {}
+restore snapshot
+resume
+return to snapshot {name}
+separate from the machine that it was copied from
+separate its copies
+set Secure Boot {} and TPM {}
+settle migration
+share folders with
+shut down by high availability
+shut down with the node
+start again, because it ended by itself
+start by high availability
+stop by high availability
+stop copying the backups far away
+stop copying to the other site
+stop node {name} from managing this one
+suspend
+take a device away
+test restore of backup {backup}
+turn back into machine
+turn into template
+undo the network change
+unpair node {name}
+users_api.rs
+verify backup {backup}
+verify second copy {backup}
+watch.rs
+{} maintenance on node {id}
+{} {}

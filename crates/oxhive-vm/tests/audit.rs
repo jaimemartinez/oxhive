@@ -220,10 +220,41 @@ async fn no_secret_reaches_it() {
     assert_eq!(s.call(&s.admin, "PUT", "/users/ana", Some(json!({ "access": { "role": "viewer", "vms": null }, "disabled": false, "password": PASSWORD }))).await.0, 204);
 
     s.machine(101, "db").await;
+    // Where a node is named.
+    assert_eq!(s.done(&s.admin, "POST", "/vms/101/migrate", Some(json!({ "node": MARK }))).await["state"], "error");
+    let moved = &s.log("action=vm.migrate").await[0]["fields"];
+    assert_eq!((&moved["node"], &moved["to"]), (&json!("(not known)"), &json!("(not known)")));
+    let gone = "ab".repeat(32);
+    s.done(&s.admin, "POST", "/vms/101/migrate", Some(json!({ "node": gone }))).await;
+    let moved = &s.log("action=vm.migrate").await[0]["fields"];
+    assert_eq!((&moved["node"], &moved["to"]), (&json!(gone), &json!("abababababab")), "one that is no longer paired");
+    for (method, path, body) in [("POST", "/networks/shared/x/resolve", json!({ "node": MARK, "ours": true })), ("POST", "/networks/shared", json!({ "name": "red", "members": [MARK] })),
+        ("POST", "/updates/nodes", json!({ "nodes": [MARK] })), ("POST", "/nodes", json!({ "name": "n", "fingerprint": MARK, "address": "192.0.2.9" })), ("DELETE", &*format!("/nodes/{MARK}"), json!(null)), ("DELETE", &*format!("/ha/maintenance/{MARK}"), json!(null))] {
+        s.call(&s.admin, method, path, Some(body)).await;
+    }
+    // Where a place, an image or a user is, and in what may be an address with its password.
+    for (method, path, body) in [
+        ("POST", "/vms", json!({ "id": 109, "settings": { "name": "x", "cores": 1, "memory_mib": 64, "iso": MARK }, "disks": [{ "size_gib": 1, "location": MARK }] })),
+        ("POST", "/vms/101/migrate", json!({ "node": gone, "location": MARK })), ("POST", "/vms/101/disks/0/move", json!({ "location": MARK })), ("PUT", "/vms/101/disc", json!({ "iso": MARK })),
+        ("POST", "/vms/101/clone", json!({ "id": 109, "name": "x", "locations": [MARK] })), ("PUT", "/access/people/ana", json!({ "grants": [{ "role": "viewer", "on": { "kind": "location", "location": MARK } }] })),
+        ("DELETE", &*format!("/users/{MARK}"), json!(null)), ("POST", "/directory/check", json!({ "settings": {}, "person": MARK })),
+        ("POST", "/containers", json!({ "settings": { "name": "x" }, "image": format!("ana:{MARK}@registry.example/app:1") })), ("PUT", "/backups/copy/place", json!({ "url": format!("https://ana:{MARK}@store.example") })),
+        ("POST", "/shares", json!({ "name": "x", "kind": "smb", "server": format!("ana:{MARK}@192.0.2.9"), "folder": "x" })), ("POST", "/nodes", json!({ "name": "n", "fingerprint": gone, "address": format!("ana:{MARK}@192.0.2.9") })),
+    ] {
+        s.call(&s.admin, method, path, Some(body)).await;
+    }
     let company = |issuer: String| Some(json!({ "enabled": true, "name": "x", "issuer": issuer, "client_id": "x", "client_secret": MARK, "address": "https://x", "claim": "groups", "ca": "", "session_hours": 1,
         "rules": [{ "group": "staff", "access": { "role": "viewer", "vms": [100, 101] } }, { "group": "ops", "access": { "role": "viewer", "vms": null } }] }));
     assert_eq!(s.call(&s.admin, "PUT", "/oidc", company(format!("https://x:{MARK}@idp.example"))).await.0, 400);
     assert_eq!(s.call(&s.admin, "PUT", "/oidc", company("https://idp.example".into())).await.0, 204);
+    let revision = s.call(&s.admin, "GET", "/oidc", None).await.1["revision"].as_str().unwrap().to_string();
+    assert_eq!(s.call(&s.admin, "PUT", "/oidc?revision=0", company("https://other.example".into())).await.0, 409, "somebody else changed it");
+    // Only the secret, which is never shown: it is another one all the same.
+    let at = format!("/oidc?revision={revision}");
+    let mut other = company("https://idp.example".into()).unwrap();
+    other["client_secret"] = json!("another");
+    assert_eq!(s.call(&s.admin, "PUT", &at, Some(other)).await.0, 204);
+    assert_eq!(s.call(&s.admin, "PUT", &at, company("https://idp.example".into())).await.0, 409, "the secret changed");
     let set = &s.log("action=company.change&result=ok").await[0]["fields"];
     assert_eq!((&set["rules.*.access.vms"], &set["issuer"], &set["client_secret"]), (&json!(["100, 101", null]), &json!("https://idp.example"), &json!(true)));
 
@@ -262,6 +293,53 @@ async fn no_secret_reaches_it() {
             assert!(!text.contains(secret.as_str()), "{place}: {}", text.split('\n').find(|l| l.contains(secret.as_str())).unwrap());
         }
     }
+}
+
+/// Anything can be typed or pasted in those fields: only what is known to be what it says is written.
+#[tokio::test]
+async fn what_is_asked_about_the_traffic_is_written_once_it_is_known() {
+    let s = Server::new().await;
+    s.machine(100, "web").await;
+    for (from, to, service) in [("vm-100", "192.0.2.9", "tcp/443"), ("vm-999", "correct horse", "hunter2"), ("web", "192.0.2.9 x", "tcp/443 x")] {
+        assert_ne!(s.call(&s.admin, "POST", "/networks/try", Some(json!({ "from": from, "to": to, "service": service }))).await.0, 200);
+    }
+    assert_eq!(s.texts("action=network.try").await, [
+        "admin could not follow a packet from (not known) to (not known) on (not known)",
+        "admin could not follow a packet from (not known) to (not known) on (not known)",
+        "admin could not follow a packet from vm-100 to 192.0.2.9 on tcp/443",
+    ]);
+    for body in [json!({ "machine": 100, "network": MARK, "seconds": 10, "mib": 1 }), json!({ "machine": MARK, "network": [MARK], "seconds": MARK, "mib": MARK, "whole": MARK })] {
+        s.call(&s.admin, "POST", "/networks/captures", Some(body)).await;
+    }
+    s.call(&s.admin, "DELETE", &format!("/networks/captures/{MARK}"), None).await;
+    for (method, body) in [("GET", None), ("PUT", Some(json!({ "on": MARK }))), ("PUT", Some(json!({ "on": true }))), ("DELETE", None)] {
+        s.call(&s.admin, method, &format!("/networks/seen/{MARK}"), body).await;
+    }
+    assert_eq!(s.texts("action=traffic.history").await, ["admin could not look at what was seen on (not known)"]);
+    assert_eq!(s.log("action=traffic.capture").await[1]["fields"]["machine"], 100);
+    assert!(!s.written().contains(MARK));
+}
+
+#[tokio::test]
+async fn who_changed_the_same_is_only_said_to_whoever_may_know() {
+    let s = Server::new().await;
+    s.machine(100, "web").await;
+    let eva = s.user("eva", "administrator", json!([100])).await;
+    let shown = s.call(&s.admin, "GET", "/vms/100", None).await.1["settings"].clone();
+    let with = |field: &str, v: Value| { let mut b = shown.clone(); b[field] = v; b["seen"] = shown.clone(); Some(b) };
+    assert_eq!(s.done(&s.admin, "PUT", "/vms/100", with("cores", json!(2))).await["state"], "ok");
+    assert_eq!(s.done(&eva, "PUT", "/vms/100", with("note", json!("hers"))).await["state"], "ok");
+    s.log("").await;
+    assert_eq!(s.log("action=vm.update").await.iter().map(|e| e["fields"]["changed"].clone()).collect::<Vec<_>>(), [json!(["note"]), json!(["cores"])]);
+
+    let clash = async |who: &str, field: &str, v: Value| { let (status, b) = s.call(who, "PUT", "/vms/100", with(field, v)).await; assert_eq!(status, 409, "{b}"); b["clashes"][0].clone() };
+    // She has only that machine: the log is not for her, except what she did.
+    let (c, own) = (clash(&eva, "cores", json!(3)).await, clash(&eva, "note", json!("other")).await);
+    assert_eq!((&c["theirs"], c.get("by"), c.get("at")), (&json!(2), None, None), "{c}");
+    assert_eq!((&own["by"], &own["yours"]), (&json!("eva"), &json!(true)), "{own}");
+    let (own, c) = (clash(&s.admin, "cores", json!(3)).await, clash(&s.admin, "note", json!("other")).await);
+    assert_eq!((&own["by"], &own["yours"], &c["by"], &c["yours"]), (&json!("admin"), &json!(true), &json!("eva"), &json!(false)), "{own} {c}");
+    assert!(c["at"].as_u64().is_some());
 }
 
 #[tokio::test]

@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 264" width="720" height="264" role="img" aria-labelledby="title desc">
+<title id="title">Two keys open the same backups</title>
+<desc id="desc">The passphrase, which the node reads from a file, and the recovery key, kept on paper in another place, open the same lock. Either one is enough to read the backups. If both are lost, nobody can.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<defs>
+  <symbol id="shield" viewBox="0 0 16 16"><path d="M8 1.8l5 1.9v3.9c0 3-2.1 5.4-5 6.6-2.9-1.2-5-3.6-5-6.6V3.7z"/></symbol>
+  <symbol id="backup" viewBox="0 0 16 16"><path d="M3 8a5 5 0 1 0 5-5 5.6 5.6 0 0 0-4 1.7M3.5 2.2v2.7h2.7M8 5.3V8l2 1.3"/></symbol>
+  <symbol id="failed" viewBox="0 0 12 12"><path d="M6 0l6 6-6 6-6-6z"/></symbol>
+  <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip" d="M0 0l10 5-10 5z"/></marker>
+  <marker id="tip-keep" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip-keep" d="M0 0l10 5-10 5z"/></marker>
+</defs>
+<rect class="paper" x=".5" y=".5" width="719" height="263" rx="8"/>
+<rect class="plain" x="24" y="32" width="288" height="88" rx="8"/>
+<text class="b" x="40" y="60">The passphrase</text>
+<text class="soft" x="40" y="82">You choose it. The node</text>
+<text class="soft" x="40" y="102">reads it from a file</text>
+<rect class="plain" x="24" y="152" width="288" height="88" rx="8"/>
+<text class="b" x="40" y="180">The recovery key</text>
+<text class="soft" x="40" y="202">Made once and shown once.</text>
+<text class="soft" x="40" y="222">On paper, in another place</text>
+<rect class="plain" x="380" y="92" width="116" height="88" rx="8"/>
+<use href="#shield" class="icon" x="392" y="106" width="24" height="24"/>
+<text class="b" x="422" y="124">The lock</text>
+<text class="soft" x="396" y="150">Either one</text>
+<text class="soft" x="396" y="168">opens it</text>
+<rect class="copy" x="552" y="92" width="144" height="88" rx="8"/>
+<use href="#backup" class="icon on" x="566" y="106" width="24" height="24"/>
+<text class="b t-on" x="598" y="124">Backups</text>
+<text class="t-on" x="566" y="150">Unreadable</text>
+<text class="t-on" x="566" y="168">without a key</text>
+<path class="go" d="M312 76h34v44h34" marker-end="url(#tip)"/>
+<path class="go" d="M312 196h34v-44h34" marker-end="url(#tip)"/>
+<path class="go keep" d="M496 136h56" marker-end="url(#tip-keep)"/>
+<use href="#failed" class="bad" x="356" y="214" width="12" height="12"/>
+<text x="376" y="225">Both lost: nobody can read them</text>
+</svg>

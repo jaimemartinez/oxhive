@@ -3,6 +3,7 @@
 //! Here is what is agreed with the provider and how its proof is checked. What that proof is
 //! worth on this node is decided in `auth`, together with the passwords.
 
+use crate::manager::careful::mark;
 use crate::auth::{By, Identity, Proven, random_hex};
 use crate::error::{Error, Result};
 use crate::tasks::now;
@@ -320,8 +321,8 @@ impl Oidc {
         self.enabled().map_or(Value::Null, |(c, _)| json!({ "name": c.name, "address": c.address }))
     }
 
-    /// For administrators. The secret never comes out.
-    pub fn view(&self) -> Result<Value> {
+    /// What its revision is made of: the settings without the secret, and when they were written, because the secret may be all that changed.
+    pub fn shown(&self) -> Result<(Value, Option<std::time::SystemTime>)> {
         let c = self.current.read().unwrap();
         let mut config = serde_json::to_value(c.config.as_deref())?;
         if let Some(m) = config.as_object_mut() {
@@ -329,8 +330,15 @@ impl Oidc {
             m.insert("secret_set".into(), json!(secret.is_some_and(|s| s.as_str().is_some_and(|s| !s.is_empty()))));
             m.insert("redirect".into(), json!(c.config.as_ref().map(|c| c.redirect())));
         }
+        Ok((config, std::fs::metadata(&self.file).and_then(|m| m.modified()).ok()))
+    }
+
+    /// For administrators. The secret never comes out.
+    pub fn view(&self) -> Result<Value> {
+        let shown = self.shown()?;
+        let damaged = self.current.read().unwrap().damaged;
         let problem = self.problem.lock().unwrap().as_ref().map(|(at, text)| json!({ "at": at, "text": text }));
-        Ok(json!({ "config": config, "damaged": c.damaged, "problem": problem }))
+        Ok(json!({ "revision": mark(&shown), "config": shown.0, "damaged": damaged, "problem": problem }))
     }
 
     /// Checks what came from the browser and adds the secret that was not sent again.

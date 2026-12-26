@@ -2,6 +2,8 @@
 // Nothing is done from here without showing first what will be done.
 
 import { api, attempt, btn, bytes, date, field, h, mib, openDialog, plural, run, select, state, svg } from "./lib.js";
+import { unlessChanged } from "./together.js";
+import { inFront, saveSettings } from "./together.js";
 import { everywhere } from "./users.js";
 import { meter, showMenu, table } from "./widgets.js";
 
@@ -60,8 +62,8 @@ const DO = {
       on && h("p", { class: "muted" }, "Whoever uses it is cut off for a moment. The server does it all: this page can be closed. To go back, change it again."),
     ], on ? "Restart and change" : "Change", async (f) => {
       // Somebody may have changed something else meanwhile.
-      const now = await api(url + of(a)), body = { ...(now.next ?? now.settings), cores: Number(f.get("cores")), memory_mib: Number(f.get("memory")) };
-      await run(`${url}${of(a, "at=next-start")}`, { method: "PUT", body });
+      const now = await api(url + of(a)), body = { ...inFront(now, true), cores: Number(f.get("cores")), memory_mib: Number(f.get("memory")) };
+      await saveSettings({ ...now, url }, body, { at: "next-start", query: of(a).slice(1) });
       // From here on there is nothing to cancel, so the dialog closes and the task goes on in sight.
       attempt((async () => {
         try {
@@ -269,7 +271,7 @@ function whatIfPart(N) {
       h("div", { class: "scroll" }, h("table", { "aria-label": "How each node would be" }, h("thead", {}, h("tr", {}, ["Node", "Memory now", "Memory then", "Cores now", "Cores then"].map((t, i) => h("th", { class: i % 2 ? "narrow" : "" }, t)))),
         h("tbody", {}, a.nodes.map((x) => h("tr", {}, h("td", {}, x.name, x.away && h("span", { class: "muted" }, `, ${x.away}`)), h("td", { class: "narrow" }, share(`${mib(x.memory_before)}`, (x.memory_before / x.memory_mib) * 100)),
           h("td", {}, share(`${mib(x.memory_after)} of ${mib(x.memory_mib)}`, (x.memory_after / x.memory_mib) * 100)), h("td", { class: "narrow num" }, x.cores_before), h("td", { class: "num" }, `${x.cores_after} of ${x.cores}`)))))),
-      h("ul", { class: "muted but" }, a.but.map((b) => h("li", {}, b)), h("li", {}, "What counts is what each machine has assigned, with four virtual cores on each real one, as high availability does.")));
+      h("ul", { class: "muted but" }, a.but.map((b) => h("li", {}, b)), h("li", {}, "What counts is what each machine has assigned and what its QEMU takes besides, with four virtual cores on each real one, as high availability does.")));
     for (const x of [...out.childNodes]) if (x.nodeType === 3) x.remove();
   }
   return { el: h("div", {}, form, out), update() {
@@ -289,6 +291,7 @@ const money = (v, currency) => `${v.toLocaleString("en", { minimumFractionDigits
 function settingsDialog(N, data, after) {
   const s = data.settings, p = s.prices, price = (label, name, unit) => field(label, name, { type: "number", min: 0, step: "any", required: null, value: p[name] ?? "" }, unit);
   const part = (title, ...x) => h("fieldset", {}, h("legend", {}, title), x);
+  const keep = unlessChanged(data.revision, async () => (await api(`${N.base}/advice/costs`)).data?.revision);
   openDialog("Prices, groups and weekly summary", [
     part("Prices", h("p", { class: "muted" }, "Only what you fill in is counted. What is empty is said to be missing."),
       field("Currency", "currency", { maxlength: 8, required: null, value: p.currency, placeholder: "EUR", autocomplete: "off" }),
@@ -305,7 +308,7 @@ function settingsDialog(N, data, after) {
       if (at < 1) throw new Error(`This line needs a name, a colon and its machines: ${l}`);
       return { name: l.slice(0, at).trim(), machines: l.slice(at + 1).split(",").map((x) => x.trim()).filter(Boolean) };
     });
-    await run(`${N.base}/advice/settings`, { method: "PUT", body: { prices: { currency: f.get("currency").trim(), ...Object.fromEntries(["hardware", "years", "energy_kwh", "space_tib", "idle_watts", "busy_watts"].map((k) => [k, n(k)])) }, groups, weekly: f.has("weekly") } });
+    await keep((q) => run(`${N.base}/advice/settings${q}`, { method: "PUT", body: { prices: { currency: f.get("currency").trim(), ...Object.fromEntries(["hardware", "years", "energy_kwh", "space_tib", "idle_watts", "busy_watts"].map((k) => [k, n(k)])) }, groups, weekly: f.has("weekly") } }));
     after(null, false);
   }, { wide: true });
 }

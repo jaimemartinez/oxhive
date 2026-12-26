@@ -2,6 +2,7 @@
 
 import { api, ask, attempt, btn, date, h, mib, openDialog, run, select } from "./lib.js";
 import { reached } from "./nodes.js";
+import { saveSettings, withSeen } from "./together.js";
 import { can } from "./users.js";
 import { isWindows } from "./guest-tools.js";
 import { ownBackups } from "./backups.js";
@@ -23,7 +24,7 @@ export function changePlan(vm, read) {
     const mine = ++turn;
     if (old || !form.checkValidity()) return;
     try {
-      const { changes } = await api(`${vm.url}/changes/check`, { method: "POST", body: read(new FormData(form)) });
+      const { changes } = await api(`${vm.url}/changes/check`, { method: "POST", body: withSeen(vm, read(new FormData(form)), true) });
       if (mine !== turn) return;
       const wait = changes.filter((c) => !c.now);
       el.replaceChildren(...[list("Now", changes.filter((c) => c.now)), list("From its next start", wait), wait.length > 0 && h("p", { class: "muted" }, "It has to be shut down and started from here. Restarting from inside its system is not enough.")].filter(Boolean));
@@ -42,7 +43,7 @@ export function changePlan(vm, read) {
       look(form);
     },
     async save(settings) {
-      try { await run(`${vm.url}?at=${old ? "next-start" : "now"}`, { method: "PUT", body: settings }); } catch (e) {
+      try { await saveSettings(vm, settings, { at: old ? "next-start" : "now" }); } catch (e) {
         if (!e.message.startsWith("Not changed: ")) throw e;
         // The rest is done, and this form does not know: saved again, it would add its new cards twice.
         openDialog("Not everything changed", h("p", {}, e.message), "Close", async () => {}, { only: true });

@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 286" width="720" height="286" role="img" aria-labelledby="title desc">
+<title id="title">A machine is copied while it runs, as it was at one instant</title>
+<desc id="desc">The machine runs all the time. From the instant of the backup, the old contents of whatever it overwrites are set aside until the copy ends. The backup is a copy of that instant, and it is read back before it counts as good.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<defs>
+  <symbol id="well" viewBox="0 0 12 12"><circle cx="6" cy="6" r="5"/></symbol>
+</defs>
+<rect class="paper" x=".5" y=".5" width="719" height="285" rx="8"/>
+<text class="b" x="24" y="64">The machine</text>
+<text class="soft" x="24" y="83">It is not shut down</text>
+<text class="b" x="24" y="132">Old contents</text>
+<text class="soft" x="24" y="151">Of what it overwrites</text>
+<text class="b" x="24" y="200">The backup</text>
+<text class="soft" x="24" y="219">In the repository</text>
+<rect class="bar" x="168" y="52" width="528" height="32" rx="0"/>
+<text class="t-on" x="270" y="73">It runs, and goes on writing</text>
+<rect class="keep" x="258" y="120" width="272" height="32" rx="0"/>
+<text class="t-keep" x="270" y="141">Set aside until the copy ends</text>
+<rect class="keep" x="258" y="188" width="272" height="32" rx="0"/>
+<text class="t-keep" x="270" y="209">Copy of that instant</text>
+<rect class="copy" x="530" y="188" width="102" height="32" rx="0"/>
+<text class="t-on" x="540" y="209">Read back</text>
+<path class="go hang" d="M258 36v14M258 86v146"/>
+<text class="b" x="266" y="30">The instant of the backup</text>
+<use href="#well" class="ok" x="642" y="198" width="12" height="12"/>
+<text x="660" y="209">Good</text>
+<path class="axis" d="M168 248h528"/>
+<text class="end soft" x="696" y="268">Time</text>
+</svg>

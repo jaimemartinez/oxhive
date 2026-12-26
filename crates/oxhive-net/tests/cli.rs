@@ -22,6 +22,19 @@ fn explains_and_simulates_anywhere() {
     assert!(code == Some(0) && out.contains("link add name oxb-internal") && out.contains("not encrypted"), "{out}");
 }
 
+#[test]
+fn a_group_with_a_machine_that_is_not_in_the_file_is_refused() {
+    let dir = std::env::temp_dir().join(format!("oxhive-net-members-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("bad.json");
+    std::fs::write(&file, std::fs::read_to_string(EXAMPLE).unwrap().replace(r#"["db-1"]"#, r#"["db-1", "db-9"]"#)).unwrap();
+    for cmd in [&["validate"][..], &["simulate", "--node", "node-a"]] {
+        let (code, out) = cli(&[cmd, &["--file", file.to_str().unwrap()]].concat());
+        assert!(code == Some(2) && out.contains("Group db has \"db-9\""), "{out}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn applying_outside_linux_fails_clearly() {

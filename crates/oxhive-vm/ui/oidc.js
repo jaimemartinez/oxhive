@@ -2,7 +2,8 @@
 // account and the settings of the provider with its rules.
 
 import { api, ask, attempt, btn, date, fail, field, h, icon, openDialog, select, state } from "./lib.js";
-import { ROLES, accessFields, me, readAccess, scope } from "./users.js";
+import { unlessChanged } from "./together.js";
+import { ROLES, accessFields, guests, me, readAccess, scope } from "./users.js";
 import { menuButton, table } from "./widgets.js";
 import { passkeySecond, possible } from "./passkeys.js";
 
@@ -110,7 +111,7 @@ const EMPTY = { enabled: true, name: "", issuer: "", client_id: "", secret_set: 
 export function rulesPanel(S, { get, save, group, from, empty }) {
   const rule = (r, known = "") => openDialog(r ? `Rule for ${r.group}` : "New rule", [
     field("Group", "group", { value: r?.group ?? known, maxlength: 1000, autocomplete: "off", title: group }),
-    ...accessFields(S.vms, r?.access ?? { role: "viewer", vms: [] }, me().access),
+    ...accessFields(guests(S), r?.access ?? { role: "viewer", vms: [] }, me().access),
   ], r ? "Save" : "Create", (f) => {
     const next = { group: f.get("group").trim(), access: readAccess(f) };
     return save(r ? get().map((x) => (x.group === r.group ? next : x)) : [...get(), next]);
@@ -147,11 +148,11 @@ export function rulesPanel(S, { get, save, group, from, empty }) {
 
 export function companyPage(S) {
   const title = h("p", { class: "muted" }), notes = h("ul", { class: "notes" }), out = h("div"), tools = h("div", { class: "tools" });
-  let config = null, checked = null;
+  let config = null, checked = null, revision;
 
   const load = async () => {
     const v = await api("/oidc");
-    config = v.config;
+    ({ config, revision } = v);
     draw(v);
   };
   /** Without the secret: the server keeps the one it has. */
@@ -159,7 +160,7 @@ export function companyPage(S) {
     const { secret_set, redirect, ...rest } = { ...(config ?? EMPTY), ...change };
     return { client_secret: null, ...rest };
   };
-  const save = async (change) => { await api("/oidc", { method: "PUT", body: body(change) }); checked = null; await load(); };
+  const save = async (change) => { await unlessChanged(revision, load)((q) => api(`/oidc${q}`, { method: "PUT", body: body(change) })); checked = null; await load(); };
 
   const settings = () => {
     const c = config ?? { ...EMPTY, address: location.origin };

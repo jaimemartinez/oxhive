@@ -70,6 +70,13 @@ struct Replica {
     error: Option<String>,
 }
 
+impl Replica {
+    /// What a person decides of it. The rest is how it goes.
+    fn asked(&self) -> (u32, bool) {
+        (self.max_lag_minutes, self.hands_over)
+    }
+}
+
 /// By the identity of each machine: a number may be of another tomorrow.
 type All = BTreeMap<String, Replica>;
 
@@ -113,6 +120,10 @@ impl Manager {
     /// Of the machines that are here, by their number.
     fn replicas(&self) -> anyhow::Result<BTreeMap<u32, Replica>> {
         Ok(self.numbered(&self.all_replicas()?))
+    }
+
+    pub(super) fn replica_revisions(&self) -> BTreeMap<u32, String> {
+        self.replicas().unwrap_or_default().iter().map(|(id, r)| (*id, careful::mark(&r.asked()))).collect()
     }
 
     fn all_replicas(&self) -> anyhow::Result<All> {
@@ -161,6 +172,7 @@ impl Manager {
         }
         self.give_identity(&e)?;
         let uid = e.vm().identity.context("the machine could not be given an identity")?;
+        careful::still(&self.all_replicas()?.get(&uid).map(Replica::asked))?;
         self.change_replicas(|all| {
             let one = all.entry(uid).or_insert(Replica { number: id, max_lag_minutes: 0, hands_over: false, takeable: false, since: now(), last: None, error: None });
             (one.number, one.max_lag_minutes, one.hands_over) = (id, r.max_lag_minutes, r.hands_over);
@@ -387,6 +399,14 @@ impl Manager {
                 out.push(json!({ "subject": format!("late-{id}"), "title": format!("The copy of machine {} in the other site is late", name(id)), "detail": detail }));
             }
         }
+        if self.backup_policy().every_hours.is_some()
+            && let Some((before, seen)) = self.first.waits()
+        {
+            let there = if seen { "those of before are" } else { "nobody could look at those of before," };
+            let detail = format!("They are kept in {} now, and {there} in {}. In Backups, bring them, or leave them and begin here from nothing.", self.first.dir.display(), before.display());
+            out.push(json!({ "subject": "waits", "title": "No automatic backup is being made", "detail": detail, "critical": true }));
+        }
+        out.extend(self.hours_notices());
         let copy = self.copies.seen.lock().unwrap().clone();
         if self.second_place().is_some() && ["absent", "error"].iter().any(|s| copy["state"] == *s) {
             out.push(json!({ "subject": "second-copy", "title": "The second copy of the backups is not available", "detail": copy["message"].as_str().unwrap_or("The reason is not known") }));
@@ -452,7 +472,9 @@ pub(super) mod tests {
         create(&m, Place::Copy).await;
         assert!(m.set_replica(100, rule(1)).await.is_err());
         assert!(m.site_objection(100).is_none());
-        m.set_replica(100, rule(10)).await.unwrap();
+        careful::with(&careful::mark(&()), m.set_replica(100, rule(10))).await.unwrap();
+        assert!(careful::with(&careful::mark(&()), m.set_replica(100, rule(20))).await.unwrap_err().message.contains("Somebody changed this"));
+        careful::with(&m.replica_revisions()[&100], m.set_replica(100, rule(10))).await.unwrap();
         assert!(m.site_objection(100).unwrap().contains("copied to the other site"));
         let kept = std::fs::read(lab.1.join(FILE)).unwrap();
         std::fs::write(lab.1.join(FILE), b"{").unwrap();

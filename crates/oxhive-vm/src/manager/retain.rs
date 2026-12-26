@@ -7,15 +7,15 @@ use super::backup::{blocking, is_good};
 use super::identity::Owners;
 use super::*;
 use crate::tasks::now;
-use oxhive_backup::retention::{Candidate, Fate, Keep, decide};
-use oxhive_backup::{Listed, Repo, Unclear, Verified};
+use anyhow::ensure;
+use oxhive_backup::retention::{Candidate, Fate, Keep, decide, spare};
+use oxhive_backup::{LONGEST_DAYS, Listed, Repo, Unclear, Verified};
 use std::collections::HashSet;
 
 const DAY: u64 = 86400;
-const LONGEST_DAYS: u32 = 3650;
 
 /// Earlier versions, and whoever wants it simple, give only a number.
-fn keep_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Keep, D::Error> {
+pub(crate) fn keep_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Keep, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Either {
@@ -53,7 +53,7 @@ impl Default for Policy {
 }
 
 /// What one machine does differently.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnRule {
     #[serde(deserialize_with = "keep_or_number", serialize_with = "number_or_keep")]
@@ -70,7 +70,7 @@ struct Rules {
     machines: BTreeMap<String, OwnRule>,
 }
 
-fn check(keep: &Keep, protect_days: Option<u32>) -> Result<()> {
+pub(super) fn check(keep: &Keep, protect_days: Option<u32>) -> Result<()> {
     if !keep.is_valid() {
         return Err(Error::bad("Keep at least one backup, and at most 1000 of each kind"));
     }
@@ -163,12 +163,28 @@ impl Manager {
         std::fs::read(self.data.join("backup.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
 
+    /// What somebody chooses in one dialog: how often, how long, and from which hour.
+    pub(super) fn automatic(&self) -> impl serde::Serialize + use<> {
+        (self.backup_policy(), self.asked_hours())
+    }
+
     pub fn set_backup_policy(&self, p: Policy) -> Result<()> {
+        self.set_backup_policy_and_hours(p, None)
+    }
+
+    /// With its hours, or the ones that there were. Nothing changes if any of it is wrong.
+    pub fn set_backup_policy_and_hours(&self, p: Policy, hours: Option<BackupHours>) -> Result<()> {
+        if let Some(h) = hours {
+            self.check_hours(h)?;
+        }
         if p.every_hours.is_some_and(|h| !(1..=8760).contains(&h)) {
             return Err(Error::bad("Backups run every 1 to 8760 hours"));
         }
         check(&p.keep, p.protect_days)?;
-        Ok(write_atomic(&self.data.join("backup.json"), &serde_json::to_vec_pretty(&p)?)?)
+        let _one = self.rules_turn.lock().unwrap();
+        careful::still(&self.automatic())?;
+        write_atomic(&self.data.join("backup.json"), &serde_json::to_vec_pretty(&p)?)?;
+        hours.map_or(Ok(()), |h| self.set_backup_hours(h))
     }
 
     /// Fails if the file is damaged: without knowing the rules, nothing may be deleted.
@@ -180,10 +196,10 @@ impl Manager {
         }
     }
 
-    fn change_rules(&self, change: impl FnOnce(&mut Rules)) -> Result<()> {
+    fn change_rules(&self, change: impl FnOnce(&mut Rules) -> Result<()>) -> Result<()> {
         let _one = self.rules_turn.lock().unwrap();
         let mut r = self.rules()?;
-        change(&mut r);
+        change(&mut r)?;
         Ok(write_atomic(&self.data.join("backup-rules.json"), &serde_json::to_vec_pretty(&r)?)?)
     }
 
@@ -207,17 +223,42 @@ impl Manager {
     }
 
     /// `None` goes back to the general rule.
-    pub fn set_own_rule(&self, id: u32, rule: Option<OwnRule>) -> Result<()> {
+    pub fn set_own_rule(self: &Arc<Self>, id: u32, rule: Option<OwnRule>) -> Result<()> {
         let e = self.entry(id)?;
         if let Some(r) = &rule {
             check(&r.keep, r.protect_days)?;
         }
         let uid = self.identify(&e).ok_or_else(|| Error::conflict("Something else is being done with this machine: try again when it ends"))?;
         self.change_rules(|all| {
+            // With the turn: once it is being moved, what it has is already on its way.
+            e.require_here()?;
+            careful::still(&all.machines.get(&uid))?;
             match rule {
                 Some(r) => all.machines.insert(uid, r),
                 None => all.machines.remove(&uid),
             };
+            Ok(())
+        })?;
+        self.share_rules(&e);
+        Ok(())
+    }
+
+    pub(super) fn backup_rule_of(&self, uid: &str) -> anyhow::Result<Option<OwnRule>> {
+        let _one = self.rules_turn.lock().unwrap();
+        Ok(self.rules()?.machines.remove(uid))
+    }
+
+    /// Of a machine that arrives or leaves.
+    pub(super) fn replace_backup_rule(&self, uid: &str, rule: Option<OwnRule>) -> Result<()> {
+        if self.backup_rule_of(uid)? == rule {
+            return Ok(());
+        }
+        self.change_rules(|all| {
+            match rule {
+                Some(r) => all.machines.insert(uid.into(), r),
+                None => all.machines.remove(uid),
+            };
+            Ok(())
         })
     }
 
@@ -228,7 +269,11 @@ impl Manager {
         self.forget_replica(vm.id, uid)?;
         self.forget_away(uid)?;
         self.forget_snapshot_rule(uid)?;
-        self.change_rules(|all| _ = all.machines.remove(uid))
+        self.forget_actions(uid);
+        self.change_rules(|all| {
+            all.machines.remove(uid);
+            Ok(())
+        })
     }
 
     /// Seconds that a new backup of the machine is protected.
@@ -324,6 +369,73 @@ impl Manager {
         .await?)
     }
 
+    /// All the backups of the machine that this one is of, which was deleted here, and what becomes of
+    /// each if somebody deletes them. The last whole one stays until the machine that has its number
+    /// now has another; that one goes in the list too, and stays.
+    fn left_behind(all: &[Listed], owners: &Owners, backup: &str) -> anyhow::Result<Vec<(Candidate, Fate)>> {
+        let b = &all.iter().find(|l| l.backup.id == backup).ok_or_else(|| NotNow("That backup is not here any more".into()))?.backup;
+        let (Some(uid), Some(id), Some(_)) = (owners.uid(b), owners.of(b).0, owners.deleted(b)) else {
+            return Err(NotNow("That backup is not of a machine that was deleted on this node: it may still be alive in another. Delete its backups one by one".into()).into());
+        };
+        let mut out: Vec<_> = all.iter().filter(|l| owners.uid(&l.backup) == Some(uid)).map(candidate).map(|c| { let f = if c.guarded { Fate::Guarded } else { Fate::Goes }; (c, f) }).collect();
+        out.sort_by_key(|(c, _)| std::cmp::Reverse(c.created));
+        out.extend(all.iter().filter(|l| owners.is_own(&l.backup, id) && is_good(&l.verified)).max_by_key(|l| l.backup.created).map(|l| (candidate(l), Fate::Whole)));
+        spare(&mut out, |c| c.good);
+        // Better one that nobody read than none.
+        let read: HashSet<&str> = all.iter().filter(|l| l.verified.is_some()).map(|l| l.backup.id.as_str()).collect();
+        spare(&mut out, |c| c.good || !read.contains(c.id.as_str()));
+        out.iter_mut().filter(|(c, f)| *f == Fate::Whole && !c.good).for_each(|(_, f)| *f = Fate::Unsure);
+        Ok(out)
+    }
+
+    fn require_calm(r: &Repo, all: &(Vec<Listed>, Vec<String>), owners: &Owners, backup: &str) -> anyhow::Result<()> {
+        ensure!(all.1.is_empty(), NotNow("Nothing is deleted while the record of a backup cannot be read: delete that one first".into()));
+        let uid = all.0.iter().find(|l| l.backup.id == backup).and_then(|l| owners.uid(&l.backup));
+        ensure!(!uid.is_some_and(|u| r.is_held(u).unwrap_or(true)), NotNow("The last backup of that machine looked like an attack, so a person has to say which one is good: delete the others one by one".into()));
+        Ok(())
+    }
+
+    /// What deleting the backups of an earlier machine would do, without doing it.
+    pub async fn preview_earlier(self: &Arc<Self>, backup: String) -> Result<Value> {
+        let this = self.clone();
+        Ok(self.repo(move |r| {
+            let (all, owners) = (r.list()?, this.owners());
+            Self::require_calm(r, &all, &owners, &backup)?;
+            let fates = Self::left_behind(&all.0, &owners, &backup)?;
+            let go: HashSet<String> = fates.iter().filter(|(_, f)| *f == Fate::Goes).map(|(c, _)| c.id.clone()).collect();
+            let theirs = |id: &str| all.0.iter().any(|l| l.backup.id == id && owners.deleted(&l.backup).is_some());
+            let items: Vec<Value> = fates.iter().filter(|(c, _)| theirs(&c.id)).map(|(c, f)| json!({ "id": c.id, "created": c.created, "fate": f })).collect();
+            Ok(json!({ "goes": go.len(), "freed": r.would_free(&go)?, "takes": r.would_free(&items.iter().filter_map(|i| i["id"].as_str().map(str::to_owned)).collect())?, "items": items }))
+        })
+        .await?)
+    }
+
+    /// No rule deletes them: only somebody who asks for it.
+    pub async fn delete_earlier(self: &Arc<Self>, backup: String) -> Result<String> {
+        let this = self.clone();
+        let (deleted, stay, freed) = self.repo(move |r| {
+            let (mut all, owners) = (r.list()?, this.owners());
+            Self::require_calm(r, &all, &owners, &backup)?;
+            // Before the first one goes, because the one that was named may be it.
+            let these: HashSet<String> = Self::left_behind(&all.0, &owners, &backup)?.into_iter().map(|(c, _)| c.id).collect();
+            // If it decides again, what it was named by may be gone: any other of them is the same.
+            let fates = |all: &[Listed]| {
+                let one = all.iter().find(|l| these.contains(&l.backup.id) && owners.deleted(&l.backup).is_some());
+                one.and_then(|l| Self::left_behind(all, &owners, &l.backup.id).ok()).unwrap_or_default()
+            };
+            let deleted = carry_out(r, &mut all, fates, is_good, || Ok(false))?;
+            let stay = all.0.iter().filter(|l| these.contains(&l.backup.id) && owners.deleted(&l.backup).is_some()).count();
+            let freed = deleted.is_empty() || this.free(r);
+            this.forget_gone(&all.0, &all.1)?;
+            Ok((deleted, stay, freed))
+        })
+        .await?;
+        self.forget_trials(|t| deleted.iter().any(|d| d == t));
+        self.forget_looks(|t| deleted.iter().any(|d| d == t));
+        let but = if freed { String::new() } else { format!(", but {NOT_FREED}") };
+        Ok(format!("{} deleted, {stay} left{but}", deleted.len()))
+    }
+
     /// Nobody can delete the backup for `days` from now.
     pub async fn protect_backup(self: &Arc<Self>, place: Place, id: String, days: u32) -> Result<()> {
         check(&Keep::last(1), Some(days))?;
@@ -408,9 +520,20 @@ mod tests {
         assert_eq!(ids(&lab).await.len(), 4);
         assert!(m.protect_backup(Place::First, all[0].clone(), 1).await.is_err(), "not shorter");
         m.protect_backup(Place::First, all[0].clone(), 60).await.unwrap();
+        // The whole of what the page says that it takes, which is also what the command takes.
+        assert_eq!(m.backups_page().await.unwrap()["longest_protection"], LONGEST_DAYS);
+        assert!(m.set_backup_policy(policy(1, Some(LONGEST_DAYS + 1))).unwrap_err().message.contains(&LONGEST_DAYS.to_string()));
+        assert!(m.protect_backup(Place::First, all[0].clone(), LONGEST_DAYS + 1).await.is_err());
+        m.protect_backup(Place::First, all[0].clone(), LONGEST_DAYS).await.unwrap();
+        m.set_backup_policy(policy(1, Some(LONGEST_DAYS))).unwrap();
+        let free = ids(&lab).await.into_iter().find(|id| !all.contains(id)).unwrap();
+        m.backup(100, true).await.unwrap();
+        // The one that was made while nothing was protected goes by its rule, and only that one.
+        let left = ids(&lab).await;
+        assert!(left.len() == 4 && all.iter().all(|id| left.contains(id)) && !left.contains(&free), "{left:?}");
         // Nor by deleting the machine.
         m.delete(100).await.unwrap();
-        assert_eq!(ids(&lab).await.len(), 4);
+        assert_eq!(ids(&lab).await, left);
     }
 
     /// Two share a damaged piece and only one was read: the other does not count, or the only whole one would go.
@@ -444,12 +567,58 @@ mod tests {
         }
         assert!(m.verify_backup(Place::First, newest).await.unwrap_err().message.contains("damaged in one place, in disk-0"));
         let goes = m.preview_rule(None, Keep::last(1)).await.unwrap();
-        assert_eq!((&goes["goes"], &goes["freed"]), (&json!(0), &Value::Null), "nothing is freed while a list is missing: {goes}");
+        assert_eq!(goes["goes"], 0, "the only whole one would go: {goes}");
+        assert_eq!(goes["freed"], Value::Null, "nothing is freed while a list is missing: {goes}");
         m.set_backup_policy(policy(1, None)).unwrap();
         m.prune(100).await.unwrap();
         let left = lab.0.backups().await.unwrap();
         assert_eq!(m.backups_page().await.unwrap()["last_whole"]["100"]["id"], whole.as_str(), "it is old for the rule, and the page says why it stays");
         assert!(ids(&lab).await.contains(&whole) && left["items"].as_array().unwrap().iter().filter(|b| b["verified"]["damaged"] == 0).count() == 1, "{left}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn those_of_a_deleted_machine_go_when_somebody_asks_and_the_last_whole_one_waits() {
+        let lab = Lab::new().await;
+        let m = lab.0.clone();
+        for _ in 0..3 {
+            m.backup(100, false).await.unwrap();
+        }
+        let old = ids(&lab).await;
+        assert!(m.preview_earlier(old[0].clone()).await.unwrap_err().message.contains("not of a machine that was deleted"));
+        assert!(m.delete_earlier(old[0].clone()).await.is_err() && ids(&lab).await == old, "the machine is here");
+        m.delete(100).await.unwrap();
+        // With its number, but it is another.
+        m.restore_backup(old[0].clone(), Some(100), false, vec![]).await.unwrap();
+        m.protect_backup(Place::First, old[2].clone(), 1).await.unwrap();
+        let p = m.preview_earlier(old[1].clone()).await.unwrap();
+        // The protected one is whole and stays, so none has to be kept for that.
+        assert_eq!((&p["goes"], p["items"].as_array().unwrap().len()), (&json!(2), 3), "{p}");
+        // The new one gets its identity with its first backup, and its rule only looks at its own.
+        m.set_backup_policy(policy(1, None)).unwrap();
+        for _ in 0..2 {
+            m.backup(100, true).await.unwrap();
+        }
+        let left = ids(&lab).await;
+        assert!(left.len() == 4 && old.iter().all(|o| left.contains(o)), "no rule touches them: {left:?}");
+
+        let lab = Lab::new().await;
+        let m = lab.0.clone();
+        for _ in 0..3 {
+            m.backup(100, false).await.unwrap();
+        }
+        let old = ids(&lab).await;
+        m.delete(100).await.unwrap();
+        m.restore_backup(old[0].clone(), Some(100), false, vec![]).await.unwrap();
+        let p = m.preview_earlier(old[1].clone()).await.unwrap();
+        assert_eq!((&p["goes"], &p["items"][0]["id"], &p["items"][0]["fate"]), (&json!(2), &json!(old[0]), &json!("whole")), "{p}");
+        assert_eq!(m.delete_earlier(old[1].clone()).await.unwrap(), "2 deleted, 1 left");
+        assert_eq!(ids(&lab).await, old[..1]);
+        assert_eq!(m.delete_earlier(old[0].clone()).await.unwrap(), "0 deleted, 1 left", "the new one has none");
+        m.backup(100, false).await.unwrap();
+        assert_eq!(m.preview_earlier(old[0].clone()).await.unwrap()["goes"], 1);
+        assert_eq!(m.delete_earlier(old[0].clone()).await.unwrap(), "1 deleted, 0 left");
+        let left = ids(&lab).await;
+        assert!(left.len() == 1 && left[0] != old[0], "only its own");
     }
 
     #[tokio::test(flavor = "multi_thread")]

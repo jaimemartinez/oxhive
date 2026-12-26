@@ -1,7 +1,8 @@
 // Machines copied to the other site all the time, and how far behind each copy is. What is said
 // here is what is whole there, never what is on its way.
 
-import { ask, btn, bytes, date, field, h, openDialog, plural, run } from "./lib.js";
+import { api, ask, btn, bytes, date, field, h, openDialog, plural, run } from "./lib.js";
+import { unlessChanged } from "./together.js";
 import { can } from "./users.js";
 
 const span = (s) => (s < 60 ? "less than a minute" : s < 7200 ? plural(Math.floor(s / 60), "minute") : s < 172800 ? plural(Math.floor(s / 3600), "hour") : plural(Math.floor(s / 86400), "day"));
@@ -18,7 +19,8 @@ export const lagState = (r) => h("span", { class: r.late ? "state failed" : r.la
 
 export function editReplica(S, vm, name) {
   const now = S.backups.replicas?.[vm], copy = S.backups.repositories?.copy, url = `${S.base}/vms/${vm}/replica`;
-  const last = now?.last;
+  const last = now?.last, of = (b) => b.revisions && (b.revisions.replicas[vm] ?? b.revisions.none);
+  const keep = unlessChanged(of(S.backups), async () => of(await api(`${S.base}/backups`)));
   openDialog(`Copy ${name} to the other site`, [
     h("p", {}, `All its disks at one instant, again and again, to ${copy?.location ?? "the place of the second copy"}. If this site were lost, the machine could go on there from the last copy that arrived whole.`),
     field("At most behind", "lag", { type: "number", min: 2, max: 10080, value: now?.max_lag_minutes ?? 15 }, "minutes"),
@@ -28,7 +30,7 @@ export function editReplica(S, vm, name) {
     h("p", { class: "muted" }, "Then an administrator there can move it: it shuts down here, sends its last changes and starts there, without losing anything."),
     now?.error && h("p", { class: "error" }, `The last attempt failed: ${now.error}`),
     now && btn("Stop copying it…", (e) => { e.target.closest("dialog").close(); setTimeout(() => stop(url, name)); }, "plain"),
-  ].filter(Boolean), "Save", (f) => run(url, { method: "PUT", body: { max_lag_minutes: Number(f.get("lag")), hands_over: f.has("hands") } }));
+  ].filter(Boolean), "Save", (f) => keep((q) => run(url + q, { method: "PUT", body: { max_lag_minutes: Number(f.get("lag")), hands_over: f.has("hands") } })));
 }
 
 const stop = (url, name) => ask(`Stop copying ${name}`, "Nothing is deleted in the other site, but what is there gets older from now on.", "Stop copying", () => run(url, { method: "DELETE" }));

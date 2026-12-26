@@ -16,6 +16,17 @@ export function h(tag, props = {}, ...children) {
   return el;
 }
 
+/**
+ * Puts `next` in `el`, and leaves in its place what says the same: a button that is replaced while somebody presses it loses the
+ * click. `same`: whether what its buttons use has not changed either.
+ */
+export function redraw(el, next, same) {
+  const old = [...el.childNodes];
+  // One that is kept by its owner may have moved: then they all go in again.
+  if (old.length !== next.length || next.some((n, i) => old.includes(n) && old[i] !== n)) return el.replaceChildren(...next);
+  old.forEach((o, i) => { if (o !== next[i] && !(same && o.isEqualNode(next[i]))) o.replaceWith(next[i]); });
+}
+
 export function svg(tag, attrs, ...children) {
   const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
   for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
@@ -148,15 +159,20 @@ export async function run(path, options) {
   // The task is on the node that does it.
   const at = /^\/at\/[^/]+/.exec(path)?.[0] ?? "";
   try {
-    const { task: id } = await api(path, options);
+    const answer = await api(path, options);
     onChange();
-    for (;;) {
-      const t = await api(`${at}/tasks/${id}`);
-      if (t.state === "ok") return;
-      if (t.state === "error") throw new Error(t.message);
-      await sleep(300);
-    }
+    await ended(at, answer.task);
+    return answer;
   } finally { onChange(); }
+}
+/** Waits for the end of a task of that node. Throws if it failed. */
+export async function ended(at, id) {
+  for (;;) {
+    const t = await api(`${at}/tasks/${id}`);
+    if (t.state === "ok") return;
+    if (t.state === "error") throw new Error(t.message);
+    await sleep(300);
+  }
 }
 
 // ---- Messages ----
@@ -168,6 +184,11 @@ export function fail(e) {
   box.append(el);
   setTimeout(() => el.remove(), 12000);
 }
+/** Of something that went well and has to be known. It stays until it is read. */
+export const tell = (text) => {
+  const el = h("div", { class: "alert told", role: "status" }, h("span", { class: "grow" }, text), btn("Close", () => el.remove(), "plain"));
+  document.getElementById("alerts").append(el);
+};
 export const attempt = (promise) => promise.catch(fail);
 
 // ---- Formatting ----

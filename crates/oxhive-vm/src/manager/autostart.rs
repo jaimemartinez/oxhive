@@ -4,6 +4,7 @@
 //! sequence runs once per boot. The machines still to be started are on disk, so that a server
 //! that dies halfway leaves the rest to the next one and not the whole sequence.
 
+use super::actions::Act;
 use super::*;
 use crate::tasks::{Tasks, now};
 use tokio::sync::oneshot;
@@ -95,7 +96,15 @@ impl Manager {
     fn plan_autostart(&self, boot: Boot) {
         let waiting = match self.saved_queue() {
             Ok(Some(q)) if q.boot.is_same(&boot) => q.waiting,
-            Ok(_) => in_order(self.entries().iter().map(|e| e.vm())),
+            Ok(_) => {
+                let mut all = in_order(self.entries().iter().map(|e| e.vm()));
+                // Those that a rule has on at this hour come after.
+                let wanted = self.wanted_by_rules(now());
+                let on = self.entries().into_iter().map(|e| e.vm()).filter(|v| v.identity.as_ref().is_some_and(|u| wanted.get(u) == Some(&(Act::Start, true))));
+                let more: Vec<u32> = on.map(|v| v.id).filter(|id| !all.contains(id)).collect();
+                all.extend(more);
+                all
+            }
             // Better not to start anything than to start what somebody switched off.
             Err(e) => {
                 eprintln!("Warning: automatic start skipped, its record cannot be read: {e:#}");
@@ -131,14 +140,21 @@ impl Manager {
         }
     }
 
-    async fn start_waiting(self: &Arc<Self>, tasks: &Arc<Tasks>, retries: &'static [Duration]) {
+    pub(super) async fn start_waiting(self: &Arc<Self>, tasks: &Arc<Tasks>, retries: &'static [Duration]) {
         let list = self.autostart.lock().unwrap().waiting.clone();
         for id in list {
             // Cancelled, or gone, while the previous ones started.
             if !self.is_waiting(id) {
                 continue;
             }
-            let Some(rule) = self.entry(id).ok().filter(|e| !e.ha.is_marked() && !self.died_leaving(e)).and_then(|e| e.vm().settings.autostart) else {
+            let wanted = self.wanted_by_rules(now());
+            let start = |vm: Vm| match vm.identity.and_then(|u| wanted.get(&u).copied()) {
+                // What a rule switched off stays off until its hour, or until a person starts it.
+                Some((Act::Stop, _)) => None,
+                Some((Act::Start, true)) => Some(vm.settings.autostart.map_or(0, |a| a.delay_secs)),
+                _ => vm.settings.autostart.map(|a| a.delay_secs),
+            };
+            let Some(delay) = self.entry(id).ok().filter(|e| !e.ha.is_marked() && !self.died_leaving(e)).and_then(|e| start(e.vm())) else {
                 self.cancel_autostart(id);
                 continue;
             };
@@ -147,14 +163,14 @@ impl Manager {
             tasks.spawn("automatic start", Some(id), "oxhive", async move { this.start_with_retries(id, retries, tx).await });
             // One that fails goes on trying by itself, without holding up the rest.
             if first.await.unwrap_or(false) {
-                tokio::time::sleep(Duration::from_secs(rule.delay_secs.into())).await;
+                tokio::time::sleep(Duration::from_secs(delay.into())).await;
             }
         }
     }
 
     /// Tells `first` whether the first attempt worked.
-    async fn start_with_retries(self: Arc<Self>, id: u32, retries: &[Duration], first: oneshot::Sender<bool>) -> Result<()> {
-        let mut result = self.power_on(id, true).await;
+    async fn start_with_retries(self: Arc<Self>, id: u32, retries: &[Duration], first: oneshot::Sender<bool>) -> Result<Option<String>> {
+        let mut result = self.power_on(id, true, Reader::Nobody).await;
         let _ = first.send(result.is_ok());
         for wait in retries {
             let since = Instant::now();
@@ -164,14 +180,15 @@ impl Manager {
             if result.is_ok() || !self.is_waiting(id) {
                 break;
             }
-            result = self.power_on(id, true).await;
+            result = self.power_on(id, true, Reader::Nobody).await;
         }
         if self.cancel_autostart(id) {
-            return result.map_err(|e| Error { message: format!("Gave up after {} attempts. {}", retries.len() + 1, e.message), ..e });
+            result.map_err(|e| Error { message: format!("Gave up after {} attempts. {}", retries.len() + 1, e.message), ..e })?;
+            return Ok(self.not_kept(id));
         }
         // Somebody decided for it in the meantime.
         match self.entry(id) {
-            Ok(e) if e.runtime().is_some() => Ok(()),
+            Ok(e) if e.runtime().is_some() => Ok(self.not_kept(id)),
             _ => Err(Error::conflict("Automatic start cancelled")),
         }
     }

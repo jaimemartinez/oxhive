@@ -45,7 +45,7 @@ impl Lab {
         let token = net_api::load_token(&token_file).unwrap();
         let host: net_api::DynHost = Box::<Simulated>::default();
         let engine = Arc::new(Engine { host, dir: data.join("net"), node: "a".into() });
-        let module = net_api::router(net_api::App { engine, token: token.into(), guard: Arc::new(|_| Ok(())), limits: Limits { owner: 990, uplinks: None, ..Limits::default() } });
+        let module = net_api::router(net_api::App { engine, token: token.into(), guard: Arc::new(|_| Ok(())), limits: Limits { owner: 990, uplinks: None, ..Limits::default() }, front: std::path::Path::new("/nowhere").into() });
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let module = tokio::spawn(async move { axum::serve(l, module).await.unwrap() });
@@ -148,6 +148,15 @@ async fn the_module_knows_every_card_and_only_start_plugs_them() {
     lab.keep().await;
     lab.until("the card is known", |v| v["ports"][0]["vm"] == "vm-100" && v["ports"][0]["plugged"] == false).await;
 
+    // The limit of its cards gets there by itself, and is taken off in the same way.
+    let limit = |l: Value| json!({ "name": "m100", "cores": 1, "memory_mib": 64, "networks": [{ "mode": "named", "network": "lan", "addresses": ["10.1.0.5"] }], "resources": { "network_limit": l } });
+    let there = || std::fs::read_dir(lab.data.join("net")).unwrap().any(|f| std::fs::read_to_string(f.unwrap().path()).is_ok_and(|t| t.contains("\"limits\"")));
+    for l in [json!(50), Value::Null] {
+        let (status, r) = lab.call(&lab.admin, "PUT", "/vms/100", limit(l.clone())).await;
+        assert!(status.is_success(), "{r}");
+        lab.until("the module knows the limit", |_| there() == !l.is_null()).await;
+    }
+
     // Here the interface does not exist, and nothing is left behind.
     let e = lab.task("POST", "/vms/100/power/start", Value::Null).await.unwrap_err();
     assert!(e.contains("QEMU exited") || e.contains("cannot open the network interface"), "{e}");
@@ -169,6 +178,70 @@ async fn the_module_knows_every_card_and_only_start_plugs_them() {
     lab.until("the cards are forgotten", |v| v["ports"] == json!([])).await;
 }
 
+/// Neither a rule that does nothing without saying why, nor one that waits for the next machine with that number.
+#[tokio::test]
+async fn a_group_only_has_machines_that_are_there() {
+    let lab = Lab::new().await;
+    let edit = async |vms: Value| {
+        let now = lab.networks().await;
+        let mut intent = now["intent"].clone();
+        intent["networks"] = json!([{ "name": "lan", "kind": { "local": { "node": "a" } }, "cidrs": ["10.1.0.0/24"] }]);
+        intent["groups"] = json!([{ "name": "db", "vms": vms }]);
+        json!({ "revision": now["revision"], "intent": intent })
+    };
+    for id in [100, 101] {
+        lab.create(id, json!([{ "mode": "user" }])).await;
+    }
+    for (vms, words) in [(json!(["vm-100", "vm-555"]), "Group db has machine 555, and there is none"), (json!(["m100"]), "Group db has \"m100\", which is not a machine")] {
+        for (method, path) in [("POST", "/networks/preview"), ("PUT", "/networks")] {
+            let (status, e) = lab.call(&lab.admin, method, path, edit(vms.clone()).await).await;
+            assert!(status == StatusCode::BAD_REQUEST && e["error"].as_str().unwrap().contains(words), "{method} {path}: {e}");
+        }
+    }
+    assert_eq!(lab.networks().await["intent"]["groups"], json!([]));
+
+    // Without a card in any network it is a machine all the same.
+    lab.task("PUT", "/networks", edit(json!(["vm-100", "vm-101"])).await).await.unwrap();
+    if !lab.networks().await["pending"].is_null() {
+        lab.keep().await;
+    }
+    lab.task("DELETE", "/vms/101", Value::Null).await.unwrap();
+    lab.until("the deleted one is out", |v| v["intent"]["groups"][0]["vms"] == json!(["vm-100"])).await;
+    let mut said = vec![];
+    for _ in 0..200 {
+        let v = lab.call(&lab.admin, "GET", "/audit?action=vm.left_groups", Value::Null).await.1;
+        said = v["items"].as_array().unwrap().iter().map(|e| e["text"].as_str().unwrap().to_string()).collect();
+        if !said.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(said, ["Oxhive took machine 101 m101 out of these groups of the firewall, because it is not on this node any more: db"]);
+    // Nor does the next one with its number come back to it.
+    lab.create(101, json!([{ "mode": "user" }])).await;
+    assert_eq!(lab.networks().await["intent"]["groups"][0]["vms"], json!(["vm-100"]));
+}
+
+/// The bridge is of the node and not of a network: without it the start says which one is missing, and the rest
+/// of the networks have no part in it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_machine_does_not_start_without_the_bridge_that_it_asks_for() {
+    let lab = Lab::new().await;
+    lab.create(100, json!([{ "mode": "bridge", "bridge": "br7" }])).await;
+    let e = lab.task("POST", "/vms/100/power/start", Value::Null).await.unwrap_err();
+    assert_eq!(e, "This machine cannot use the bridge br7: there is no bridge with that name on this node");
+    lab.create(101, json!([{ "mode": "bridge", "bridge": "oxb-lan" }])).await;
+    let e = lab.task("POST", "/vms/101/power/start", Value::Null).await.unwrap_err();
+    assert!(e.contains("Choose the network instead"), "{e}");
+    lab.module.abort();
+    while !lab.module.is_finished() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let e = lab.task("POST", "/vms/100/power/start", Value::Null).await.unwrap_err();
+    assert!(e.starts_with("This machine uses the bridge br7. The network module"), "{e}");
+}
+
 /// The answer is of what there is when it is given: never with an address that was already taken away.
 #[tokio::test]
 async fn a_connection_is_checked_with_what_there_is_now() {
@@ -185,6 +258,9 @@ async fn a_connection_is_checked_with_what_there_is_now() {
     let ask = || async {
         let (status, v) = lab.call(&lab.admin, "POST", "/networks/explain", json!({ "from": "vm-100", "to": "vm-101", "service": "tcp/22" })).await;
         assert_eq!(status, StatusCode::OK, "{v}");
+        // The one of each step waits for the same.
+        let (status, steps) = lab.call(&lab.admin, "POST", "/networks/follow", json!({ "from": "vm-100", "to": "vm-101", "service": "tcp/22" })).await;
+        assert_eq!((status, &steps["changing"]), (StatusCode::OK, &v["changing"]), "{steps}");
         (v["verdict"].as_str().unwrap().to_string(), v["changing"] == true)
     };
     edit(|i| i["networks"] = json!([{ "name": "lan", "kind": { "local": { "node": "a" } }, "cidrs": ["10.1.0.0/24"], "dhcp": {} }])).await;
@@ -223,12 +299,117 @@ async fn without_the_module_only_the_machines_that_need_it_stay_off() {
     assert_eq!(lab.call(&lab.admin, "GET", "/networks", Value::Null).await.1["state"], "absent");
     assert_eq!(lab.call(&lab.admin, "POST", "/networks/explain", json!({ "from": "a", "to": "b", "service": "icmp" })).await.0, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(lab.call(&lab.admin, "GET", "/networks/talks", Value::Null).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(lab.call(&lab.admin, "GET", "/networks/services", Value::Null).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(lab.call(&lab.admin, "GET", "/networks/seen", Value::Null).await.0, StatusCode::SERVICE_UNAVAILABLE);
     lab.create(100, json!([{ "mode": "named", "network": "lan" }])).await;
     lab.create(101, json!([{ "mode": "user" }])).await;
     let e = lab.task("POST", "/vms/100/power/start", Value::Null).await.unwrap_err();
     assert!(e.contains("the network lan") && e.contains("oxhive-net") && e.contains("not running"), "{e}");
     lab.task("POST", "/vms/101/power/start", Value::Null).await.unwrap();
     lab.task("POST", "/vms/101/power/stop", Value::Null).await.unwrap();
+    lab.manager.disconnect().await;
+}
+
+#[tokio::test]
+async fn what_is_seen_is_off_until_somebody_turns_it_on() {
+    let lab = Lab::new().await;
+    lab.create_lan().await;
+    lab.keep().await;
+    lab.create(100, json!([{ "mode": "named", "network": "lan", "addresses": ["10.1.0.5"] }])).await;
+    lab.until("the card is known", |v| v["ports"].as_array().unwrap().len() == 1).await;
+    let ask = async |method: &str, path: &str, body: Value| lab.call(&lab.admin, method, &format!("/networks/seen{path}"), body).await;
+    assert_eq!(ask("GET", "", Value::Null).await, (StatusCode::OK, json!([])));
+    let (status, v) = ask("GET", "/lan", Value::Null).await;
+    assert_eq!((status, &v["on"], &v["days"], &v["lines"]), (StatusCode::OK, &json!(false), &json!([]), &json!([])), "{v}");
+    assert_eq!(v["missing"]["weekdays"].as_array().unwrap().len(), 7, "{v}");
+    assert_eq!(v["off"][0]["vm"], "vm-100", "{v}");
+    assert_eq!(ask("PUT", "/lan", json!({ "on": true })).await, (StatusCode::OK, json!(["lan"])));
+    assert_eq!(ask("GET", "/lan", Value::Null).await.1["on"], true);
+    assert_eq!(ask("PUT", "/other", json!({ "on": true })).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(ask("GET", "/..%2Fwanted", Value::Null).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(ask("DELETE", "/lan", Value::Null).await, (StatusCode::OK, json!(["lan"])));
+
+    // A draft changes nothing, and a change of the rules can be gone back from.
+    let draft = async |method: &str, body: Value| lab.call(&lab.admin, method, "/networks/drafts/wide", body).await;
+    assert_eq!(draft("GET", Value::Null).await.0, StatusCode::BAD_REQUEST);
+    let with = async |rules: Value| {
+        let v = lab.call(&lab.admin, "GET", "/networks", Value::Null).await.1["data"].clone();
+        let mut intent = v["intent"].clone();
+        intent["groups"] = json!([{ "name": "all", "vms": ["vm-100"] }]);
+        intent["rules"] = rules;
+        lab.task("PUT", "/networks", json!({ "revision": v["revision"], "intent": intent })).await.unwrap();
+        intent["rules"].clone()
+    };
+    let rule = |name: &str, service: &str| json!({ "name": name, "from": { "cidr": "10.1.0.0/24" }, "to": "all", "services": [service] });
+    with(json!([rule("wide", "tcp/1-1000")])).await;
+    let (status, v) = draft("GET", Value::Null).await;
+    assert!(status == StatusCode::OK && v["proposal"]["none"].as_str().unwrap().contains("7 days") && v["draft"].is_null(), "{v}");
+    let (status, v) = draft("PUT", json!({ "rules": [rule("open", "tcp/2000")] })).await;
+    assert!(status == StatusCode::BAD_REQUEST && v["error"].as_str().unwrap().contains("only closes"), "{v}");
+    let (status, v) = draft("PUT", json!({ "rules": [rule("narrow", "tcp/443")] })).await;
+    assert_eq!((status, &v["draft"][0]["name"], &v["outcome"]["calls"]), (StatusCode::OK, &json!("narrow"), &json!(0)), "{v}");
+    let rules = async || lab.call(&lab.admin, "GET", "/networks", Value::Null).await.1["data"]["intent"]["rules"].clone();
+    assert_eq!(rules().await, json!([rule("wide", "tcp/1-1000")]), "the wide one goes on");
+    assert!(draft("DELETE", Value::Null).await.1["draft"].is_null());
+    with(json!([rule("narrow", "tcp/443")])).await;
+    let (status, v) = lab.call(&lab.admin, "GET", "/networks/past", Value::Null).await;
+    assert_eq!((status, &v[0]["rules"]), (StatusCode::OK, &json!([rule("wide", "tcp/1-1000")])), "{v}");
+    assert_eq!(ask("PUT", "/lan", json!({ "on": false })).await, (StatusCode::OK, json!([])));
+    lab.manager.disconnect().await;
+}
+
+/// The module knows its networks; the manager, the cards that are not of them.
+#[tokio::test]
+async fn it_is_said_where_it_stops() {
+    let lab = Lab::new().await;
+    lab.create_lan().await;
+    lab.keep().await;
+    lab.create(100, json!([{ "mode": "named", "network": "lan", "addresses": ["10.1.0.5"] }])).await;
+    lab.create(101, json!([{ "mode": "named", "network": "lan", "addresses": ["10.1.0.6"] }])).await;
+    lab.create(102, json!([{ "mode": "user", "forwards": [{ "host": 8022, "guest": 22 }] }])).await;
+    lab.create(103, json!([])).await;
+    lab.create(104, json!([{ "mode": "user" }, { "mode": "named", "network": "lan", "addresses": ["10.1.0.8"] }])).await;
+    lab.until("the cards are known", |v| v["ports"].as_array().unwrap().len() == 3).await;
+    let ask = async |from: &str, to: &str, service: &str| lab.call(&lab.admin, "POST", "/networks/follow", json!({ "from": from, "to": to, "service": service })).await;
+    let last = |v: &Value| v["ways"][0]["steps"].as_array().unwrap().last().unwrap().clone();
+    let (status, v) = ask("vm-100", "vm-101", "tcp/22").await;
+    assert_eq!((status, &v["state"], &last(&v)["what"], &last(&v)["vm"]), (StatusCode::OK, &json!("stops"), &json!("card"), &json!("vm-100")), "{v}");
+    assert!(last(&v)["detail"].as_str().unwrap().contains("is off"), "{v}");
+    for (from, to, state, what) in [
+        ("203.0.113.9", "vm-102", "stops", "The machine is off"),
+        ("vm-103", "vm-101", "stops", "no network card"),
+        ("vm-102", "vm-101", "stops", "share no network"),
+        ("2001:db8::1", "vm-101", "stops", "it is off"),
+    ] {
+        let (status, v) = ask(from, to, "tcp/22").await;
+        assert!(status == StatusCode::OK && v["state"] == state && v.to_string().contains(what), "{from} {to}: {v}");
+    }
+    // What is of its network is not sent by its other card, by NAT, and the rest may be.
+    for (to, networks) in [("10.1.0.6", json!(["lan"])), ("10.1.0.77", json!(["lan"])), ("203.0.113.9", json!(["lan", null]))] {
+        let v = ask("vm-104", to, "tcp/22").await.1;
+        let mut of: Vec<_> = v["ways"].as_array().unwrap().iter().map(|w| w["network"].clone()).collect();
+        of.sort_by_key(|n| n.is_null());
+        assert_eq!(json!(of), networks, "{to}: {v}");
+    }
+    // Nothing to look at: they are off. And without the helper, nothing is captured.
+    let post = async |path: &str, body: Value| lab.call(&lab.admin, "POST", &format!("/networks{path}"), body).await;
+    assert_eq!(post("/try", json!({ "from": "vm-100", "to": "vm-101", "service": "tcp/22" })).await.0, StatusCode::CONFLICT);
+    let capture = |machine: u32, network: &str, seconds: u64| json!({ "machine": machine, "network": network, "seconds": seconds, "mib": 1 });
+    for (body, code, why) in [
+        (capture(100, "lan", 10), StatusCode::CONFLICT, "off"),
+        (capture(100, "other", 10), StatusCode::CONFLICT, "no card on other"),
+        (capture(102, "lan", 10), StatusCode::CONFLICT, "no card on lan"),
+        (capture(100, "lan", 301), StatusCode::BAD_REQUEST, "300 seconds"),
+        (capture(999, "lan", 10), StatusCode::NOT_FOUND, "999"),
+    ] {
+        let (status, v) = post("/captures", body).await;
+        assert!(status == code && v.to_string().contains(why), "{why}: {status} {v}");
+    }
+    assert_eq!(lab.call(&lab.admin, "GET", "/networks/captures", Value::Null).await, (StatusCode::OK, json!([])));
+    assert_eq!(lab.call(&lab.admin, "GET", "/networks/captures/..%2Fusers.json", Value::Null).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(ask("vm-100", "vm-100", "tcp/22").await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(ask("vm-100", "vm-999", "tcp/22").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(ask("vm-100", "vm-101", "tcp/22; drop").await.0, StatusCode::BAD_REQUEST);
     lab.manager.disconnect().await;
 }
 
@@ -308,7 +489,9 @@ async fn people_reach_their_machines_from_their_devices_until_they_may_not() {
 
     let settings = |on: bool, address: &str| json!({ "on": on, "address": address, "port": 14794, "range": "10.213.0.0/20" });
     assert_eq!(lab.call(&lab.admin, "PUT", "/vpn/settings", settings(true, "")).await.0, StatusCode::BAD_REQUEST);
-    let (status, v) = lab.call(&lab.admin, "PUT", "/vpn/settings", settings(true, "vpn.example.com")).await;
+    let shown = lab.call(&lab.admin, "GET", "/vpn", Value::Null).await.1["revision"].as_str().unwrap().to_string();
+    assert_eq!(lab.call(&lab.admin, "PUT", "/vpn/settings?revision=0", settings(true, "vpn.example.com")).await.0, StatusCode::CONFLICT, "somebody else changed it");
+    let (status, v) = lab.call(&lab.admin, "PUT", &format!("/vpn/settings?revision={shown}"), settings(true, "vpn.example.com")).await;
     assert_eq!((status, &v["waiting"]), (StatusCode::OK, &Value::Null), "{v}");
     let (status, v) = add(&ana, "phone", 1).await;
     assert!(status == StatusCode::CONFLICT && v["error"].as_str().unwrap().contains("open its network"), "{v}");

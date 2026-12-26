@@ -2,6 +2,7 @@
 // Hiding things here is a courtesy: the server decides.
 
 import { api, ask, attempt, btn, date, field, h, icon, openDialog, plural, select, state } from "./lib.js";
+import { unlessChanged } from "./together.js";
 import { companyPanel } from "./oidc.js";
 import { besides, editGrants, review, rightsText, why } from "./access.js";
 import { menuButton, table } from "./widgets.js";
@@ -52,8 +53,9 @@ export const sees = () => has("viewer", "vm-view", () => true);
 export const NAMES = {
   "vm-power": "Start, stop and pause", "vm-snapshot": "Make, restore and delete snapshots", "vm-backup": "Back up, verify and look for signs of an attack", "vm-files": "Read and download the files inside the backups",
   "vm-configure": "Change settings and disks", "vm-delete": "Delete machines and containers", "vm-delete-backups": "Delete backups, protect them and decide how long they stay", "vm-put-back": "Restore a backup over its machine, and undo it",
-  "vm-clone": "Copy machines and containers", "vm-migrate": "Move machines to other nodes", "vm-priority": "Decide what each machine gets of the node: its importance and its limits", "folder-share": "Share folders of the node with machines",
+  "vm-clone": "Copy machines and containers", "vm-migrate": "Move machines to other nodes", "vm-priority": "Decide what each machine gets of the node: its importance, its guarantees and its limits", "folder-share": "Share folders of the node with machines",
   "vm-restore": "Restore backups as new machines, and test them", "backups-copy": "Make and verify second copies", "backups-manage": "Decide when backups and snapshots are made and how long they are kept", "networks-manage": "Change networks and the firewall",
+  "vm-create": "Create machines and containers, and import machines", "images-manage": "Upload, download and delete images", "storage-manage": "Add and remove storage locations, and volumes of containers",
 };
 /** What is missing, and the first of the built-in roles that has it. On another node only those count. */
 export const beyond = (role, what) => `Your role does not include this: it needs ${NAMES[what] && ceiling === null ? `“${NAMES[what]}”, which ${ROLES[role]} has` : ROLES[role]}`;
@@ -74,7 +76,14 @@ export function allow(actions, id) {
 
 // ---- Shared by users and tokens ----
 
-export const scope = (a) => (a.vms === null ? "Everything" : plural(a.vms.length, "machine"));
+/** Containers have their numbers above those of the machines. */
+export const isBox = (id) => id > 1_000_000;
+/** "2 machines and 1 container", of their numbers. */
+export const counted = (ids) => {
+  const boxes = ids.filter(isBox).length, machines = ids.length - boxes;
+  return [(machines || !boxes) && plural(machines, "machine"), boxes && plural(boxes, "container")].filter(Boolean).join(" and ");
+};
+export const scope = (a) => (a.vms === null ? "Everything" : counted(a.vms));
 
 /** What access may be given to: containers are in the same list as machines. */
 export const guests = (S) => [...S.vms, ...(S.containers.data ?? [])];
@@ -118,17 +127,24 @@ export function usersPage(S) {
   const url = (u) => `/users/${encodeURIComponent(u.name)}`;
   const send = async (path, method, body) => { await api(path, { method, body }); await load(); };
 
+  /** Changes `more` and nothing else: if somebody changed the user in the meantime, the rest is theirs from then on. */
+  const change = async (u, more) => {
+    await unlessChanged(u.revision, async () => { await load(); Object.assign(u, users.find((x) => x.name === u.name)); })(
+      (q) => api(url(u) + q, { method: "PUT", body: { access: u.access, disabled: u.disabled, ...more } }));
+    await load();
+  };
+
   const create = () => openDialog("New user", [
     field("Name", "name", { maxlength: 32, pattern: "[a-z0-9][a-z0-9._\\-]*", title: "Lowercase letters, digits, dot, hyphen or underscore", autocomplete: "off" }),
     fresh("Password", "new"),
     ...accessFields(guests(S), { role: "viewer", vms: [] }, current.access),
   ], "Create", (f) => send("/users", "POST", { name: f.get("name"), password: f.get("new"), access: readAccess(f) }), { wide: true });
   const access = (u) => openDialog(`Access of ${u.name}`, accessFields(guests(S), u.access, current.access), "Save",
-    (f) => { const access = readAccess(f); return review({ person: { name: u.name, access } }, guests(S), () => send(url(u), "PUT", { access, disabled: u.disabled })); }, { wide: true });
+    (f) => { const access = readAccess(f); return review({ person: { name: u.name, access } }, guests(S), () => change(u, { access })); }, { wide: true });
   const password = (u) => openDialog(`New password for ${u.name}`, [
     fresh("New password", "new"), h("p", { class: "muted" }, "Their sessions end, their API tokens are revoked and their devices lose the remote access."),
-  ], "Change", (f) => send(url(u), "PUT", { access: u.access, disabled: u.disabled, password: f.get("new") }));
-  const enable = (u, disabled) => send(url(u), "PUT", { access: u.access, disabled });
+  ], "Change", (f) => change(u, { password: f.get("new") }));
+  const enable = (u, disabled) => change(u, { disabled });
   const menu = (u) => {
     const mine = u.name === current.user, theirs = u.directory ? "directory" : "company account";
     const own = mine && "You change yours in My account", self = mine && "You cannot do this to your own user";

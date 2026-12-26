@@ -35,7 +35,7 @@ fn each_permission_asks_for_the_same_as_its_routes() {
         assert!(seen.insert(a.permission), "{:?} is twice", a.permission);
         for (m, p) in a.routes {
             let need = &RULES.iter().find(|r| r.0 == *m && r.1 == *p).unwrap_or_else(|| panic!("{m} {p} does not exist")).2;
-            let (Need::Some(role) | Need::Node(role) | Need::Create(role) | Need::Vm(role) | Need::FromVm(role) | Need::Backup(role)) = need else { panic!("{m} {p} is not given by roles") };
+            let (Need::Some(role) | Need::Person(role) | Need::Node(role) | Need::Create(role) | Need::Vm(role) | Need::FromVm(role) | Need::Backup(role)) = need else { panic!("{m} {p} is not given by roles") };
             assert_eq!(*role, a.least, "{m} {p}");
             // One that only counts over everything cannot open something of a single machine, nor the other way round.
             let whole = matches!(need, Need::Node(_) | Need::FromVm(_) | Need::Create(_));
@@ -136,7 +136,7 @@ fn some_machines_do_not_give_the_logs_and_no_role_of_ones_own_updates() {
         assert_eq!((r.may(LogsView, What::Node), r.may(AuditView, What::Node)), (over == Over::All {}, false));
     }
     let god = one(&t, vec![grant("god", Over::All {})]);
-    for (method, path, _) in RULES.iter().filter(|(_, p, _)| p.starts_with("/updates")) {
+    for (method, path, _) in RULES.iter().filter(|(_, p, _)| p.starts_with("/updates") || p.starts_with("/setup")) {
         assert_eq!(Permission::of(method, path), None, "{method} {path}");
         assert!(!god.pass(Administrator, None, What::Node));
     }

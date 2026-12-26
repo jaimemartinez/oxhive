@@ -1,6 +1,7 @@
 // Images that the node downloads by itself from their address: the dialog, and those under way.
 
 import { api, ask, attempt, btn, bytes, field, h, icon, openDialog, pct, say } from "./lib.js";
+import { unlessChanged } from "./together.js";
 import { everywhere } from "./users.js";
 import { meter, table } from "./widgets.js";
 
@@ -54,7 +55,7 @@ export function downloadDialog(S, after) {
         error.textContent = "";
         try {
           const now = await api("/downloads");
-          await api("/downloads/inside", { method: "PUT", body: { places: [...new Set([...now.inside, place])] } });
+          await unlessChanged(now.revision, () => {})((q) => api(`/downloads/inside${q}`, { method: "PUT", body: { places: [...new Set([...now.inside, place])] } }));
           allowed = place;
           await look(form.elements.url.value.trim());
         } catch (x) { error.textContent = x.message; }

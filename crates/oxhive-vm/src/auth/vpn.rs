@@ -1,6 +1,7 @@
 //! The devices of the users: they are worth what their owner is worth at each moment.
 
 use super::*;
+use crate::manager::careful::still;
 use crate::access::{Permission::VmReach, What};
 use crate::vpn::{DeviceOwner, Gate, Kin, PersonalDevice, RemoteAccess, Wanted, ask};
 use tokio::sync::Notify;
@@ -69,7 +70,10 @@ impl Auth {
     }
 
     pub fn set_remote_access(&self, to: RemoteAccess) -> Result<()> {
-        self.state().devices.edit(|f| f.set(to))
+        self.state().devices.edit(|f| {
+            still(&f.settings)?;
+            f.set(to)
+        })
     }
 
     /// What has to be let in now. Nothing if it was never turned on: then the module is not even asked.

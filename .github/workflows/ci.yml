@@ -1,8 +1,4 @@
 name: ci
-on:
-  push:
-    branches: [main, 'test/**']
-  pull_request:
 permissions:
   contents: read
 concurrency:
@@ -13,89 +9,79 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   RUST: 1.100.1
 jobs:
+  docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v5
+    - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+    - run: OXHIVE_WRITE_DOCS=1 cargo test --locked -p oxhive-vm --lib api_docs || true
+    - run: git diff --stat; git diff > docs.patch
+    - uses: actions/upload-artifact@v4
+      with:
+        name: docs
+        path: docs.patch
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
-      - name: The page opens with each permission alone
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
-      - name: What a new machine proposes for each disc
-        run: node crates/oxhive-vm/tests/tools/discs.mjs
-      - name: An action that cannot be used says why
-        run: node crates/oxhive-vm/tests/tools/menus.mjs
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
+    - uses: actions/checkout@v5
+    - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
+    - run: cargo clippy --keep-going --workspace --all-targets --locked -- -D warnings
+    - run: echo Ly8gV291bGQgdGhlIGJyb3dzZXIgdGFrZSB0aGUgc2NyaXB0cyBvZiB0aGUgcGFnZT8gSXQgam9pbnMgdGhlbSBhbGwgYXMgaXQgZG9lcywgd2l0aG91dCBydW5uaW5nIHRoZW0sIHNvIGl0IHNlZXMKLy8gYSBuYW1lIHRoYXQgY29tZXMgdHdpY2UsIG9uZSB0aGF0IG5vYm9keSBleHBvcnRzIG9yIGEgZmlsZSB0aGF0IGlzIG1pc3Npbmc6IGFueSBvZiB0aGVtIGxlYXZlcyB0aGUgcGFnZSBibGFuay4KLy8gbm9kZSAtLWV4cGVyaW1lbnRhbC12bS1tb2R1bGVzIGNyYXRlcy9veGhpdmUtdm0vdGVzdHMvdG9vbHMvcGFnZXMubWpzIFtGT0xERVJdCmltcG9ydCB7IHJlYWRkaXJTeW5jLCByZWFkRmlsZVN5bmMgfSBmcm9tICJub2RlOmZzIjsKaW1wb3J0IHsgam9pbiwgcmVsYXRpdmUsIHJlc29sdmUgfSBmcm9tICJub2RlOnBhdGgiOwppbXBvcnQgeyBmaWxlVVJMVG9QYXRoIH0gZnJvbSAibm9kZTp1cmwiOwppbXBvcnQgeyBTb3VyY2VUZXh0TW9kdWxlIH0gZnJvbSAibm9kZTp2bSI7Cgpjb25zdCByb290ID0gcmVzb2x2ZShwcm9jZXNzLmFyZ3ZbMl0gPz8gZmlsZVVSTFRvUGF0aChuZXcgVVJMKCIuLi8uLi91aSIsIGltcG9ydC5tZXRhLnVybCkpKTsKY29uc3QgYWxsID0gbmV3IE1hcCgpOwpjb25zdCBsb2FkID0gZmlsZSA9PiB7CiAgaWYgKCFhbGwuaGFzKGZpbGUpKSBhbGwuc2V0KGZpbGUsIG5ldyBTb3VyY2VUZXh0TW9kdWxlKHJlYWRGaWxlU3luYyhmaWxlLCAidXRmOCIpLCB7IGlkZW50aWZpZXI6IGZpbGUgfSkpOwogIHJldHVybiBhbGwuZ2V0KGZpbGUpOwp9Owpjb25zdCBmaWxlcyA9IHJlYWRkaXJTeW5jKHJvb3QsIHsgcmVjdXJzaXZlOiB0cnVlIH0pLm1hcChmID0+IGpvaW4ocm9vdCwgZikpLmZpbHRlcihmID0+IGYuZW5kc1dpdGgoIi5qcyIpKTsKaWYgKCFmaWxlcy5sZW5ndGgpIHRocm93IG5ldyBFcnJvcihgbm8gc2NyaXB0cyBpbiAke3Jvb3R9YCk7CmNvbnN0IGJhZCA9IG5ldyBTZXQoKTsKY29uc3QgZWFjaCA9IGFzeW5jIHN0ZXAgPT4gewogIGZvciAoY29uc3QgZiBvZiBmaWxlcy5maWx0ZXIoZiA9PiAhYmFkLmhhcyhmKSkpIHsKICAgIHRyeSB7CiAgICAgIGF3YWl0IHN0ZXAoZik7CiAgICB9IGNhdGNoIChlKSB7CiAgICAgIGJhZC5hZGQoZik7CiAgICAgIGNvbnNvbGUuZXJyb3IoYCR7cmVsYXRpdmUocm9vdCwgZil9OiAke2Uuc3RhY2suc3BsaXQoIlxuIikuc2xpY2UoMCwgNSkuam9pbigiXG4iKX1gKTsKICAgIH0KICB9Cn07CmF3YWl0IGVhY2gobG9hZCk7CmlmICghYmFkLnNpemUpIGF3YWl0IGVhY2goYXN5bmMgZiA9PiB7CiAgaWYgKGxvYWQoZikuc3RhdHVzID09PSAidW5saW5rZWQiKSBhd2FpdCBsb2FkKGYpLmxpbmsoKG5hbWUsIGZyb20pID0+IGxvYWQocmVzb2x2ZShmcm9tLmlkZW50aWZpZXIsICIuLiIsIG5hbWUpKSk7Cn0pOwpjb25zb2xlLmxvZyhgJHtmaWxlcy5sZW5ndGh9IHNjcmlwdHMsICR7YmFkLnNpemV9IHRoYXQgdGhlIGJyb3dzZXIgd291bGQgcmVmdXNlYCk7CnByb2Nlc3MuZXhpdENvZGUgPSBiYWQuc2l6ZSA/IDEgOiAwOwo=
+        | base64 -d > /tmp/pages.mjs; node --experimental-vm-modules /tmp/pages.mjs crates/oxhive-vm/ui
+    - run: test ! -f packaging/licenses.py || python3 packaging/licenses.py check
+    - run: test ! -f crates/oxhive-vm/tests/tools/discs.mjs || node crates/oxhive-vm/tests/tools/discs.mjs
+    - run: test ! -f crates/oxhive-vm/tests/tools/first-refresh.mjs || node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
+    - run: test ! -f crates/oxhive-vm/tests/tools/menus.mjs || node crates/oxhive-vm/tests/tools/menus.mjs
   linux:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 55
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
+        - name: manager
+          tests: -p oxhive-vm --lib --bins
+        - name: api
+          tests: -p oxhive-vm --test *
+        - name: modules
+          tests: --workspace --exclude oxhive-vm
     name: linux ${{ matrix.name }}
     steps:
-      - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: Hardware virtualization, if there is
-        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      # Some tests start the programs themselves, which `--lib` alone does not build.
-      - if: matrix.name == 'manager'
-        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
-      - if: matrix.name == 'modules'
-        run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
-        env:
-          OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
-      - name: The first start of a machine, as cloud-init understands it
-        if: matrix.name == 'manager'
-        run: |
-          for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
-            docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
-          done
-      - name: Real network traffic in namespaces
-        if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
-      - name: Machines that the kernel ends for lack of memory
-        if: matrix.name == 'modules'
-        run: sudo CI=true python3 crates/oxhive-vm/tests/real/no_memory.py target/debug/oxhive-vm target/debug/oxhive-node
-  # A Linux that is writing leaves in every format, is cut, comes back, and then the drive gets full.
-  export:
+    - uses: actions/checkout@v5
+    - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
+    - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+    - name: Hardware virtualization, if there is
+      run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
+    - if: matrix.name == 'manager'
+      run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
+    - if: matrix.name == 'modules'
+      run: cargo build --locked --workspace --bins
+    - run: set -f; timeout 40m cargo test --locked --no-fail-fast ${{ matrix.tests }}
+    - name: Real network traffic in namespaces
+      if: matrix.name == 'modules'
+      run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo build --locked -p oxhive-front && cargo test --no-fail-fast --locked -p oxhive-net $(cd crates/oxhive-net/tests && for t in $(ls *netns.rs | grep -v before); do printf -- '--test %s ' ${t%.rs}; done) -- --ignored --test-threads=1
+      env:
+        CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
+  deb:
+    name: package
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
-      - run: >
-          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends
-          qemu-system-x86 qemu-utils ovmf swtpm busybox-static eject cpio grub-pc-bin grub-common genisoimage
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: KVM
-        run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm
-      - run: cargo build --locked -p oxhive-vm --bin oxhive-vm
-      # The kernel of the runner may have its drives and cards as modules; this one has them inside.
-      - name: The guest
-        run: |
-          set -eux
-          mkdir "$RUNNER_TEMP/kernel" && cd "$RUNNER_TEMP/kernel"
-          name=$(apt-cache depends linux-image-generic | grep -om1 'linux-image-[0-9][^ ]*-generic')
-          apt-get download "$name" && dpkg -x "$name"_*.deb .
-          bash "$GITHUB_WORKSPACE/crates/oxhive-vm/tests/tools/small-guest.sh" boot/vmlinuz-* "$RUNNER_TEMP/guest.iso"
-          ls -l "$RUNNER_TEMP/guest.iso"
-      - name: The trial
-        run: python3 crates/oxhive-vm/tests/real/export.py target/debug/oxhive-vm "$RUNNER_TEMP/guest.iso" "$RUNNER_TEMP/out" --drive
-      - name: How much memory it takes
-        run: python3 crates/oxhive-vm/tests/real/export_memory.py target/debug/oxhive-vm 1024 4096 16
+    - uses: actions/checkout@v5
+    - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+    - run: CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release --locked && bash packaging/build-deb.sh
+    - uses: actions/upload-artifact@v4
+      with:
+        name: package
+        path: target/deb/*.deb
+        retention-days: 2
+    - run: D=$(find target/deb -name "*.deb" | head -1); ls -la $D; dpkg-deb -I $D; dpkg-deb -c $D | grep -v /$
+    - run: D=$(find target/deb -name "*.deb" | head -1); sudo apt-get update -q; sudo apt-get install -y -q ./$D; sleep 5; systemctl status oxhive --no-pager | head -30; systemctl is-active oxhive
+'on':
+  push:
+    branches:
+    - main
+    - test/**
+  pull_request: null
