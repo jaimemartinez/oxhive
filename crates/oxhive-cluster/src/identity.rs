@@ -1,7 +1,7 @@
 //! Node identity and keys, in files only their owner can read.
 
 use crate::storage;
-use crate::model::{PublicKey, NodeSpec, Peer, Secret, to_hex, from_hex};
+use crate::model::{Gone, PublicKey, NodeSpec, Peer, Secret, to_hex, from_hex};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -42,6 +42,54 @@ pub fn log_path(data: &Path) -> PathBuf {
     data.join("raft.redb")
 }
 
+/// Beside the log, once this node knows that it was taken out of the cluster.
+pub fn removed_path(log: &Path) -> PathBuf {
+    log.with_extension("removed.json")
+}
+
+pub fn removed(log: &Path) -> Result<Option<Gone>> {
+    match std::fs::read(removed_path(log)) {
+        Ok(b) => Ok(Some(serde_json::from_slice(&b).context("the note that says that this node was removed is damaged")?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).context("cannot read whether this node was removed"),
+    }
+}
+
+/// What a node that was removed had of its cluster is kept in a folder of its own, so that it can be in another one.
+pub fn put_aside(dir: &Path) -> Result<()> {
+    if removed(&log_path(dir))?.is_none() {
+        return Ok(());
+    }
+    let n = (1..).find(|n| !dir.join(format!("left-{n}")).exists()).context("no name is free")?;
+    let to = dir.join(format!("left-{n}"));
+    std::fs::create_dir(&to)?;
+    // The note goes last: until then it is tried again.
+    for f in [node_path(dir), log_path(dir), removed_path(&log_path(dir))] {
+        match std::fs::rename(&f, to.join(f.file_name().context("without a name")?)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The highest epoch with which this node started a protected machine, in any cluster. The VM manager keeps them beside this folder.
+pub fn highest_epoch(dir: &Path) -> u64 {
+    let read = |p: PathBuf| serde_json::from_slice::<serde_json::Value>(&std::fs::read(p).ok()?).ok()?["epoch"].as_u64();
+    let all = dir.parent().and_then(|d| std::fs::read_dir(d.join("protected")).ok());
+    all.into_iter().flatten().flatten().filter_map(|e| read(e.path())).max().unwrap_or(0)
+}
+
+/// Where the numbers of a new log begin: a millisecond has fewer entries than numbers, so a new one is above any before it.
+pub fn new_index(dir: &Path) -> Result<u64> {
+    let clock = std::time::SystemTime::now();
+    // A clock without a battery goes back years, and then the numbers of an old cluster would be above these.
+    let built = std::env::current_exe().and_then(|p| p.metadata()).and_then(|m| m.modified());
+    ensure!(!built.is_ok_and(|b| clock < b), "the clock of this computer is wrong: it is before the day this program was made. Set it, and try again");
+    let ms = clock.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    Ok(ms.max(highest_epoch(dir) + 1))
+}
+
 pub fn token_path(data: &Path) -> PathBuf {
     data.join("api.token")
 }
@@ -79,6 +127,9 @@ impl Identity {
 
     /// Fails if the directory already belongs to a cluster.
     pub fn ensure_unused(dir: &Path) -> Result<()> {
+        if removed(&log_path(dir))?.is_some() {
+            return Ok(());
+        }
         ensure!(
             !node_path(dir).exists() && !log_path(dir).exists(),
             "this directory already holds cluster data; use another one"
@@ -86,10 +137,14 @@ impl Identity {
         Ok(())
     }
 
-    /// `node.json` is written last: if it exists, so does everything else.
-    pub fn save(&self, dir: &Path) -> Result<()> {
+    /// `node.json` is written last: if it exists, so does everything else. `above` is only for the first node.
+    pub fn save(&self, dir: &Path, above: Option<u64>) -> Result<()> {
         Self::ensure_unused(dir)?;
-        storage::create(&log_path(dir))?;
+        put_aside(dir)?;
+        match above {
+            Some(n) => storage::create_above(&log_path(dir), n, self.id, self.peer())?,
+            None => storage::create(&log_path(dir))?,
+        }
         write_private(&token_path(dir), to_hex(&random_bytes::<32>()).as_bytes())?;
         write_private(&node_path(dir), &serde_json::to_vec_pretty(self)?)
     }
@@ -157,9 +212,10 @@ mod tests {
             capacity: Default::default(),
         };
         let i = Identity::founder(data);
-        i.save(d.path()).unwrap();
+        i.save(d.path(), Some(7)).unwrap();
+        assert_eq!(storage::last_known(&log_path(d.path())).unwrap().0, 7);
         assert_eq!(Identity::load(d.path()).unwrap().psk, i.psk);
-        assert!(i.save(d.path()).is_err());
+        assert!(i.save(d.path(), None).is_err());
         assert!(!format!("{i:?}").contains(&to_hex(&i.psk.0)));
         #[cfg(unix)]
         for f in ["node.json", "api.token"] {

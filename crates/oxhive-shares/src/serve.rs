@@ -152,7 +152,10 @@ fn whoami(file: &Path) -> std::io::Result<String> {
     if !file.exists() {
         let mut b = [0u8; 12];
         File::open("/dev/urandom")?.read_exact(&mut b)?;
-        std::fs::write(file, b.iter().map(|b| format!("{b:02x}")).collect::<String>())?;
+        // An empty one would be the number of this node from then on.
+        std::fs::write(file, b.iter().map(|b| format!("{b:02x}")).collect::<String>()).inspect_err(|_| {
+            let _ = std::fs::remove_file(file);
+        })?;
     }
     let machine = std::fs::read_to_string("/etc/machine-id").unwrap_or_default();
     // An image may be cloned with the file and that one inside.

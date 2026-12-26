@@ -79,6 +79,11 @@ struct HaOrder {
     epoch: Option<u64>,
     until: Option<u64>,
     to: Option<HaNode>,
+    /// Which cluster asks, and how far its log goes.
+    log: Option<String>,
+    applied: u64,
+    /// For the list of tasks.
+    why: String,
 }
 
 #[derive(Deserialize)]
@@ -95,6 +100,9 @@ async fn order(State(app): State<App>, Path((id, what)): Path<(u32, String)>, Js
 
 async fn obey(app: App, id: u32, what: String, o: HaOrder) -> std::result::Result<Value, No> {
     let m = &app.manager;
+    if let Some(log) = &o.log {
+        m.ha_is_of(log, o.applied);
+    }
     let missing = || No(StatusCode::UNPROCESSABLE_ENTITY, "Something is missing in the order".into());
     let epoch = o.epoch.ok_or_else(missing);
     let whose = Some(o.identity.as_str()).filter(|i| !i.is_empty());
@@ -104,13 +112,21 @@ async fn obey(app: App, id: u32, what: String, o: HaOrder) -> std::result::Resul
         "start" => {
             let (epoch, until) = (epoch?, o.until.ok_or_else(missing)?);
             let (tx, rx) = tokio::sync::oneshot::channel();
+            let (said, heard) = tokio::sync::oneshot::channel();
             let manager = m.clone();
             app.tasks.spawn("start by high availability", Some(id), "oxhive", async move {
-                let r = manager.ha_start(id, &o.identity, epoch, until).await;
+                let r = manager.ha_begin(id, &o.identity, epoch, until, Some(said)).await;
                 let _ = tx.send(r.as_ref().map(|_| ()).map_err(|e| No(e.status, e.message.clone())));
-                r
+                match r {
+                    Ok(brought) => Ok(manager.tell_brought(brought).await),
+                    Err(e) => Err(e),
+                }
             });
-            rx.await.map_err(|_| No(StatusCode::INTERNAL_SERVER_ERROR, "it failed halfway".into()))??;
+            tokio::select! {
+                biased;
+                r = rx => r.map_err(|_| No(StatusCode::INTERNAL_SERVER_ERROR, "it failed halfway".into()))??,
+                Ok(()) = heard => return Ok(json!({ "starting": true })),
+            }
         }
         "extend" => m.ha_extend(id, whose, epoch?, o.until.ok_or_else(missing)?).await?,
         "mark" => m.ha_mark(id, whose, epoch?).await?,
@@ -120,7 +136,8 @@ async fn obey(app: App, id: u32, what: String, o: HaOrder) -> std::result::Resul
         }
         "stop" => {
             if m.ha_stop(id, whose, epoch?).await? {
-                app.tasks.spawn("stop by high availability", Some(id), "oxhive", async { Ok::<_, Error>(()) });
+                let why = Some(o.why.trim()).filter(|w| !w.is_empty()).map(|w| format!("Because {}", w.chars().filter(|c| !c.is_control()).take(300).collect::<String>()));
+                app.tasks.spawn("stop by high availability", Some(id), "oxhive", async move { Ok::<_, Error>(why) });
             }
         }
         "free" => {
@@ -141,6 +158,9 @@ pub fn bridge() -> Router<App> {
     Router::new()
         .route("/ha", get(status))
         .route("/ha/machines/{id}", put(protect).delete(unprotect))
+        .route("/ha/machines/{id}/places", post(places))
+        .route("/ha/machines/{id}/move", post(move_to))
+        .route("/ha/machines/{id}/start-elsewhere", post(start_elsewhere))
         .route("/ha/plan", post(plan))
         .route("/ha/maintenance", post(maintain))
         .route("/ha/maintenance/{node}", delete(async |State(a): State<App>, Path(node): Path<u64>| {
@@ -158,15 +178,29 @@ fn access(app: &App) -> Option<anyhow::Result<(SocketAddr, String)>> {
     })())
 }
 
+/// Whether this node is in maintenance, or being emptied for it. If neither the cluster nor high
+/// availability answers, nobody can have asked for it now.
+pub(crate) async fn emptying(app: &App) -> bool {
+    let cluster = app.modules.cluster().await;
+    let me = &cluster["data"]["id"];
+    if !me.is_null() && cluster["data"]["nodes"].as_array().is_some_and(|l| l.iter().any(|n| n["id"] == *me && n["maintenance"] == true)) {
+        return true;
+    }
+    let ha = known(app).await;
+    let d = &ha["data"];
+    d["node"].as_u64().is_some_and(|id| !d["maintenance"][id.to_string()].is_null())
+}
+
+pub(crate) async fn known(app: &App) -> Value {
+    match access(app) {
+        None => json!({ "state": "absent" }),
+        Some(Err(e)) => json!({ "state": "error", "message": format!("{e:#}") }),
+        Some(Ok((addr, token))) => outcome(call(addr, "GET", "/v1/ha", &token, "", Duration::from_secs(2)).await),
+    }
+}
+
 async fn status(State(app): State<App>) -> Json<Value> {
-    let ha = async {
-        match access(&app) {
-            None => json!({ "state": "absent" }),
-            Some(Err(e)) => json!({ "state": "error", "message": format!("{e:#}") }),
-            Some(Ok((addr, token))) => outcome(call(addr, "GET", "/v1/ha", &token, "", Duration::from_secs(2)).await),
-        }
-    };
-    let (ha, here) = tokio::join!(ha, app.manager.sharing());
+    let (ha, here) = tokio::join!(known(&app), app.manager.sharing());
     let missing = if guard::available() { Value::Null } else { json!(guard::MISSING) };
     let containers: Vec<_> = app.manager.running_boxes().into_iter().map(|(id, name)| json!({ "id": id, "name": name })).collect();
     Json(json!({ "ha": ha, "here": here, "missing": missing, "containers": containers }))
@@ -192,7 +226,26 @@ async fn plan(State(app): State<App>) -> Result<Json<Value>> {
         }
         v["id"] = json!(format!("{}{}", v["id"].as_str().unwrap_or_default(), staying(&stay)));
     }
+    let less = less_protected(&app, &v).await;
+    if let (Some(l), false) = (v["warnings"].as_array_mut(), less.is_empty()) {
+        l.extend(less.into_iter().map(Value::from));
+    }
     Ok(Json(v))
+}
+
+/// Which machines of a plan would have fewer backups or snapshots where they go. `oxhive-ha` does not
+/// know of them, and it prevents nothing.
+async fn less_protected(app: &App, plan: &Value) -> Vec<String> {
+    let steps: Vec<(u32, u64)> = plan["steps"].as_array().into_iter().flatten().filter_map(|s| Some((u32::try_from(s["id"].as_u64()?).ok()?, s["to"].as_u64()?))).collect();
+    if steps.is_empty() {
+        return vec![];
+    }
+    let Ok(ha) = ask(app, "GET", "/v1/ha", None).await else { return vec![] };
+    let name = |id: u64| ha["nodes"].as_array().into_iter().flatten().find(|n| n["id"] == id).and_then(|n| n["name"].as_str()).map(String::from);
+    let look = steps.into_iter().filter_map(|(id, to)| Some((id, name(to)?))).map(|(id, to)| async move {
+        tokio::time::timeout(Duration::from_secs(10), app.manager.rules_there(id, &to)).await.unwrap_or_default()
+    });
+    futures_util::future::join_all(look).await.into_iter().flatten().collect()
 }
 
 /// Goes at the end of the identifier of a plan, which is only good while they are the same.
@@ -200,7 +253,7 @@ fn staying(l: &[(u32, String)]) -> String {
     if l.is_empty() { String::new() } else { format!("~{}", l.iter().map(|(id, _)| id.to_string()).collect::<Vec<_>>().join(",")) }
 }
 
-async fn ask(app: &App, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
+pub(crate) async fn ask(app: &App, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
     let gone = || Error::conflict("High availability is not running on this node, or does not answer");
     let (addr, token) = access(app).ok_or_else(gone)??;
     let body = body.map(|b| b.to_string()).unwrap_or_default();
@@ -234,6 +287,46 @@ async fn unprotect(State(app): State<App>, Path(id): Path<u32>) -> Result<Status
     ask(&app, "DELETE", &format!("/v1/machines/{id}"), None).await.map(|_| StatusCode::NO_CONTENT)
 }
 
+async fn places(State(app): State<App>, Path(id): Path<u32>) -> Result<Json<Value>> {
+    ask(&app, "POST", &format!("/v1/machines/{id}/places"), None).await.map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MoveProtected {
+    /// The number of a node of the cluster.
+    to: u64,
+    /// If it cannot move while it runs, shut it down and start it there.
+    #[serde(default)]
+    restart: bool,
+    /// With `restart`: if it has not shut down after 90 s, cut its power. Without it, it goes on running where it is.
+    #[serde(default)]
+    accept_power_cut: bool,
+}
+
+async fn move_to(State(app): State<App>, Path(id): Path<u32>, Json(m): Json<MoveProtected>) -> Result<StatusCode> {
+    let by = crate::users_api::me().user.clone();
+    ask(&app, "POST", &format!("/v1/machines/{id}/move"), Some(json!({ "to": m.to, "restart": m.restart, "accept_power_cut": m.accept_power_cut, "by": by }))).await.map(|_| StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartElsewhere {
+    /// The number in `left_on`: the node on which it no longer runs.
+    node: u64,
+    /// It has to be `true`: that node is off, or the machine was stopped there, and it is not going to run there again. If it still runs, two copies write on the same disk and damage it.
+    #[serde(default)]
+    it_is_off_there: bool,
+}
+
+async fn start_elsewhere(State(app): State<App>, Path(id): Path<u32>, Json(s): Json<StartElsewhere>) -> Result<StatusCode> {
+    if !s.it_is_off_there {
+        return Err(Error::conflict("If it still runs there, two copies would write on the same disk and damage it: confirm first that it is off there"));
+    }
+    let by = crate::users_api::me().user.clone();
+    ask(&app, "POST", &format!("/v1/machines/{id}/start-elsewhere"), Some(json!({ "node": s.node, "by": by }))).await.map(|_| StatusCode::NO_CONTENT)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Maintain {
@@ -242,6 +335,18 @@ struct Maintain {
     /// Needed if the plan has risks.
     #[serde(default)]
     accept_risk: bool,
+    /// Needed if the plan shuts machines down, which are those in its `stops`.
+    #[serde(default)]
+    accept_stops: bool,
+    /// The numbers of those whose power is cut if they have not shut down after 90 s. The others go on running then, and the maintenance waits and says which one it is.
+    #[serde(default)]
+    accept_power_cut: Vec<u32>,
+    /// The numbers of those in `undecided` or `stops` that go on running here. The node is not ready to be switched off meanwhile.
+    #[serde(default)]
+    leave: Vec<u32>,
+    /// The numbers of those in `undecided` that are shut down and started on another node, although it is not known whether they could be moved running.
+    #[serde(default)]
+    stop: Vec<u32>,
 }
 
 async fn maintain(State(app): State<App>, Json(m): Json<Maintain>) -> Result<StatusCode> {
@@ -254,7 +359,7 @@ async fn maintain(State(app): State<App>, Json(m): Json<Maintain>) -> Result<Sta
     if !stay.is_empty() && !m.accept_risk {
         return Err(Error::conflict("Some containers stay on this node and stop with it: accept it to go on"));
     }
-    ask(&app, "POST", "/v1/maintenance", Some(json!({ "plan": plan, "accept_risk": m.accept_risk }))).await.map(|_| StatusCode::NO_CONTENT)
+    ask(&app, "POST", "/v1/maintenance", Some(json!({ "plan": plan, "accept_risk": m.accept_risk, "accept_stops": m.accept_stops, "accept_power_cut": m.accept_power_cut, "leave": m.leave, "stop": m.stop }))).await.map(|_| StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -262,10 +367,13 @@ async fn maintain(State(app): State<App>, Json(m): Json<Maintain>) -> Result<Sta
 struct Restart {
     /// The number of the machine that waits.
     machine: u32,
+    /// Cut its power if it has not shut down after 90 s. Needed for one that was already asked to and does not do it.
+    #[serde(default)]
+    accept_power_cut: bool,
 }
 
 async fn restart(State(app): State<App>, Path(node): Path<u64>, Json(r): Json<Restart>) -> Result<StatusCode> {
-    ask(&app, "POST", &format!("/v1/maintenance/{node}/restart"), Some(json!({ "machine": r.machine }))).await.map(|_| StatusCode::NO_CONTENT)
+    ask(&app, "POST", &format!("/v1/maintenance/{node}/restart"), Some(json!({ "machine": r.machine, "accept_power_cut": r.accept_power_cut }))).await.map(|_| StatusCode::NO_CONTENT)
 }
 
 /// The button of a protected machine: it starts wherever it can, which may not be here.

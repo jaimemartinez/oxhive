@@ -376,7 +376,7 @@ impl Manager {
         let free = {
             let mut sys = self.sys.lock().unwrap();
             sys.refresh_memory();
-            sys.available_memory()
+            crate::process::memory(&sys).1
         };
         if free < (vm.settings.memory_mib.min(MAX_MEMORY_MIB) << 20) + SPARE_MEMORY {
             return Err(Error::conflict("There is not enough free memory on this node"));
