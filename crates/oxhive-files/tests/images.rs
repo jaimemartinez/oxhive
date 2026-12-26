@@ -1,5 +1,5 @@
 //! Against disks made by Linux: `sudo tests/images.sh FOLDER`, and then these with
-//! `OXHIVE_FILES_IMAGES=FOLDER`. Without the variable they do nothing.
+//! `OXHIVE_FILES_IMAGES=FOLDER cargo test -p oxhive-files --test images -- --ignored`.
 #![cfg(target_os = "linux")]
 
 use serde_json::{Value, json};
@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 fn images() -> Vec<(String, Vec<PathBuf>)> {
-    let Some(dir) = std::env::var_os("OXHIVE_FILES_IMAGES").map(PathBuf::from) else { return vec![] };
+    let dir = PathBuf::from(std::env::var_os("OXHIVE_FILES_IMAGES").expect("OXHIVE_FILES_IMAGES says where the disks are"));
     let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.unwrap().file_name().into_string().ok()?.strip_suffix(".sums").map(str::to_string)).collect();
     names.sort();
     assert!(!names.is_empty());
@@ -104,6 +104,7 @@ print(len(want), "files", sum(i.file_size for i in z.infolist()) >> 20, "MiB")
 "#;
 
 #[test]
+#[ignore = "needs the disks of tests/images.sh"]
 fn every_file_is_as_linux_reads_it() {
     for (name, disks) in images() {
         let (n, v) = volume(&disks);
@@ -122,6 +123,7 @@ fn every_file_is_as_linux_reads_it() {
 }
 
 #[test]
+#[ignore = "needs the disks of tests/images.sh"]
 fn looks_and_reads_one_by_one() {
     for (name, disks) in images() {
         let (n, _) = volume(&disks);
@@ -153,15 +155,26 @@ fn looks_and_reads_one_by_one() {
         // A failure of the disk is said, and nothing goes out as if it were the file.
         let large = named(&list(node(&named(&list(node(&named(&etc, "deep")), ""), "er")), ""), "still");
         let large = named(&list(node(&large), ""), "large");
-        // A packed file is read in units of 64 KiB.
-        let least = if name.contains("packed") { 65_536 } else { 300_001 };
-        let a = ask(&disks, json!({ "do": "file", "volume": n, "node": node(&large) }), &|_, _, b| if b.len() >= least { Err("block 7 is damaged") } else { Ok(()) });
+        // The last thing that is read is of the file. A packed one is read in pieces as small as those of the tables, so its size does not say it.
+        let large = json!({ "do": "file", "volume": n, "node": node(&large) });
+        let whole = ask(&disks, large.clone(), &fine);
+        assert_eq!(whole.end, Some(Ok(())), "{name}");
+        let left = std::cell::Cell::new(whole.reads);
+        let a = ask(&disks, large, &|_, _, _| {
+            left.set(left.get().saturating_sub(1));
+            if left.get() == 0 { Err("block 7 is damaged") } else { Ok(()) }
+        });
         assert!(a.end.as_ref().is_some_and(|e| e.as_ref().is_err_and(|e| e.contains("block 7"))), "{name}: {:?}", a.end);
+        assert!(a.data.len() < whole.data.len(), "{name}");
+        // Nor is a disk whose beginning cannot be read taken for an empty one.
+        let a = ask(&disks[..1], json!({ "do": "volumes" }), &|_, at, _| if at == 0 { Err("block 7 is damaged") } else { Ok(()) });
+        assert!(a.json[0].to_string().contains("block 7"), "{name}: {:?}", a.json);
     }
 }
 
 /// Whatever a guest writes, the reader answers something, soon and without breaking.
 #[test]
+#[ignore = "needs the disks of tests/images.sh"]
 fn nothing_that_a_guest_writes_breaks_it() {
     let rounds: u64 = std::env::var("OXHIVE_FILES_ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(40);
     for (name, disks) in images() {

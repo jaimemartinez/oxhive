@@ -20,6 +20,7 @@ pub const MTU: u32 = 1350;
 /// As a node says that it understands it.
 pub const NAMES: &str = "names";
 pub const IPV6: &str = "ipv6";
+pub const EXITS: &str = "rules for what leaves";
 /// Instead of a block: the one of the network itself.
 const AUTO: &str = "auto";
 
@@ -61,6 +62,27 @@ pub struct NetworkRule {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Goal {
+    Group(String),
+    Cidr(String),
+    Cidr6(String),
+    Anywhere,
+    Nowhere,
+}
+
+/// What the machines of a group may begin. Those that no such rule names begin whatever they want.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Exit {
+    pub name: String,
+    pub from: String,
+    pub to: Goal,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
     // From here to `vni` it never changes: machines would be cut off when moved.
@@ -94,6 +116,8 @@ pub struct Definition {
     pub groups: Vec<Group>,
     #[serde(default)]
     pub rules: Vec<NetworkRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exits: Vec<Exit>,
 }
 
 /// What a person may change.
@@ -116,6 +140,9 @@ pub struct SharedEdit {
     pub groups: Vec<Group>,
     #[serde(default)]
     pub rules: Vec<NetworkRule>,
+    /// Without it, as they were.
+    #[serde(default)]
+    pub exits: Option<Vec<Exit>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -143,6 +170,19 @@ fn block6(s: &str) -> Option<Ipv6Addr> {
     let top = base.segments()[0];
     let usable = u128::from(base) as u64 == 0 && base.segments()[..4] != [0; 4] && top & 0xff00 != 0xff00 && top & 0xffc0 != 0xfe80;
     usable.then_some(base)
+}
+
+/// Any block of IPv6, written as everybody does.
+fn is_block6(s: &str) -> bool {
+    let (base, len) = s.split_once('/').unwrap_or((s, "128"));
+    let (Ok(b), Ok(l)) = (base.parse::<Ipv6Addr>(), len.parse::<u32>()) else { return false };
+    let inside = l == 0 && u128::from(b) == 0 || (1..=128).contains(&l) && u128::from(b).trailing_zeros() >= 128 - l;
+    inside && b.to_string() == base && l.to_string() == len
+}
+
+/// Any address, in or out of the range.
+fn is_block4(c: &str) -> bool {
+    c == "0.0.0.0/0" || c.parse::<Ipv4Addr>().is_ok() || block(c).is_some()
 }
 
 pub fn is_mac(s: &str) -> bool {
@@ -211,7 +251,7 @@ impl Definition {
 
     /// What all of its nodes have to understand.
     pub fn needs(&self) -> impl Iterator<Item = &'static str> {
-        self.names.then_some(NAMES).into_iter().chain(self.ipv6.as_ref().map(|_| IPV6))
+        self.names.then_some(NAMES).into_iter().chain(self.ipv6.as_ref().map(|_| IPV6)).chain((!self.exits.is_empty()).then_some(EXITS))
     }
 
     pub fn member(&self, fingerprint: &str) -> Option<&Member> {
@@ -275,7 +315,7 @@ impl Definition {
         if self.gateway.is_some_and(|g| !self.contains(g)) {
             return Err(format!("The router needs an address of {}, and not the last one, {}, which is for giving the others", self.cidr, self.giver().unwrap_or(first)));
         }
-        if self.dns.len() > 8 || self.groups.len() > 256 || self.rules.len() > 1024 {
+        if self.dns.len() > 8 || self.groups.len() > 256 || self.rules.len() > 1024 || self.exits.len() > 1024 {
             return Err("There are too many DNS servers, groups or rules".into());
         }
         if let Some(six) = &self.ipv6 {
@@ -299,8 +339,7 @@ impl Definition {
         for r in &self.rules {
             let from = match &r.from {
                 Source::Group(g) => known(g),
-                // Any address, in or out of the range.
-                Source::Cidr(c) => c == "0.0.0.0/0" || c.parse::<Ipv4Addr>().is_ok() || block(c).is_some(),
+                Source::Cidr(c) => is_block4(c),
             };
             if !is_safe_name(&r.name, 63) || !from || !known(&r.to) {
                 return Err(format!("Rule {:?} needs a name, a group or addresses, and the group they may reach", r.name));
@@ -309,7 +348,22 @@ impl Definition {
                 return Err(format!("Rule {} needs services such as tcp/443, udp/5000-5010 or icmp", r.name));
             }
         }
-        if repeated(self.groups.iter().map(|g| &g.name)) || repeated(self.rules.iter().map(|r| &r.name)) {
+        for r in &self.exits {
+            let to = match &r.to {
+                Goal::Group(g) => known(g),
+                Goal::Cidr(c) => is_block4(c),
+                Goal::Cidr6(c) => is_block6(c),
+                Goal::Anywhere | Goal::Nowhere => true,
+            };
+            if !is_safe_name(&r.name, 63) || !known(&r.from) || !to {
+                return Err(format!("Rule {:?} needs a name, the group that it is for, and a group or addresses where it may go", r.name));
+            }
+            let nowhere = r.to == Goal::Nowhere;
+            if nowhere != r.services.is_empty() || r.services.len() > 64 || !r.services.iter().all(|s| is_service(s)) {
+                return Err(if nowhere { format!("Rule {} lets nothing leave, so it has no services", r.name) } else { format!("Rule {} needs services such as tcp/443, udp/5000-5010 or icmp", r.name) });
+            }
+        }
+        if repeated(self.groups.iter().map(|g| &g.name)) || repeated(self.rules.iter().map(|r| &r.name).chain(self.exits.iter().map(|r| &r.name))) {
             return Err("Two groups or two rules have the same name".into());
         }
         Ok(())
@@ -338,6 +392,7 @@ impl Definition {
         let mut new = self.clone();
         (new.gateway, new.dns, new.groups, new.rules) = (e.gateway, e.dns, e.groups, e.rules);
         new.names = e.names.unwrap_or(new.names);
+        new.exits = e.exits.unwrap_or(new.exits);
         if let Some(six) = &e.ipv6 {
             new.with_ipv6(six)?;
         }
@@ -364,6 +419,15 @@ impl Definition {
         let new = new.after(&[self]);
         new.check()?;
         Ok(new)
+    }
+
+    /// Its groups without those cards. A group that is left empty stays, because the rules name it.
+    pub fn without(&self, macs: &BTreeSet<String>) -> Definition {
+        let mut new = self.clone();
+        for g in &mut new.groups {
+            g.macs.retain(|m| !macs.contains(m));
+        }
+        new.after(&[self])
     }
 
     /// Ends a conflict: `self` stays, and both nodes see it as the one that follows theirs.
@@ -503,12 +567,12 @@ mod tests {
         let member = |n: usize| Member { fingerprint: print(n), name: format!("node-{n}"), share: n as u8 };
         Definition {
             id: "7".repeat(32), name: "red".into(), cidr: "10.9.0.0/24".into(), shares: 4, mtu: MTU, vni: 7, version: 1, history: vec![],
-            members: vec![member(0), member(1)], former: vec![], next_share: 2, gateway: None, dns: vec![], names: false, ipv6: None, groups: vec![], rules: vec![],
+            members: vec![member(0), member(1)], former: vec![], next_share: 2, gateway: None, dns: vec![], names: false, ipv6: None, groups: vec![], rules: vec![], exits: vec![],
         }
     }
 
     fn edit(d: &Definition) -> SharedEdit {
-        SharedEdit { gateway: d.gateway, dns: d.dns.clone(), names: None, ipv6: None, members: d.members.iter().map(|m| m.fingerprint.clone()).collect(), groups: d.groups.clone(), rules: d.rules.clone() }
+        SharedEdit { gateway: d.gateway, dns: d.dns.clone(), names: None, ipv6: None, exits: None, members: d.members.iter().map(|m| m.fingerprint.clone()).collect(), groups: d.groups.clone(), rules: d.rules.clone() }
     }
 
     fn change(d: &Definition, f: impl FnOnce(&mut SharedEdit)) -> Result<Definition> {
@@ -553,6 +617,29 @@ mod tests {
         assert_ne!(named.hash(), without.hash());
         let with = |ip: &str| change(&named, |e| e.dns = vec![ip.parse().unwrap()]);
         assert!(with("10.9.0.7").unwrap_err().contains("cannot reach 10.9.0.7") && with("192.0.2.53").is_ok());
+    }
+
+    #[test]
+    fn what_leaves_is_only_said_when_there_are_rules_for_it() {
+        let grouped = change(&definition(), |e| e.groups = vec![Group { name: "web".into(), macs: ["52:54:00:00:00:01".into()].into() }]).unwrap();
+        assert!(!serde_json::to_string(&grouped).unwrap().contains("exits"));
+        let with = |to: serde_json::Value, services: &[&str]| {
+            let r = serde_json::from_value(serde_json::json!({ "name": "x", "from": "web", "to": to, "services": services })).unwrap();
+            change(&grouped, |e| e.exits = Some(vec![r]))
+        };
+        let g = |kind: &str, v: &str| serde_json::json!({ kind: v });
+        let one = with(g("cidr", "192.0.2.0/24"), &["tcp/443"]).unwrap();
+        assert_eq!(one.needs().collect::<Vec<_>>(), [EXITS]);
+        assert!(EXITS.len() <= 32, "or the other nodes would not keep it");
+        // Whoever does not know of them does not take them away.
+        assert_eq!(change(&one, |e| e.dns = vec!["192.0.2.53".parse().unwrap()]).unwrap().exits, one.exits);
+        assert!(change(&one, |e| e.exits = Some(vec![])).unwrap().needs().next().is_none());
+        for (to, s) in [(g("group", "web"), &["icmp"][..]), (g("cidr6", "2001:db8::/32"), &["tcp/1-65535"]), (g("cidr6", "::/0"), &["icmp"]), (g("cidr6", "2001:db8::1"), &["icmp"]), ("anywhere".into(), &["udp/53"]), ("nowhere".into(), &[])] {
+            with(to.clone(), s).unwrap_or_else(|e| panic!("{to}: {e}"));
+        }
+        for (to, s) in [(g("group", "no"), &["icmp"][..]), (g("cidr", "192.0.2.1/24"), &["icmp"]), (g("cidr6", "2001:db8::1/32"), &["icmp"]), (g("cidr6", "2001:DB8::/32"), &["icmp"]), ("anywhere".into(), &[]), ("nowhere".into(), &["icmp"]), ("anywhere".into(), &["gre"])] {
+            assert!(with(to.clone(), s).is_err(), "{to} {s:?}");
+        }
     }
 
     #[test]
