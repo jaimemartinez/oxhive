@@ -187,8 +187,9 @@ impl Server {
     }
 }
 
+/// Without tags: an administrator who creates it with one gives that access.
 fn a_new_one() -> Value {
-    json!({ "id": 101, "settings": { "name": "next", "cores": 1, "memory_mib": 64, "network": { "mode": "none" }, "tags": ["web"] } })
+    json!({ "id": 101, "settings": { "name": "next", "cores": 1, "memory_mib": 64, "network": { "mode": "none" } } })
 }
 
 /// One test for each way, so that each one is seen to fail by itself.
