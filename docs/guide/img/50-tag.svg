@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 240" width="720" height="240" role="img" aria-labelledby="title desc">
+<title id="title">When a tag gives access</title>
+<desc id="desc">A tag that an administrator of everything puts gives access at once. The same tag put by somebody who may only change that machine gives nothing until an administrator says yes.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<defs>
+  <symbol id="well" viewBox="0 0 12 12"><circle cx="6" cy="6" r="5"/></symbol>
+  <symbol id="careful" viewBox="0 0 12 12"><path d="M6 .8 11.6 11H.4z"/></symbol>
+  <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip" d="M0 0l10 5-10 5z"/></marker>
+  <marker id="tip-run" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip-run" d="M0 0l10 5-10 5z"/></marker>
+</defs>
+<rect class="paper" x=".5" y=".5" width="719" height="239" rx="8"/>
+<text class="b" x="24" y="40">Who puts the tag shop on db-1</text>
+<text class="b" x="528" y="40">What it gives</text>
+<rect class="plain" x="24" y="56" width="276" height="64" rx="8"/>
+<text x="40" y="84">An administrator of</text>
+<text x="40" y="104">everything, in the page</text>
+<rect class="plain" x="24" y="152" width="276" height="64" rx="8"/>
+<text x="40" y="180">Whoever may only change</text>
+<text x="40" y="200">db-1, or a copy of it</text>
+<rect class="run" x="528" y="56" width="168" height="64" rx="8"/>
+<use href="#well" class="ok" x="542" y="82" width="12" height="12"/>
+<text x="564" y="93">db-1</text>
+<rect class="plain" x="528" y="152" width="168" height="64" rx="8"/>
+<use href="#careful" class="warn" x="542" y="178" width="12" height="12"/>
+<text x="564" y="189">Nothing yet</text>
+<path class="go" d="M300 88H526" marker-end="url(#tip)"/>
+<text class="mid" x="413" y="78">counts at once</text>
+<path class="go" d="M300 184H526" marker-end="url(#tip)"/>
+<text class="mid" x="413" y="174">waits for a yes</text>
+<path class="go run" d="M612 152V122" marker-end="url(#tip-run)"/>
+</svg>

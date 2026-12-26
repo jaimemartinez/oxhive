@@ -302,6 +302,8 @@ def works(name, disks, firmware="bios", machine=True, called="trial1"):
             tail(m)
         if firmware == "secure":
             check(re.search(r"secure ?boot( is)? enabled", m.text(), re.I), name, "Secure Boot is on")
+        s, v = m.api("POST", "/backups/hours/preview", {"every_hours": 1, "hours": {"from": "22:00", "until": "06:00"}})
+        check(s == 200 and v["longest_wait_hours"] == 17 and v["zone"] and not v["error"], name, "it knows the hours for the backups", s, v)
         if machine:
             good, v = m.task("POST", "/vms", {"id": 101, "settings": {"name": "small", "cores": 1, "memory_mib": 256}, "disks": [{"size_gib": 1}]})
             check(good, name, "a machine is made", "" if good else v)

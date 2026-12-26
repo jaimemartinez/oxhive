@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Runs inside the test machine at each start. What it finds goes to the serial port as lines of `TRIAL`."""
-import glob, http.client, json, os, pwd, re, subprocess, sys, time, urllib.parse
+import glob, http.client, json, os, pwd, re, subprocess, time, urllib.parse
 
 HERE, STATE = "/mnt/trial", "/var/lib/trial.json"
 NEW, BAD, BAD_DATA = "0.1.1", "0.1.2", "0.1.3"
@@ -118,8 +118,13 @@ def whole(stopped=()):
             exe = os.readlink(p)
         except OSError:
             continue
-        # The service of the updates changes itself a moment after the end.
-        if exe.startswith("/usr/lib/oxhive/") and exe.endswith("(deleted)") and "oxhive-update" not in exe:
+        try:
+            watches = b"\0watch\0" in open(p.replace("/exe", "/cmdline"), "rb").read()
+        except OSError:
+            continue
+        # The service of the updates changes itself a moment after the end. The one that undoes a change of the system
+        # of the node goes on until its time.
+        if exe.startswith("/usr/lib/oxhive/") and exe.endswith("(deleted)") and "oxhive-update" not in exe and not watches:
             bad.append(exe)
     m = json.loads(sh("/usr/lib/oxhive/oxhive", "status", "--json").stdout or '{"modules": []}')["modules"]
     if len(m) < 2 or any(x["state"] != "running" or x["healthy"] is False for x in m):
@@ -170,7 +175,72 @@ def drives(api, name, what):
     check(name, all(v.get(n) and good(v[n]) for n, good in what.items()), json.dumps({n: [v.get(n, {}).get(k) for k in ("model", "kind", "health", "why", "read")] for n in what}))
 
 
+def cards(when):
+    r = sh("/usr/bin/python3", f"{HERE}/handed.py", "--throwaway", "TRIAL1")
+    for l in r.stdout.splitlines():
+        say(l.split()[0] if l[:1] != " " else "note", f"cards {when}:", l.split(None, 1)[1][:300] if l[:1] != " " else l.strip()[:300])
+    check(f"cards {when}, all of it", r.returncode == 0, r.stderr[-600:].replace("\n", " "))
+
+
+def offered(api):
+    """What the page would let be chosen."""
+    if not glob.glob("/sys/kernel/iommu_groups/*"):
+        return say("UNPROVED the page offers the card: there is no IOMMU")
+    d = {}
+    for _ in range(20):
+        s, v = api.call("GET", "/devices")
+        d = next((d for d in (v.get("data") or [] if s == 200 else []) if d["what"] == "NVMe drive"), {})
+        if d and not d["why"]:
+            break
+        time.sleep(1)
+    check("the page offers the card", d and not d["why"], d or (s, v))
+
+
+SSH, KSM = "/etc/ssh/sshd_config.d/00-oxhive.conf", "/etc/tmpfiles.d/oxhive-ksm.conf"
+
+
+def keeper():
+    return "oxhive-keeper.service" in units()
+
+
+def passwords():
+    return "passwordauthentication yes" in sh("/usr/sbin/sshd", "-T").stdout
+
+
+def setup_ready():
+    """Somebody who can enter with a key, and passwords that should not be there."""
+    os.makedirs("/etc/ssh/sshd_config.d", exist_ok=True)
+    open("/etc/ssh/sshd_config.d/10-trial.conf", "w").write("PasswordAuthentication yes\nPermitRootLogin prohibit-password\n")
+    sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", "/root/trial-key")
+    os.makedirs("/root/.ssh", mode=0o700, exist_ok=True)
+    open("/root/.ssh/authorized_keys", "w").write(open("/root/trial-key.pub").read())
+    os.chmod("/root/.ssh/authorized_keys", 0o600)
+    sh("systemctl", "restart", "ssh.service")
+
+
+def setup_make(api, point, seconds=60):
+    ask = {"thing": point.split(".")[0], "points": [point]}
+    s, c = api.call("POST", "/setup/show", ask)
+    if s == 200:
+        s, c = api.call("POST", "/setup/make", {**ask, "sum": c["sum"], "seconds": seconds})
+    check(f"{point} is repaired", s == 200, s, c)
+    return c if s == 200 else None
+
+
+def closed():
+    return "trial-web tcp/8099" in sh("nft", "list", "ruleset").stdout
+
+
+def pending(api):
+    v = api.call("GET", "/setup")[1]
+    return v.get("pending") if v["state"] == "ok" else v
+
+
 def first():
+    # Without it systemd skips the networks and says nothing: what is looked at here would prove nothing.
+    r = sh("dpkg", "-i", *glob.glob(f"{HERE}/packages/*.deb"))
+    if r.returncode or not os.access("/usr/sbin/nft", os.X_OK) or sh("/usr/sbin/nft", "list", "tables").returncode:
+        raise SystemExit("this machine has no nftables that works, and without it the networks do not start: " + r.stderr[-500:])
     os.makedirs("/root/stubs", exist_ok=True)
     # There is no network to bring QEMU. Oxhive only looks at whether it is there: no machine is started here.
     for p, tool in (("qemu-system-x86", "qemu-system-x86_64"), ("qemu-utils", "qemu-img")):
@@ -179,7 +249,7 @@ def first():
         os.makedirs(bin, exist_ok=True)
         open(f"{bin}/{tool}", "w").write("#!/bin/sh\necho QEMU emulator version 8.2.2\n")
         os.chmod(f"{bin}/{tool}", 0o755)
-        open(d + "/control", "w").write(f"Package: {p}\nVersion: 99\nArchitecture: all\nMaintainer: x <x@example.com>\nDescription: only for this trial\n")
+        open(d + "/control", "w").write(f"Package: {p}\nVersion: 1:99\nArchitecture: all\nMaintainer: x <x@example.com>\nDescription: only for this trial\n")
         sh("dpkg-deb", "--build", f"/root/stubs/{p}", f"/root/{p}.deb")
     r = sh("dpkg", "-i", "/root/qemu-system-x86.deb", "/root/qemu-utils.deb", f"{HERE}/oxhive_0.1.0_amd64.deb")
     check("the package is installed", r.returncode == 0, r.stderr[-300:].replace("\n", " "))
@@ -211,19 +281,103 @@ def first():
         check(f"{version} ends {phase}", j["phase"] == phase and now["version"] == installed and not whole(stopped) and machine.poll() is None and not j["notes"], json.dumps(j), now, whole(stopped))
         api.login()
 
+    # It brings one that is not enabled by anybody, and that has to leave with the version that has it.
+    sh("systemctl", "enable", "--now", "oxhive-net.service")
+    time.sleep(3)
+    active = lambda u: sh("systemctl", "is-active", u).stdout.strip() == "active"
+    check("the networks run", active("oxhive-net.service"), sh("journalctl", "--no-pager", "-n", "5", "-u", "oxhive-net.service").stdout.replace("\n", " | "))
+    front = lambda: ("oxhive-front.service" in units()) == active("oxhive-front.service") == (sh("pgrep", "-x", "oxhive-front").returncode == 0)
+
+    setup_ready()
+
+    def back(waits=None):
+        last = status()["job"]
+        s, v = api.call("POST", "/updates/back", {"version": "0.1.0"})
+        j = ended(before=last)
+        check("goes back by hand", s == 204 and j["phase"] == "done" and status()["installed"]["version"] == "0.1.0" and not whole(), j, whole())
+        check("and leaves with it if the one of before did not", front(), "oxhive-front.service" in units())
+        api.login()
+        if waits:
+            check("going back confirms nothing", keeper() or sh("systemctl", "is-active", "oxhive-keeper").stdout.strip() != "active", sh("systemctl", "status", "oxhive-keeper").stdout[-300:])
+            for _ in range(150):
+                if not os.path.exists(SSH):
+                    break
+                time.sleep(1)
+            time.sleep(3)
+            check("what nobody confirmed is undone after going back", not os.path.exists(SSH) and passwords() and sh("pgrep", "-f", "oxhive-keeper watch").returncode != 0)
+            check("what was done stays, with or without the keeper", os.path.exists(KSM) and open("/sys/kernel/mm/ksm/run").read().strip() == "1")
+            if web and web["fix"]:
+                check("the firewall closes only while there is a keeper", closed() == keeper(), sh("nft", "list", "ruleset").stdout[-300:])
+            if keeper():
+                v = api.call("GET", "/setup")[1]
+                check("and it is told", v["pending"] is None and any(l["thing"] == "ssh" and l["how"] == "expired" for l in v["last"]), v.get("last"))
+        check("the version before has that machine, with what it knows of it", limited() == known, limited())
+
     before = units()
+    cards("before the update")
+    # An update in the middle of a change that waits: it is neither confirmed nor forgotten.
+    waits = setup_make(api, "ssh.password", 900) if keeper() else None
     # One that somebody stopped is not started by an update.
     sh("systemctl", "stop", "oxhive-node.service")
     go(NEW, "done", NEW, ["oxhive-node.service"])
     sh("systemctl", "start", "oxhive-node.service")
     say("new units:", *sorted(units() - before))
+    check("what shares the connections runs if this version has it", front(), "oxhive-front.service" in units())
+    if waits:
+        now = pending(api)
+        check("a change still waits after an update", now and now["id"] == waits["id"] and not passwords(), now)
+        s, v = api.call("POST", "/setup/drop", {"id": waits["id"]})
+        check("and it can be undone", s == 204 and passwords() and not os.path.exists(SSH), s, v)
+    networks = lambda: api.call("GET", "/networks")[1]
+    v = networks()
+    check("the page has the networks", v["state"] == "ok", str(v)[:300])
+    # The node of somebody who did not install it.
+    os.chmod("/usr/sbin/nft", 0o644)
+    sh("systemctl", "restart", "oxhive-net.service")
+    v = networks()
+    check("without nftables the page says that it is missing", not active("oxhive-net.service") and v == {"state": "absent", "skipped": True}, v)
+    os.chmod("/usr/sbin/nft", 0o755)
+    sh("systemctl", "restart", "oxhive-net.service")
+    time.sleep(3)
+    v = networks()
+    check("with it they are back", v["state"] == "ok" and front(), str(v)[:300])
+    # Before the change that waits two minutes.
+    cards("after the update")
+    offered(api)
+    if keeper():
+        s, v = api.call("PUT", "/setup/definition", {"ntp": [], "dns": [], "ksm": True})
+        check("a definition is saved", s == 204, s, v)
+        setup_make(api, "kernel.ksm")
+        sh("systemd-run", "--unit=trial-web", "python3", "-m", "http.server", "8099", "-d", "/usr/share/doc")
+        time.sleep(3)
+        web = {p["id"]: p for p in api.call("GET", "/setup")[1]["points"]}.get("firewall.trial-web")
+        check("a program that answers to the network is seen", web is not None)
+        if web and web["fix"]:
+            c = setup_make(api, "firewall.trial-web")
+            s, v = api.call("POST", "/setup/confirm", {"id": c and c["id"]})
+            check("the firewall closes it", s == 204 and closed(), s, v)
+        else:
+            say("the firewall is not tried:", web and web["unfixed"])
+        # And going back in the middle of another.
+        waits = setup_make(api, "ssh.password", 120)
+    # Everything that a machine can have of its node: the version before knows the first two.
+    known = {"importance": "background", "cpu_limit": 100}
+    limits = {**known, "disk_limit": 100, "network_limit": 50, "cpu_guaranteed": 10, "memory_guaranteed": 32}
+    s, v = api.call("POST", "/vms", {"id": 9003, "settings": {"name": "limited", "cores": 1, "memory_mib": 64, "networks": [], "resources": limits}, "disks": []})
+    time.sleep(3)
+
+    def limited():
+        s, v = api.call("GET", "/vms")
+        return next(({k: x for k, x in (m["settings"].get("resources") or {}).items() if x is not None} for m in v if m["id"] == 9003), None) if s == 200 else (s, v)
+    check("a machine with limits and guarantees", s == 202 and limited() == limits, s, v, limited())
     s, v = api.call("GET", "/updates")
     check("the version before is offered", v["data"]["previous"]["version"] == "0.1.0", v)
-    last = status()["job"]
-    s, v = api.call("POST", "/updates/back", {"version": "0.1.0"})
-    j = ended(before=last)
-    check("goes back by hand", s == 204 and j["phase"] == "done" and status()["installed"]["version"] == "0.1.0" and not whole(), j, whole())
-    api.login()
+    back(waits)
+    cards("after going back")
+    go(NEW, "done", NEW)
+    cards("after going forth again")
+    offered(api)
+    back()
     go(BAD, "returned", "0.1.0")
     s, v = put(api, BAD_DATA)
     s, v = api.call("POST", "/updates/start", {"version": BAD_DATA})
@@ -293,6 +447,7 @@ def main():
         bad = whole()
         good = not bad and v and (j["phase"], v["version"]) in (("returned", "0.1.0"), ("done", NEW), ("done", "0.1.0"), ("idle", "0.1.0"))
         check(f"after cut {st['boot'] - 1}", good, j["phase"], "to", (j.get("to") or {}).get("version"), v, [s["name"] + ":" + s["state"] for s in j["steps"]], bad, j["why"])
+        cards(f"after cut {st['boot'] - 1}")
     cut_begin(st)
 
 

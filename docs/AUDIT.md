@@ -73,13 +73,15 @@ the node died, the result is shown as unknown.
 | Everything else, and all the results | No: written at once and on disk within about a second |
 
 If the drive gives an error, the system may drop what it had not written yet, and go on showing it. So the server keeps what the
-drive has not confirmed, and writes it again in its place when it can, never over something else. If the server also dies before that, those
+drive has not confirmed, and writes it again when it can, never over something else. It writes that
+file whole in a new one, which takes its place when it was read back from the drive, and only then goes on. That needs room for one more
+file: 8 MiB if nothing was changed. If the server also dies before that, those
 records are lost: they are of the last second, or of actions that were refused.
 
 ### If its drive stopped answering
 
-With room again, or after errors that pass, the log goes on by itself. After a drive that stopped answering it does not: the system closes
-the file system, and it stays closed even if the drive is well again, until somebody mounts it again.
+With room again, or after errors that pass, the log goes on by itself. After a drive that stopped answering it may not: once the file
+system cannot write its own notes the system closes it, and it stays closed even if the drive is well again, until somebody mounts it again.
 
 1. See which drive it is and what it says: `findmnt -T /var/lib/oxhive/audit` and `journalctl -k`. If it keeps failing, copy what you can
    from it before anything else, and replace it.
@@ -128,3 +130,20 @@ noticed with a copy of the last hash that they cannot reach:
 Nor does it prove that a person was at the keyboard, only that their session or token was used. Behind
 a proxy, the address is that of the proxy. What was written after the last copy of the hash is as
 trustworthy as the node.
+
+## What was tried
+
+On drives made for it, with ext4 (`packaging/trial/audit-drive.py`): one that fills up, one with bad sectors for a while, one that stops
+answering, and one read as a power cut would leave it while eight people change things at once. What was confirmed is looked for in a copy
+of the drive, not where it is mounted.
+
+| | Confirmed changes | Missing |
+|---|---|---|
+| Bad sectors, three times | 1,295 | None |
+| Bad sectors, six times, eight people at once | 15,657 | None |
+| Five power cuts, eight people at once | 849 to 4,944 | None |
+| Drive that fills up, and one that stops answering | 28, and 21 | None |
+
+In all of them the chain is whole; meanwhile what has to be recorded is refused with its reason, and a machine can
+still be stopped. The same trial with a server that does not wait for the drive, or that does not write again after an error, does miss
+records. Other file systems, and a real drive that breaks, have not been tried.

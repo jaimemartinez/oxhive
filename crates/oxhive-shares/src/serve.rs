@@ -104,11 +104,15 @@ pub struct Server {
 
 /// What is mounted in a folder: the last one hides the others. It asks nothing of any server.
 fn mounted(folder: &Path) -> Option<String> {
-    let all = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    Some(mount_at(&std::fs::read_to_string("/proc/self/mountinfo").ok()?, folder)?.1)
+}
+
+/// The number of its device and where it comes from.
+fn mount_at(all: &str, folder: &Path) -> Option<(String, String)> {
     let plain = |s: &str| s.replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\");
     all.lines().rev().find_map(|l| {
         let (left, right) = l.split_once(" - ")?;
-        (Path::new(&plain(left.split(' ').nth(4)?)) == folder).then(|| plain(right.split(' ').nth(1).unwrap_or_default()))
+        (Path::new(&plain(left.split(' ').nth(4)?)) == folder).then(|| (left.split(' ').nth(2).unwrap_or_default().into(), plain(right.split(' ').nth(1).unwrap_or_default())))
     })
 }
 
@@ -147,12 +151,27 @@ fn is_it(what: &What, source: &str) -> bool {
     if what.is_blocks() { block::device(what).is_some_and(|d| d == Path::new(source)) } else { source == what.source() }
 }
 
+/// Whether what is mounted is of a drive of blocks that the kernel has already taken away: its server gave it another identity, or took
+/// it away for a while. It never comes back to that mount, which only gives errors, and the same drive has another device.
+fn is_gone(what: &What, number: &str) -> bool {
+    let all = Path::new("/sys/dev/block");
+    what.is_blocks() && !number.is_empty() && !number.starts_with("0:") && all.is_dir() && !all.join(number).exists()
+}
+
+/// That, of what is mounted in a folder.
+fn left_over(what: &What, folder: &Path) -> bool {
+    std::fs::read_to_string("/proc/self/mountinfo").ok().and_then(|all| mount_at(&all, folder)).is_some_and(|(number, _)| is_gone(what, &number))
+}
+
 /// A number of this node, always the same. A copy of its drive on another computer has another machine-id.
 fn whoami(file: &Path) -> std::io::Result<String> {
     if !file.exists() {
         let mut b = [0u8; 12];
         File::open("/dev/urandom")?.read_exact(&mut b)?;
-        std::fs::write(file, b.iter().map(|b| format!("{b:02x}")).collect::<String>())?;
+        // An empty one would be the number of this node from then on.
+        std::fs::write(file, b.iter().map(|b| format!("{b:02x}")).collect::<String>()).inspect_err(|_| {
+            let _ = std::fs::remove_file(file);
+        })?;
     }
     let machine = std::fs::read_to_string("/etc/machine-id").unwrap_or_default();
     // An image may be cloned with the file and that one inside.
@@ -294,6 +313,10 @@ impl Server {
     /// With the turn of the share taken.
     fn mount(&self, one: &One, turn: &mut MutexGuard<'_, Option<Child>>, name: &str, kept: &Kept, erase: Option<String>, take: bool) -> Result<()> {
         let folder = self.folder(name);
+        if left_over(&kept.what, &folder) {
+            eprintln!("{name}: its device is gone from this node, with what was not written to it yet. It is connected again");
+            self.run(None, turn, &Job::Unmount { what: None, folder: folder.clone(), force: true }, LEAVE)?;
+        }
         match mounted(&folder) {
             Some(s) if is_it(&kept.what, &s) => return Ok(()),
             Some(s) => return Err(failed(format!("{s} is mounted in {}, and not by Oxhive", folder.display()))),
@@ -362,7 +385,7 @@ impl Server {
         }
         let mut turn = one.turn(LIMIT)?;
         let before = one.kept.lock().unwrap().clone();
-        let there = old.is_some() && mounted(&self.folder(&name)).is_some();
+        let there = old.is_some() && mounted(&self.folder(&name)).is_some() && !left_over(&kept.what, &self.folder(&name));
         if there && erase.is_some() {
             return Err(Fault::new(Why::Refused, "it is connected and in use: disconnect it before erasing it"));
         }
@@ -534,6 +557,8 @@ impl Server {
     }
 
     pub fn serve(self) -> anyhow::Result<()> {
+        // Before there is any other thread. Each one starts with those of the thread that makes it.
+        crate::mount::lower()?;
         make_dir(&self.run)?;
         make_dir(&self.dir.join("at"))?;
         // Mounted just before a cut, and never written down.
@@ -600,6 +625,25 @@ fn make_dir(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mount_whose_device_is_gone_is_told_from_the_one_of_somebody_else() {
+        let all = "36 1 8:1 / / rw - ext4 /dev/sda1 rw\n90 36 259:7 / /at/nas rw shared:5 - ext4 /dev/nvme0n1 rw\n91 36 0:51 / /at/a\\040b rw - nfs4 nas:/m rw\n";
+        let at = |f: &str| mount_at(all, Path::new(f));
+        assert_eq!(at("/at/nas").unwrap(), ("259:7".into(), "/dev/nvme0n1".into()));
+        assert_eq!(at("/at/a b").unwrap(), ("0:51".into(), "nas:/m".into()));
+        assert!(at("/at/other").is_none());
+
+        let nvme = What::Nvme { server: "nas".into(), port: 4420, nqn: "nqn.2024-01.com.example:x".into(), space: 1 };
+        let nfs = What::Nfs { server: "nas".into(), path: "/m".into() };
+        // No kernel gives this number.
+        let never = "4095:1048575";
+        assert!(is_gone(&nvme, never));
+        assert!(!is_gone(&nfs, never) && !is_gone(&nvme, "0:51") && !is_gone(&nvme, ""));
+        for d in std::fs::read_dir("/sys/dev/block").unwrap().flatten() {
+            assert!(!is_gone(&nvme, &d.file_name().to_string_lossy()), "it is here: {d:?}");
+        }
+    }
 
     #[test]
     fn a_drive_that_left_without_an_answer_is_never_a_plain_success() {

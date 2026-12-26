@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 376" width="720" height="376" role="img" aria-labelledby="title desc">
+<title id="title">Where the web and the database are</title>
+<desc id="desc">The office network reaches a laptop and the machine web-1 with one card. The network inside, which does not leave the node, joins a second card of web-1 with the only card of db-1. Nothing joins the office with db-1.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<defs>
+  <symbol id="node" viewBox="0 0 16 16"><path d="M2.5 3h11v4h-11zM2.5 9h11v4h-11zM4.6 5a.4.4 0 1 0 .8 0 .4.4 0 1 0-.8 0zM4.6 11a.4.4 0 1 0 .8 0 .4.4 0 1 0-.8 0z"/></symbol>
+  <symbol id="network" viewBox="0 0 16 16"><path d="M2 8h12M4.5 8V4.5M11.5 8V4.5M8 8v3.5M3 2.5h3v2H3zM10 2.5h3v2h-3zM6.5 11.5h3v2h-3z"/></symbol>
+  <symbol id="machine" viewBox="0 0 16 16"><path d="M2 3h12v8H2zM5.5 13.5h5"/></symbol>
+  <symbol id="person" viewBox="0 0 16 16"><path d="M8 2.5a2.7 2.7 0 1 0 0 5.4 2.7 2.7 0 0 0 0-5.4zM2.8 13.5c.4-2.6 2.5-4 5.2-4s4.8 1.4 5.2 4"/></symbol>
+</defs>
+<rect class="paper" x=".5" y=".5" width="719" height="375" rx="8"/>
+<use href="#person" class="icon" x="24" y="18" width="24" height="24"/>
+<text class="b" x="56" y="35">The office</text>
+<text class="soft" x="24" y="64">192.0.2.0/24</text>
+<use href="#node" class="icon" x="256" y="18" width="24" height="24"/>
+<text class="b" x="288" y="35">The node</text>
+<rect class="iron" x="240" y="52" width="456" height="300" rx="8"/>
+<rect class="plain" x="24" y="90" width="160" height="72" rx="8"/>
+<text class="b" x="40" y="118">Laptop</text>
+<text class="soft" x="40" y="140">192.0.2.50</text>
+<rect class="net" x="256" y="72" width="424" height="46" rx="5"/>
+<use href="#network" class="icon net" x="268" y="83" width="24" height="24"/>
+<text class="b" x="302" y="100">Network office</text>
+<text class="soft end" x="664" y="100">192.0.2.0/24</text>
+<rect class="net" x="256" y="286" width="424" height="46" rx="5"/>
+<use href="#network" class="icon net" x="268" y="297" width="24" height="24"/>
+<text class="b" x="302" y="314">Network inside</text>
+<text class="soft end" x="664" y="314">10.10.0.0/24</text>
+<rect class="run" x="256" y="166" width="180" height="76" rx="8"/>
+<use href="#machine" class="icon run" x="270" y="180" width="24" height="24"/>
+<text class="b" x="304" y="197">web-1</text>
+<text class="soft" x="270" y="224">The shop page</text>
+<rect class="run" x="500" y="166" width="180" height="76" rx="8"/>
+<use href="#machine" class="icon run" x="514" y="180" width="24" height="24"/>
+<text class="b" x="548" y="197">db-1</text>
+<text class="soft" x="514" y="224">The database</text>
+<path class="go net" d="M184 95H254"/>
+<path class="go net" d="M346 118V166"/>
+<path class="go net" d="M346 242V286"/>
+<path class="go net" d="M590 242V286"/>
+<text class="soft" x="356" y="146">192.0.2.20</text>
+<text class="soft" x="356" y="270">10.10.0.128</text>
+<text class="soft" x="600" y="270">10.10.0.129</text>
+<text class="soft" x="500" y="146">db-1 has no card here</text>
+</svg>
