@@ -14,6 +14,7 @@ use crate::model::is_safe_name;
 use crate::nodes::{Link, Nodes, Peer};
 use crate::screen::{Visit, same_site};
 use crate::tasks::Task;
+use crate::tls::Ends;
 use crate::users::{self, Access, Role};
 use crate::users_api::{Need, RULES, me};
 use axum::{
@@ -31,7 +32,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::convert::Infallible;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -217,7 +217,7 @@ fn rule(method: &Method, path: &str) -> Option<(&'static str, &'static Need)> {
 /// decided by `authorize` at the managed node; this only keeps the rest from travelling.
 fn travels(method: &Method, path: &str) -> bool {
     let strange = |s: &str| matches!(s, "." | "..") || s.to_ascii_lowercase().contains("%2e") || s.contains('\\');
-    path.len() <= 1024 && !path.split('/').any(strange) && !matches!(rule(method, path), None | Some((_, Need::Session | Need::Users | Need::Here(_))))
+    path.len() <= 1024 && !path.split('/').any(strange) && !matches!(rule(method, path), None | Some((_, Need::Session | Need::Users | Need::Person(_) | Need::Here(_))))
 }
 
 /// A request for another node, as it is told in the audit log of this one.
@@ -303,7 +303,7 @@ async fn attend(manager: Arc<Manager>, app: Router, peer: Peer, link: Link) {
     let Ok(_place) = remote.other(&peer.fingerprint).attended.clone().try_acquire_owned() else { return };
     let mut changed = remote.changed.subscribe();
     let mut last = remote.granted(&peer.fingerprint);
-    let from = link.0.get_ref().get_ref().0.peer_addr().ok();
+    let from = Ends::of(link.0.get_ref().get_ref().0);
     let service = service_fn(|req: hyper::Request<Incoming>| {
         let (manager, app, fingerprint) = (&manager, app.clone(), &peer.fingerprint);
         async move {
@@ -335,7 +335,7 @@ async fn attend(manager: Arc<Manager>, app: Router, peer: Peer, link: Link) {
     }
 }
 
-async fn answer(mut app: Router, node: &Peer, from: Option<SocketAddr>, most: Role, req: hyper::Request<Incoming>) -> Response {
+async fn answer(mut app: Router, node: &Peer, from: Option<Ends>, most: Role, req: hyper::Request<Incoming>) -> Response {
     let Some(who) = caller(req.headers(), &node.name, most) else { return refusal(StatusCode::BAD_REQUEST, "It does not say who asks") };
     let path = req.uri().path().strip_prefix("/api").unwrap_or_default();
     if !travels(req.method(), path) {
@@ -349,7 +349,7 @@ async fn answer(mut app: Router, node: &Peer, from: Option<SocketAddr>, most: Ro
     let read = stream::unfold(rest.clone(), |s| async move {
         let next = s.lock().await.next().await;
         next.map(|c| (c, s))
-    });
+    }).fuse();
     let mut req = Request::new(if empty { Body::empty() } else { patient(Body::from_stream(read), u64::MAX, IDLE * 2, None) });
     (*req.method_mut(), *req.uri_mut()) = (parts.method, parts.uri);
     if let Some(kind) = parts.headers.get(header::CONTENT_TYPE) {
@@ -362,8 +362,9 @@ async fn answer(mut app: Router, node: &Peer, from: Option<SocketAddr>, most: Ro
         req.extensions_mut().insert(on);
         upgrade_headers(&parts.headers, req.headers_mut());
     }
-    if let Some(a) = from {
-        req.extensions_mut().insert(ConnectInfo(a));
+    if let Some(e) = from {
+        req.extensions_mut().insert(ConnectInfo(e.there));
+        req.extensions_mut().insert(e);
     }
     let res = app.call(req).await.unwrap_or_else(|e| match e {});
     if !empty && !res.status().is_success() {
@@ -398,7 +399,8 @@ pub async fn grant(State(app): State<App>, Path(fingerprint): Path<String>, Json
 /// When a body last moved, and whether it has ended.
 type Pace = Arc<Mutex<(Instant, u64, bool)>>;
 
-/// Passed on as it comes, without keeping it, up to a size and without long silences.
+/// Passed on as it comes, without keeping it, up to a size and without long silences. Whoever reads it may ask again after its
+/// end, as they can with the body of a browser: `unfold` alone would panic.
 fn patient(body: Body, most: u64, silence: Duration, pace: Option<Pace>) -> Body {
     if body.is_end_stream() {
         return Body::empty();
@@ -430,7 +432,7 @@ fn patient(body: Body, most: u64, silence: Duration, pace: Option<Pace>) -> Body
             }
         }
     };
-    Body::from_stream(stream::unfold(Some((body.into_data_stream(), 0)), next))
+    Body::from_stream(stream::unfold(Some((body.into_data_stream(), 0)), next).fuse())
 }
 
 /// Without what could disguise it in the page.
@@ -559,6 +561,10 @@ async fn pass_on(app: &App, mut req: Request) -> Result<Response> {
     let query = req.uri().query().map_or(String::new(), |q| format!("?{q}"));
     let target: PathAndQuery = format!("/api{path}{query}").parse().map_err(|_| Error::bad("Strange address"))?;
     *req.uri_mut() = target.into();
+    // The other node does not know this person: the second factor is asked for here.
+    if crate::setup::PROVED.contains(&path.as_str()) {
+        req = crate::setup::prove_here(app, req).await?;
+    }
     let (me, changes) = (me(), req.method() != Method::GET);
     let mut near = None;
     if live(req.method(), &path) && req.headers().contains_key(header::UPGRADE) {
@@ -664,7 +670,7 @@ async fn relay(node: &str, path: &str, changes: bool, res: hyper::Response<Incom
                 return Ok(([(header::CONTENT_TYPE, kind.to_string()), (header::CONTENT_DISPOSITION, name)], patient(body, MAX_EXPORT, IDLE, None)).into_response());
             }
             // Files of the machines, with whatever name and contents their guests gave them.
-            Some("application/octet-stream") if path.starts_with("/backups/") && path.contains("/files/") => {
+            Some("application/octet-stream") if path.starts_with("/backups/") && path.contains("/files/") || path.starts_with("/vms/") && path.ends_with("/export/file") => {
                 let name = name.filter(|n| n.as_bytes().starts_with(b"attachment;")).unwrap_or(HeaderValue::from_static("attachment"));
                 let mut out = ([(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream")), (header::CONTENT_DISPOSITION, name)], patient(body, u64::MAX, IDLE, None)).into_response();
                 if let Some(size) = size {
@@ -854,6 +860,7 @@ struct MachineShape {
     migration: Option<MoveShape>,
     disk_move: Option<ProgressShape>,
     folder_trouble: Option<Vec<String>>,
+    export: Option<ExportShape>,
     problem: Option<String>,
     agent: Option<GuestShape>,
     // Not from an older one.
@@ -928,6 +935,15 @@ struct CardShape {
 #[derive(Deserialize)]
 #[allow(dead_code)]
 struct ProgressShape {
+    done: u64,
+    total: u64,
+}
+#[derive(Deserialize)]
+#[allow(dead_code)]
+struct ExportShape {
+    stage: String,
+    name: String,
+    size: Option<u64>,
     done: u64,
     total: u64,
 }
@@ -1015,7 +1031,7 @@ mod tests {
         assert!(get("/vms") && get("/vms/100") && get("/vms/100/screen") && get("/backups/copy") && get("/me"));
         assert!(travels(&Method::PUT, "/isos/a.iso") && travels(&Method::DELETE, "/backups/previous"));
         for (method, path, need) in RULES {
-            let open = !matches!(need, Need::Session | Need::Users | Need::Here(_));
+            let open = !matches!(need, Need::Session | Need::Users | Need::Person(_) | Need::Here(_));
             assert_eq!(travels(&method.parse().unwrap(), &path.replace(['{', '}', '*'], "")), open, "{method} {path}");
         }
         for bad in ["", "/", "vms", "/vms/", "/vms/100/", "/isos/", "//vms", "/login", "/vms/100/nothing", "/isos/..", "/isos/.", "/isos/%2e%2E", "/isos/a\\b", "/at/x/vms", "/fleet", "/users", "/account/tokens", "/nodes/x", "/backups/key/first"] {

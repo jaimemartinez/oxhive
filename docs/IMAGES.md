@@ -25,6 +25,16 @@ so the browser can be closed. The code is in `crates/oxhive-vm/src/downloads.rs`
 A sum from the same server proves that the file arrived whole. It does not protect from a server that was broken into; for that, take
 the sum from another place and paste it. The signatures of the lists of sums are not checked yet. MD5 and SHA-1 are refused.
 
+## When the browser sends the file
+
+`crates/oxhive-vm/src/uploads.rs` and `ui/upload.js`.
+
+- Before sending, the page asks whether a file with that name and size would be taken. A browser that is still sending does not read
+  why it is refused: it only sees that the connection is cut.
+- A computer whose network falls says nothing, and here the connection stays open. An upload that gets nothing for 60 seconds is given up
+  and what had arrived is deleted. After 10 seconds without anything, the same file sent again takes its place.
+- It does not go on where it was: it begins again. For large files over a bad connection, *From an address* does.
+
 ## Which addresses
 
 What the node can reach is more than what a person can: its own services, the network of the nodes, and the
@@ -47,6 +57,43 @@ address where clouds serve credentials.
 
 Public addresses can still belong to something that trusts the node by its address, as a machine of the same company with a public one.
 That is for the firewall of the network.
+
+## An image that is cut short
+
+QEMU reads zeros past the end of a file. An image whose copy or upload was cut is converted without an error, `qemu-img check` finds nothing in
+it, and the machine has an empty part where its data was. So before one is used its tables are read, and the end that they promise is
+compared with the length of the file:
+
+| Format | What is known |
+|---|---|
+| qcow2 | Where each cluster is, also the compressed ones, and the tables. The last cluster may stop where the disk does. Snapshots inside are not looked at: they are not imported |
+| VMDK | Where each piece is. The compressed ones of an OVA end with a mark; without it, how much is missing is not known |
+| VDI, VHDX | Where each piece is |
+| VHD | Where each piece is, and the mark at its end. A fixed one has only that mark: without it, it is refused with that reason |
+| Raw | Nothing of itself, but that it has whole sectors. If it has a table of partitions, where they end. **Otherwise a cut cannot be noticed**: the page says it, with the exact size to compare with the original |
+| OVA | The length of each file inside, also the one that its description says, and then each disk as above |
+| ISO | How long its own header says that it is. Discs that only have the newer format (UDF) do not say it there, and are not looked at |
+
+In short: if the disk comes as qcow2, VMDK, VDI, VHD, VHDX or OVA, a cut is noticed. If it comes as raw (`.img`, `.raw`), compare its size
+with the original yourself. None of them tells of damage in the middle of a file that has its whole length: only a sum does.
+
+One that is short is refused, with how much is missing at least. The list of *Import* shows it before anybody tries. An image that is downloaded without a
+published sum is not kept if it is short. With a sum that is right it is kept, because it is what its author published.
+
+Some programs may leave the last piece of a file short although nothing is missing. If only the end of that piece is not there, the message says so.
+
+An installation disc that is cut starts, and fails in the middle with errors that do not say why. It is not kept either, unless it comes with its
+right sum, or *keep it as it is* is written in the page (`as_it_is` in the API). Then the list of *Images* goes on saying what is missing.
+
+To rescue what there is, the page asks to write *zeros for what is missing*; in the API it is `missing_as_zeros`. The note of the machine says from then on what it
+was made from, and the audit log that it was asked for. The sums of an OVA are not looked at then: what is cut cannot have them.
+
+The disks of a machine that is [brought from another platform](BRING.md) are looked at in the same way, and it does not come if one is short. There
+the page has no rescue: import that image by itself.
+
+A [backup of Proxmox VE](BRING.md) (`.vma`) is opened while it arrives, and one that is cut is refused then and leaves nothing. Its disks are looked at once more when the machine is made.
+
+Restoring a backup does not go through a file like these: each piece is checked against its sum and written to a new disk.
 
 ## Limits
 

@@ -11,11 +11,34 @@ a path that anyone could type in a page would be a way to read the node.
 1. Install the package `virtiofsd` of the distribution. In Debian 13 and Ubuntu 24.04 that is its name.
 2. Copy `/usr/share/doc/oxhive/folders.example.toml` to `/etc/oxhive/folders.toml` and write the folders there, each with a name.
 3. Look at the result with `sudo /usr/lib/oxhive/oxhive-folders check` and run `sudo systemctl enable --now oxhive-folders`.
-4. Give the user `oxhive-folders` permission over what is in them, as to any other user of the node.
+4. Give the user `oxhive-folders` permission over what is in them, as to any other user of the node. If the folder comes by NFS it is done [in its server](#a-folder-that-comes-by-nfs).
 
 Then they are chosen on the page of each machine, *Folders of the node*. Each one is only read unless both the
 file and the page say that it can be written. Inside a Linux, `mount -t virtiofs NAME /mnt`. Windows needs WinFsp and the
 VirtIO-FS service of the VirtIO drivers; that has not been tried.
+
+For a Linux to mount it each time that it starts, in its `/etc/fstab`:
+
+```
+NAME /mnt virtiofs nofail 0 0
+```
+
+With `nofail` it also starts where the folder is not there, as in a copy or a restored machine that comes without any.
+Without it, a system with systemd stops at boot and waits for somebody at its screen. When the folder is not there, what is written in `/mnt` ends
+in the disk of the guest: a service that needs the folder says so with `RequiresMountsFor=/mnt`, and does not start without it.
+
+### A folder that comes by NFS
+
+An NFS server usually takes the root of another computer for nobody (`root_squash`). That is good, and it does not have to be changed, but then `chown` in the node says
+*Operation not permitted*. Permission is given in the server, and by number, because NFS compares the numbers of the users and not their names:
+
+1. In the node, `id -u oxhive-folders` says its number, for example 997.
+2. In the server, `chown 997 /the/folder` on the one that is shared, and on what is already in it if machines have to write there. That number may belong to another user of the server, who
+   would have the same permission: in that case, change one of the two before.
+3. The folders above it, if they come by NFS too, have to let anybody pass (`chmod o+x`), because the root of the node goes through them as nobody.
+4. In the node, `sudo -u oxhive-folders ls /the/folder` has to work. With write permission, try also to create a file.
+
+What the machines write there belongs to that number. Steps 1, 2 and 4 were tried with a server that takes the root of others for nobody; step 3 was not.
 
 ## Who may do it
 
@@ -25,7 +48,8 @@ and whoever has the machine reads it. Whoever can only configure the machine nei
 What is accepted is accepted for one machine in one node, and it is written apart from its settings, in
 `folders.json`. A copy, a restored backup or a machine that arrives from another node wants the same names,
 where they may be other folders with other things. So it does not start until somebody with the permission saves which ones it
-may see. An isolated machine, one that is run straight from a backup and one that another site takes over come without any.
+may see. A copy of a running machine, an isolated machine, one that is run straight from a backup and one that another
+site takes over come without any.
 
 ## What is lost
 
@@ -36,9 +60,9 @@ It is said in the same place where they are chosen.
 | Moving it while it runs | Refused. Shut down, it can move, and in the other node its folders have to be accepted |
 | High availability | A machine with folders cannot be protected, and a protected one cannot have them |
 | More memory without restarting | From the next start |
-| Snapshots and backups | They work, without what is in the folders. |
-
-Snapshots here never have the memory of the machine, so nothing is lost there.
+| Suspending it, and snapshots with its memory | Refused: `virtiofsd` keeps a part of its own (what is open), and QEMU cannot write it down with the memory. Its folders are taken away first, and it is shut down and started |
+| Going back to a snapshot with memory of when it had none | It works. It goes on without them, and has them again when it starts from zero |
+| Snapshots of the disks, and backups | They work, without what is in the folders. An export says it too |
 
 ## How it is confined
 
@@ -69,6 +93,10 @@ The machine matters more than its folders.
   while it runs: it comes back when the machine is shut down and started. Programs of the guest that were using it may wait for it.
 - **If it does not move**, usually because the drive of the folder does not answer, it is said after some 20 seconds. The machine goes on, and so does the
   folder when the drive answers. If QEMU stops answering too, the folder is taken away from it.
+  A drive that is only slow is not told as one that does not answer: while it does something for others, nothing is said until something has waited two
+  minutes. Of a folder that comes by the network, and with btrfs or ZFS, what the drive does is not known: after those 20 seconds it is said that
+  something has not finished, and that the drive may be only slow. Then the folder is only taken away after the two minutes.
+  With NFS, trying to reach the server again is not taken for a step: only an answer of the server is.
 - **If the folder cannot be opened** when the machine starts, it does not start, and says why. Without its folder, a guest could write what
   was meant for it in its own disk without anybody noticing.
 - **`oxhive-folders` can be restarted** or upgraded. It only starts the others and looks at them.
@@ -97,8 +125,24 @@ folders. The others work as always. With this version again, it comes back as it
 
 `crates/oxhive-vm/tests/real/folders.py` uses a real `virtiofsd`, the unit of the package and a small Linux, in a machine that is thrown away afterwards: reading,
 writing where it can and where it cannot, links that lead outside, what the process has in view and with which user, `virtiofsd` killed and
-stopped, and the service restarted while the machine runs. With `--load`, 3000 files are taken one by one to a drive that is made slow, and nobody may say that it does not answer:
-the longest that one of its threads was without a step was 4 s, of the 15 that it takes to say so.
+stopped, and the service restarted while the machine runs. It ends with 1 if Oxhive did not do what it should, and with 2 if the trial could not get to see it.
 
-It passed in Ubuntu 24.04 (`virtiofsd` 1.10, QEMU 8.2) and with the programs of Debian 13 (1.13, QEMU 10.0) in a container, over the kernel of Ubuntu.
-Not tried: Windows, the kernel of Debian 13, a drive that really stops answering, and heavy use for days.
+- With `--load`, 3000 files are taken one by one to a drive that is made slow, and nobody may say that it does not answer. One of its threads was up to
+  32 s without a step, and it was not said, because the drive went on.
+- With `--silent`, the drive stops answering while the guest writes to it. It was said after 18 and 19 s, the machine and its other folder went on, it could be stopped and started
+  meanwhile, and when the drive answered again what was being written arrived whole. With a drive that fails, the guest is told so.
+
+It passed whole in Ubuntu 24.04 (`virtiofsd` 1.10, QEMU 8.2) and in Debian 13 with its own kernel (6.12, QEMU 10.0). There the guest starts in about the same time as with QEMU alone.
+
+- With `--drive=btrfs` (in both) and `--drive=zfs` (only in Ubuntu), where what the drive does is not known, a drive that did not answer was told after 17 to 23 s as one that may be only slow, and after
+  120 to 125 s as one that may be lost. It was never affirmed that it does not answer. What was being written arrived whole each time. With QEMU stopped as well, the folder was taken
+  away after 126 to 133 s, only that one, and the machine and its other folder went on.
+- With `--drive=nfs` (in both), a server whose drive did not answer was told after 19 and 23 s as slow, and what was being written arrived whole. **A server that was gone was not told**: each time
+  that the kernel tried to connect again it was taken for a step forward. It is corrected, and not tried again yet.
+- With `--hung`, a QEMU stopped for 50 s with its folders well kept both. With one of its folders stopped too, that one was taken away after 26 s, the machine went on, and after
+  starting again it had both.
+
+In a Debian that was itself a virtual machine, on an AMD processor, the guest took 31 to 47 s to start with the usual memory of QEMU, but 149 and 215 s, and another time more than 900 s, with the shared memory that
+folders need. It was with QEMU alone, without Oxhive, and the cause is not known. On an Intel both took the same. If your node is a virtual machine, try one before relying on it.
+
+Not tried: Windows, heavy use for days, and folders that come by the network with something other than NFS.

@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 342" width="720" height="342" role="img" aria-labelledby="title desc">
+<title id="title">The steps of maintenance</title>
+<desc id="desc">Plan, empty, ready, work and end. While north is emptied, web and db move to south one at a time, nothing new starts in north, and what has not left yet goes on running.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<defs>
+  <symbol id="node" viewBox="0 0 16 16"><path d="M2.5 3h11v4h-11zM2.5 9h11v4h-11zM4.6 5a.4.4 0 1 0 .8 0 .4.4 0 1 0-.8 0zM4.6 11a.4.4 0 1 0 .8 0 .4.4 0 1 0-.8 0z"/></symbol>
+  <symbol id="machine" viewBox="0 0 16 16"><path d="M2 3h12v8H2zM5.5 13.5h5"/></symbol>
+  <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip" d="M0 0l10 5-10 5z"/></marker>
+  <marker id="tip-run" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip-run" d="M0 0l10 5-10 5z"/></marker>
+</defs>
+<rect class="paper" x=".5" y=".5" width="719" height="341" rx="8"/>
+<rect class="plain" x="24" y="24" width="300" height="46" rx="8"/>
+<text class="b" x="40" y="52">1. Plan</text>
+<text class="soft" x="130" y="52">Nothing is touched</text>
+<path class="go" d="M174 70v14" marker-end="url(#tip)"/>
+<rect class="plain" x="24" y="86" width="300" height="46" rx="8"/>
+<text class="b" x="40" y="114">2. Empty</text>
+<text class="soft" x="130" y="114">One machine at a time</text>
+<path class="go" d="M174 132v14" marker-end="url(#tip)"/>
+<rect class="plain" x="24" y="148" width="300" height="46" rx="8"/>
+<text class="b" x="40" y="176">3. Ready</text>
+<text class="soft" x="130" y="176">It can be switched off</text>
+<path class="go" d="M174 194v14" marker-end="url(#tip)"/>
+<rect class="plain" x="24" y="210" width="300" height="46" rx="8"/>
+<text class="b" x="40" y="238">4. Work</text>
+<text class="soft" x="130" y="238">Repair, add, update</text>
+<path class="go" d="M174 256v14" marker-end="url(#tip)"/>
+<rect class="plain" x="24" y="272" width="300" height="46" rx="8"/>
+<text class="b" x="40" y="300">5. End</text>
+<text class="soft" x="130" y="300">Machines can return</text>
+<rect class="iron" x="384" y="24" width="142" height="170" rx="8"/>
+<use href="#node" class="icon" x="398" y="36" width="24" height="24"/>
+<text class="b" x="430" y="53">north</text>
+<rect class="iron" x="554" y="24" width="142" height="170" rx="8"/>
+<use href="#node" class="icon" x="568" y="36" width="24" height="24"/>
+<text class="b" x="600" y="53">south</text>
+<rect class="run hang" x="398" y="70" width="92" height="36" rx="5"/>
+<use href="#machine" class="icon run" x="408" y="78" width="20" height="20"/>
+<text x="436" y="93">web</text>
+<rect class="run hang" x="398" y="118" width="92" height="36" rx="5"/>
+<use href="#machine" class="icon run" x="408" y="126" width="20" height="20"/>
+<text x="436" y="141">db</text>
+<rect class="run" x="568" y="70" width="92" height="36" rx="5"/>
+<use href="#machine" class="icon run" x="578" y="78" width="20" height="20"/>
+<text x="606" y="93">web</text>
+<rect class="run" x="568" y="118" width="92" height="36" rx="5"/>
+<use href="#machine" class="icon run" x="578" y="126" width="20" height="20"/>
+<text x="606" y="141">db</text>
+<path class="go run" d="M492 88h74" marker-end="url(#tip-run)"/>
+<path class="go run" d="M492 136h74" marker-end="url(#tip-run)"/>
+<text class="b" x="384" y="222">While it empties:</text>
+<text x="384" y="244">nothing new starts in north</text>
+<text x="384" y="264">what has not left goes on</text>
+<text x="384" y="284">and you can end it at any moment</text>
+</svg>

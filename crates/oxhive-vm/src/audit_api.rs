@@ -16,7 +16,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::net::{IpAddr, SocketAddr};
@@ -396,6 +396,19 @@ pub fn forget_vm(audit: &Arc<Audit>, auth: &Auth, id: u32) -> Result<()> {
     done
 }
 
+/// The network service took it out of its groups, so that the next one with its number is not let in.
+pub fn left_groups(audit: &Arc<Audit>, id: u32, name: Option<String>, groups: Vec<String>) {
+    let machine = Machine { id, name: name.map(|n| clean(&n)) };
+    let draft = Draft { vm: Some(machine), ..Draft::new(actions::LEFT, Actor::System) };
+    audit.begin_now(draft.field("groups", groups), true).finish_now(Outcome::Ok, None, None, Map::new());
+}
+
+/// The same in a network between nodes, where the groups have cards.
+pub fn cards_left_groups(audit: &Arc<Audit>, network: String, groups: Vec<String>, cards: Vec<String>) {
+    let draft = Draft::new(actions::TIDIED, Actor::System).field("name", network).field("cards", cards).field("groups", groups);
+    audit.begin_now(draft, true).finish_now(Outcome::Ok, None, None, Map::new());
+}
+
 // ---- Routes ----
 
 #[derive(Clone, Default, Deserialize)]
@@ -422,7 +435,7 @@ impl Filter {
         let is = |f: &Option<String>, t: &dyn Fn(&str) -> bool| f.as_deref().is_none_or(t);
         let of_vm = |v: &str| {
             let own = e.vm.as_ref().is_some_and(|m| m.id.to_string() == v || m.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(v)));
-            own || e.fields.get("new").is_some_and(|n| n.as_u64().is_some_and(|n| v.parse() == Ok(n)))
+            own || e.fields.get("new").is_some_and(|n| crate::tasks::numbers(n).iter().any(|n| v.parse() == Ok(*n)))
         };
         let has = |q: &str| {
             let q = q.to_lowercase();
@@ -553,7 +566,7 @@ pub async fn export(State(app): State<App>, Query(f): Query<Filter>) -> Result<R
         });
         let _ = tx.blocking_send(done.map(|()| part).map_err(std::io::Error::other));
     });
-    let body = Body::from_stream(stream::unfold(rx, async |mut rx| rx.recv().await.map(|part| (part, rx))));
+    let body = Body::from_stream(stream::unfold(rx, async |mut rx| rx.recv().await.map(|part| (part, rx))).fuse());
     Ok(([(header::CONTENT_TYPE, mime), (header::CONTENT_DISPOSITION, name)], body).into_response())
 }
 

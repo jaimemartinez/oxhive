@@ -135,7 +135,7 @@ fn percent(text: &str) -> Option<f64> {
 }
 
 /// Everything but what two machines cannot have at once.
-fn settings_for_copy(old: &Settings, name: String) -> Settings {
+pub(super) fn settings_for_copy(old: &Settings, name: String) -> Settings {
     let mut s = Settings { name, ..old.clone() };
     s.autostart = None;
     s.note.clear();
@@ -212,8 +212,17 @@ impl Manager {
         let (this, vm) = (self.clone(), self.entry(id)?.vm());
         let links = blocking(move || {
             let recorded = vm.disks.iter().find_map(|d| d.place.as_ref()?.base);
-            let base = recorded.or(bases(&this.vm_dir(id))?.first().and_then(|b| this.owner_of(b)));
-            Ok(json!({ "template": base, "machines": this.dependents(id)? }))
+            let base = recorded.or(bases(&this.vm_dir(id))?.first().and_then(|b| this.owner_of(b)).filter(|b| *b != id));
+            let shared = this.entry(id).ok().and_then(|e| e.shared_with()).map(|s| s.original);
+            let mut v = json!({ "template": base, "machines": this.dependents(id)? });
+            if let Some(o) = shared {
+                v["original"] = json!(o);
+            }
+            let copies = this.copies_of(&vm);
+            if !copies.is_empty() {
+                v["copies"] = json!(copies);
+            }
+            Ok(v)
         });
         Ok(links.await?)
     }
@@ -221,6 +230,8 @@ impl Manager {
     pub async fn set_template(&self, id: u32, template: bool) -> Result<()> {
         let e = self.entry(id)?;
         let _op = self.turn_of(&e).await?;
+        // Before asking to switch it off: that would be for nothing.
+        self.require_no_copies(&e.vm())?;
         e.require_stopped()?;
         e.require_arrived()?;
         let vm = e.vm();
@@ -228,12 +239,20 @@ impl Manager {
             return Err(Error::bad("A machine without disks cannot be a template"));
         }
         self.require_unlinked(id)?;
+        e.require_joined_or_new()?;
+        if template {
+            vm.require_no_devices("Templates do not start")?;
+        }
         let mut vm = Vm { template, next: None, ..vm };
         if template {
             self.cancel_autostart(id);
             vm.settings.autostart = None;
         }
-        self.save(&e, vm)
+        self.save(&e, vm)?;
+        if template {
+            self.no_longer_apart(&e);
+        }
+        Ok(())
     }
 
     // ---- Initial guest configuration ----
@@ -266,7 +285,7 @@ impl Manager {
     }
 
     /// An id whose network address no restored machine is using.
-    fn pick_new_id(&self, id: Option<u32>) -> Result<u32> {
+    pub(super) fn pick_new_id(&self, id: Option<u32>) -> Result<u32> {
         let taken: Vec<u32> = self.entries().iter().filter_map(|e| e.vm().address_of).collect();
         match id {
             Some(id) if taken.contains(&id) => Err(Error::conflict(format!("Another machine uses the network address of id {id}"))),
@@ -281,21 +300,42 @@ impl Manager {
         door::whole_machine(&mut vm)?;
         let _guard = self.create.lock().await;
         let id = self.pick_new_id(id)?;
-        let vm = Vm { id, identity: None, address_of: None, template: false, next: None, detached: vec![], ..vm };
+        let mut vm = Vm { id, identity: None, address_of: None, template: false, next: None, devices: vec![], detached: vec![], ..vm };
+        self.new_macs(&mut vm);
         let _held = self.hold_disks(&vm)?;
         write_atomic(&dir.0.join("config.json"), &serde_json::to_vec_pretty(&vm)?)?;
         std::fs::rename(&dir.0, self.vm_dir(id))?;
-        self.vms.write().unwrap().insert(id, Entry::new(vm, None));
+        let e = Entry::new(vm, None);
+        *e.arriving.write().unwrap() = arrive::read(&self.vm_dir(id));
+        *e.apart.write().unwrap() = copy_live::read(&self.vm_dir(id));
+        self.vms.write().unwrap().insert(id, e);
+        // Its cards are known at once, also by the other nodes, and somebody can put them in a group.
+        self.check_ports();
         Ok(id)
     }
 
     /// Creates a machine with the disks of a stopped one. Snapshots are not copied.
     pub async fn clone_vm(self: &Arc<Self>, id: u32, new: NewClone) -> Result<u32> {
+        Ok(self.clone_as(id, new, false).await?.0)
+    }
+
+    /// If it is to be `modest`, without what puts the original before other machines, and says whether there was any.
+    pub async fn clone_as(self: &Arc<Self>, id: u32, new: NewClone, modest: bool) -> Result<(u32, bool)> {
+        self.clone_changed(id, new, |vm| Ok(modest && vm.settings.drop_favours())).await
+    }
+
+    /// `change` decides what it is, looking at the original with its turn taken, and says whether it left something out.
+    pub(super) async fn clone_changed(self: &Arc<Self>, id: u32, new: NewClone, change: impl FnOnce(&mut Vm) -> Result<bool> + Send) -> Result<(u32, bool)> {
         // One full copy at a time, so as not to saturate the disks of the node.
         let _turn = if new.linked { None } else { Some(self.copy_turn.lock().await) };
         let e = self.entry(id)?;
         let op = self.turn_of(&e).await?;
-        e.require_stopped()?;
+        // The disks of a suspended one are still, and only read. Those of one that is returning to a snapshot are not.
+        e.require_off()?;
+        e.require_joined_or_new()?;
+        if e.is_returning() {
+            e.require_awake()?;
+        }
         let old = e.vm();
         if new.linked && !old.template {
             return Err(Error::conflict("Only templates can have linked machines: turn it into one, or make a full copy"));
@@ -303,13 +343,18 @@ impl Manager {
         if new.id.is_some() {
             self.pick_new_id(new.id)?;
         }
-        let settings = settings_for_copy(&old.settings, new.name);
+        let mut changed = Vm { settings: settings_for_copy(&old.settings, new.name), ..old.clone() };
+        let dropped = change(&mut changed)?;
+        let (mut settings, first) = (changed.settings, changed.guest);
+        if !self.without_returns().is_empty() {
+            settings.give_back = None;
+        }
         // Said before copying anything.
         door::whole_machine(&mut Vm { settings: settings.clone(), ..old.clone() })?;
         settings.validate()?;
         storage::check_choice(&new.locations, old.disks.len())?;
-        let guest = match (new.guest, old.guest.clone()) {
-            (Some(g), before) => Some(blocking(move || Ok(g.build(before.as_ref()))).await??),
+        let guest = match (new.guest, first) {
+            (Some(g), before) => Some(blocking(move || Ok(g.build(before.as_ref()))).await??.for_a_copy()),
             (None, Some(g)) if g.network != Address::Dhcp => {
                 return Err(Error::bad("The original has a fixed network address: give the copy its own initial configuration"));
             }
@@ -350,7 +395,12 @@ impl Manager {
             let sources: Vec<_> = copies.map(|((o, f), d)| Copy { to: f.path.clone(), source: source(&o.path), size: d.size_gib << 30 }).collect();
             self.copy_images(&sources, &dir.0, &busy).await?;
         }
-        self.adopt_new(dir, Vm { settings, guest, disks, ..old }, new.id).await
+        // One of a template comes from disks that somebody prepared for it, and one with an initial configuration asks
+        // for its address as itself. In NAT each one is alone.
+        if !old.template && guest.is_none() && !copy_live::in_nat(&settings) {
+            copy_live::set_apart(&dir.0, &settings)?;
+        }
+        Ok((self.adopt_new(dir, Vm { settings, guest, disks, ..old }, new.id).await?, dropped))
     }
 
     pub fn cancel_clone(&self, id: u32) -> Result<()> {
@@ -512,6 +562,24 @@ mod tests {
         assert!(message(lab.0.clone_vm(100, new(json!({ "name": "x", "id": 102 })))).await.contains("network address"));
         assert_eq!(lab.0.clone_vm(100, new(json!({ "name": "x" }))).await.unwrap(), 103);
         assert_eq!(folders(&lab), ["100", "101", "103"]);
+
+        // One made with that number has another card, from the beginning and when either is given one more.
+        let settings = Settings { name: "own".into(), ..lab.0.entry(103).unwrap().vm().settings };
+        assert_eq!(lab.0.create(Some(102), settings, vec![]).await.unwrap(), 102);
+        let macs = |id: u32| { let v = lab.0.entry(id).unwrap().vm(); v.settings.networks.iter().map(|c| v.mac(c)).collect::<Vec<_>>() };
+        // Of the number that it was told, one for each of its two cards.
+        let old = ["52:54:00:00:00:66", "52:54:00:10:00:66"];
+        assert_eq!(macs(101), old);
+        let own = macs(102);
+        assert!(own.len() == 2 && own.iter().all(|m| !old.contains(&m.as_str())), "{own:?}");
+        for id in [101, 102] {
+            let mut more = lab.0.entry(id).unwrap().vm().settings;
+            more.networks.push(crate::model::Card { slot: None, mac: None, seat: None, network: Network::default() });
+            lab.0.update(id, more, false).await.unwrap();
+        }
+        assert_eq!((macs(101).len(), macs(102).len()), (3, 3));
+        assert!(macs(101)[..2] == old && macs(102)[..2] == own, "what they had stays: {:?} {:?}", macs(101), macs(102));
+        assert!(macs(101).iter().all(|m| !macs(102).contains(m)), "{:?} {:?}", macs(101), macs(102));
     }
 
     #[tokio::test(flavor = "multi_thread")]

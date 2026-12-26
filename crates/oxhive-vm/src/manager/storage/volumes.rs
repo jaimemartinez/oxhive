@@ -119,9 +119,9 @@ impl Site {
     }
 
     /// Nothing if there is no answer.
-    pub(super) async fn remove(&self, file: PathBuf) -> Option<io::Result<()>> {
+    pub(super) async fn remove(&self, file: PathBuf, empty: When) -> Option<io::Result<()>> {
         let Some((pool, volume)) = self.volume(&file) else {
-            return aside(PATIENCE * 6, move || std::fs::remove_file(file)).await;
+            return aside(PATIENCE * 6, move || discard(&file, empty)).await;
         };
         match ask::<()>(&self.volumes.socket, Ask::Delete { pool, volume }, CHANGE).await {
             Err(e) if e.why == Why::Absent => None,

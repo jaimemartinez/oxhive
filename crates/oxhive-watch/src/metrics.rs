@@ -58,7 +58,7 @@ pub fn render(engine: &Engine, obs: Option<&Observation>, now: u64) -> String {
             p.one("node_cpu_usage_ratio", "Processor in use, from 0 to 1.", n.cpu_percent / 100.0);
             p.one("node_memory_total_bytes", "Memory of the node.", n.memory_total as f64);
             p.one("node_memory_used_bytes", "Memory in use on the node.", n.memory_used as f64);
-            p.gauge("storage_size_bytes", "Size of the drive of the machines and of the backups.", f.stores.iter().filter(|s| s.problem.is_none()).map(|s| (l("store", &s.name), s.total as f64)));
+            p.gauge("storage_size_bytes", "Size of the drive of the machines, of the containers and of the backups.", f.stores.iter().filter(|s| s.problem.is_none()).map(|s| (l("store", &s.name), s.total as f64)));
             p.gauge("storage_free_bytes", "Free space on that drive.", f.stores.iter().filter(|s| s.problem.is_none()).map(|s| (l("store", &s.name), s.free as f64)));
 
             p.gauge("vm_info", "Name of each machine.", f.vms.iter().map(|v| (vec![("vm", v.id.to_string()), ("name", v.name.clone())], 1.0)));

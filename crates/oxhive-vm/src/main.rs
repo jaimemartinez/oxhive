@@ -1,3 +1,8 @@
+#[cfg(not(test))]
+#[macro_use]
+#[path = "../../oxhive-supervisor/src/shared/say.rs"]
+mod say;
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use oxhive_vm::{api, audit::{self, Audit, Limits}, audit_api, auth, confine, manager::{self, Manager, Places}, modules::Modules, networks::Net, qemu::{self, Tools}, tasks::Tasks, tls};
@@ -110,6 +115,12 @@ enum Cmd {
         /// Where oxhive-node serves the VM manager: the health of the drives and the messages of the services
         #[arg(long, env = "OXHIVE_NODE_SERVICE", default_value = "/run/oxhive-node/vm.sock")]
         node_service: PathBuf,
+        /// Where oxhive-devices serves the VM manager: the devices of the node that machines can have
+        #[arg(long, env = "OXHIVE_DEVICES_SERVICE", default_value = "/run/oxhive-devices/vm.sock")]
+        devices_service: PathBuf,
+        /// Where oxhive-keeper serves the VM manager: how the node is set up, and its repairs
+        #[arg(long, env = "OXHIVE_KEEPER", default_value = "/run/oxhive-keeper/vm.sock")]
+        keeper: PathBuf,
         /// Where oxhive-update serves the VM manager: changing the version of Oxhive
         #[arg(long, env = "OXHIVE_UPDATE_SERVICE", default_value = "/run/oxhive-update/vm.sock")]
         update_service: PathBuf,
@@ -132,6 +143,9 @@ enum Cmd {
     /// Used by the server to read the files inside a backup, apart from everything else
     #[command(hide = true)]
     ReadFiles { request: String },
+    /// Used by the server to open a backup of Proxmox VE, apart from everything else
+    #[command(hide = true)]
+    ReadBackup,
     /// Shut down every running machine because the node is shutting down, once the server is
     /// closed. If the node is not shutting down it does nothing
     LeaveWithNode {
@@ -160,7 +174,7 @@ enum Cmd {
     HashPassword,
     /// Takes the limits off the disks of a machine when standard input closes
     #[command(hide = true)]
-    ReleaseDisks { qmp: String },
+    ReleaseDisks { of: String },
     /// Write what this version understands in the configuration of a machine, for its package
     #[command(hide = true)]
     Understands,
@@ -210,6 +224,7 @@ fn main() -> Result<()> {
     match &cli.command {
         Cmd::Feed { request } => oxhive_vm::manager::feed::main(request),
         Cmd::ReadFiles { request } => oxhive_files::main(request),
+        Cmd::ReadBackup => oxhive_files::read_vma(),
         _ => serve(cli),
     }
 }
@@ -219,8 +234,10 @@ fn lock(data: &Path) -> std::io::Result<std::fs::File> {
     use std::io::Write;
     let mut f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(data.join("lock"))?;
     f.try_lock()?;
-    f.set_len(0)?;
-    write!(f, "{}", std::process::id())?;
+    // With the drive full it cannot be written, and the lock is just as good.
+    if let Err(e) = f.set_len(0).and_then(|()| write!(f, "{}", std::process::id())) {
+        eprintln!("Warning: the number of this process could not be noted: {e}");
+    }
     Ok(f)
 }
 
@@ -281,19 +298,20 @@ async fn node_is_leaving() -> bool {
 
 #[tokio::main]
 async fn serve(cli: Cli) -> Result<()> {
-    if let Cmd::ReleaseDisks { qmp } = &cli.command {
-        return manager::stand_guard(qmp).await;
+    use std::io::Write;
+    if let Cmd::ReleaseDisks { of } = &cli.command {
+        return manager::stand_guard(of).await;
     }
     // They need no data folder.
     if let Cmd::Understands = cli.command {
-        println!("{}", manager::unread::understood().into_iter().collect::<Vec<_>>().join(" "));
+        writeln!(std::io::stdout(), "{}", manager::unread::understood().into_iter().collect::<Vec<_>>().join(" "))?;
         return Ok(());
     }
     if let Cmd::HashPassword = cli.command {
         eprintln!("Password (it will be visible as you type):");
         let mut p = String::new();
         std::io::stdin().read_line(&mut p)?;
-        println!("{}", auth::hash_password(p.trim_end_matches(['\r', '\n'])).map_err(|e| anyhow::anyhow!(e.message))?);
+        writeln!(std::io::stdout(), "{}", auth::hash_password(p.trim_end_matches(['\r', '\n'])).map_err(|e| anyhow::anyhow!(e.message))?)?;
         return Ok(());
     }
     let data = match cli.data {
@@ -309,7 +327,7 @@ async fn serve(cli: Cli) -> Result<()> {
     }
 
     match cli.command {
-        Cmd::ReadFiles { .. } | Cmd::Feed { .. } | Cmd::ReleaseDisks { .. } | Cmd::HashPassword | Cmd::Understands => unreachable!("done before"),
+        Cmd::ReadFiles { .. } | Cmd::ReadBackup | Cmd::Feed { .. } | Cmd::ReleaseDisks { .. } | Cmd::HashPassword | Cmd::Understands => unreachable!("done before"),
         Cmd::LeaveWithNode { each, all, now } => {
             if !now && !node_is_leaving().await {
                 return Ok(());
@@ -343,15 +361,26 @@ async fn serve(cli: Cli) -> Result<()> {
         Cmd::Audit { command: AuditCmd::Verify { head } } => {
             anyhow::ensure!(audit_api::verify_command(&data.join("audit"), head)?, "the audit log is not as it was written");
         }
-        Cmd::Serve { listen, https, https_cert, https_key, https_name, https_acme, https_acme_agree, https_acme_mail, https_acme_ca, https_acme_http, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, confinement, backup_dir, backup_key_file, backup_copy_dir, backup_copy_key_file, node_listen, supervisor, net, net_token_file, audit_mib, audit_days, volumes, shares, folders, node_service, update_service, boxes, supervised } => {
+        Cmd::Serve { listen, https, https_cert, https_key, https_name, https_acme, https_acme_agree, https_acme_mail, https_acme_ca, https_acme_http, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, confinement, backup_dir, backup_key_file, backup_copy_dir, backup_copy_key_file, node_listen, supervisor, net, net_token_file, audit_mib, audit_days, volumes, shares, folders, node_service, devices_service, keeper, update_service, boxes, supervised } => {
             qemu::keep_stdio_private();
             tls::check_plain(listen, plain_http_behind_proxy)?;
             let authority = https_acme.map(|a| tls::acme::Authority::new(&a, https_acme_agree, https_acme_mail, https_acme_ca.as_deref(), https_acme_http, &https_name)).transpose()?;
             // Two servers on the same disks would corrupt them.
-            let lock = lock_soon(&data).await.context("another Oxhive is already using this data folder")?;
+            let lock = lock_soon(&data).await.map_err(|e| match e.kind() {
+                std::io::ErrorKind::WouldBlock => anyhow::anyhow!("another Oxhive is already using this data folder"),
+                _ => anyhow::Error::from(e).context(format!("cannot lock {}", data.join("lock").display())),
+            })?;
+            #[cfg(target_os = "linux")]
+            if supervised {
+                match oxhive_vm::kept::keep_program() {
+                    Ok(bytes) => println!("The program stays in memory: {} MiB", bytes.div_ceil(1 << 20)),
+                    Err(e) => eprintln!("Warning: the program cannot be kept in memory ({e}): if the node runs out, the page may take long to answer"),
+                }
+            }
 
             let tools = Tools { confine: confinement, ..Tools::find(qemu_dir.as_deref())? };
             let (auth, generated) = auth::Auth::load(&data)?;
+            let auth = Arc::new(auth);
             let full = |p: Option<PathBuf>| p.map(std::path::absolute).transpose();
             let backups = Places {
                 first: full(backup_dir)?.unwrap_or_else(|| data.join("backups")),
@@ -367,6 +396,8 @@ async fn serve(cli: Cli) -> Result<()> {
             manager.use_shares(shares);
             manager.use_folders(folders);
             manager.use_node_service(node_service);
+            manager.use_devices_service(devices_service);
+            manager.use_keeper(keeper);
             manager.use_update_service(update_service);
             manager.use_boxes(boxes);
             let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
@@ -374,6 +405,9 @@ async fn serve(cli: Cli) -> Result<()> {
             audit.limit(Limits { total: audit_mib << 20, days: audit_days });
             audit_api::know_names(&audit, &manager);
             manager.use_audit(audit.clone());
+            manager.use_people(&auth);
+            manager.tell_identities(&tasks);
+            manager.use_tasks(tasks.clone());
             let started = audit::Draft::new("server.start", audit::Actor::System).field("version", env!("CARGO_PKG_VERSION"));
             audit.event(started, audit::Outcome::Ok).await;
             tokio::spawn(audit.clone().tend());
@@ -385,6 +419,8 @@ async fn serve(cli: Cli) -> Result<()> {
             tokio::spawn(manager.clone().follow_usage());
             manager.share_node();
             tokio::spawn(manager.clone().follow_shares());
+            tokio::spawn(manager.clone().follow_ends());
+            tokio::spawn(manager.clone().follow_memory());
             tokio::spawn(manager.clone().follow_boxes(tasks.clone()));
             tokio::spawn(manager.clone().schedule_backups(tasks.clone()));
             tokio::spawn(manager.clone().schedule_snapshots(tasks.clone()));
@@ -392,6 +428,8 @@ async fn serve(cli: Cli) -> Result<()> {
             let watch = tokio::spawn(manager.clone().watch_storage());
             manager.follow_downloads(&tasks);
             tokio::spawn(manager.clone().follow_drives());
+            tokio::spawn(manager.clone().follow_devices());
+            tokio::spawn(manager.clone().follow_setup());
             tokio::spawn(manager.clone().keep_copies(tasks.clone()));
             tokio::spawn(manager.clone().keep_replicas());
             tokio::spawn(manager.clone().follow_site());
@@ -406,10 +444,10 @@ async fn serve(cli: Cli) -> Result<()> {
                 println!("Write it down: it will not be shown again. Change it in \"My account\".");
             }
             let modules = Modules { cluster_dir: cluster_dir.unwrap_or_else(|| data.join("cluster")), supervisor };
-            let auth = Arc::new(auth);
             tokio::spawn(auth.clone().follow_directory(audit.clone()));
             let parts = api::App { manager: manager.clone(), tasks: tasks.clone(), auth, modules: Arc::new(modules) };
             tokio::spawn(oxhive_vm::vpn_api::keep(parts.clone()));
+            tokio::spawn(oxhive_vm::actions_api::keep(parts.clone()));
             let app = api::router(parts.clone());
             let secure = https.map(|addr| {
                 let mut names = https_name;
@@ -443,7 +481,8 @@ async fn serve(cli: Cli) -> Result<()> {
             });
             // The proxy speaks HTTPS with the browsers even if it does not say so.
             let app = if plain_http_behind_proxy { app.layer(axum::Extension(tls::Secured(true))) } else { app };
-            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+            let app = app.layer(axum::middleware::from_fn(tls::plain));
+            axum::serve(listener, app.into_make_service_with_connect_info::<tls::Plain>())
                 .with_graceful_shutdown(async move {
                     let _ = stopped.wait_for(|s| *s).await;
                 })

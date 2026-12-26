@@ -235,7 +235,7 @@ async fn no_secret_reaches_it() {
         "settings": { "password": MARK, "name": { "x": MARK } }, "disks": [{ "password": MARK }], "networks": [{ "password": MARK, "forwards": [MARK] }], "access": { "secret": MARK },
     });
     for (method, path, _) in RULES.iter().filter(|r| r.1 != "/logout") {
-        let url = path.replace("{token}", &format!("oxh_{MARK}")).replace("{id}", "100").replace("{index}", "0").replace("{action}", "none").replace("{place}", "first");
+        let url = path.replace("{token}", &format!("oxh_{MARK}")).replace("{id}", "100").replace("{index}", "0").replace("{slot}", "9").replace("{action}", "none").replace("{place}", "first");
         let url = url.replace(['{', '}'], "");
         for body in [everything.clone(), json!(MARK), json!([MARK]), json!({ "type": "key", "code": MARK, "down": true })] {
             let (status, _) = s.call(&s.admin, method, &format!("{url}?x={MARK}"), Some(body)).await;

@@ -6,7 +6,7 @@
 use crate::api::{Accepted, App};
 use crate::audit::note;
 use crate::error::{Error, Result};
-use crate::manager::{Manager, check_image_name, free_space, looks_whole, sync_folder, write_atomic};
+use crate::manager::{Manager, check_image_name, disc_cut, free_space, looks_whole, sync_folder, write_atomic};
 use crate::model::check_iso_name;
 use crate::tasks::{Tasks, now};
 use crate::users_api::me;
@@ -15,6 +15,7 @@ use axum::http::{StatusCode, header};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use net::{Answer, Client, Limits, check_url};
+pub(crate) use net::is_self;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -494,7 +495,13 @@ impl Manager {
         let (file, want, go, called) = (path.clone(), item.sum.clone(), going.clone(), name.to_string());
         let work = tokio::task::spawn_blocking(move || {
             let same = sums::of_file(&file, &want, &go.done, &go.stop)?;
-            Ok::<_, Fail>((same, same != Some(true) || !is_disc(&called) || is_image(&file)?, if same == Some(true) && !is_disc(&called) { looks_whole(&file, &called).err() } else { None }))
+            let disc = is_disc(&called);
+            let wrong = match same {
+                Some(true) if !disc => looks_whole(&file, &called, want.is_none()).err(),
+                Some(true) if want.is_none() => disc_cut(&file)?.map(|(_, why)| anyhow::anyhow!(why)),
+                _ => None,
+            };
+            Ok::<_, Fail>((same, same != Some(true) || !disc || is_image(&file)?, wrong))
         });
         let (same, disc, wrong) = work.await.map_err(|e| Final(format!("It could not be checked: {e}")))??;
         let why = match same {

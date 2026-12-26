@@ -38,6 +38,7 @@ impl Node {
         }
         match ask {
             Ask::Drives {} => value(self.watcher.look().map_err(Fault::Failed)?),
+            Ask::Killed { pid, since } => value(journal::killed(self.tools.as_deref(), pid, since)?),
             Ask::Messages { unit, lines } => value(journal::read(self.tools.as_deref(), &unit, lines)?),
         }
     }
