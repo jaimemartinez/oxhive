@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 348" width="720" height="348" role="img" aria-labelledby="title desc">
+<title id="title">What is in the data folder and what is in a location</title>
+<desc id="desc">A node with its data folder and two locations. The data folder has the settings of every machine, the disks without a location, and room for making backups. The locations only have disks: one is on another drive and the other is on another computer.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<defs>
+  <symbol id="node" viewBox="0 0 16 16"><path d="M2.5 3h11v4h-11zM2.5 9h11v4h-11zM4.6 5a.4.4 0 1 0 .8 0 .4.4 0 1 0-.8 0zM4.6 11a.4.4 0 1 0 .8 0 .4.4 0 1 0-.8 0z"/></symbol>
+  <symbol id="drive" viewBox="0 0 16 16"><path d="M2.5 4.2c0-1.2 2.5-1.9 5.5-1.9s5.5.7 5.5 1.9v7.6c0 1.2-2.5 1.9-5.5 1.9s-5.5-.7-5.5-1.9zM2.5 4.2c0 1.2 2.5 1.9 5.5 1.9s5.5-.7 5.5-1.9M2.5 8c0 1.2 2.5 1.9 5.5 1.9s5.5-.7 5.5-1.9"/></symbol>
+  <marker id="tip-keep" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip-keep" d="M0 0l10 5-10 5z"/></marker>
+</defs>
+<rect class="paper" x=".5" y=".5" width="719" height="347" rx="8"/>
+<rect class="iron" x="24" y="24" width="672" height="300" rx="8"/>
+<use href="#node" class="icon" x="40" y="40" width="24" height="24"/>
+<text class="b" x="76" y="54">Node</text>
+<rect class="keep" x="44" y="76" width="192" height="152" rx="5"/>
+<text class="b t-keep" x="58" y="102">Data folder</text>
+<text class="soft end" x="222" y="102"></text>
+<text x="58" y="134">Settings, UEFI, TPM</text>
+<text x="58" y="158">Disks, by default</text>
+<text x="58" y="182">Space for backups</text>
+<path class="go keep" d="M140 228v32" marker-end="url(#tip-keep)"/>
+<rect class="plain" x="44" y="264" width="192" height="44" rx="5"/>
+<use href="#drive" class="icon" x="54" y="274" width="24" height="24"/>
+<text x="86" y="291">Drive of the system</text>
+<rect class="keep" x="264" y="76" width="192" height="152" rx="5"/>
+<text class="b t-keep" x="278" y="102">fast</text>
+<text class="soft end" x="442" y="102">A location</text>
+<text x="278" y="134">Disks of machines</text>
+<path class="go keep" d="M360 228v32" marker-end="url(#tip-keep)"/>
+<rect class="plain" x="264" y="264" width="192" height="44" rx="5"/>
+<use href="#drive" class="icon" x="274" y="274" width="24" height="24"/>
+<text x="306" y="291">Another drive</text>
+<rect class="keep" x="484" y="76" width="192" height="152" rx="5"/>
+<text class="b t-keep" x="498" y="102">nas</text>
+<text class="soft end" x="662" y="102">A location</text>
+<text x="498" y="134">Disks of machines</text>
+<path class="go keep" d="M580 228v32" marker-end="url(#tip-keep)"/>
+<rect class="plain" x="484" y="264" width="192" height="44" rx="5"/>
+<use href="#drive" class="icon" x="494" y="274" width="24" height="24"/>
+<text x="526" y="291">Another computer</text>
+</svg>

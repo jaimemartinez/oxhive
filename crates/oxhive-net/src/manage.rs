@@ -5,7 +5,7 @@
 
 use crate::cards::Facts;
 use crate::crossing::Crossing;
-use crate::compile::compile;
+use crate::compile::{compile, exits};
 use crate::engine::{now, Applied, Engine, Guard, Options, Pending, Saved, check};
 use crate::error::{Error, Result};
 use crate::giver::Table;
@@ -62,6 +62,8 @@ pub struct Agreed {
     pub groups: Vec<CardGroup>,
     #[serde(default)]
     pub rules: Vec<Rule>,
+    #[serde(default)]
+    pub exits: Vec<Exit>,
     /// Only those that also accepted it.
     pub peers: Vec<SharedPeer>,
 }
@@ -108,17 +110,23 @@ pub struct Intent {
     pub networks: Vec<Network>,
     pub groups: Vec<Group>,
     pub rules: Vec<Rule>,
+    /// Absent if there are none. Whoever does not know of them must not delete them without knowing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exits: Option<Vec<Exit>>,
+    /// Services that are not given. They can be taken out of here, and nothing can be put in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub broken: Vec<Broken>,
 }
 
 impl Intent {
     /// Without the networks between nodes, which are not changed from here.
     fn of(d: &Desired) -> Self {
         let networks = d.networks.iter().filter(|n| n.shared().is_none()).cloned().collect();
-        Self { nodes: d.nodes.clone(), bonds: d.bonds.clone(), networks, groups: d.groups.clone(), rules: d.rules.clone() }
+        Self { nodes: d.nodes.clone(), bonds: d.bonds.clone(), networks, groups: d.groups.clone(), rules: d.rules.clone(), exits: Some(d.exits.clone()).filter(|e| !e.is_empty()), broken: d.broken.clone() }
     }
 
     fn with(self, ports: Vec<Port>) -> Desired {
-        Desired { nodes: self.nodes, bonds: self.bonds, networks: self.networks, ports, groups: self.groups, rules: self.rules }
+        Desired { nodes: self.nodes, bonds: self.bonds, networks: self.networks, ports, groups: self.groups, rules: self.rules, exits: self.exits.unwrap_or_default(), broken: self.broken }
     }
 
     /// Changes whenever the intent does, so that nobody overwrites what they have not seen.
@@ -155,6 +163,8 @@ pub struct Card {
     /// Of a container: it needs a cable that goes into it, and not an interface that a program opens.
     #[serde(default)]
     pub cable: bool,
+    #[serde(default)]
+    pub limit: Option<u32>,
 }
 
 /// Every machine there is and every card they have. If two clash, the one that is already using it wins,
@@ -304,6 +314,33 @@ pub struct Overview {
     pub pending: Option<Pending>,
 }
 
+/// What changes for the machines that had no rule for what leaves them, or that no longer have any.
+fn limited(before: &Desired, next: &Desired) -> Vec<String> {
+    let of = |d: &Desired| -> BTreeSet<(String, String)> {
+        d.ports.iter().filter(|p| d.network(&p.network).is_some_and(|n| exits(d, n, p).is_some())).map(|p| (p.vm.clone(), p.network.clone())).collect()
+    };
+    let (was, is) = (of(before), of(next));
+    let names = |l: Vec<&(String, String)>| l.into_iter().map(|x| x.0.as_str()).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", ");
+    let mut out = Vec::new();
+    let new: Vec<_> = is.difference(&was).collect();
+    let blind: Vec<_> = new.iter().copied().filter(|(vm, net)| {
+        let (Some(n), Some(p)) = (next.network(net), next.ports.iter().find(|p| p.vm == *vm && p.network == *net)) else { return false };
+        let asks = |r: &Exit| r.to != Goal::Nowhere && r.services.iter().any(|s| s.covers(Service::Udp(53, 53)));
+        !n.has_names() && !exits(next, n, p).unwrap_or_default().into_iter().any(asks)
+    }).collect();
+    if !new.is_empty() {
+        out.push(format!("From now on, these machines only begin what the rules let them: {}. What they have open goes on, and they still get their address", names(new)));
+    }
+    if !blind.is_empty() {
+        out.push(format!("No rule lets these machines ask a DNS server (udp/53), so they may not find anything by its name: {}", names(blind)));
+    }
+    let free: Vec<_> = was.difference(&is).filter(|(vm, net)| next.ports.iter().any(|p| p.vm == *vm && p.network == *net)).collect();
+    if !free.is_empty() {
+        out.push(format!("No rule says any longer what may leave these machines, so they may begin anything: {}", names(free)));
+    }
+    out
+}
+
 fn is_tap(k: &LinkKind) -> bool {
     matches!(k, LinkKind::Tap { .. } | LinkKind::Cable)
 }
@@ -336,6 +373,12 @@ impl<H: Host> Engine<H> {
         }
         if c.intent.networks.iter().any(|n| n.shared().is_some()) {
             return Err(Error::invalid("A network between nodes is not declared here"));
+        }
+        if c.intent.broken.iter().any(|b| !now.broken.contains(b)) {
+            return Err(Error::invalid("A service that is not given can be repaired or deleted, and not declared"));
+        }
+        if before.exits.is_some() && c.intent.exits.is_none() {
+            return Err(Error::invalid("There are rules for what may leave the machines, and this change says nothing of them. Send `exits` as it was, or an empty list to remove them"));
         }
         for n in now.networks.iter().filter(|n| n.shared().is_none()) {
             let users: BTreeSet<_> = now.ports.iter().filter(|p| p.network == n.name).map(|p| p.vm.as_str()).collect();
@@ -384,6 +427,7 @@ impl<H: Host> Engine<H> {
             let ip = x.ips[0];
             p.warnings.push(format!("{} may only use {ip} in {} from now on. If it already has another address there, write it first in its card as a fixed one", x.vm, x.network));
         }
+        p.warnings.extend(limited(&now.unwrap_or_default(), &next));
         let confirm = !p.risks.is_empty() || p.steps.iter().any(|s| s.subject().is_some());
         Ok(Impact { confirm, steps: p.steps.iter().map(|s| s.describe()).collect(), warnings: p.warnings, risks: p.risks })
     }
@@ -392,7 +436,13 @@ impl<H: Host> Engine<H> {
     /// proves that the node can still be reached.
     pub fn change(&self, c: &Change, limits: &Limits, accept_risk: bool, confirm_secs: u64, guard: Guard) -> Result<Applied> {
         let opts = Options { accept_risk, always_confirm: true, confirm_secs };
-        self.apply_with(|now| self.change_from(now, c, limits), &opts, guard)
+        let before = self.current()?.map(|s| s.desired);
+        let done = self.apply_with(|now| self.change_from(now, c, limits), &opts, guard)?;
+        // As it was: if somebody else changed it meanwhile, this change was refused.
+        if let Some(b) = before.filter(|b| (&b.rules, &b.exits) != (&c.intent.rules, &c.intent.exits.clone().unwrap_or_default())) {
+            self.keep_rules(&b);
+        }
+        Ok(done)
     }
 
     /// Makes the ports match the machines. It only touches the interfaces of machines and the
@@ -442,7 +492,7 @@ impl<H: Host> Engine<H> {
             let Some(n) = gives(&next, c) else { continue };
             let known = old.iter().find(|p| p.mac == c.mac && p.network == c.network).and_then(|p| p.ips.first()).copied();
             // One that somebody chose for another machine is left to it, but never while in use.
-            let good = |ip: &Ipv4Addr| n.cidrs[0].is_host(*ip) && n.gateway != Some(*ip) && n.door != Some(*ip) && n.giver().is_none_or(|g| g.1 != *ip);
+            let good = |ip: &Ipv4Addr| n.cidrs[0].is_host(*ip) && !n.is_own(*ip);
             if let Some(ip) = known.filter(good).filter(|ip| c.running || !fixed.contains(ip)) {
                 held.entry(ip).or_insert(c.mac);
             }
@@ -481,6 +531,7 @@ impl<H: Host> Engine<H> {
                 dhcp_server: c.dhcp_server,
                 plug: None,
                 moved: moved.filter(|_| c.running),
+                limit: c.limit,
             };
             if errors.is_empty() {
                 errors = next.port_problems(&p);
@@ -590,6 +641,7 @@ impl<H: Host> Engine<H> {
                     names: a.names,
                     groups: a.groups.clone(),
                     rules: a.rules.clone(),
+                    exits: a.exits.clone(),
                     peers: a.peers.clone(),
                 }),
                 cidrs: vec![a.cidr],
@@ -598,6 +650,7 @@ impl<H: Host> Engine<H> {
                 ipv6: a.ipv6.map(|cidr| Six { cidr, router: None }),
                 dhcp: None,
                 door: None,
+                fronts: vec![],
             };
             next.networks.push(n);
             let problems = match next.validate() {
@@ -792,6 +845,7 @@ impl<H: Host> Engine<H> {
             names.extend(n.uplink(&self.node).map(|u| (u, n.name.as_str())));
             names.extend(n.giver().map(|_| (n.giver_tap(), n.name.as_str())));
             names.extend(n.door().map(|_| (n.door_link(), n.name.as_str())));
+            names.extend(n.front().map(|_| (n.front_link(), n.name.as_str())));
             names.extend(n.shared().into_iter().flat_map(|s| &s.peers).map(|p| (p.tunnel(&n.name), n.name.as_str())));
         }
         names.extend(d.ports.iter().map(|p| (p.tap(), p.network.as_str())));
@@ -846,7 +900,7 @@ impl<H: Host> Engine<H> {
             networks,
             problems,
             warnings,
-            crossing: self.host.crossing(),
+            crossing: self.host.crossing(&crate::front::served(&d, &self.node)),
             ports,
             interfaces,
             addresses: env.addresses.keys().copied().collect(),

@@ -7,7 +7,7 @@ pub const MAX_QUESTION: u64 = 1 << 10;
 pub const MAX_ANSWER: u64 = 8 << 20;
 /// The services whose messages can be read. The journal has those of the whole node, which are
 /// nobody's business here.
-pub const UNITS: [&str; 9] = ["oxhive", "oxhive-box", "oxhive-folders", "oxhive-machines", "oxhive-net", "oxhive-node", "oxhive-shares", "oxhive-update", "oxhive-volumes"];
+pub const UNITS: [&str; 13] = ["oxhive", "oxhive-box", "oxhive-devices", "oxhive-folders", "oxhive-front", "oxhive-keeper", "oxhive-machines", "oxhive-net", "oxhive-node", "oxhive-shares", "oxhive-trace", "oxhive-update", "oxhive-volumes"];
 pub const MAX_LINES: u32 = 5000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -17,6 +17,9 @@ pub enum Ask {
     Drives {},
     /// The last messages of one of `UNITS`, from old to new.
     Messages { unit: String, lines: u32 },
+    /// Whether the kernel killed that process for lack of memory, after those Unix seconds. The answer is a
+    /// `Killed` or null, and nothing else of what the kernel says.
+    Killed { pid: u32, since: u64 },
 }
 
 /// From best to worst, except the last.
@@ -90,6 +93,14 @@ pub struct Message {
     pub text: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Killed {
+    /// Unix seconds.
+    pub at: u64,
+    /// It was a limit of some control group, and not the memory of the whole node.
+    pub limit: bool,
+}
+
 /// `absent`: this module is not there or does not answer. `failed`: it could not find out.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "why", content = "message", rename_all = "lowercase")]
@@ -119,6 +130,7 @@ mod tests {
         let read = |t: &str| serde_json::from_str::<Ask>(t);
         assert_eq!(read(r#"{"op":"drives"}"#).unwrap(), Ask::Drives {});
         assert!(read(r#"{"op":"messages","unit":"oxhive-net","lines":10}"#).is_ok());
+        assert_eq!(read(r#"{"op":"killed","pid":7,"since":9}"#).unwrap(), Ask::Killed { pid: 7, since: 9 });
         for bad in ["", "{}", r#"{"op":"format"}"#, r#"{"op":"drives","device":"/dev/sda"}"#, r#"{"op":"messages","unit":"a"}"#, r#"{"op":"messages","unit":"a","lines":-1}"#] {
             assert!(read(bad).is_err(), "{bad}");
         }

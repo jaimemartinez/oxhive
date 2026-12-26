@@ -36,6 +36,8 @@ export const fleet = {
   find: (fingerprint) => (fingerprint && fingerprint === own.nodes.fingerprint ? own : far.get(fingerprint)),
   about: (fingerprint) => all.find((n) => n.fingerprint === fingerprint),
   vms: () => fleet.list().flatMap((N) => N.vms),
+  /** And the containers, which have their tags beside their settings. */
+  guests: () => fleet.list().flatMap((N) => [...N.vms, ...(N.containers?.data ?? [])]),
   tasks: () => (far.size ? fleet.list().flatMap((N) => N.tasks).sort((a, b) => b.started - a.started || b.id - a.id) : own.tasks),
 
   /** Takes what the server knows of all of them. Tells whether the list of nodes changed. */
@@ -93,6 +95,8 @@ function health(N) {
 export function nodesTable(nodes, menu) {
   let paired = nodes.nodes;
   const running = (N) => N.vms.filter((v) => v.status === "running").length;
+  /** Whoever shuts it down also stops these. */
+  const boxes = (N) => { const all = N.containers?.state === "ok" ? N.containers.data : []; return all.length ? `${all.filter((c) => c.state !== "stopped").length} of ${plural(all.length, "container")} running` : ""; };
   const load = (x) => (x.N && reached(x.N) ? x.N.node : null), use = (percent, text) => h("span", { class: "use fixed" }, h("span", {}, text), meter(percent));
   const share = (n) => (n.memory_used / Math.max(1, n.memory_total)) * 100, quiet = (text, title) => h("span", { class: "muted", title }, text);
   const rows = () => [{ id: "this", name: fleet.own().name, N: fleet.own(), here: true }, ...paired.map((p) => ({ id: p.fingerprint, name: p.name, p, a: fleet.about(p.fingerprint), N: fleet.find(p.fingerprint) }))];
@@ -103,7 +107,7 @@ export function nodesTable(nodes, menu) {
       { id: "name", label: "Node", value: (x) => x.name, sig: (x) => `${x.name} ${Boolean(x.N)} ${x.p?.address}`, cell: (x) => [x.N ? h("a", { class: "name", href: x.here ? "#/local" : x.N.home }, x.name) : x.name, h("small", {}, x.here ? "This node" : x.p.address ?? "Only sends machines here")] },
       { id: "state", label: "State", value: (x) => (x.N ? LOST[x.N.state] ?? "Reachable" : "Paired"), sig: (x) => `${x.N && emptying(x.N)} ${x.N?.state} ${x.N?.message} ${x.a?.state} ${x.a?.message} ${x.N?.at && !reached(x.N) ? ago(x.N) : ""}`,
         cell: (x) => (x.N ? [reached(x.N) && emptying(x.N) ? state("paused", emptying(x.N)) : nodeState(x.N), !reached(x.N) && x.N.at && h("small", { title: x.N.message }, `seen ${ago(x.N)}`)] : !x.p.address ? quiet("No address") : x.a?.state === "denied" ? [state("stopped", "Paired"), h("small", {}, "Does not let itself be managed from here")] : x.a ? nodeState(x.a) : quiet("Not known")) },
-      { id: "vms", label: "Machines", hide: "narrow", value: (x) => x.N?.vms.length ?? -1, sig: (x) => (x.N ? `${x.N.state} ${running(x.N)} ${x.N.vms.length}` : ""), cell: (x) => (!x.N ? "" : reached(x.N) ? `${running(x.N)} of ${x.N.vms.length} running` : x.N.at ? quiet(plural(x.N.vms.length, "machine")) : "") },
+      { id: "vms", label: "Machines", hide: "narrow", value: (x) => x.N?.vms.length ?? -1, sig: (x) => (x.N ? `${x.N.state} ${running(x.N)} ${x.N.vms.length} ${boxes(x.N)}` : ""), cell: (x) => (!x.N ? "" : reached(x.N) ? [`${running(x.N)} of ${x.N.vms.length} running`, boxes(x.N) && h("small", {}, boxes(x.N))] : x.N.at ? quiet(plural(x.N.vms.length, "machine")) : "") },
       { id: "cpu", label: "Processor", hide: "medium", value: (x) => load(x)?.cpu_percent ?? -1, sig: (x) => (load(x) ? `${Math.round(load(x).cpu_percent)} ${load(x).cores}` : ""), cell: (x) => (load(x) ? use(load(x).cpu_percent, `${pct(load(x).cpu_percent)} of ${plural(load(x).cores, "core")}`) : "") },
       { id: "memory", label: "Memory", hide: "medium", value: (x) => (load(x) ? share(load(x)) : -1), sig: (x) => (load(x) ? Math.round(share(load(x))) : ""), cell: (x) => (load(x) ? use(share(load(x)), usedOf(load(x).memory_used, load(x).memory_total)) : "") },
       { id: "health", label: "Health", hide: "narrow", value: (x) => (x.N && signsOf(x.N)?.length) ?? 99, sig: (x) => (x.N ? `${x.N.state} ${signsOf(x.N)?.map((s) => s.title)}` : ""), cell: (x) => (x.N ? health(x.N) : "") },
