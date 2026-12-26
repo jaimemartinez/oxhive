@@ -1,0 +1,46 @@
+# A server with the package installed that really runs out of memory. The server is a virtual machine inside this computer.
+name: exhausted
+on:
+  push:
+    branches: ['test/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: exhausted-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  RUST: 1.100.1
+jobs:
+  node:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: exhausted }
+          - { name: measured, more: --measure }
+          - { name: compared, more: --compare }
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: >
+          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends
+          qemu-system-x86 qemu-utils busybox-static eject cpio grub-pc-bin grub-common genisoimage dpkg-dev
+      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+      - run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm && df -h /
+      - name: The package
+        run: cargo build --release --locked && packaging/build-deb.sh
+      - name: The guest and the server
+        run: |
+          set -eux
+          mkdir "$RUNNER_TEMP/kernel" && cd "$RUNNER_TEMP/kernel"
+          name=$(apt-cache depends linux-image-generic | grep -om1 'linux-image-[0-9][^ ]*-generic')
+          apt-get download "$name" && dpkg -x "$name"_*.deb .
+          bash "$GITHUB_WORKSPACE/crates/oxhive-vm/tests/tools/small-guest.sh" boot/vmlinuz-* "$RUNNER_TEMP/guest.iso"
+          at=https://cloud.debian.org/images/cloud/trixie/latest
+          curl -fsSLO --retry 5 "$at/debian-13-generic-amd64.qcow2"
+          curl -fsSL --retry 5 "$at/SHA512SUMS" | grep ' debian-13-generic-amd64.qcow2$' | sha512sum -c
+      - name: The trial
+        run: packaging/trial/exhaust.sh --image "$RUNNER_TEMP/kernel/debian-13-generic-amd64.qcow2" --deb "$(ls target/deb/*.deb)" --guest "$RUNNER_TEMP/guest.iso" --work "$RUNNER_TEMP/trial" ${{ matrix.more }}

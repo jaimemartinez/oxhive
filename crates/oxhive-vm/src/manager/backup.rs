@@ -40,6 +40,7 @@ pub(super) enum Job {
     #[default]
     Backup,
     Clone,
+    Export,
     Import,
     Move,
     Restore,
@@ -264,6 +265,35 @@ fn bytes_source(name: &str, data: Vec<u8>) -> Source<'static> {
     Source { name: name.into(), size, zeros: vec![], base: None, read: Box::new(read) }
 }
 
+/// The most empty areas of a disk that are kept, 4 MiB of them.
+const HOLES: usize = 1 << 18;
+
+/// Sorted and apart. When there are too many, those of the smallest sizes are left out.
+#[derive(Default)]
+struct Zeros {
+    all: Vec<(u64, u64)>,
+    least: u64,
+}
+
+impl Zeros {
+    fn add(&mut self, start: u64, end: u64) {
+        match self.all.last_mut() {
+            Some(last) if last.1 == start => last.1 = end,
+            _ => {
+                // The last one could still grow until now.
+                if self.all.last().is_some_and(|l| l.1 - l.0 < self.least) {
+                    self.all.pop();
+                }
+                while self.all.len() >= HOLES {
+                    self.least = (self.least * 2).max(128 << 10);
+                    self.all.retain(|a| a.1 - a.0 >= self.least);
+                }
+                self.all.push((start, end));
+            }
+        }
+    }
+}
+
 impl Entry {
     /// Nobody is reading or writing the disks on our behalf, and they are all here.
     pub(super) fn require_idle(&self) -> Result<()> {
@@ -283,6 +313,7 @@ impl Entry {
         match self.busy.lock().unwrap().as_ref().map(|b| b.job) {
             None => Ok(()),
             Some(Job::Backup) => Err(Error::conflict("A backup is reading the disks of this machine: wait for it or cancel it")),
+            Some(Job::Export) => Err(Error::conflict("This machine is being exported: wait until its file has been fetched, or cancel it")),
             Some(Job::Restore) => Err(Error::conflict("A backup is being restored over this machine: wait for it or cancel it")),
             Some(Job::Move) => Err(Error::conflict("A disk of this machine is being moved: wait for it or cancel it")),
             Some(_) => Err(Error::conflict("The disks of this machine are being copied: wait for the copy or cancel it")),
@@ -573,8 +604,8 @@ impl Manager {
         Ok(std::fs::remove_file(file)?)
     }
 
-    /// Areas that QEMU knows to be empty.
-    async fn zeros(&self, address: &nbd::Address, disk: usize) -> anyhow::Result<Vec<(u64, u64)>> {
+    /// Areas that QEMU knows to be empty. In a disk with very many, only the large ones: the others are read.
+    pub(super) async fn zeros(&self, address: &nbd::Address, disk: usize) -> anyhow::Result<Vec<(u64, u64)>> {
         #[derive(Deserialize)]
         struct Area {
             start: u64,
@@ -582,20 +613,14 @@ impl Manager {
             zero: bool,
         }
         let image = shared_image(address, disk);
-        let out = qemu::img(&self.tools, ["map", "--output=json", "--image-opts", &image]).await?;
-        let mut zeros: Vec<(u64, u64)> = vec![];
-        for a in serde_json::from_str::<Vec<Area>>(&out)?.into_iter().filter(|a| a.zero) {
-            match zeros.last_mut() {
-                Some(last) if last.1 == a.start => last.1 += a.length,
-                _ => zeros.push((a.start, a.start + a.length)),
-            }
-        }
-        Ok(zeros)
+        let mut zeros = Zeros::default();
+        qemu::map(&self.tools, ["map", "--output=json", "--image-opts", &image], |a: Area| if a.zero { zeros.add(a.start, a.start + a.length) }).await?;
+        Ok(zeros.all)
     }
 
     /// Whether QEMU gave up the frozen contents so as not to hold the guest back. It does not say
     /// so: from then on it refuses to read any of them, with this error.
-    async fn lost_its_place(&self, address: &nbd::Address, disks: usize) -> bool {
+    pub(super) async fn lost_its_place(&self, address: &nbd::Address, disks: usize) -> bool {
         for i in 0..disks {
             let answer = tokio::time::timeout(Duration::from_secs(20), self.zeros(address, i)).await;
             if matches!(answer, Ok(Err(e)) if format!("{e:#}").contains("Invalid argument")) {
@@ -617,7 +642,8 @@ impl Manager {
     #[allow(clippy::too_many_arguments)]
     async fn save_disks(self: &Arc<Self>, vm: &Vm, address: nbd::Address, extra: Vec<(&'static str, Vec<u8>)>, rest: Option<&Rest>, since: Option<Arc<Since>>, kind: Kind, protect: Option<u64>, busy: Arc<Busy>) -> anyhow::Result<Backup> {
         let zeros = try_join_all((0..vm.disks.len()).map(|i| self.zeros(&address, i))).await?;
-        let mut config = serde_json::to_value(vm)?;
+        // Wherever it is restored, those may be of somebody else, or not there.
+        let mut config = serde_json::to_value(Vm { devices: vec![], ..vm.clone() })?;
         if let Some(r) = rest {
             config[AT_REST] = json!(r.is_ok());
         }
@@ -735,7 +761,7 @@ impl Manager {
             let closed = helper.close().await;
             let saved = saved?;
             closed?;
-            return Ok((saved, None, None));
+            return Ok((saved, e.is_suspended().then(|| Err("the machine is suspended, and its memory is not in the backup".into())), None));
         };
         let mut since = None;
         let tapped = self.tap_noting(e, &mut since, true).await;
@@ -895,7 +921,7 @@ impl Manager {
             Some(id) => self.pick_id(Some(id))?,
             None => self.pick_id(Some(vm.id)).or_else(|_| self.pick_id(None))?,
         };
-        let mut vm = Vm { id, identity: None, address_of: vm.address_of.filter(|a| *a != id), next: None, detached: vec![], ..vm };
+        let mut vm = Vm { id, identity: None, address_of: vm.address_of.filter(|a| *a != id), next: None, devices: vec![], detached: vec![], ..vm };
         if id != original {
             // The machine it was copied from may still be here, and both would start with the node.
             vm.settings.autostart = None;
@@ -1103,6 +1129,27 @@ pub(super) mod tests {
         assert_eq!((lab.now(0, 0).await, lab.now(0, 7 * MIB).await, lab.now(1, 0).await, lab.now(1, MIB).await), (9, 9, 0, 2));
         assert!(!lab.0.fleece(100, 0).exists());
         lab.end().await;
+    }
+
+    #[test]
+    fn a_disk_in_pieces_does_not_fill_the_memory() {
+        const K: u64 = 1 << 10;
+        let mut z = Zeros::default();
+        // Every other piece of 64 KiB of 1 TiB, and now and then a large one, which QEMU says in two parts.
+        for i in 0..8 << 20 {
+            let at = i * 128 * K;
+            z.add(at, at + 64 * K);
+            if i % 1000 == 0 {
+                z.add(at + 64 * K, at + 128 * K);
+            }
+            assert!(z.all.len() <= HOLES);
+        }
+        assert!(z.all.capacity() <= 2 * HOLES);
+        assert!(z.all.windows(2).all(|w| w[0].1 < w[1].0), "sorted and apart");
+        for i in (0..8 << 20).step_by(1000) {
+            let at = i * 128 * K;
+            assert!(z.all.binary_search(&(at, at + 192 * K)).is_ok(), "the large ones are all there: {i}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

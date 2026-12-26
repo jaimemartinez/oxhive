@@ -31,7 +31,7 @@ pub(super) struct Lost {
     pub(super) unread: Unread,
 }
 
-const LATER: &str = "Install the version of Oxhive that wrote it";
+pub(super) const LATER: &str = "Install the version of Oxhive that wrote it";
 
 impl Unread {
     pub(super) fn after(mut self, more: &str) -> Self {
@@ -56,7 +56,7 @@ fn at(e: &serde_json::Error) -> String {
 }
 
 /// Without what the file says: it may have secrets, and whoever sees the machine sees this.
-fn in_words(file: &Path, e: &serde_json::Error) -> (String, String) {
+pub(super) fn in_words(file: &Path, e: &serde_json::Error) -> (String, String) {
     let (name, text) = (file.file_name().unwrap_or_default().to_string_lossy(), e.to_string());
     let unknown = ["unknown field `", "unknown variant `"].iter().find_map(|k| text.strip_prefix(k)?.split('`').next());
     match unknown {
@@ -135,6 +135,8 @@ pub(super) fn guess(id: u32, dir: &Path, v: Option<&Value>) -> (Vm, bool) {
         template: v["template"] == true,
         guest: None,
         isolated: v["isolated"].as_array().map(|l| l.iter().filter_map(known::<Card>).collect()),
+        // Nobody else gets them.
+        devices: v["devices"].as_array().into_iter().flatten().filter_map(known).collect(),
     };
     if !sure {
         // Those that are in its folder, at least.
@@ -291,6 +293,7 @@ impl Manager {
             if back {
                 let (restored, arriving) = (put_back::read(&dir), arrive::read(&dir));
                 *e.restored.write().unwrap() = restored;
+                e.know_memory(&dir);
                 let mut now = e.arriving.write().unwrap();
                 if now.is_none() {
                     *now = arriving;
@@ -312,6 +315,17 @@ impl Manager {
         }
     }
 
+    /// The suspended ones, which a version that knows nothing of that would start from their disks. Not those
+    /// that it would not read: they wait there, and their memory with them.
+    pub fn lost_by(&self, words: &[String]) -> Vec<Value> {
+        if words.iter().any(|w| w == SUSPENDED) {
+            return vec![];
+        }
+        let unread = if words.is_empty() { vec![] } else { self.too_new_for(words) };
+        let mine = self.entries().into_iter().filter(|e| e.is_suspended()).map(|e| e.vm());
+        mine.filter(|vm| unread.iter().all(|u| u["id"] != vm.id)).map(|vm| json!({ "id": vm.id, "name": vm.settings.name })).collect()
+    }
+
     /// The machines with something that a version which only understands `words` could not read.
     pub fn too_new_for(&self, words: &[String]) -> Vec<Value> {
         let knows: BTreeSet<&str> = words.iter().map(String::as_str).collect();
@@ -320,7 +334,11 @@ impl Manager {
             // What this version does not read either is only in the file.
             let v = if e.unread().is_none() { serde_json::to_value(&vm).ok() } else { std::fs::read(self.vm_dir(vm.id).join("config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()) };
             let new: Vec<String> = v.map(|v| said_by(&v)).unwrap_or_default().into_iter().filter(|w| !knows.contains(w.as_str())).collect();
-            (!new.is_empty()).then(|| json!({ "id": vm.id, "name": vm.settings.name }))
+            let mut one = json!({ "id": vm.id, "name": vm.settings.name });
+            if !knows.contains(SUSPENDED) && e.is_suspended() {
+                one["suspended"] = json!(true);
+            }
+            (!new.is_empty()).then_some(one)
         }).collect()
     }
 }
@@ -333,6 +351,9 @@ pub(super) fn runtime(dir: &Path) -> Option<Runtime> {
 
 /// Where a value is one of a few words, and a later version may have another.
 const CHOICES: [&str; 9] = ["arch", "firmware", "boot", "system", "screen.card", "screen.pointer", "resources.importance", "networks.mode", "disks.bus"];
+
+/// That a machine may have its memory in its folder, to go on with it.
+const SUSPENDED: &str = "suspended";
 
 /// The fields of the configuration of a machine that a version refuses if it does not know them, as
 /// `networks.mode` or `networks.mode=user`.
@@ -372,7 +393,7 @@ pub fn understood() -> BTreeSet<String> {
         e.split_once("expected").map(|(_, l)| l.split('`').skip(1).step_by(2).map(String::from).collect()).unwrap_or_default()
     }
     let strange = || json!({ "?": 0 });
-    let mut all: BTreeSet<String> = expected::<Settings>(strange()).into_iter().collect();
+    let mut all: BTreeSet<String> = expected::<Settings>(strange()).into_iter().chain([SUSPENDED.into()]).collect();
     all.extend(crate::access::CATALOGUE.iter().map(|a| format!("permission={}", a.permission.word())));
     let mut add = |path: &str, sign: char, words: Vec<String>| all.extend(words.into_iter().map(|w| format!("{path}{sign}{w}")));
     add("autostart", '.', expected::<crate::model::Autostart>(strange()));

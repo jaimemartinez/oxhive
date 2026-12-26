@@ -61,7 +61,7 @@ export const beyond = (role, what) => `Your role does not include this: it needs
 export const less = (role, what, vm) => (can(role, what, vm) ? null : beyond(role, what));
 export const lessHere = (role, what) => less(role, what) ?? (everywhere(role, what) ? null : "You see only some machines, and this is for those who see the whole node");
 const OPERATOR = ["start", "menu", "shutdown", "reboot", "trim", "pause", "reset", "stop", "backup"];
-const PERMISSION = { backup: "vm-backup", migrate: "vm-migrate", linked: "vm-clone", clone: "vm-clone", remove: "vm-delete", edit: "vm-configure", guest: "vm-configure", security: "vm-configure", template: "vm-configure" };
+const PERMISSION = { backup: "vm-backup", migrate: "vm-migrate", linked: "vm-clone", clone: "vm-clone", export: "vm-export", remove: "vm-delete", edit: "vm-configure", guest: "vm-configure", security: "vm-configure", template: "vm-configure" };
 /** Says which actions on a machine are beyond the role; an unknown one needs an administrator. */
 export function allow(actions, id) {
   for (const [key, a] of Object.entries(actions)) {

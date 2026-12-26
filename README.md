@@ -18,7 +18,9 @@ with Linux.
 ## What it does
 
 **Machines.** Linux and [Windows](docs/WINDOWS.md) guests, with UEFI or BIOS, Secure Boot and TPM 2.0. Templates, full and
-linked copies, cloud-init, and import of disk images and OVA files. Processors, memory, disks and network cards
+linked copies, cloud-init, and import of disk images, OVA files and machines [from Proxmox VE, ESXi and vCenter](docs/BRING.md) (tried only
+against servers made for the tests). [Export](docs/EXPORT.md) as OVA, qcow2 or raw (read by the tools of VMware and VirtualBox, not yet started
+there; a Linux with its database starts when it is imported here again). A machine can be [suspended](docs/SNAPSHOTS.md#suspending-a-machine) and go on later where it was. Processors, memory, disks and network cards
 [change while it runs](docs/RUNNING.md), with [priorities and limits](docs/RESOURCES.md) for each machine. A [screen in the browser](docs/SCREEN.md)
 with sound and clipboard. Machines for ARM also run, [translated and slow](docs/ARM.md).
 
@@ -26,7 +28,7 @@ with sound and clipboard. Machines for ARM also run, [translated and slow](docs/
 permissions, networks and backups as a machine.
 
 **Storage.** Folders, LVM thin pools, ZFS, and [network drives](docs/STORAGE.md) (NFS, SMB, iSCSI and NVMe over TCP) connected from the page.
-Disks move between them while the machine runs. [Snapshots](docs/SNAPSHOTS.md) by hand or on a schedule, [folders of the node](docs/FOLDERS.md) inside a
+Disks move between them while the machine runs. [Snapshots](docs/SNAPSHOTS.md) by hand or on a schedule, also with the memory, [folders of the node](docs/FOLDERS.md) inside a
 machine, and the [health of the drives](docs/DRIVES.md).
 
 **Networks.** Virtual switches, VLANs and [encrypted networks between nodes](docs/NETWORKS.md), with a firewall written as "web may reach db on

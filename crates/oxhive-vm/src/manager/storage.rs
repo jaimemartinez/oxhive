@@ -1094,7 +1094,7 @@ impl Manager {
         let short = promised.saturating_sub(written).saturating_sub(space.free);
         let mut warnings = space.notes.clone();
         if is_low(&space) {
-            warnings.push(format!("Only {} GiB are free. When it fills up, the machines that write there are paused until there is space", space.free >> 30));
+            warnings.push(format!("Only {:.1} GiB are free. When it fills up, the machines that write there are paused until there is space", space.free as f64 / (1u64 << 30) as f64));
             warnings.extend(self.no_room_in(&site.words()));
         }
         for ((v, i, d), _) in disks.iter().zip(&space.files).filter(|(_, f)| f.is_none()) {

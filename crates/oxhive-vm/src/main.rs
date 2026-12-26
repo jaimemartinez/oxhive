@@ -110,6 +110,9 @@ enum Cmd {
         /// Where oxhive-node serves the VM manager: the health of the drives and the messages of the services
         #[arg(long, env = "OXHIVE_NODE_SERVICE", default_value = "/run/oxhive-node/vm.sock")]
         node_service: PathBuf,
+        /// Where oxhive-devices serves the VM manager: the devices of the node that machines can have
+        #[arg(long, env = "OXHIVE_DEVICES_SERVICE", default_value = "/run/oxhive-devices/vm.sock")]
+        devices_service: PathBuf,
         /// Where oxhive-update serves the VM manager: changing the version of Oxhive
         #[arg(long, env = "OXHIVE_UPDATE_SERVICE", default_value = "/run/oxhive-update/vm.sock")]
         update_service: PathBuf,
@@ -343,12 +346,19 @@ async fn serve(cli: Cli) -> Result<()> {
         Cmd::Audit { command: AuditCmd::Verify { head } } => {
             anyhow::ensure!(audit_api::verify_command(&data.join("audit"), head)?, "the audit log is not as it was written");
         }
-        Cmd::Serve { listen, https, https_cert, https_key, https_name, https_acme, https_acme_agree, https_acme_mail, https_acme_ca, https_acme_http, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, confinement, backup_dir, backup_key_file, backup_copy_dir, backup_copy_key_file, node_listen, supervisor, net, net_token_file, audit_mib, audit_days, volumes, shares, folders, node_service, update_service, boxes, supervised } => {
+        Cmd::Serve { listen, https, https_cert, https_key, https_name, https_acme, https_acme_agree, https_acme_mail, https_acme_ca, https_acme_http, plain_http_behind_proxy, qemu_dir, accel, cluster_dir, confinement, backup_dir, backup_key_file, backup_copy_dir, backup_copy_key_file, node_listen, supervisor, net, net_token_file, audit_mib, audit_days, volumes, shares, folders, node_service, devices_service, update_service, boxes, supervised } => {
             qemu::keep_stdio_private();
             tls::check_plain(listen, plain_http_behind_proxy)?;
             let authority = https_acme.map(|a| tls::acme::Authority::new(&a, https_acme_agree, https_acme_mail, https_acme_ca.as_deref(), https_acme_http, &https_name)).transpose()?;
             // Two servers on the same disks would corrupt them.
             let lock = lock_soon(&data).await.context("another Oxhive is already using this data folder")?;
+            #[cfg(target_os = "linux")]
+            if supervised {
+                match oxhive_vm::kept::keep_program() {
+                    Ok(bytes) => println!("The program stays in memory: {} MiB", bytes.div_ceil(1 << 20)),
+                    Err(e) => eprintln!("Warning: the program cannot be kept in memory ({e}): if the node runs out, the page may take long to answer"),
+                }
+            }
 
             let tools = Tools { confine: confinement, ..Tools::find(qemu_dir.as_deref())? };
             let (auth, generated) = auth::Auth::load(&data)?;
@@ -367,6 +377,7 @@ async fn serve(cli: Cli) -> Result<()> {
             manager.use_shares(shares);
             manager.use_folders(folders);
             manager.use_node_service(node_service);
+            manager.use_devices_service(devices_service);
             manager.use_update_service(update_service);
             manager.use_boxes(boxes);
             let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
@@ -374,6 +385,7 @@ async fn serve(cli: Cli) -> Result<()> {
             audit.limit(Limits { total: audit_mib << 20, days: audit_days });
             audit_api::know_names(&audit, &manager);
             manager.use_audit(audit.clone());
+            manager.use_tasks(tasks.clone());
             let started = audit::Draft::new("server.start", audit::Actor::System).field("version", env!("CARGO_PKG_VERSION"));
             audit.event(started, audit::Outcome::Ok).await;
             tokio::spawn(audit.clone().tend());
@@ -385,6 +397,7 @@ async fn serve(cli: Cli) -> Result<()> {
             tokio::spawn(manager.clone().follow_usage());
             manager.share_node();
             tokio::spawn(manager.clone().follow_shares());
+            tokio::spawn(manager.clone().follow_ends());
             tokio::spawn(manager.clone().follow_boxes(tasks.clone()));
             tokio::spawn(manager.clone().schedule_backups(tasks.clone()));
             tokio::spawn(manager.clone().schedule_snapshots(tasks.clone()));
@@ -392,6 +405,7 @@ async fn serve(cli: Cli) -> Result<()> {
             let watch = tokio::spawn(manager.clone().watch_storage());
             manager.follow_downloads(&tasks);
             tokio::spawn(manager.clone().follow_drives());
+            tokio::spawn(manager.clone().follow_devices());
             tokio::spawn(manager.clone().keep_copies(tasks.clone()));
             tokio::spawn(manager.clone().keep_replicas());
             tokio::spawn(manager.clone().follow_site());

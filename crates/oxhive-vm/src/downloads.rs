@@ -15,6 +15,7 @@ use axum::http::{StatusCode, header};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use net::{Answer, Client, Limits, check_url};
+pub(crate) use net::is_self;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};

@@ -14,7 +14,7 @@ const words = (t) => `${capital(t.action)}${subject(t) && ` ${subject(t)}`}`;
 const when = (s) => (Date.now() / 1000 - s < 43200 ? clock(s) : date(s));
 
 /** What the machine says of the work, with how to stop it. */
-const WORK = { "back up": ["backup", "/backups/cancel"], "copy to": ["clone", "/clone/cancel"], "create linked": ["clone", "/clone/cancel"], "move disk": ["disk_move", "/move/cancel"], migrate: ["migration", "/migrate/cancel"] };
+const WORK = { "back up": ["backup", "/backups/cancel"], "copy to": ["clone", "/clone/cancel"], "create linked": ["clone", "/clone/cancel"], export: ["export", "/export/cancel"], "move disk": ["disk_move", "/move/cancel"], migrate: ["migration", "/migrate/cancel"] };
 function work(t) {
   const vm = machineOf(t), kind = vm && Object.keys(WORK).find((k) => t.action.startsWith(k)), p = kind && vm[WORK[kind][0]];
   return p ? { share: p.total ? Math.min(99, (p.done / p.total) * 100) : null, cancel: () => attempt(api(`${vm.url}${WORK[kind][1]}`, { method: "POST" })), can: actions(vm).edit?.why === undefined || kind === "back up" } : null;

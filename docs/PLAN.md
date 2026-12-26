@@ -23,7 +23,8 @@ The concrete rules come from [LESSONS.md](LESSONS.md).
 | `oxhive-volumes` | Creates, opens and deletes LVM and ZFS volumes for `oxhive-vm`, which has no privileges (Linux) | — |
 | `oxhive-shares` | Connects network drives (NFS, SMB, iSCSI, NVMe over TCP) for `oxhive-vm`, which has no privileges, and keeps them connected (Linux) | — |
 | `oxhive-folders` | Starts a confined `virtiofsd` for each folder of the node that a machine sees (Linux) | — |
-| `oxhive-node` | Reads what only root can for `oxhive-vm`: the health of the drives and the messages of the services (Linux). It changes nothing | — |
+| `oxhive-node` | Reads what only root can for `oxhive-vm`: the health of the drives, the messages of the services and whether the kernel ended a machine for lack of memory (Linux). It changes nothing | — |
+| `oxhive-devices` | Gives USB devices and cards of the node to machines for `oxhive-vm`: takes them from the node, hands them over open and gives them back (Linux) ([design](DEVICES.md)) | — |
 | `oxhive-update` | Changes the version of the node module by module, and goes back by itself (Linux). It runs as root and only installs what a trusted key signed | — |
 | `oxhive-box` | Runs Linux containers for `oxhive-vm`, with images from registries, volumes, terminals and limits (Linux) | — |
 | `oxhive-backup` | Deduplicated, verified and optionally encrypted backup repository, with copies to another one; library and command | — |
@@ -66,13 +67,13 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Compute | Initial guest configuration | User, SSH keys and network, through cloud-init (NoCloud) | 5 | Done |
 | Compute | Guest agent | Shutdown, restart, addresses, clock after a pause, released space, and backups and snapshots with the file systems at rest. Nothing depends on it: what it says is limited, checked and shown as text | 4 | Done with Ubuntu 24.04 on KVM; not tested with Windows guests |
 | Compute | Changes while it runs | Disc, network cards, disks, more processors and memory, saying first what waits for the next start and why ([how](RUNNING.md)) | 5 | Done; processors and memory only on Linux nodes |
-| Compute | GPU/USB passthrough | Only what the guest supports, with a warning first | 5 | Pending |
+| Compute | USB devices and cards of the node | Chosen by name and by what they do; they come back alone after being unplugged, and a machine never starts in silence without one ([design](DEVICES.md)). Untested on real devices | 5 | In progress |
 | Compute | Confinement of each QEMU | Landlock and seccomp, with the level of each machine in sight ([how](CONFINEMENT.md)) | 4 | Done on Linux; tested on Ubuntu 24.04 with KVM |
 | Compute | Linux containers | Separate module (`oxhive-box`), always unprivileged, systems and OCI images. See [CONTAINERS.md](CONTAINERS.md) | 5 | Working, not yet tried in production |
 | Compute | Folders of the node inside a machine | [Only those that the node allows](FOLDERS.md), to be read unless said otherwise, each with a process that sees nothing else. What is lost with them is said where they are chosen. Not on ARM, not tried with Windows | 5 | In progress |
 | Storage | Disks and snapshots | qcow2; running or stopped, all disks at the same instant | 1 | Done |
 | Storage | Snapshots on a schedule | The rule of the backups, with a preview; before the drive fills up no more are made and it says what could go ([SNAPSHOTS.md](SNAPSHOTS.md)) | 4 | Done for machines |
-| Storage | Snapshots with memory | To return to a running machine | 4 | Pending |
+| Storage | Snapshots with memory, and suspending to disk | The memory and all disks of the same instant; it goes on where it was, also after a restart of the node ([SNAPSHOTS.md](SNAPSHOTS.md)) | 4 | Done with QEMU 8.2 on KVM, also with a real Linux and its database at work |
 | Storage | Several locations: folders and mounted network drives | [An identity checked before each use](STORAGE.md), and never waited for; tested on Windows, and on Linux with ext4, XFS, tmpfs and NFS 4.2, also cut off. Two real computers are untested | 5 | Done |
 | Storage | Network drives connected from the page | [NFS 4, SMB 3, iSCSI and NVMe over TCP](STORAGE.md#network-drives-from-the-page), connected again after a restart, never erased without showing what is there. All four tried with real servers and cuts on Linux, on one computer; not with separate servers | 3 | In progress |
 | Storage | Move a disk, running or stopped | The original is deleted only once the new one is in use; interrupted at each step in the tests, on Windows and on Linux with KVM | 5 | Done |
@@ -110,6 +111,8 @@ The goal is to cover what is expected of a virtualization platform, with our own
 | Administration | Linux package | `.deb` with a user of its own, no privileges, and machines that outlive the service | 5 | Done; tried on Ubuntu 24.04 |
 | Administration | Several nodes from one web interface | Granted by the managed node, up to a role; checked there against its own permissions ([how](NODES.md)) | 3 | Done; tested with several nodes on one computer, not between real servers |
 | Administration | Import VMs from other platforms | From qcow2, VMDK, VDI, VHD, VHDX, raw or OVA; never opens other files that the image names | 5 | Done |
+| Administration | Bring machines from Proxmox VE, ESXi and vCenter | [Only reading there](BRING.md), with an account that only reads; what can come and what will change is said before. Tried against servers made for the tests, not yet with a real one | 5 | In progress |
+| Administration | Export machines to other platforms | [As OVA, qcow2 or raw](EXPORT.md), straight to the browser and also while they run; what stays behind is said before. Opened by the tools of VMware and VirtualBox, but no machine was started there. A Linux with its database at work, exported and imported here again, starts with all that it had saved | 5 | In progress |
 | Administration | Updates without stopping VMs | [Module by module, going back by itself, and node by node](UPDATES.md). Missing: a key to publish packages with, and Windows | 5 | In progress |
 | Administration | Health of the drives of the node | [NVMe by itself, the others with smartctl](DRIVES.md); what was not read is never called good. Not on Windows. Untested on real drives | 5 | In progress |
 | Administration | Logs of everything in one place | [Search, by machine, and a report without private data](LOGS.md) | 5 | In progress |
@@ -131,7 +134,6 @@ repeated. Each wave starts when the one before leaves room for its tests.
 | 1 | Command line, and machines described in a file | One program for everything, with only the public API. The file says what must exist; it shows the difference first, and never deletes by surprise |
 | 2 | Change a running machine: processors, memory, disks, cards, ISO image. Remove a disk and attach it again | It says what applies now and what waits for a restart, with nothing lost in between |
 | 2 | Limits, guarantees and shares of processor, memory, disk and network; memory returned by the guest | By purpose (critical, normal, background) with numbers for whoever wants them. A guarantee that cannot be kept is refused |
-| 2 | GPU, PCI and USB devices | Chosen by name and by what they do, with what is lost (migration, snapshots) said before |
 | 2 | Processor level shared by several nodes | Found by itself, so that a machine can always move back |
 | 2 | Snapshots with memory, and suspending to disk | One action, with the disks at the same instant |
 | 2 | Snapshots on a schedule | With the same policy as backups, and never forgotten until the drive is full |
@@ -142,7 +144,7 @@ repeated. Each wave starts when the one before leaves room for its tests.
 | 4 | Updates without stopping machines, with return; drives of the node and their health; logs in one place | Node by node, stopping by itself at the first problem |
 | 4 | Advice: machines too large or too small, forgotten snapshots, when the space ends | Few, with the figures behind them and the action beside them |
 | 1 | A live screen instead of pictures: fluid, any keyboard, shared clipboard, the size of the window, sound, several screens, text console, phone | It feels like sitting in front of it. No drivers of our own: Oxhive says which one the guest lacks and offers it |
-| 4 | Shared folders with the node; export as OVA | Only the folder that was given, and read-only unless asked |
+| 4 | Shared folders with the node | Only the folder that was given, and read-only unless asked |
 | 4 | Import straight from a running Proxmox or ESXi | The original is only read, and stays as it was |
 | 5 | A second copy that runs in step (fault tolerance) | Only if it can be done without a cost that nobody would accept. Measured first; it may end in "no" |
 

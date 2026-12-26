@@ -48,6 +48,8 @@ pub enum Killed {
     Ceiling,
     /// The node had no memory left.
     Node,
+    /// `systemd-oomd` chose it before the node had none left.
+    Early,
 }
 
 pub struct Groups {
@@ -72,6 +74,20 @@ fn get(path: &Path) -> std::io::Result<String> {
     let mut text = String::new();
     File::open(path)?.read_to_string(&mut text)?;
     Ok(text.trim().into())
+}
+
+/// What `systemd-oomd` writes on a group before it kills what is inside. Anybody who can read the group can read it.
+fn chosen(dir: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let mut text = [0; 24];
+        rustix::fs::getxattr(dir, "user.oomd_ooms", &mut text[..]).ok().and_then(|n| std::str::from_utf8(&text[..n]).ok()?.trim().parse::<u64>().ok()).is_some_and(|n| n > 0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        false
+    }
 }
 
 impl Groups {
@@ -206,7 +222,17 @@ impl Groups {
     pub fn killed(&self, id: u32) -> Option<Killed> {
         let t = get(&self.of(id).join("memory.events")).ok()?;
         let n = |k| number(&t, k).unwrap_or(0);
-        (n("oom_kill") > 0).then(|| if n("oom") > 0 { Killed::Ceiling } else { Killed::Node })
+        match () {
+            _ if n("oom_kill") > 0 => Some(if n("oom") > 0 { Killed::Ceiling } else { Killed::Node }),
+            _ if chosen(&self.of(id)) => Some(Killed::Early),
+            _ => None,
+        }
+    }
+
+    /// Whether something above the machines has a limit of memory.
+    pub fn is_limited(&self) -> bool {
+        // The group of the whole system has no such file, and there it ends.
+        self.root.ancestors().map_while(|d| get(&d.join("memory.max")).ok()).any(|m| m != "max")
     }
 
     /// Removes it if nothing is left in it. `Ok` also if it was not there.
@@ -243,6 +269,30 @@ mod tests {
         assert_eq!(pressure(""), None);
         let events = "low 0\nhigh 0\nmax 12\noom 1\noom_kill 1\noom_group_kill 0\n";
         assert_eq!((number(events, "oom"), number(events, "oom_kill"), number(events, "none")), (Some(1), Some(1), None));
+    }
+
+    #[test]
+    fn a_limit_above_is_not_the_memory_of_the_node() {
+        let dir = std::env::temp_dir().join(format!("oxhive-above-{}", crate::auth::random_hex(6).unwrap()));
+        let root = dir.join("some.slice/oxhive.service");
+        std::fs::create_dir_all(root.join("machine-1")).unwrap();
+        let g = Groups { root: root.clone() };
+        std::fs::write(root.join("memory.max"), "max\n").unwrap();
+        std::fs::write(dir.join("some.slice/memory.max"), "max\n").unwrap();
+        assert!(!g.is_limited());
+        for (events, said) in [("oom 0\noom_kill 0\n", None), ("oom 0\noom_kill 1\n", Some(Killed::Node)), ("oom 2\noom_kill 1\n", Some(Killed::Ceiling))] {
+            std::fs::write(root.join("machine-1/memory.events"), events).unwrap();
+            assert_eq!(g.killed(1), said);
+        }
+        #[cfg(target_os = "linux")]
+        for (events, mark, said) in [("oom 0\noom_kill 0\n", "0", None), ("oom 0\noom_kill 0\n", "1", Some(Killed::Early)), ("oom 0\noom_kill 1\n", "1", Some(Killed::Node))] {
+            std::fs::write(root.join("machine-1/memory.events"), events).unwrap();
+            rustix::fs::setxattr(root.join("machine-1"), "user.oomd_ooms", mark.as_bytes(), rustix::fs::XattrFlags::empty()).unwrap();
+            assert_eq!(g.killed(1), said, "{events} {mark}");
+        }
+        std::fs::write(dir.join("some.slice/memory.max"), "1073741824\n").unwrap();
+        assert!(g.is_limited());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

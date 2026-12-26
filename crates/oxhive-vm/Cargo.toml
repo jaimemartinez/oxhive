@@ -22,6 +22,7 @@ oxhive-backup = { path = "../oxhive-backup" }
 oxhive-box = { path = "../oxhive-box" }
 oxhive-far = { path = "../oxhive-far" }
 oxhive-files = { path = "../oxhive-files" }
+oxhive-devices = { path = "../oxhive-devices" }
 oxhive-folders = { path = "../oxhive-folders" }
 oxhive-node = { path = "../oxhive-node" }
 oxhive-store = { path = "../oxhive-store" }

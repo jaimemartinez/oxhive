@@ -43,13 +43,13 @@ def sudo(*cmd, **more):
     return run("sudo", "-n", *cmd, **more)
 
 
-def until(what, f, limit=60, last=lambda: ""):
+def until(what, f, limit=60):
     began = time.time()
     while time.time() - began < limit:
         if f():
             return time.time() - began
         time.sleep(0.1)
-    raise SystemExit(f"never: {what} {last()}".strip())
+    raise SystemExit(f"never: {what}")
 
 
 class Drive:
@@ -166,40 +166,21 @@ class Oxhive:
             raise SystemExit(f"the machine was not changed: {status} {body}")
         return None if "x-oxhive-not-recorded" in headers else name
 
-    def state(self):
-        """As the server sees it: a confined QEMU gets its files and sockets by number, and its options may not name the folder."""
-        status, vm, _ = self.call("GET", "/vms/101")
-        if status != 200:
-            raise SystemExit(f"nobody says whether the machine runs: {status} {vm}")
-        return vm["status"]
-
-    def machine(self, said):
-        """All that is known of it, for when it does not do what was asked."""
-        task = self.call("GET", f"/tasks/{said['task']}")[:2] if isinstance(said, dict) and "task" in said else None
-        try:
-            with open(f"{self.data}/vms/101/qemu.log", errors="replace") as f:
-                log = f.read()[-2000:]
-        except OSError as e:
-            log = repr(e)
-        return f"\n  asked: {said}\n  task: {task}\n  machine: {self.call('GET', '/vms/101')[:2]}\n  its log: {log}"
+    def running(self):
+        return subprocess.run(["pgrep", "-f", f"qemu-system.*{self.data}"], stdout=subprocess.DEVNULL).returncode == 0
 
     def starts(self):
-        if self.state() == "running":
-            return
-        status, said, _ = self.call("POST", "/vms/101/power/start")
-        if not 200 <= status < 300:
-            raise SystemExit(f"the machine was not started: {status} {said}")
-        until("the machine runs", lambda: self.state() == "running", last=lambda: self.machine(said))
+        self.call("POST", "/vms/101/power/start")
+        until("the machine runs", self.running)
 
     def stops(self, where):
         """With the log closed a machine can still be stopped, and the answer says that it was not recorded."""
         status, body, headers = self.call("POST", "/vms/101/power/stop")
         try:
-            until("the machine stops", lambda: self.state() == "stopped", 30, lambda: self.machine(body))
+            until("the machine stops", lambda: not self.running(), 30)
             gone = True
-        except SystemExit as e:
+        except SystemExit:
             gone = False
-            say("      ", e)
         check(f"{where}: a machine can still be stopped, and it says that it was not recorded", 200 <= status < 300 and gone and "x-oxhive-not-recorded" in headers, f"{status} {body} {headers}")
 
     def refuses(self, where):

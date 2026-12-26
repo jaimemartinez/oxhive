@@ -34,9 +34,12 @@ those of containers, in [CONTAINERS.md](CONTAINERS.md#limits-that-are-known).
   switched off. Windows does not count as a boot a shutdown with Fast Startup; a restart does.
 - The guest agent is never needed for anything. VMs started by an earlier version connect it the
   next time that they are shut down and started, not when they restart from inside.
-- Snapshots cover the disks, not the memory or the configuration; the UEFI variables, only in
-  machines with a TPM, together with it. Going
-  back to one needs the VM stopped.
+- Snapshots cover the disks, not the configuration; the UEFI variables, only in machines with a TPM,
+  together with it. Going back to one needs the VM stopped. One taken with the memory also keeps the
+  configuration and those variables, and goes back to the VM running, on the same node and with the
+  same version of QEMU and the same processor. If not, its disks can still be used.
+- A suspended VM, and one that goes back to a snapshot with memory, wakes up with the clock of that
+  instant. The guest agent puts it right; without it, that is up to its own system.
 - A backup or snapshot of a running VM is taken with the file systems of the guest at rest if it has
   `qemu-guest-agent`. Without it, or if it does not answer, it is what a power cut would leave, and
   it is marked as such: the guest recovers as it would after one. Databases may still need their own

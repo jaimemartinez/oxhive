@@ -60,7 +60,7 @@ async fn state(State(app): State<App>, Extension(pending): Extension<Pending>, h
         .iter()
         .map(|t| json!({ "id": t.id, "started": t.started, "ok": match t.state { TaskState::Running => None, s => Some(s == TaskState::Ok) } }))
         .collect();
-    Ok(Json(json!({ "node": app.manager.node(), "stores": stores, "vms": vms, "backups": backups, "backups_error": error, "tasks": tasks, "audit": crate::audit_api::feed(&app.tasks.audit), "drives": crate::care::feed(&app) })))
+    Ok(Json(json!({ "node": app.manager.node(), "stores": stores, "vms": vms, "memory_ends": app.manager.memory_ends(), "backups": backups, "backups_error": error, "tasks": tasks, "audit": crate::audit_api::feed(&app.tasks.audit), "drives": crate::care::feed(&app) })))
 }
 
 /// One that is not there has no space, but it has a reason.
@@ -77,7 +77,9 @@ fn machine(v: &Value, tasks: &[Task]) -> Value {
         "id": id, "name": v["settings"]["name"], "status": status, "waiting": v["waiting"],
         "cores": v["settings"]["cores"], "cpu_percent": v["cpu_percent"], "memory": v["settings"]["memory_mib"].as_u64().unwrap_or(0) << 20,
         "memory_used": v["memory_used"], "started": v["started"], "disks": v["disks"].as_array().map_or(0, Vec::len),
-        "stop_asked": stop_asked(id, tasks, now()),
+        // A suspended one did not stop by itself: its memory was put away first, and only a person asks for that.
+        "stop_asked": !v["suspended"].is_null() || stop_asked(id, tasks, now()),
+        "ended": v["ended"],
     })
 }
 
@@ -85,7 +87,7 @@ fn machine(v: &Value, tasks: &[Task]) -> Value {
 fn stop_asked(id: u32, tasks: &[Task], now: u64) -> bool {
     let of = |t: &&Task| t.vm == Some(id);
     let stops = |t: &Task| matches!(t.action.as_str(), "force stop" | "shut down" | "stop by high availability" | "move for maintenance") || t.action.contains("migrat");
-    let starts = |t: &Task| matches!(t.action.as_str(), "start" | "automatic start" | "start by high availability");
+    let starts = |t: &Task| matches!(t.action.as_str(), "start" | "start without its devices" | "automatic start" | "start by high availability");
     let last = tasks.iter().filter(of).find(|t| stops(t) || starts(t));
     // A guest that took too long may still obey for a while; much later, it would be another matter.
     last.is_some_and(|t| stops(t) && (t.state != TaskState::Error || t.ended.is_none_or(|e| now.saturating_sub(e) < 900)))
@@ -239,6 +241,15 @@ mod tests {
         assert!(asked(&[task(1, "shut down", Some(1900), TaskState::Error)]));
         assert!(!asked(&[task(1, "shut down", Some(1000), TaskState::Error)]));
         assert!(!stop_asked(101, &[ok("shut down")], 2000));
+        assert!(!asked(&[ok("start without its devices"), ok("shut down")]));
+    }
+
+    #[test]
+    fn a_suspended_one_did_not_stop_by_itself() {
+        let asked = |v: Value| machine(&v, &[task(1, "start", Some(1000), TaskState::Ok)])["stop_asked"].clone();
+        assert_eq!(asked(json!({ "id": 100, "status": "stopped", "suspended": { "at": 5 } })), true);
+        assert_eq!(asked(json!({ "id": 100, "status": "stopped", "suspended": null })), false);
+        assert_eq!(asked(json!({ "id": 100, "status": "stopped" })), false);
     }
 
     #[test]

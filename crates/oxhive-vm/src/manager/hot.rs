@@ -15,6 +15,7 @@ use crate::model::{Boot, Bus, Card, Seat, check_iso_name};
 const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 10 });
 const OLD: &str = "It was started by an earlier version of Oxhive. Shut it down and start it once, and then this can change while it runs";
 const ARM: &str = "Machines for ARM only change this when they start";
+const ASLEEP: &str = "It is suspended: its hardware changes when it starts from zero";
 const FIXED: &str = "It is where it was before Oxhive could change machines while they run, and it stays there so that its system does not see another machine";
 
 /// What does not agree, for the moment, with the configuration of a running machine.
@@ -44,6 +45,10 @@ impl Hot {
         self.absent.lock().unwrap().clear();
         *self.cores.lock().unwrap() = None;
         *self.memory_mib.lock().unwrap() = None;
+    }
+
+    pub(super) fn memory_in_use(&self) -> Option<u64> {
+        *self.memory_mib.lock().unwrap()
     }
 
     pub(super) fn view(&self) -> Value {
@@ -238,7 +243,7 @@ impl Entry {
     }
 
     /// Those that were handed for the nodes whose name starts like this, which are closed already.
-    async fn take_files(&self, node: &str) -> Result<()> {
+    pub(super) async fn take_files(&self, node: &str) -> Result<()> {
         if !cfg!(target_os = "linux") {
             return Ok(());
         }
@@ -251,7 +256,7 @@ impl Entry {
     }
 
     /// Names of the devices that have one.
-    async fn devices(&self) -> Result<Vec<String>> {
+    pub(super) async fn devices(&self) -> Result<Vec<String>> {
         let all = self.qmp("qom-list", Some(json!({ "path": "/machine/peripheral" }))).await?;
         Ok(all.as_array().into_iter().flatten().filter_map(|d| d["name"].as_str().map(Into::into)).collect())
     }
@@ -316,6 +321,13 @@ impl Entry {
         if let Some(g) = self.runtime().and_then(|r| r.folders.first().cloned()) {
             no.push(format!("It sees the folder {} of this node, which stays here: shut it down first. In the other node it does not start until its folders are accepted there or taken away", g.name));
         }
+        no.extend(self.unsettled());
+        no
+    }
+
+    /// Why its settings do not say what its QEMU has now.
+    pub(super) fn unsettled(&self) -> Vec<String> {
+        let mut no = vec![];
         if self.is_on() {
             for of in self.hot.leaving.lock().unwrap().keys() {
                 no.push(format!("Its system was asked to let go of {of} and has not done it yet: wait for it, or restart it"));
@@ -425,6 +437,7 @@ impl Manager {
     /// With `op` held. Afterwards what is written down is what there is.
     pub(super) async fn require_changeable_disks(&self, e: &Entry) -> Result<()> {
         e.require_idle()?;
+        e.require_awake()?;
         self.require_free(e)?;
         e.require_arrived()?;
         self.require_decided(e)?;
@@ -719,6 +732,7 @@ impl Manager {
         let _op = self.turn_of(&e).await?;
         e.require_ours()?;
         e.require_here()?;
+        e.require_awake()?;
         self.require_free(&e)?;
         if e.ha.is_marked() && iso.is_some() {
             return conflict("Other nodes may start this machine, which is protected by high availability, and they would need that disc: remove its protection first");
@@ -797,8 +811,11 @@ impl Manager {
         let vm = e.vm();
         settings.number_cards(&vm.settings.networks);
         vm.seat_cards(&mut settings);
-        let on = e.is_on();
-        let list = e.plan(&settings).await?;
+        let on = e.is_on() || e.is_suspended();
+        let mut list = e.plan(&settings).await?;
+        if e.is_suspended() {
+            list.iter_mut().for_each(|c| c.why = Some(ASLEEP.into()));
+        }
         let list: Vec<_> = list.iter().map(|c| json!({ "text": c.text, "now": !on || c.why.is_none(), "why": c.why.as_ref().filter(|_| on) })).collect();
         Ok(json!({ "running": on, "changes": list }))
     }
@@ -808,6 +825,9 @@ impl Manager {
     pub async fn change(self: &Arc<Self>, id: u32, settings: Settings) -> Result<Option<String>> {
         let e = self.entry(id)?;
         let _op = self.turn_of(&e).await?;
+        if e.is_suspended() {
+            return self.update_held(&e, settings, true).await.map(|_| e.vm().next.map(|_| ASLEEP.into()));
+        }
         if !e.is_on() {
             return self.update_held(&e, settings, false).await.map(|_| None);
         }

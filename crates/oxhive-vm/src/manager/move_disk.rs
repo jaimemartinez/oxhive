@@ -130,6 +130,7 @@ impl Manager {
         let e = self.entry(id)?;
         let op = self.turn_of(&e).await?;
         e.require_idle()?;
+        e.require_awake()?;
         self.require_unlinked(id)?;
         self.require_unshared(&e)?;
         self.release(&e).await?;

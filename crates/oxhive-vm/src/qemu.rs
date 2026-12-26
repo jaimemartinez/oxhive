@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 
@@ -558,6 +559,45 @@ pub async fn img<S: AsRef<OsStr>>(tools: &Tools, args: impl IntoIterator<Item = 
         bail!("qemu-img: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Every area that `qemu-img map` finds, one by one: a disk in small pieces has millions, and their text
+/// is not kept.
+pub async fn map<A: serde::de::DeserializeOwned, S: AsRef<OsStr>>(tools: &Tools, args: impl IntoIterator<Item = S>, mut each: impl FnMut(A)) -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    let args: Vec<S> = args.into_iter().collect();
+    let (reach, _) = reach::image_tool(&tools.templates, &args).await?;
+    let mut cmd = Program::new(&tools.img, tools.confine, reach);
+    cmd.args(args).kill_on_drop(true).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (mut child, _) = cmd.spawn().await.context("could not run qemu-img")?;
+    let (out, err) = (child.stdout.take().context("qemu-img has no output")?, child.stderr.take().context("qemu-img has no output")?);
+    let areas = async {
+        let (mut lines, mut line, mut last) = (BufReader::new(out), String::new(), String::new());
+        while { line.clear(); lines.read_line(&mut line).await? > 0 } {
+            // A list with an area in each line.
+            let text = line.trim().trim_start_matches('[').trim_end_matches([',', ']']).trim();
+            if !text.is_empty() {
+                each(serde_json::from_str(text).with_context(|| format!("qemu-img said something else: {}", text.chars().take(200).collect::<String>()))?);
+            }
+            std::mem::swap(&mut last, &mut line);
+        }
+        Ok::<_, anyhow::Error>(last.trim_end().ends_with(']'))
+    };
+    let mut why = String::new();
+    let mut err = err.take(64 << 10);
+    let (whole, _) = tokio::join!(areas, err.read_to_string(&mut why));
+    drop(err);
+    let whole = match whole {
+        Ok(w) => w,
+        Err(e) => { let _ = child.kill().await; return Err(e) }
+    };
+    if !child.wait().await?.success() {
+        bail!("qemu-img: {}", why.trim());
+    }
+    if !whole {
+        bail!("qemu-img did not say all of the disk");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -140,7 +140,7 @@ export const readDisk = (f) => ({ size_gib: Number(f.get("size")), bus: f.get("b
 
 const saveVm = (vm, settings, wait) => run(`${vm.url}${wait ? "?at=next-start" : ""}`, { method: "PUT", body: settings });
 /** What was going to change at the next start is forgotten. */
-export const dropNext = (vm) => saveVm(vm, vm.settings, vm.status !== "stopped");
+export const dropNext = (vm) => saveVm(vm, vm.settings, vm.status !== "stopped" || Boolean(vm.suspended));
 /** What will be different at the next start, in words. */
 export function changes(vm) {
   // The node says it with the same words as before saving.
@@ -156,13 +156,14 @@ export function changes(vm) {
 /** Also while it runs: what cannot change then waits for its next start, and it says which before saving. */
 export const editVm = (vm) => attempt((async () => {
   const N = vm.home, [isos, node, names] = await Promise.all([api(`${N.base}/isos`), api(`${N.base}/node`), networkNames(N)]);
-  const live = vm.status !== "stopped", now = vm.settings, s = live ? vm.next ?? now : now;
+  const live = vm.status !== "stopped" || Boolean(vm.suspended), now = vm.settings, s = live ? vm.next ?? now : now;
   const note = h("textarea", { name: "note", rows: 3, maxlength: 2000, class: "prose", placeholder: "Who to ask, what it is for" });
   note.value = now.note ?? "";
   const plan = live && changePlan(vm, (f) => readSettings(f, s));
   const { form } = openDialog(`Settings of ${now.name}`, [
     group("Machine", field("Name", "name", { maxlength: 63, ...NAME, value: now.name, autocomplete: "off" }), tagsField(now.tags ?? []), h("label", { class: "tall" }, h("span", {}, "Note"), note)),
     autostartGroup(now.autostart),
+    vm.suspended && h("p", { class: "next" }, h("b", {}, "It is suspended."), " What you change below is kept, and used when it starts from zero."),
     group("Size", sizeFields(s, node)),
     resourceGroup(vm),
     !s.arch && group("System", select("System inside", "system", [["other", "Linux, BSD or another"], ["windows", "Windows"]], s.system ?? "other"),

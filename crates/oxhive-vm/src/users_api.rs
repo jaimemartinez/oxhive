@@ -148,6 +148,10 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/networks/shared/{id}/resolve", Node(Administrator)),
     ("GET", "/modules", Node(Viewer)),
     ("GET", "/drives", Node(Viewer)),
+    ("GET", "/devices", Node(Administrator)),
+    ("POST", "/vms/{id}/devices", Vm(Administrator)),
+    ("PUT", "/vms/{id}/devices/{slot}", Vm(Administrator)),
+    ("DELETE", "/vms/{id}/devices/{slot}", Vm(Administrator)),
     // They name machines, people and addresses.
     ("GET", "/logs", Node(Administrator)),
     ("GET", "/logs/report", Node(Administrator)),
@@ -190,6 +194,10 @@ pub const RULES: &[(&str, &str, Need)] = &[
     // They are of the node, whoever has the machine.
     ("GET", "/vms/{id}/folders", FromVm(Administrator)),
     ("PUT", "/vms/{id}/folders", FromVm(Administrator)),
+    ("GET", "/vms/{id}/export", Vm(Administrator)),
+    ("POST", "/vms/{id}/export", Vm(Administrator)),
+    ("GET", "/vms/{id}/export/file", Vm(Administrator)),
+    ("POST", "/vms/{id}/export/cancel", Vm(Administrator)),
     // It creates a machine on another node and deletes this one.
     ("POST", "/vms/{id}/migrate", FromVm(Administrator)),
     ("POST", "/vms/{id}/migrate/check", FromVm(Administrator)),
@@ -218,6 +226,13 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/imports/{name}", Node(Administrator)),
     ("DELETE", "/imports/{name}", Node(Administrator)),
     ("POST", "/imports/{name}/cancel", Node(Administrator)),
+    // This node connects to wherever they say.
+    ("POST", "/origins", Here(Administrator)),
+    ("GET", "/origins/{origin}", Here(Administrator)),
+    ("DELETE", "/origins/{origin}", Here(Administrator)),
+    ("GET", "/origins/{origin}/machines/{machine}", Here(Administrator)),
+    ("POST", "/origins/{origin}/machines/{machine}", Here(Administrator)),
+    ("POST", "/origins/{origin}/machines/{machine}/cancel", Here(Administrator)),
     ("POST", "/vms/{id}/disks", Vm(Administrator)),
     ("POST", "/vms/{id}/disks/{index}/resize", Vm(Administrator)),
     ("POST", "/vms/{id}/disks/{index}/move", Vm(Administrator)),
@@ -245,6 +260,8 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("GET", "/vms/{id}/snapshot-rule", Vm(Viewer)),
     ("PUT", "/vms/{id}/snapshot-rule", Vm(Administrator)),
     ("POST", "/vms/{id}/snapshot-rule/preview", Vm(Administrator)),
+    ("GET", "/vms/{id}/memory", Vm(Viewer)),
+    ("DELETE", "/vms/{id}/memory", Vm(Operator)),
     ("POST", "/vms/{id}/snapshots", Vm(Operator)),
     ("DELETE", "/vms/{id}/snapshots/{name}", Vm(Operator)),
     ("POST", "/vms/{id}/snapshots/{name}/rollback", Vm(Operator)),
@@ -509,7 +526,7 @@ async fn check<'a>(app: &App, who: &Identity, need: Option<&Need>, path: &str, p
 // ---- What a machine uses ----
 
 /// NAT and bridges go wherever the node goes, so they take every network.
-fn network_of(n: &Network) -> What<'_> {
+pub(crate) fn network_of(n: &Network) -> What<'_> {
     match n {
         Network::Named { network, .. } => What::Network(network),
         _ => What::Node,
@@ -620,6 +637,10 @@ fn show_vm(mut v: Value, access: &Rights) -> Value {
     if !owner_of(&v, "address_of").is_none_or(|id| access.sees(id)) {
         v["address_of"] = Value::Null;
     }
+    // How loaded the node is, and who else is on it.
+    if !access.everywhere() && v["ended_by"].is_object() {
+        v["ended_by"]["memory"] = Value::Null;
+    }
     v
 }
 
@@ -694,14 +715,22 @@ pub async fn backups(State(app): State<App>) -> Result<Json<Value>> {
 pub async fn tasks(State(app): State<App>) -> Json<Vec<Task>> {
     let me = me();
     let seen = |t: &Task| me.access.everywhere() || t.vm.map_or(t.user == me.user, |id| me.access.sees(id));
-    Json(app.tasks.list().into_iter().filter(seen).collect())
+    Json(app.tasks.list().into_iter().filter(seen).map(|t| told(&app, t)).collect())
+}
+
+/// What one under way is doing, if it is known.
+fn told(app: &App, mut t: Task) -> Task {
+    if t.ended.is_none() && t.message.is_none() {
+        t.message = t.vm.and_then(|id| app.manager.starting_note(id));
+    }
+    t
 }
 
 /// Also whatever the user started: after deleting a machine it is no longer on their list.
 pub async fn task(State(app): State<App>, Path(id): Path<u64>) -> Result<Json<Task>> {
     let me = me();
     let seen = |t: &Task| me.access.everywhere() || t.user == me.user || t.vm.is_some_and(|id| me.access.sees(id));
-    app.tasks.get(id).filter(seen).map(Json).ok_or_else(|| Error::not_found("That task does not exist"))
+    app.tasks.get(id).filter(seen).map(|t| Json(told(&app, t))).ok_or_else(|| Error::not_found("That task does not exist"))
 }
 
 // ---- Users and my account ----
@@ -920,7 +949,10 @@ mod tests {
         routes.extend(self::routes(include_str!("advice.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("ha_api.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("folders_api.rs"), "pub fn bridge()", "\n}"));
+        routes.extend(self::routes(include_str!("export_api.rs"), "pub fn bridge()", "\n}"));
+        routes.extend(self::routes(include_str!("origin_api.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("care.rs"), "pub fn bridge()", "\n}"));
+        routes.extend(self::routes(include_str!("devices.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("downloads.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("manager/shares.rs"), "pub(crate) fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("logs.rs"), "pub fn bridge()", "\n}"));

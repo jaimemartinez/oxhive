@@ -98,6 +98,9 @@ going back, which machines the earlier version would not read. Versions without 
 the page says so. **They do not open their page at all if they meet such a machine**, though the machines go on running;
 it is cured by installing the newer version again.
 
+It also names the [suspended machines](SNAPSHOTS.md) if the earlier version does not know what that is: it would
+start them from their disks, so they have to be resumed first.
+
 From the first version with that field on, only that machine waits, and it is shown with its reason and what can be
 done. Meanwhile:
 

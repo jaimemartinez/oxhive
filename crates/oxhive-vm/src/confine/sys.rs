@@ -175,8 +175,8 @@ fn by_argument(f: &mut Vec<libc::sock_filter>, nr: i64, n: u32, values: &[u32], 
 }
 
 /// What `pid` may ask of the kernel for the rest of its life. `inet`: whether it may open
-/// connections of its own to the network.
-fn filter(pid: u32, inet: bool) -> Vec<libc::sock_filter> {
+/// connections of its own to the network. `usb`: whether devices of USB may be handed to it.
+fn filter(pid: u32, inet: bool, usb: bool) -> Vec<libc::sock_filter> {
     let mut f = vec![load(4), equal(ARCH, 1, 0), end(libc::SECCOMP_RET_KILL_PROCESS), load(0)];
     if cfg!(target_arch = "x86_64") {
         // The same calls with other numbers (x32).
@@ -190,7 +190,16 @@ fn filter(pid: u32, inet: bool) -> Vec<libc::sock_filter> {
     let domains: &[u32] = if inet { &[libc::AF_INET as u32, libc::AF_INET6 as u32] } else { &[] };
     // Without AF_UNIX: Landlock does not stop anyone from connecting to the control socket of
     // another machine before version 9. Those it needs are handed over already open.
-    by_argument(&mut f, libc::SYS_socket, 0, domains, ALLOW, DENY);
+    if usb {
+        // The library that QEMU uses for them does not start without this one, where the kernel says to
+        // everybody what is plugged in. Nothing can be sent to the kernel through it.
+        let count = domains.len() as u8;
+        f.extend([equal(libc::SYS_socket as u32, 0, count + 6), load(arg(0))]);
+        f.extend(domains.iter().enumerate().map(|(i, d)| equal(*d, count - 1 - i as u8 + 3, 0)));
+        f.extend([equal(libc::AF_NETLINK as u32, 0, 3), load(arg(2)), equal(libc::NETLINK_KOBJECT_UEVENT as u32, 0, 1), end(ALLOW), end(DENY)]);
+    } else {
+        by_argument(&mut f, libc::SYS_socket, 0, domains, ALLOW, DENY);
+    }
     by_argument(&mut f, libc::SYS_kill, 0, &[pid], ALLOW, DENY);
     by_argument(&mut f, libc::SYS_tgkill, 0, &[pid], ALLOW, DENY);
     by_argument(&mut f, libc::SYS_prlimit64, 0, &[0, pid], ALLOW, DENY);
@@ -218,8 +227,8 @@ fn filter(pid: u32, inet: bool) -> Vec<libc::sock_filter> {
 }
 
 /// For this process and what it becomes. It needs `no_new_privs`.
-pub(super) fn filter_calls(inet: bool) -> io::Result<()> {
-    let mut f = filter(std::process::id(), inet);
+pub(super) fn filter_calls(inet: bool, usb: bool) -> io::Result<()> {
+    let mut f = filter(std::process::id(), inet, usb);
     let program = libc::sock_fprog { len: f.len() as u16, filter: f.as_mut_ptr() };
     // SAFETY: the kernel copies the program, which outlives the call.
     match unsafe { libc::syscall(libc::SYS_seccomp, libc::SECCOMP_SET_MODE_FILTER, 0, &program) } {

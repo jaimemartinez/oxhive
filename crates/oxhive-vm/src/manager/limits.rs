@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::confine::Seat;
-use crate::groups::{Groups, Killed, Reading, Rule, first_to_go};
+use crate::groups::{Groups, Reading, Rule, first_to_go};
 use crate::resources::{Resources, ceiling, weights};
 use std::sync::OnceLock;
 
@@ -37,8 +37,6 @@ pub(super) struct Share {
     /// Percent of the last seconds.
     waited: Option<f64>,
     held: Option<f64>,
-    /// Why it is off, if the kernel ended it.
-    ended: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -56,13 +54,6 @@ pub(super) struct ShareView {
     missing: Vec<String>,
 }
 
-fn told(k: Killed) -> &'static str {
-    match k {
-        Killed::Ceiling => "Its process took much more memory than the machine has, so the system ended it. The others were not touched. Its log may say more.",
-        Killed::Node => "The node ran out of memory, and the system ended this machine to go on.",
-    }
-}
-
 impl Manager {
     /// From now on the machines share the node as their settings say.
     pub fn share_node(&self) {
@@ -73,7 +64,7 @@ impl Manager {
         let _ = self.shares.groups.set(found);
     }
 
-    fn groups(&self) -> Option<&Groups> {
+    pub(super) fn groups(&self) -> Option<&Groups> {
         self.shares.groups.get()?.as_ref().ok()
     }
 
@@ -125,13 +116,12 @@ impl Manager {
 
     /// Reads why its machine ended, if it did not end by itself, before removing it.
     fn close_group(&self, g: &Groups, id: u32) {
-        let killed = g.killed(id);
+        let killed = super::ended::proof(g, id);
         // With something in it still, the next time.
         if g.close(id).is_ok()
-            && let (Some(k), Ok(e)) = (killed, self.entry(id))
+            && let (Some(by), Ok(e)) = (killed, self.entry(id))
         {
-            eprintln!("Warning: machine {id} was ended by the system. {}", told(k));
-            e.share.lock().unwrap().ended = Some(told(k));
+            self.found_killed(&e, by);
         }
     }
 
@@ -246,11 +236,6 @@ impl Entry {
         let (pid, s) = (self.runtime()?.pid, self.share.lock().unwrap().clone());
         let part = |v: Option<f64>| v.map(|v| (v * 10.0).round() / 10.0);
         (s.pid == pid).then(|| ShareView { cpu_least: s.least, cpu_waited: part(s.waited), cpu_held: part(s.held), memory_ceiling: s.ceiling, missing: s.missing })
-    }
-
-    /// Why it is off, if the system ended it.
-    pub(super) fn ended_by_system(&self) -> Option<&'static str> {
-        self.runtime().is_none().then(|| self.share.lock().unwrap().ended).flatten()
     }
 }
 
