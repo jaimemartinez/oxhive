@@ -769,7 +769,7 @@ async fn check_migration(State(app): State<App>, Path(id): Path<u32>, Json(t): J
 
 async fn migrate(State(app): State<App>, Path(id): Path<u32>, Json(t): Json<Trip>) -> Result<Accepted> {
     app.manager.view(id)?;
-    note("to", app.manager.nodes.name(&t.node));
+    note("to", app.manager.nodes.known(&t.node));
     Ok(app.run("migrate", Some(id), |m| async move { m.migrate(id, t).await }))
 }
 

@@ -168,8 +168,9 @@ impl Asked<'_> {
             Ok(r) => r,
             Err(res) => return res,
         };
+        only_nodes(action, &mut draft.fields);
         if let Some(to) = draft.fields.get("node").and_then(Value::as_str).filter(|_| far) {
-            let to = self.app.manager.nodes.name(to);
+            let to = self.app.manager.nodes.known(to);
             draft = draft.field("to", to);
         }
         let within = !anyone || audit.allows(&format!("account {}", self.origin()));
@@ -211,6 +212,21 @@ pub fn outcome(status: StatusCode) -> Outcome {
         StatusCode::FORBIDDEN => Outcome::Refused,
         s if s.is_client_error() || s.is_server_error() => Outcome::Failed,
         _ => Outcome::Ok,
+    }
+}
+
+/// Where a node is named, only what can be one stays.
+fn only_nodes(action: &Action, fields: &mut Map<String, Value>) {
+    let several = action.path.starts_with("/networks/shared") || action.path == "/updates/nodes";
+    // In a cluster they are numbers.
+    let one = |v: &Value| v.as_str().is_none_or(|s| crate::nodes::is_fingerprint(s) || s.parse::<u16>().is_ok());
+    for (name, v) in fields.iter_mut() {
+        match (name.as_str(), v) {
+            ("node" | "fingerprint", v) if !one(v) => *v = crate::nodes::NOT_KNOWN.into(),
+            ("nodes" | "members" | "change.members", Value::Array(l)) if several => l.iter_mut().filter(|v| !one(v)).for_each(|v| *v = crate::nodes::NOT_KNOWN.into()),
+            ("nodes" | "members" | "change.members", v) if several && !one(v) => *v = crate::nodes::NOT_KNOWN.into(),
+            _ => {}
+        }
     }
 }
 

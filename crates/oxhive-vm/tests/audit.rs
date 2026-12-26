@@ -220,6 +220,18 @@ async fn no_secret_reaches_it() {
     assert_eq!(s.call(&s.admin, "PUT", "/users/ana", Some(json!({ "access": { "role": "viewer", "vms": null }, "disabled": false, "password": PASSWORD }))).await.0, 204);
 
     s.machine(101, "db").await;
+    // Where a node is named.
+    assert_eq!(s.done(&s.admin, "POST", "/vms/101/migrate", Some(json!({ "node": MARK }))).await["state"], "error");
+    let moved = &s.log("action=vm.migrate").await[0]["fields"];
+    assert_eq!((&moved["node"], &moved["to"]), (&json!("(not known)"), &json!("(not known)")));
+    let gone = "ab".repeat(32);
+    s.done(&s.admin, "POST", "/vms/101/migrate", Some(json!({ "node": gone }))).await;
+    let moved = &s.log("action=vm.migrate").await[0]["fields"];
+    assert_eq!((&moved["node"], &moved["to"]), (&json!(gone), &json!("abababababab")), "one that is no longer paired");
+    for (method, path, body) in [("POST", "/networks/shared/x/resolve", json!({ "node": MARK, "ours": true })), ("POST", "/networks/shared", json!({ "name": "red", "members": [MARK] })),
+        ("POST", "/updates/nodes", json!({ "nodes": [MARK] })), ("POST", "/nodes", json!({ "name": "n", "fingerprint": MARK, "address": "192.0.2.9" })), ("DELETE", &*format!("/nodes/{MARK}"), json!(null)), ("DELETE", &*format!("/ha/maintenance/{MARK}"), json!(null))] {
+        s.call(&s.admin, method, path, Some(body)).await;
+    }
     let company = |issuer: String| Some(json!({ "enabled": true, "name": "x", "issuer": issuer, "client_id": "x", "client_secret": MARK, "address": "https://x", "claim": "groups", "ca": "", "session_hours": 1,
         "rules": [{ "group": "staff", "access": { "role": "viewer", "vms": [100, 101] } }, { "group": "ops", "access": { "role": "viewer", "vms": null } }] }));
     assert_eq!(s.call(&s.admin, "PUT", "/oidc", company(format!("https://x:{MARK}@idp.example"))).await.0, 400);
