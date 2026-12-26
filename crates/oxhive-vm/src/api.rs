@@ -10,7 +10,7 @@ use crate::error::{Error, Result};
 use crate::ha_api;
 use crate::light::lighten;
 use crate::manager::{door, ports::written};
-use crate::manager::{Destination, Disks, Download, Sender, Input, Manager, NewClone, NewImport, OwnRule, Place, Policy, Plan, PlanRun, ReplicaRule, SafeWrites, Snapshot, TrialPolicy, Trip, check_image_name, free_space};
+use crate::manager::{BackupLook, is_backup_name, Destination, Disks, Download, Sender, Input, Manager, NewClone, NewImport, OwnRule, Place, Policy, Plan, PlanRun, ReplicaRule, SafeWrites, Snapshot, TrialPolicy, Trip, check_image_name, free_space};
 use crate::model::{Bus, NewDisk, Settings, check_iso_name};
 use crate::modules::Modules;
 use crate::networks;
@@ -72,11 +72,18 @@ impl App {
 
 pub fn router(app: App) -> Router {
     let (auth, audit) = (app.auth.clone(), app.tasks.audit.clone());
+    app.manager.use_people(&auth);
     audit_api::know_names(&audit, &app.manager);
-    if let Err(e) = auth.settle_tags(&app.manager.list().iter().map(|v| (v.id(), v.settings().tags.clone())).collect()) {
+    app.manager.tell_identities(&app.tasks);
+    let machines = app.manager.list().into_iter().map(|v| (v.id(), v.settings().tags.clone()));
+    if let Err(e) = auth.settle_tags(&machines.chain(app.manager.tagged_boxes()).collect(), &app.manager.tagged_volumes().into_iter().collect()) {
         eprintln!("Warning: the access given by tags could not be brought up to date: {}", e.message);
     }
     app.manager.on_release(Arc::new(move |id| audit_api::forget_vm(&audit, &auth, id)));
+    let audit = app.tasks.audit.clone();
+    app.manager.on_left(Arc::new(move |id, name, groups| audit_api::left_groups(&audit, id, name, groups)));
+    let audit = app.tasks.audit.clone();
+    app.manager.on_tidied(Arc::new(move |network, groups, cards| audit_api::cards_left_groups(&audit, network, groups, cards)));
     // Each one needs its line in `users_api::RULES`, or it is refused.
     let private = Router::new()
         .route("/me", get(async |State(a): State<App>| Json(a.auth.me(&me()))))
@@ -95,6 +102,7 @@ pub fn router(app: App) -> Router {
         .route("/networks/revert", post(networks::revert))
         .route("/networks/explain", post(networks::explain))
         .route("/networks/talks", get(networks::talks))
+        .route("/networks/services", get(networks::services))
         .route("/networks/shared", get(networks::shared).post(networks::create_shared))
         .route("/networks/shared/{id}", put(networks::edit_shared).delete(networks::leave_shared))
         .route("/networks/shared/{id}/accept", post(networks::accept_shared))
@@ -157,6 +165,7 @@ pub fn router(app: App) -> Router {
         .route("/backups/policy/preview", post(preview_rule))
         .route("/backups/{backup}/protection", put(protect_backup))
         .route("/backups/{backup}", delete(delete_backup))
+        .route("/backups/{backup}/earlier", get(async |State(a): State<App>, Path(id): Path<String>| a.manager.preview_earlier(id).await.map(Json)).delete(delete_earlier))
         .route("/backups/{backup}/files", get(async |State(a): State<App>, Path(id): Path<String>| a.manager.backup_volumes(id).await.map(Json)))
         .route("/backups/{backup}/files/{volume}", get(backup_folder))
         .route("/backups/{backup}/files/{volume}/{node}", get(backup_file))
@@ -191,7 +200,8 @@ pub fn router(app: App) -> Router {
         .route("/vms/{id}/serial", get(crate::serial::text))
         .route("/isos", get(list_isos))
         .route("/isos/{name}", put(upload_iso).layer(DefaultBodyLimit::disable()).delete(delete_iso))
-        .route("/imports", get(async |State(a): State<App>| a.manager.images().map(Json)))
+        .route("/imports", get(async |State(a): State<App>| a.manager.images().await.map(Json)))
+        .route("/imports/look", post(look_at_backup))
         .route("/imports/{name}", put(upload_image).layer(DefaultBodyLimit::disable()).post(import_image).delete(delete_image))
         .route("/imports/{name}/cancel", post(async |State(a): State<App>, Path(name): Path<String>| a.manager.cancel_import(&name).map(|_| StatusCode::NO_CONTENT)))
         .route("/tasks", get(users_api::tasks))
@@ -216,6 +226,7 @@ pub fn router(app: App) -> Router {
         .route("/access/groups/{name}", put(access_api::set_group).delete(access_api::delete_group))
         .route("/access/people/{name}", put(access_api::set_person))
         .route("/access/tags", post(access_api::accept))
+        .route("/access/tags/forget", post(access_api::forget))
         .route("/projects", get(projects::list))
         .route("/projects/{tag}", put(projects::set).delete(projects::remove))
         .route("/access/preview", post(access_api::preview))
@@ -240,6 +251,9 @@ pub fn router(app: App) -> Router {
         .merge(crate::updates::bridge())
         .merge(crate::vpn_api::bridge())
         .merge(crate::snapshots_api::bridge())
+        .merge(crate::copies_api::bridge())
+        .merge(crate::actions_api::bridge())
+        .merge(crate::requests_api::bridge())
         .route_layer(middleware::from_fn_with_state(app.clone(), same_machine))
         .route_layer(middleware::from_fn_with_state(app.clone(), authorize));
 
@@ -280,8 +294,12 @@ pub fn router(app: App) -> Router {
         .route("/lib.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/lib.js"))))
         .route("/widgets.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/widgets.js"))))
         .route("/networks.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/networks.js"))))
+        .route("/reactions.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/reactions.js"))))
+        .route("/requests.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/requests.js"))))
+        .route("/scheduled.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/scheduled.js"))))
         .route("/projects.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/projects.js"))))
         .route("/access.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/access.js"))))
+        .route("/services.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/services.js"))))
         .route("/talks.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/talks.js"))))
         .route("/cards.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/cards.js"))))
         .route("/users.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/users.js"))))
@@ -298,8 +316,10 @@ pub fn router(app: App) -> Router {
         .route("/storage.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/storage.js"))))
         .route("/advice.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/advice.js"))))
         .route("/alerts.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/alerts.js"))))
+        .route("/destinations.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/destinations.js"))))
         .route("/security.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/security.js"))))
         .route("/files.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/files.js"))))
+        .route("/copies.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/copies.js"))))
         .route("/putback.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/putback.js"))))
         .route("/looks.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/looks.js"))))
         .route("/sites.js", get(async || asset("text/javascript; charset=utf-8", include_str!("../ui/sites.js"))))
@@ -452,6 +472,10 @@ async fn delete_backup(State(app): State<App>, Path(backup): Path<String>) -> Ac
     app.run(&format!("delete backup {backup}"), None, |m| async move { m.delete_backup(Place::First, backup).await })
 }
 
+async fn delete_earlier(State(app): State<App>, Path(backup): Path<String>) -> Accepted {
+    app.run(&format!("delete the backups of the earlier machine of {backup}"), None, |m| async move { m.delete_earlier(backup).await })
+}
+
 #[derive(Deserialize)]
 struct Restore {
     /// Id of the new machine; by default the original one if it is free.
@@ -465,8 +489,20 @@ struct Restore {
     locations: Vec<Option<String>>,
 }
 
+/// A machine made from another one or from a backup, and whether it was left without what put that one before the others.
+fn made(new: (u32, bool)) -> Option<String> {
+    with(new, door::made(new.0))
+}
+
+/// The same, with what there already is to say of it.
+fn with((id, dropped): (u32, bool), told: Option<String>) -> Option<String> {
+    let less = dropped.then(|| format!("Machine {id} is made with the normal importance and the same limits: giving a machine more than that is up to whoever may decide what each one gets of the node"));
+    Some([told, less].into_iter().flatten().collect::<Vec<_>>().join(". ")).filter(|s| !s.is_empty())
+}
+
 async fn restore_backup(State(app): State<App>, Path(backup): Path<String>, Json(r): Json<Restore>) -> Accepted {
-    app.run(&format!("restore backup {backup}"), None, |m| async move { m.restore_backup(backup, r.id, r.new_address, r.locations).await.map(door::made) })
+    let modest = users_api::modest();
+    app.run(&format!("restore backup {backup}"), None, move |m| async move { m.restore_as(Place::First, backup, r.id, r.new_address, r.locations, modest).await.map(|new| with(new, m.restored_note(new.0))) })
 }
 
 #[derive(Deserialize)]
@@ -483,7 +519,8 @@ struct RunBackup {
 }
 
 async fn run_backup(State(app): State<App>, Path(backup): Path<String>, Json(p): Json<RunBackup>) -> Accepted {
-    app.run(&format!("start a machine from backup {backup}"), None, |m| async move { m.run_backup(backup, p.id, p.new_address, p.locations, true, p.isolated).await.map(door::made) })
+    let modest = users_api::modest();
+    app.run(&format!("start a machine from backup {backup}"), None, move |m| async move { m.run_as(backup, p.id, p.new_address, p.locations, true, p.isolated, modest).await.map(made) })
 }
 
 /// Over the machine that it was made from.
@@ -516,7 +553,7 @@ async fn put_back(State(app): State<App>, Path(backup): Path<String>, Json(p): J
     if more > 0 {
         bound.check(step)?;
     }
-    Ok(app.run(&action, None, move |m| async move {
+    Ok(app.run(&action, Some(id), move |m| async move {
         // The others of its project only wait for it if it grows.
         let _turn = if more > 0 { bound.turn(step).await? } else { vec![] };
         m.put_back(backup, p.disks, p.start).await
@@ -643,7 +680,8 @@ async fn delete_copy(State(app): State<App>, Path(backup): Path<String>) -> Acce
 }
 
 async fn restore_copy(State(app): State<App>, Path(backup): Path<String>, Json(r): Json<Restore>) -> Accepted {
-    app.run(&format!("restore second copy {backup}"), None, |m| async move { m.restore_from(Place::Copy, backup, r.id, r.new_address, r.locations).await.map(door::made) })
+    let modest = users_api::modest();
+    app.run(&format!("restore second copy {backup}"), None, move |m| async move { m.restore_as(Place::Copy, backup, r.id, r.new_address, r.locations, modest).await.map(|new| with(new, m.restored_note(new.0))) })
 }
 
 /// To create an encrypted repository where there is none. The recovery key is given only in the
@@ -839,7 +877,8 @@ async fn clone_vm(State(app): State<App>, Path(id): Path<u32>, Json(b): Json<New
     app.manager.view(id)?;
     b.guest.iter().try_for_each(NewGuest::validate)?;
     let action = format!("{} {}", if b.linked { "create linked machine" } else { "copy to" }, b.name.escape_debug());
-    Ok(app.run(&action, Some(id), |m| async move { m.clone_vm(id, b).await.map(door::made) }))
+    let modest = users_api::modest();
+    Ok(app.run(&action, Some(id), move |m| async move { m.clone_as(id, b, modest).await.map(made) }))
 }
 
 #[derive(Deserialize)]
@@ -961,10 +1000,17 @@ async fn delete_vm(State(app): State<App>, Path(id): Path<u32>) -> Result<Accept
 
 async fn power(State(app): State<App>, Path((id, action)): Path<(u32, String)>) -> Result<Accepted> {
     app.manager.view(id)?;
+    app.manager.note_hand(id);
     let vm = Some(id);
     Ok(match action.as_str() {
         "start" if app.manager.is_protected(id) => ha_api::start(&app, id),
-        "start" => app.run("start", vm, move |m| async move { m.start(id).await.map(|_| m.clock_said(id)) }),
+        "start" => {
+            let told = me().access.may(crate::access::Permission::NodeView, crate::access::What::Node);
+            app.run("start", vm, move |m| async move {
+                if told { m.start_told(id).await? } else { m.start(id).await? }
+                Ok(m.clock_said(id))
+            })
+        }
         "start-menu" => app.run("start", vm, |m| async move { m.start_with_menu(id).await }),
         "start-without-devices" if !app.manager.is_protected(id) => app.run("start without its devices", vm, |m| async move { m.start_without_devices(id).await }),
         "stop" => app.run("force stop", vm, |m| async move { m.stop(id).await }),
@@ -995,8 +1041,8 @@ async fn add_disk(State(app): State<App>, Path(id): Path<u32>, Json(d): Json<New
 }
 
 #[derive(Deserialize)]
-struct Resize {
-    size_gib: u64,
+pub struct Resize {
+    pub size_gib: u64,
 }
 
 async fn resize_disk(
@@ -1083,12 +1129,15 @@ struct Move {
     /// Null for the data folder. It must be said: by mistake a disk would move there.
     #[serde(deserialize_with = "Option::deserialize")]
     location: Option<String>,
+    /// Copies it while the machine runs although it is not known whether its QEMU can lose a write then.
+    #[serde(default)]
+    risk: bool,
 }
 
 async fn move_disk(State(app): State<App>, Path((id, index)): Path<(u32, usize)>, Json(b): Json<Move>) -> Result<Accepted> {
     app.manager.view(id)?;
     users_api::check_location(b.location.as_deref())?;
-    Ok(app.run(&format!("move disk {index}"), Some(id), |m| async move { m.move_disk(id, index, b.location).await }))
+    Ok(app.run(&format!("move disk {index}"), Some(id), |m| async move { m.move_disk_knowing(id, index, b.location, b.risk).await }))
 }
 
 #[derive(Deserialize)]
@@ -1183,13 +1232,28 @@ async fn input(State(app): State<App>, Path(id): Path<u32>, Json(ev): Json<Vec<I
 // ---- Images to import ----
 
 async fn upload_image(State(app): State<App>, Path(name): Path<String>, body: Body) -> Result<StatusCode> {
+    if is_backup_name(&name) {
+        app.manager.downloads.release(&name)?;
+        app.manager.receive_backup(&name, body.into_data_stream()).await?;
+        return Ok(StatusCode::CREATED);
+    }
     check_image_name(&name)?;
     app.manager.downloads.release(&name)?;
-    receive(app.manager.import_dir(), &name, body, None).await
+    receive(app.manager.import_dir(), &name, body, None, false).await
+}
+
+/// The most that is read of its beginning: the head is in it, however it is compressed.
+const HEAD_OF_BACKUP: usize = 4 << 20;
+
+async fn look_at_backup(State(app): State<App>, body: Body) -> Result<Json<BackupLook>> {
+    let start = axum::body::to_bytes(body, HEAD_OF_BACKUP).await.map_err(|_| Error::bad("Send only the beginning of the backup, up to 4 MiB"))?;
+    app.manager.look_at_backup(start).await.map(Json)
 }
 
 async fn import_image(State(app): State<App>, Path(name): Path<String>, Json(b): Json<NewImport>) -> Result<Accepted> {
-    check_image_name(&name)?;
+    if !is_backup_name(&name) {
+        check_image_name(&name)?;
+    }
     b.guest.iter().try_for_each(NewGuest::validate)?;
     Ok(app.run(&format!("import {name}"), b.id, |m| async move { m.import_image(name, b).await.map(door::made) }))
 }
@@ -1208,6 +1272,9 @@ struct Iso {
     /// The processors it starts on, if the disc says so.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     arch: Vec<&'static str>,
+    /// What it lacks, if it is shorter than its own header says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    missing: Option<u64>,
 }
 
 async fn list_isos(State(app): State<App>) -> Result<Json<Vec<Iso>>> {
@@ -1217,8 +1284,8 @@ async fn list_isos(State(app): State<App>) -> Result<Json<Vec<Iso>>> {
         let name = e.file_name().to_string_lossy().into_owned();
         if check_iso_name(&name).is_ok() {
             let (path, size) = (e.path(), e.metadata().await?.len());
-            let arch = tokio::task::spawn_blocking(move || crate::disc::of(&path)).await?;
-            out.push(Iso { name, size, arch });
+            let (arch, missing) = tokio::task::spawn_blocking(move || (crate::disc::of(&path), crate::manager::disc_cut(&path).ok().flatten().map(|m| m.0))).await?;
+            out.push(Iso { name, size, arch, missing });
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1229,6 +1296,9 @@ async fn list_isos(State(app): State<App>) -> Result<Json<Vec<Iso>>> {
 struct Published {
     /// The SHA-256 that its author published: what arrives with another one is not kept.
     sha256: Option<String>,
+    /// Kept even if it is shorter than its own header says. With the right `sha256` it is not needed.
+    #[serde(default)]
+    as_it_is: bool,
 }
 
 async fn upload_iso(State(app): State<App>, Path(name): Path<String>, Query(q): Query<Published>, body: Body) -> Result<StatusCode> {
@@ -1238,13 +1308,13 @@ async fn upload_iso(State(app): State<App>, Path(name): Path<String>, Query(q): 
         return Err(Error::bad("A SHA-256 has 64 digits, from 0 to 9 and from a to f"));
     }
     app.manager.downloads.release(&name)?;
-    receive(app.manager.iso_dir(), &name, body, sum).await
+    receive(app.manager.iso_dir(), &name, body, sum, !q.as_it_is).await
 }
 
 /// Never fills the disk completely: the running machines need it.
 const KEEP_FREE: u64 = 1 << 30;
 
-async fn receive(dir: std::path::PathBuf, name: &str, body: Body, sum: Option<String>) -> Result<StatusCode> {
+async fn receive(dir: std::path::PathBuf, name: &str, body: Body, sum: Option<String>, whole_disc: bool) -> Result<StatusCode> {
     let dest = dir.join(name);
     if dest.exists() {
         return Err(Error::conflict("A file with that name already exists"));
@@ -1281,6 +1351,12 @@ async fn receive(dir: std::path::PathBuf, name: &str, body: Body, sum: Option<St
     }
     file.sync_all().await?;
     drop(file);
+    if sum.is_none() && whole_disc {
+        let part = part.clone();
+        if let Some((_, why)) = tokio::task::spawn_blocking(move || crate::manager::disc_cut(&part)).await?? {
+            return Err(Error::bad(format!("It was not kept: {why}")));
+        }
+    }
     tokio::fs::rename(&part, &dest).await?;
     Ok(StatusCode::CREATED)
 }

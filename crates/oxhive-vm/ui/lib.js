@@ -150,13 +150,17 @@ export async function run(path, options) {
   try {
     const { task: id } = await api(path, options);
     onChange();
-    for (;;) {
-      const t = await api(`${at}/tasks/${id}`);
-      if (t.state === "ok") return;
-      if (t.state === "error") throw new Error(t.message);
-      await sleep(300);
-    }
+    await ended(at, id);
   } finally { onChange(); }
+}
+/** Waits for the end of a task of that node. Throws if it failed. */
+export async function ended(at, id) {
+  for (;;) {
+    const t = await api(`${at}/tasks/${id}`);
+    if (t.state === "ok") return;
+    if (t.state === "error") throw new Error(t.message);
+    await sleep(300);
+  }
 }
 
 // ---- Messages ----
