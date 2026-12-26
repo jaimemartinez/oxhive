@@ -15,7 +15,7 @@ const NONCE: usize = 24;
 const PREFIX: &str = "oxhive-recovery";
 const SHORTEST: usize = 12;
 
-type Key = Zeroizing<[u8; 32]>;
+pub type Key = Zeroizing<[u8; 32]>;
 
 pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
     let mut b = [0; N];
@@ -23,7 +23,7 @@ pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
     Ok(b)
 }
 
-pub(crate) fn hex(b: &[u8]) -> String {
+pub fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -177,7 +177,65 @@ impl RecoveryKey {
     }
 
     fn wrapping(&self) -> XChaCha20Poly1305 {
-        cipher(&Zeroizing::new(blake3::derive_key("oxhive-backup v2 recovery key", &*self.0)))
+        cipher(&self.derive("oxhive-backup v2 recovery key"))
+    }
+
+    /// A key for one use, which says nothing about this one nor those of other uses.
+    pub fn derive(&self, purpose: &str) -> Key {
+        Zeroizing::new(blake3::derive_key(purpose, &*self.0))
+    }
+}
+
+impl Confirmed {
+    pub fn key(&self) -> &RecoveryKey {
+        &self.0
+    }
+}
+
+/// The same way of keeping a key wrapped, for keys that are not of a repository.
+pub mod wrap {
+    use super::*;
+
+    pub fn new_key() -> Result<Key> {
+        Ok(Zeroizing::new(random()?))
+    }
+
+    /// `name` says what it is, and has to be the same to open it.
+    pub fn close(with: &Key, name: &str, plain: &[u8]) -> Result<String> {
+        Ok(hex(&seal(&cipher(with), name.as_bytes(), plain)?))
+    }
+
+    pub fn open(with: &Key, name: &str, stored: &str) -> Result<Key> {
+        let stored = unhex(stored).context("it is damaged")?;
+        let plain = Zeroizing::new(unseal(&cipher(with), name.as_bytes(), &stored).map_err(|_| anyhow!("it is of another key, or damaged"))?);
+        Ok(Zeroizing::new(plain[..].try_into().context("it is damaged")?))
+    }
+
+    /// Wrapped with a passphrase.
+    #[derive(Clone, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct ByPassphrase {
+        memory_kib: u32,
+        passes: u32,
+        salt: String,
+        key: String,
+    }
+
+    impl ByPassphrase {
+        pub fn new(secret: &Secret, cost: Cost, name: &str, key: &Key) -> Result<Self> {
+            let Secret::Passphrase(p) = secret else { bail!("that is a recovery key: choose a passphrase of your own") };
+            let salt: [u8; 16] = random()?;
+            let sealed = seal(&stretch(p, &salt, cost)?, name.as_bytes(), &**key)?;
+            Ok(Self { memory_kib: cost.memory_kib, passes: cost.passes, salt: hex(&salt), key: hex(&sealed) })
+        }
+
+        pub fn open(&self, secret: &Secret, name: &str) -> Result<Key> {
+            let Secret::Passphrase(p) = secret else { bail!("that is a recovery key, not the passphrase") };
+            let (salt, stored) = (unhex(&self.salt).context("it is damaged")?, unhex(&self.key).context("it is damaged")?);
+            let with = stretch(p, &salt, Cost { memory_kib: self.memory_kib, passes: self.passes })?;
+            let plain = Zeroizing::new(unseal(&with, name.as_bytes(), &stored).map_err(|_| anyhow!("that is not the passphrase"))?);
+            Ok(Zeroizing::new(plain[..].try_into().context("it is damaged")?))
+        }
     }
 }
 

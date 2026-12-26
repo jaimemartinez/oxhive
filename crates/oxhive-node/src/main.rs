@@ -1,3 +1,8 @@
+#[cfg(not(test))]
+#[macro_use]
+#[path = "../../oxhive-supervisor/src/shared/say.rs"]
+mod say;
+
 use clap::{Parser, Subcommand};
 
 /// Oxhive: reads the health of the drives and the messages of the services for the VM manager.
@@ -20,6 +25,15 @@ enum Cmd {
         #[arg(long, default_value = "/run/oxhive-node")]
         run_dir: std::path::PathBuf,
     },
+    /// Wrap the key of the encrypted disks with the TPM, for the VM manager
+    Seal {
+        /// The only user that is served
+        #[arg(long, default_value = "oxhive")]
+        user: String,
+        /// Folder for the socket
+        #[arg(long, default_value = "/run/oxhive-seal")]
+        run_dir: std::path::PathBuf,
+    },
     /// Show the drives of the node and how they are; fails if one is wearing out or failing
     Drives {
         #[arg(long)]
@@ -30,12 +44,11 @@ enum Cmd {
 #[cfg(unix)]
 fn main() -> anyhow::Result<()> {
     use anyhow::Context;
-    use oxhive_node::{drives::{Places, Watcher}, proto::Health, serve::{Node, uid_of}};
+    use oxhive_node::{drives::{Places, Watcher}, proto::Health, seal::Sealer, serve::{Node, uid_of}};
+    let uid = |user: String| uid_of(&user, &std::fs::read_to_string("/etc/passwd")?).with_context(|| format!("there is no user {user:?} in /etc/passwd"));
     match Cli::parse().command {
-        Cmd::Serve { user, run_dir } => {
-            let uid = uid_of(&user, &std::fs::read_to_string("/etc/passwd")?).with_context(|| format!("there is no user {user:?} in /etc/passwd"))?;
-            Node::new(uid, Places::default()).serve(run_dir)
-        }
+        Cmd::Serve { user, run_dir } => Node::new(uid(user)?, Places::default()).serve(run_dir),
+        Cmd::Seal { user, run_dir } => Sealer::default().serve(uid(user)?, run_dir),
         Cmd::Drives { json } => {
             let all = Watcher::new(Places::default()).look().map_err(anyhow::Error::msg)?;
             if json {

@@ -7,6 +7,7 @@ Documentation=file:///usr/share/doc/oxhive/README.md
 After=local-fs.target remote-fs.target
 Before=oxhive.service
 ConditionPathExists=/etc/oxhive/folders.toml
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec

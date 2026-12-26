@@ -185,4 +185,6 @@ hands it over open, and the VM manager hands it over to QEMU. This is for USB; c
 - The memory of a card itself (ROM) cannot be replaced by a file, and the graphics inside Intel processors have no special treatment.
 - `oxhive-devices` does not divide cards (SR-IOV), nor gives parts of a graphics card (vGPU).
 - **It has not been tried with real devices.** USB, with a drive and a keyboard emulated by QEMU in a test node. Cards, with an
-  emulated network card of two functions and an emulated NVMe drive behind an emulated IOMMU (`packaging/trial/devices`). **No graphics card has been tried.**
+  emulated network card of two functions and an emulated NVMe drive behind an emulated IOMMU (`packaging/trial/devices`). A legacy BIOS
+  starts from an emulated NVMe drive with 1 to 6 GiB of memory, and with room for more, because each card is behind a port
+  of its own (`packaging/trial/first-nvme.py`, which does not use Oxhive). **No graphics card has been tried.**

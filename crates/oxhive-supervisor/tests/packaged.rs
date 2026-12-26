@@ -40,18 +40,10 @@ fn field<'a>(m: &'a toml::Value, name: &str) -> &'a str {
     m[name].as_str().unwrap()
 }
 
-/// They belong to other crates, so a test of this one alone may not have them. A round always must.
-fn can(what: &str, missing: Vec<String>) -> bool {
-    if missing.is_empty() {
-        return true;
-    }
-    assert!(std::env::var_os("CI").is_none(), "{what}: {missing:?}");
-    eprintln!("not tried, {what}: {missing:?}");
-    false
-}
-
-fn built(list: &[toml::Value]) -> bool {
-    can("use `cargo build --workspace --bins` first", list.iter().map(|m| field(m, "command")).filter(|c| !program(c).is_file()).map(Into::into).collect())
+/// They belong to other crates, so a test of this one alone may not have them.
+fn built(list: &[toml::Value]) {
+    let missing: Vec<_> = list.iter().map(|m| field(m, "command")).filter(|c| !program(c).is_file()).collect();
+    assert!(missing.is_empty(), "use `cargo build --workspace --bins` first: {missing:?}");
 }
 
 fn private(c: &mut Command, d: &Dir) {
@@ -61,14 +53,30 @@ fn private(c: &mut Command, d: &Dir) {
     c.env("HOME", &d.0).env("USERPROFILE", &d.0).env("XDG_RUNTIME_DIR", &d.0);
 }
 
+/// With the limit that systemd has by itself, some restarts in a short time leave a service off for good.
+#[test]
+fn no_unit_that_starts_again_is_given_up() {
+    let mut seen = 0;
+    for f in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/systemd")).unwrap() {
+        let f = f.unwrap().path();
+        let text = std::fs::read_to_string(&f).unwrap().replace("\r\n", "\n");
+        if text.lines().any(|l| l.starts_with("Restart=") && l != "Restart=no") {
+            seen += 1;
+            // Only there systemd reads it.
+            let head = text.split_once("\n[Service]\n").map_or("", |(u, _)| u);
+            assert!(head.lines().any(|l| l == "StartLimitIntervalSec=0"), "{}: it needs StartLimitIntervalSec=0 in [Unit]", f.display());
+        }
+    }
+    assert!(seen >= 9, "only {seen} were found");
+}
+
 #[test]
 fn every_module_of_the_package_runs_and_stops() {
     let d = Dir::new("packaged");
     let list = modules(LIST);
-    let taken = list.iter().filter_map(|m| m.get("health_url")?.as_str()?.split('/').nth(2)).filter(|a| std::net::TcpListener::bind(a).is_err()).map(Into::into).collect();
-    if !built(&list) || !can("something else has these addresses", taken) {
-        return;
-    }
+    let taken = list.iter().filter_map(|m| m.get("health_url")?.as_str()?.split('/').nth(2)).filter(|a| std::net::TcpListener::bind(a).is_err()).collect::<Vec<_>>();
+    built(&list);
+    assert!(taken.is_empty(), "something else has these addresses: {taken:?}");
     let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
     let file = d.0.join("oxhive.toml");
     std::fs::write(&file, format!("listen = \"{addr}\"\n{}", d.list(LIST))).unwrap();
@@ -116,9 +124,7 @@ fn the_modules_to_uncomment_take_their_options() {
     let text: String = LIST.lines().filter_map(|l| l.strip_prefix("# ")).filter(|l| *l == "[[modules]]" || l.split_once(" = ").is_some_and(|(k, _)| !k.contains(' '))).flat_map(|l| [l, "\n"]).collect();
     let list = modules(&d.list(&text));
     assert!(list.len() >= 2, "{text}");
-    if !built(&list) {
-        return;
-    }
+    built(&list);
     for m in &list {
         let mut c = Command::new(program(field(m, "command")));
         private(&mut c, &d);

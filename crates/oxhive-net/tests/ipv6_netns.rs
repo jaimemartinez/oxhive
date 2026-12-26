@@ -106,7 +106,7 @@ impl Lab {
 
 /// The programs that run inside the machines.
 #[test]
-#[ignore]
+#[ignore = "only run by the others of this file"]
 fn helper() {
     let (Ok(role), Ok(what)) = (std::env::var("OXHSIX_ROLE"), std::env::var("OXHSIX_WHAT")) else { return };
     match role.as_str() {

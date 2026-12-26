@@ -6,6 +6,8 @@ Documentation=file:///usr/share/doc/oxhive/README.md
 After=network-online.target nss-lookup.target
 Wants=network-online.target
 Before=oxhive.service
+# However many times it fell, or was started again by hand, it is not given up.
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec
@@ -24,8 +26,9 @@ StateDirectoryMode=0755
 UMask=0022
 # What is mounted has to be seen from outside. So there is nothing here that gives it a view of the files of
 # its own, which is what most of the Protect and Private settings do.
-# The second one gives the VM manager the file system that was made in a drive of blocks.
-CapabilityBoundingSet=CAP_SYS_ADMIN CAP_CHOWN
+# The second one gives the VM manager the file system that was made in a drive of blocks. With the third one a drive is written out as
+# the VM manager before it is left: its folder may be closed to everybody else, also to root.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_CHOWN CAP_SETUID
 NoNewPrivileges=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 SystemCallArchitectures=native

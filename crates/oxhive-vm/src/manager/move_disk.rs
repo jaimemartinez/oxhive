@@ -10,7 +10,7 @@
 use super::backup::{Busy, Job, Occupied};
 use super::brake::Brake;
 use super::storage::{aside, capital};
-use super::template::RESERVE;
+use super::template::{Copy, RESERVE};
 use super::*;
 use crate::model::Place;
 use anyhow::ensure;
@@ -23,7 +23,7 @@ const STALL: Duration = Duration::from_secs(120);
 const PIECE: usize = 64 << 10;
 /// Written out every so often, or at the end the drive would have to take it all at once.
 const FLUSH_EVERY: u64 = 256 << 20;
-const GIVEN_UP: &str = "Move cancelled";
+const GIVEN_UP: &str = "The copy was cancelled";
 
 /// A move in a running machine that is not settled yet.
 #[derive(Serialize, Deserialize)]
@@ -32,12 +32,21 @@ struct Moving {
     disk: usize,
     from: Option<Place>,
     to: Option<Place>,
+    /// Whether each one is encrypted.
+    #[serde(default)]
+    was_locked: bool,
+    #[serde(default)]
+    locked: bool,
     /// Names of both files inside QEMU.
     old_node: String,
     new_node: String,
 }
 
 impl Moving {
+    fn is_done(&self, disk: &Disk) -> bool {
+        (&disk.place, disk.encrypted) == (&self.to, self.locked)
+    }
+
     fn job(&self) -> String {
         format!("move{}", self.disk)
     }
@@ -112,7 +121,7 @@ impl Manager {
     pub(super) fn in_disk_move(&self, id: u32, spot: &storage::Spot) -> bool {
         let Ok(text) = std::fs::read(self.journal(id)) else { return self.has_disk_move(id) };
         let Ok(m) = serde_json::from_slice::<Moving>(&text) else { return true };
-        [&m.from, &m.to].into_iter().any(|p| Self::spot(id, m.disk, p) == *spot)
+        [(&m.from, m.was_locked), (&m.to, m.locked)].into_iter().any(|(p, locked)| Self::spot(id, m.disk, p, locked) == *spot)
     }
 
     pub fn cancel_disk_move(&self, id: u32) -> Result<()> {
@@ -125,6 +134,92 @@ impl Manager {
 
     /// `location` is none for the data folder.
     pub async fn move_disk(self: &Arc<Self>, id: u32, number: usize, location: Option<String>) -> Result<()> {
+        self.move_disk_knowing(id, number, location, false).await
+    }
+
+    /// `risk`: also if it is not known whether its QEMU can lose a write. See `flaws`.
+    pub async fn move_disk_knowing(self: &Arc<Self>, id: u32, number: usize, location: Option<String>, risk: bool) -> Result<()> {
+        self.move_to(id, number, Some(location), false, risk).await
+    }
+
+    /// Encrypts the disks of a machine, on or off, each one where it is. One by one: if this is cut short, each disk is
+    /// whole, the machine works, and the rest is done by asking for it again.
+    pub async fn encrypt_disks(self: &Arc<Self>, id: u32) -> Result<()> {
+        let e = self.entry(id)?;
+        let vm = e.vm();
+        if vm.disks.is_empty() {
+            return Err(Error::bad("The machine has no disks"));
+        }
+        if vm.every_disk().all(|(_, d)| d.encrypted) {
+            return Err(Error::conflict("The disks of this machine are already encrypted"));
+        }
+        if e.runtime().is_some()
+            && let Some(f) = self.flaw(&e).await?
+        {
+            return Err(Error::conflict(format!("{}. Shut it down, and encrypt it then", f.text)));
+        }
+        let mut open = vec![];
+        for i in (0..vm.disks.len()).filter(|i| !vm.disks[*i].encrypted) {
+            open.push(self.disk_file(&vm, i)?);
+            self.move_to(id, vm.number(i), None, true, false).await?;
+        }
+        // They are deleted by themselves afterwards, but whoever asked for this has to know if they are still there.
+        self.clean_leftovers().await;
+        let left = aside(Duration::from_secs(30), move || open.into_iter().filter(|f| !matches!(f.try_exists(), Ok(false))).map(|f| f.display().to_string()).collect::<Vec<_>>()).await;
+        match left {
+            Some(l) if l.is_empty() => Ok(()),
+            Some(l) => Err(Error::conflict(format!("The disks are encrypted, but the copy without encryption that was there could not be deleted yet: {}. Oxhive tries again by itself", l.join(", ")))),
+            None => Err(Error::conflict("The disks are encrypted, but the drive does not answer whether the copy without encryption is still there")),
+        }
+    }
+
+    /// Nobody else would find it encrypted. It is asked again at the end, because it takes a while.
+    fn require_only_here(&self, e: &Entry) -> Result<()> {
+        if e.ha.is_marked() {
+            return Err(Error::conflict("Other nodes may start this machine, which is protected by high availability, and they would not have its keys: remove its protection first"));
+        }
+        if self.is_replicated(e.vm().id)? {
+            return Err(Error::conflict("This machine is copied to another site all the time, which cannot be done yet with encrypted disks: stop that first"));
+        }
+        Ok(())
+    }
+
+    /// What prevents encrypting a disk, with the machine held. Nothing was touched.
+    async fn require_encryptable(&self, e: &Entry) -> Result<()> {
+        let vm = e.vm();
+        self.keys.with(|_| Ok(()))?;
+        if vm.template {
+            return Err(Error::conflict("A template cannot be encrypted: the machines made from it would need its keys"));
+        }
+        self.require_only_here(e)?;
+        if !vm.detached.is_empty() {
+            return Err(Error::conflict("This machine has detached disks, which would stay without encryption: attach them or delete them first"));
+        }
+        let first = self.drives(&vm).await?;
+        let files = first.iter().filter(|d| d.key.is_none());
+        for d in files {
+            if !d.bases.is_empty() || d.behind.is_some() {
+                return Err(Error::conflict("Its disks depend on those of another machine: make a full copy, and encrypt that one"));
+            }
+        }
+        let snapshots = match e.runtime() {
+            Some(_) => e.block_devices(vm.disks.len()).await?.into_iter().any(|d| !d.snapshots.is_empty()),
+            None => {
+                let mut any = false;
+                for d in &first {
+                    any |= !self.disk_snapshots(&d.path).await?.is_empty();
+                }
+                any
+            }
+        };
+        if snapshots {
+            return Err(Error::conflict("This machine has snapshots, which the encrypted disks would not have: delete them first"));
+        }
+        Ok(())
+    }
+
+    /// To another location or, without one, where it is; and encrypted, or as it was.
+    async fn move_to(self: &Arc<Self>, id: u32, number: usize, location: Option<Option<String>>, lock: bool, risk: bool) -> Result<()> {
         // One full copy at a time, so as not to saturate the disks of the node.
         let _turn = self.copy_turn.lock().await;
         let e = self.entry(id)?;
@@ -132,13 +227,23 @@ impl Manager {
         e.require_idle()?;
         e.require_awake()?;
         self.require_unlinked(id)?;
+        self.require_no_copies(&e.vm())?;
         self.require_unshared(&e)?;
+        if lock {
+            self.require_encryptable(&e).await?;
+        }
         self.release(&e).await?;
         let vm = e.vm();
         let index = vm.position(number)?;
         let source = self.disk_file(&vm, index)?;
-        if vm.disks[index].place.as_ref().map(|p| &p.location) == location.as_ref() {
+        let was = vm.disks[index].encrypted;
+        let (locked, same) = (was || lock, vm.disks[index].place.as_ref().map(|p| p.location.clone()));
+        let location = location.unwrap_or(same);
+        if was == locked && vm.disks[index].place.as_ref().map(|p| &p.location) == location.as_ref() {
             return Err(Error::bad("The disk is already there"));
+        }
+        if e.runtime().is_some() {
+            self.require_sound(&e, risk).await?;
         }
         self.drive(number, source.clone()).await?;
         let base = match &vm.disks[index].place {
@@ -149,35 +254,71 @@ impl Manager {
             },
         };
         let (_occupied, busy) = Occupied::new(&e, Job::Move);
-        let mut new = self.allot(&self.vm_dir(id), number, &vm.settings.name, vm.disks[index].size_gib, location.as_deref()).await?;
+        let mut new = self.allot(&self.vm_dir(id), number, &vm.settings.name, vm.disks[index].size_gib, location.as_deref(), locked).await?;
         if let Some(p) = &mut new.place {
             p.base = base;
         }
         // Whichever of the two is not the disk at the end is deleted.
-        let _old = self.hold(vec![Self::spot(id, number, &vm.disks[index].place)])?;
+        let _old = self.hold(vec![Self::spot(id, number, &vm.disks[index].place, was)])?;
+        if locked && !was {
+            self.note_open_copy(id, Self::spot(id, number, &vm.disks[index].place, was))?;
+        }
         let size = self.stored(&source).await?;
         if self.free_beside(&new.path).await? < size.saturating_add(RESERVE) {
             return Err(Error::conflict(format!("Not enough free space there: {} MiB are needed", (size + RESERVE) >> 20)));
         }
         if e.runtime().is_some() {
-            return self.move_running(&e, op, index, &source, &new, &busy).await;
+            return self.move_running(&e, op, index, &source, &new, locked, &busy).await;
         }
         drop(op);
-        let len = self.length(&source).await?;
-        if let Some(p) = &mut new.place {
-            p.widest = self.make_room(&vm, index, &new.path, len).await?;
+        if locked && !was {
+            let key = self.new_key(location.as_deref()).await?;
+            // What QEMU leaves while it copies goes there, and a new server cleans it.
+            let dir = self.building()?;
+            let source = format!("driver=qcow2,file.driver={},file.filename={}", storage::driver_of(&source), qemu::esc(&source));
+            let copy = Copy { to: new.path.clone(), source: source.clone(), size: vm.disks[index].size_gib << 30, opens: None, key: Some(key) };
+            self.copy_images(&[copy], &dir.0, &busy).await?;
+            self.compare(&source, number, &new.path, &busy).await?;
+        } else {
+            let len = self.length(number, &source).await?;
+            if let Some(p) = &mut new.place {
+                p.widest = self.make_room(&vm, index, &new.path, len).await?;
+            }
+            self.copy_stopped(&source, &new.path, len, &busy).await?;
+            if locked {
+                self.tag_again(number, &new.path, location.as_deref()).await?;
+            }
         }
-        self.copy_stopped(&source, &new.path, len, &busy).await?;
         let _op = e.op.lock().await;
         self.require_unshared(&e)?;
+        if lock {
+            self.require_only_here(&e)?;
+        }
         let mut vm = e.vm();
-        vm.disks[index].place = new.place.clone();
+        (vm.disks[index].place, vm.disks[index].encrypted) = (new.place.clone(), locked);
         self.save(&e, vm)
+    }
+
+    /// The one that is about to be deleted, with its encrypted copy.
+    async fn compare(&self, source: &str, number: usize, copy: &Path, busy: &Busy) -> Result<()> {
+        let key = self.drive(number, copy.into()).await?.key.context("the copy is not encrypted")?;
+        let target = format!("driver=qcow2,file.driver={},file.filename={},encrypt.key-secret=key", storage::driver_of(copy), qemu::esc(copy));
+        let keys = [("key", &*key)];
+        let look = qemu::img_with(&self.tools, &keys, ["compare", "--image-opts", source, &target]);
+        tokio::pin!(look);
+        loop {
+            tokio::select! {
+                r = &mut look => return r.map(drop).map_err(|e| e.context("the copy is not equal to the original").into()),
+                _ = tokio::time::sleep(Duration::from_millis(200)) => if busy.cancelled() {
+                    return Err(Error::conflict(GIVEN_UP));
+                }
+            }
+        }
     }
 
     async fn copy_stopped(&self, source: &Path, target: &Path, len: u64, busy: &Arc<Busy>) -> Result<()> {
         // It refuses if another QEMU, maybe in another computer, is writing to it.
-        qemu::img(&self.tools, ["info".as_ref(), source.as_os_str()]).await?;
+        qemu::img(&self.tools, ["info".as_ref(), "-f".as_ref(), "qcow2".as_ref(), source.as_os_str()]).await?;
         let (from, to, b) = (source.to_path_buf(), target.to_path_buf(), busy.clone());
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || drop(tx.send(copy_file(&from, &to, len, &b))));
@@ -197,27 +338,27 @@ impl Manager {
             if since.elapsed() > if busy.cancelled() { Duration::from_secs(10) } else { STALL } {
                 // The thread stops by itself if the drive ever answers.
                 busy.cancel();
-                return Err(Error::conflict("A drive stopped answering, so the disk was not moved. It stays where it was"));
+                return Err(Error::conflict("A drive stopped answering, so the disk stays as it was"));
             }
         }
         // The path to the disk it is made from may be another one from here.
         let Some(base) = storage::made_from(source).await? else { return Ok(()) };
         let name = self.base_name(&base, target);
+        let held = storage::hear(target, false).await?;
         let args = ["rebase", "-u", "-f", "qcow2", "-F", "qcow2", "-b", &name].map(AsRef::<std::ffi::OsStr>::as_ref);
         qemu::img(&self.tools, args.into_iter().chain([target.as_os_str()])).await?;
         if storage::made_from(target).await? != Some(base) {
             return Err(anyhow::anyhow!("the copy does not find the disk of its template").into());
         }
-        let file = target.to_path_buf();
-        aside(Duration::from_secs(30), move || storage::sync_folder(&file)).await.context("the storage location does not answer")??;
-        Ok(())
+        storage::kept(held, target).await
     }
 
     // ---- Running machines ----
 
-    async fn move_running(&self, e: &Arc<Entry>, op: tokio::sync::MutexGuard<'_, ()>, index: usize, source: &Path, new: &storage::NewFile, busy: &Arc<Busy>) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    async fn move_running(self: &Arc<Self>, e: &Arc<Entry>, op: tokio::sync::MutexGuard<'_, ()>, index: usize, source: &Path, new: &storage::NewFile, locked: bool, busy: &Arc<Busy>) -> Result<()> {
         let pid = e.runtime().map_or(0, |r| r.pid);
-        let begun = self.begin_mirror(e, index, source, new).await;
+        let begun = self.begin_mirror(e, index, source, new, locked).await;
         // From here on the machine can be shut down or stopped as usual.
         drop(op);
         let mirrored = match begun {
@@ -233,18 +374,18 @@ impl Manager {
         };
         let gone = self.probe(pid).is_none();
         let settled = self.settle_disk_move(e).await;
-        let moved = e.vm().disks[index].place == new.place;
+        let moved = (&e.vm().disks[index].place, e.vm().disks[index].encrypted) == (&new.place, locked);
         if moved {
             self.note_moved(e, index).await;
         }
         match (finished, settled) {
             (Err(_), Ok(())) if moved => Ok(()),
             (Err(_), _) if busy.cancelled() => Err(Error::conflict(GIVEN_UP)),
-            (Err(_), _) if gone => Err(Error::conflict("The machine was switched off during the move. The disk stays where it was")),
-            (Err(err), _) => Err(Error { message: format!("The disk was not moved, and the machine was not affected. {}", err.message), ..err }),
+            (Err(_), _) if gone => Err(Error::conflict("The machine was switched off during the copy. The disk stays as it was")),
+            (Err(err), _) => Err(Error { message: format!("The disk stays as it was, and the machine was not affected. {}", err.message), ..err }),
             (Ok(()), Err(err)) => Err(err),
             (Ok(()), Ok(())) if moved => Ok(()),
-            (Ok(()), Ok(())) => Err(anyhow::anyhow!("QEMU did not switch to the new disk, so it stays where it was").into()),
+            (Ok(()), Ok(())) => Err(anyhow::anyhow!("QEMU did not switch to the new disk, so it stays as it was").into()),
         }
     }
 
@@ -257,7 +398,7 @@ impl Manager {
         self.refresh(e).await;
     }
 
-    async fn begin_mirror(&self, e: &Entry, index: usize, source: &Path, new: &storage::NewFile) -> Result<Moving> {
+    async fn begin_mirror(self: &Arc<Self>, e: &Entry, index: usize, source: &Path, new: &storage::NewFile, locked: bool) -> Result<Moving> {
         let (id, number) = (e.vm().id, e.vm().number(index));
         let disk = e.block_devices(e.vm().disks.len()).await?.remove(index);
         if !disk.snapshots.is_empty() {
@@ -265,12 +406,15 @@ impl Manager {
         }
         let base = storage::made_from(source).await?;
         let name = base.as_ref().map(|b| self.base_name(b, &new.path));
-        self.create_image(&new.path, Some(disk.size), name.as_deref()).await?;
+        let key = if locked { Some(self.new_key(new.place.as_ref().map(|p| p.location.as_str())).await?) } else { None };
+        self.create_image(&new.path, Some(disk.size), name.as_deref(), key).await?;
         let drive = self.drive(number, new.path.clone()).await?;
         let m = Moving {
             disk: number,
             from: e.vm().disks[index].place.clone(),
             to: new.place.clone(),
+            was_locked: e.vm().disks[index].encrypted,
+            locked,
             old_node: disk.node,
             new_node: format!("disk{number}-{}", crate::auth::random_hex(4)?),
         };
@@ -289,7 +433,16 @@ impl Manager {
         disk["node-name"] = json!(m.new_node);
         disk["discard"] = json!("unmap");
         disk["cache"] = json!({ "direct": drive.direct, "no-flush": false });
-        e.qmp("blockdev-add", Some(disk)).await?;
+        let key = qemu::key_name(&m.new_node);
+        if let Some(k) = &drive.key {
+            disk["encrypt"] = json!({ "format": "luks", "key-secret": key });
+            e.qmp("object-add", Some(json!({ "qom-type": "secret", "id": key, "data": *k.reveal() }))).await?;
+        }
+        let added = e.qmp("blockdev-add", Some(disk)).await;
+        if drive.key.is_some() {
+            e.qmp("object-del", Some(json!({ "id": key }))).await?;
+        }
+        added?;
         e.qmp("blockdev-mirror", Some(json!({
             "job-id": m.job(), "device": format!("disk{number}"), "target": m.new_node, "sync": if base.is_some() { "top" } else { "full" },
             // If the new drive fails, what ends is the move.
@@ -355,9 +508,12 @@ impl Manager {
         }
         // Nor may others have been told meanwhile where its disks are.
         self.require_unshared(e)?;
+        if m.locked && !m.was_locked {
+            self.require_only_here(e)?;
+        }
         let mut vm = e.vm();
         let at = vm.position(m.disk)?;
-        vm.disks[at].place = m.to;
+        (vm.disks[at].place, vm.disks[at].encrypted) = (m.to, m.locked);
         self.save(e, vm)
     }
 
@@ -389,7 +545,7 @@ impl Manager {
         while let Some(j) = self.job(e, &m.job()).await? {
             let order = match j["status"].as_str().unwrap_or_default() {
                 "concluded" => "job-dismiss",
-                "pending" if e.vm().disks[at].place == m.to => "job-finalize",
+                "pending" if m.is_done(&e.vm().disks[at]) => "job-finalize",
                 "aborting" | "waiting" | "null" => "",
                 _ => "job-cancel",
             };
@@ -405,9 +561,9 @@ impl Manager {
         // What QEMU has open is what counts, whatever we meant to do.
         let mut vm = e.vm();
         let moved = e.block_devices(vm.disks.len()).await?.get(at).is_some_and(|d| d.node == m.new_node);
-        let (place, unused) = if moved { (&m.to, &m.old_node) } else { (&m.from, &m.new_node) };
-        if vm.disks[at].place != *place {
-            vm.disks[at].place = place.clone();
+        let (place, locked, unused) = if moved { (&m.to, m.locked, &m.old_node) } else { (&m.from, m.was_locked, &m.new_node) };
+        if (&vm.disks[at].place, vm.disks[at].encrypted) != (place, locked) {
+            (vm.disks[at].place, vm.disks[at].encrypted) = (place.clone(), locked);
             self.save(e, vm)?;
         }
         // The one the machine started with goes away by itself, and then this fails.
@@ -441,8 +597,8 @@ mod tests {
         /// Fails unless the disk of the machine, stopped, holds each value in the MiB that it says.
         async fn holds(&self, disk: usize, wanted: &[(usize, u8)]) {
             let raw = self.root.0.join("contents.raw");
-            let file = self.file(&self.lab.0, disk);
-            qemu::img(&self.lab.0.tools, ["convert".as_ref(), "-O".as_ref(), "raw".as_ref(), file.as_os_str(), raw.as_os_str()]).await.unwrap();
+            let drive = self.lab.0.drive(disk, self.file(&self.lab.0, disk)).await.unwrap();
+            qemu::img_of(&self.lab.0.tools, &drive, ["convert".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-O".as_ref(), "raw".as_ref(), drive.path.as_os_str(), raw.as_os_str()]).await.unwrap();
             let mut f = File::open(&raw).unwrap();
             let mut buf = vec![0; 1 << 20];
             for (at, value) in wanted {
@@ -508,7 +664,7 @@ mod tests {
             assert_eq!(m.links(100).await.unwrap()["machines"], json!([linked]));
             let file = m.disk_file(&m.entry(linked).unwrap().vm(), 0).unwrap();
             assert!(std::fs::metadata(&file).unwrap().len() < 1 << 20, "it only stores differences");
-            qemu::img(&m.tools, ["compare".as_ref(), d.file(&m, 0).as_os_str(), file.as_os_str()]).await.unwrap();
+            qemu::img(&m.tools, ["compare".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-F".as_ref(), "qcow2".as_ref(), d.file(&m, 0).as_os_str(), file.as_os_str()]).await.unwrap();
         }
     }
 
@@ -529,8 +685,8 @@ mod tests {
         d.one_file(0, false).await;
 
         // The server dies in the middle, and also right after deciding.
-        let new = m.allot(&m.vm_dir(100), 0, "x", 1, A).await.unwrap();
-        let old = m.hold(vec![Manager::spot(100, 0, &None)]).unwrap();
+        let new = m.allot(&m.vm_dir(100), 0, "x", 1, A, false).await.unwrap();
+        let old = m.hold(vec![Manager::spot(100, 0, &None, false)]).unwrap();
         std::fs::copy(d.file(&m, 0), &new.path).unwrap();
         let place = new.place.clone();
         std::mem::forget((new, old));
@@ -540,8 +696,8 @@ mod tests {
         assert_eq!((d.files("a").len(), disk_path(&m.vm_dir(100), 0).exists()), (0, true), "before the change, the old one stays");
         second.disconnect().await;
 
-        let new = m.allot(&m.vm_dir(100), 0, "x", 1, A).await.unwrap();
-        let old = m.hold(vec![Manager::spot(100, 0, &None)]).unwrap();
+        let new = m.allot(&m.vm_dir(100), 0, "x", 1, A, false).await.unwrap();
+        let old = m.hold(vec![Manager::spot(100, 0, &None, false)]).unwrap();
         std::fs::copy(d.file(&m, 0), &new.path).unwrap();
         assert_ne!(place, new.place);
         let e = m.entry(100).unwrap();
@@ -631,7 +787,7 @@ mod tests {
         m.stop(id).await.unwrap();
         let file = |id: u32| m.disk_file(&m.entry(id).unwrap().vm(), 0).unwrap();
         assert!(std::fs::metadata(file(id)).unwrap().len() < 1 << 20, "it only stores differences");
-        qemu::img(&m.tools, ["compare".as_ref(), file(id).as_os_str(), file(full).as_os_str()]).await.unwrap();
+        qemu::img(&m.tools, ["compare".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-F".as_ref(), "qcow2".as_ref(), file(id).as_os_str(), file(full).as_os_str()]).await.unwrap();
         assert_eq!((d.count("a").await, d.count("b").await), (1, 0));
     }
 
@@ -662,18 +818,32 @@ mod tests {
     /// The server dies at each step, with the machine going on or falling too.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_crash_at_any_step_leaves_one_good_disk() {
+        crash_at_any_step(false).await;
+    }
+
+    /// With the disk where it is, that is, with both files in the same folder.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_crash_while_encrypting_leaves_one_good_disk() {
+        crash_at_any_step(true).await;
+    }
+
+    async fn crash_at_any_step(lock: bool) {
+        let place = if lock { None } else { A };
         for machine_dies in [false, true] {
             for step in 0..5 {
                 let d = Drives::new().await;
                 let m = d.lab.0.clone();
+                if lock {
+                    super::super::keys::tests::begin(&m).await;
+                }
                 m.start(100).await.unwrap();
                 d.lab.fill(0, 1, 32).await;
                 // What a guest does not flush may be lost if QEMU dies, with a move or without it.
                 d.lab.guest(0, "flush").await;
                 let e = m.entry(100).unwrap();
-                let new = m.allot(&m.vm_dir(100), 0, "x", 1, A).await.unwrap();
-                let old = m.hold(vec![Manager::spot(100, 0, &None)]).unwrap();
-                let journal = m.begin_mirror(&e, 0, &d.file(&m, 0), &new).await.unwrap();
+                let new = m.allot(&m.vm_dir(100), 0, "x", 1, place, lock).await.unwrap();
+                let old = m.hold(vec![Manager::spot(100, 0, &None, false)]).unwrap();
+                let journal = m.begin_mirror(&e, 0, &d.file(&m, 0), &new, lock).await.unwrap();
                 let id = json!({ "id": journal.job() });
                 if step >= 1 {
                     m.follow_mirror(&e, &journal, &new.path, &Busy::new(Job::Move)).await.unwrap();
@@ -697,7 +867,8 @@ mod tests {
                 }
                 std::mem::forget((new, old));
                 m.clean_leftovers().await;
-                assert!(d.files("a").len() == 1 && disk_path(&m.vm_dir(100), 0).exists(), "nothing is deleted before it is settled");
+                let both = [disk_path(&m.vm_dir(100), 0), if lock { m.vm_dir(100).join(qemu::disk_file(0, true)) } else { d.files("a").remove(0) }];
+                assert!(both.iter().all(|f| f.exists()), "nothing is deleted before it is settled");
                 if machine_dies {
                     let pid = Pid::from_u32(e.runtime().unwrap().pid);
                     m.probe(pid.as_u32()).unwrap();
@@ -713,7 +884,11 @@ mod tests {
                 second.clean_leftovers().await;
                 let moved = step >= 2;
                 assert!(!second.has_disk_move(100), "step {step}");
-                assert_eq!((d.files("a").len() == 1, disk_path(&m.vm_dir(100), 0).exists()), (moved, !moved), "step {step}, {machine_dies}");
+                assert_eq!(both.map(|f| f.exists()), [!moved, moved], "step {step}, {machine_dies}");
+                assert_eq!(second.entry(100).unwrap().vm().disks[0].encrypted, lock && moved);
+                if lock {
+                    second.open_encryption("a long passphrase".into()).await.unwrap();
+                }
                 // It goes on writing, to the one that is left.
                 if machine_dies {
                     second.start(100).await.unwrap();
@@ -796,9 +971,14 @@ mod tests {
 
     /// Waits until the guest has written this much.
     async fn until_written(m: &Manager, sectors: u32) {
-        let deadline = Instant::now() + Duration::from_secs(180);
-        while writes(m).await < sectors.into() {
-            assert!(Instant::now() < deadline, "it does not go on: {}", writes(m).await);
+        // However slow it is, as long as it goes on.
+        let (mut had, mut since) = (writes(m).await, Instant::now());
+        while had < sectors.into() {
+            let now = writes(m).await;
+            if now != had {
+                (had, since) = (now, Instant::now());
+            }
+            assert!(since.elapsed() < Duration::from_secs(60), "it does not go on: {had}");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -806,7 +986,7 @@ mod tests {
     /// With the machine stopped: nothing the guest wrote is missing.
     async fn check_guest(d: &Drives) {
         let raw = d.root.0.join("boot.raw");
-        qemu::img(&d.lab.0.tools, ["convert".as_ref(), "-O".as_ref(), "raw".as_ref(), d.file(&d.lab.0, 0).as_os_str(), raw.as_os_str()]).await.unwrap();
+        qemu::img(&d.lab.0.tools, ["convert".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-O".as_ref(), "raw".as_ref(), d.file(&d.lab.0, 0).as_os_str(), raw.as_os_str()]).await.unwrap();
         let mut start = vec![0; (SECTORS as usize + 1) * 512];
         File::open(&raw).unwrap().read_exact(&mut start).unwrap();
         std::fs::remove_file(raw).unwrap();

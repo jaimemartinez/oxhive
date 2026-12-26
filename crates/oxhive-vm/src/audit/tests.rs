@@ -306,6 +306,25 @@ fn what_a_drive_that_failed_dropped_is_written_again() {
 }
 
 #[test]
+fn what_another_process_left_halfway_to_a_drive_that_fails_is_written_again() {
+    let lab = Lab::new();
+    let a = lab.open();
+    (0..20).for_each(|i| act(&a, &format!("n{i}")));
+    {
+        let mut log = a.log();
+        let path = log.current.take().unwrap().path;
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, vec![0; bytes.len()]).unwrap();
+        log.again = Some(Again { path, at: 0, bytes });
+    }
+    act(&a, "zoe");
+    a.close();
+    let r = lab.report();
+    assert!(r.sound() && r.torn == 0, "{r:?}");
+    assert!(std::fs::read_dir(&a.dir).unwrap().all(|f| f.unwrap().path().extension().is_none_or(|e| e != "new")));
+}
+
+#[test]
 fn many_at_once_wait_for_the_drive_and_each_one_is_there() {
     let lab = Lab::new();
     let a = lab.open();
@@ -375,7 +394,7 @@ fn hostile_names_stay_in_their_place() {
 
 /// Not a test of anything: `cargo test --release -- --ignored --nocapture cost`.
 #[test]
-#[ignore]
+#[ignore = "only measures"]
 fn cost() {
     let lab = Lab::new();
     let a = lab.open();

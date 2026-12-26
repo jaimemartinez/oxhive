@@ -5,13 +5,13 @@ use super::*;
 use super::far_place;
 use crate::error::NotNow;
 use anyhow::{bail, ensure};
-use oxhive_backup::{Cost, RecoveryKey, Repo, Secret};
+use oxhive_backup::{Cost, RecoveryKey, Repo, Secret, refused};
 
 /// How long what was seen far away is taken for what there is.
 const SEEN: Duration = Duration::from_secs(45);
 const FORMAT: &str = "format.json";
 /// Time to print or write down a recovery key before typing it back.
-const OFFER: Duration = Duration::from_secs(1800);
+pub(super) const OFFER: Duration = Duration::from_secs(1800);
 
 /// Where the backups go. Each key is a file with a passphrase, outside the repositories.
 #[derive(Default)]
@@ -30,10 +30,10 @@ pub enum Place {
 }
 
 /// A recovery key that was shown and nobody has typed back yet.
-struct Offer {
-    by: String,
-    at: Instant,
-    key: RecoveryKey,
+pub(super) struct Offer {
+    pub(super) by: String,
+    pub(super) at: Instant,
+    pub(super) key: RecoveryKey,
 }
 
 pub(super) struct Vault {
@@ -50,12 +50,33 @@ pub(super) struct Vault {
     /// Remembers the unencrypted or older repository this one took over from.
     previous: Option<PathBuf>,
     /// With the `format.json` it was opened with: a passphrase takes a while on purpose.
-    open: Mutex<Option<(Vec<u8>, Arc<Repo>)>>,
+    pub(super) open: Mutex<Option<(Vec<u8>, Arc<Repo>)>>,
     offer: Mutex<Option<Offer>>,
 }
 
 fn has_repo(dir: &Path) -> bool {
     [FORMAT, "format.copy.json"].iter().any(|f| dir.join(f).is_file())
+}
+
+/// Whether there are backups in a repository that is not used any more. None if it cannot be told: its
+/// drive may only be disconnected.
+fn has_backups(dir: &Path) -> Option<bool> {
+    if !has_repo(dir) {
+        return None;
+    }
+    match std::fs::read_dir(dir.join("backups")) {
+        Ok(mut d) => d.next().map_or(Some(false), |f| f.ok().map(|_| true)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
+/// Of the place of before, from when it changed until its backups are here or somebody leaves them.
+#[derive(Serialize, Deserialize)]
+struct Waits {
+    dir: PathBuf,
+    /// False if nobody could look.
+    seen: bool,
 }
 
 fn read_path(file: &Path) -> Option<PathBuf> {
@@ -212,6 +233,8 @@ impl Vault {
 
     fn note(&self) -> anyhow::Result<()> {
         let (known, file) = (self.known(), self.drive_file());
+        // Without its drive, what is in its folder is of the drive of the system.
+        let lost = !known && self.previous.is_some() && read_path(&self.mark).zip(read_path(&file)).is_some_and(|(old, p)| old.starts_with(&p) && !mounts::is_there(&p));
         // One that has the data too is missed before any of this.
         let drive = if self.is_far() { None } else { mounts::drive_of(&self.dir).filter(|p| !self.mark.starts_with(p)) };
         // Forgotten before the place changes: what is said there is of the other one.
@@ -224,8 +247,11 @@ impl Vault {
             return Ok(());
         }
         if let (Some(file), Some(old)) = (&self.previous, read_path(&self.mark))
-            && std::fs::read_dir(old.join("backups")).is_ok_and(|mut d| d.next().is_some())
+            && let seen = has_backups(&old).filter(|_| !lost)
+            && seen != Some(false)
         {
+            // Beside: an earlier version reads the other one, and only offers to bring them.
+            write_atomic(&self.waits_file(), &serde_json::to_vec(&Waits { dir: old.clone(), seen: seen.is_some() })?)?;
             write_atomic(file, old.to_string_lossy().as_bytes())?;
         }
         write_atomic(&self.mark, self.location().to_string_lossy().as_bytes())
@@ -254,6 +280,13 @@ impl Vault {
             bail!(self.unreachable(e));
         }
         *open = None;
+        // Its drive is there, and it is not that the backups are gone.
+        if let Err(e) = &format
+            && !self.is_far()
+            && e.kind() == std::io::ErrorKind::PermissionDenied
+        {
+            bail!(NotNow(format!("{:#}", refused(&self.dir, &self.dir.join(FORMAT), std::io::Error::from(e.kind())))));
+        }
         let (at, far) = (self.location(), self.is_far());
         let at = at.display();
         if !self.has_repo()? {
@@ -379,12 +412,26 @@ impl Vault {
         read_path(self.previous.as_ref()?).filter(|p| *p != self.dir)
     }
 
+    fn waits_file(&self) -> PathBuf {
+        self.mark.with_file_name("backup-previous-waits")
+    }
+
+    /// The place of before, if no automatic backup begins until somebody decides about it, and
+    /// whether backups were seen there. Not of a change made by an earlier version, which did not
+    /// stop them.
+    pub fn waits(&self) -> Option<(PathBuf, bool)> {
+        let previous = self.previous()?;
+        let w: Waits = serde_json::from_slice(&std::fs::read(self.waits_file()).ok()?).ok()?;
+        (w.dir == previous).then_some((previous, w.seen))
+    }
+
     pub fn open_previous(&self) -> anyhow::Result<Repo> {
         let dir = self.previous().context("There is no previous repository")?;
         Repo::open_existing(&dir, None).or_else(|e| match self.secret()? {
             Some(s) => Repo::open_existing(&dir, Some(&s)),
             None => Err(e),
         })
+        .with_context(|| format!("The backups in {} cannot be opened. If their drive is gone for good, leave them and begin here from nothing", dir.display()))
     }
 
     pub fn forget_previous(&self) -> anyhow::Result<()> {

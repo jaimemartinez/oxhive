@@ -32,8 +32,9 @@ mod linux {
         io::{BufRead, BufReader, Error, Read, Write},
         os::{fd::AsFd, unix::net::UnixStream},
         path::Path,
-        sync::mpsc,
+        sync::mpsc::{self, RecvTimeoutError},
         thread,
+        time::Duration,
     };
 
     enum Event {
@@ -51,6 +52,15 @@ mod linux {
                 c.line((x + a.0, y + a.1), (x + b.0, y + b.1), wide, color);
             }
         }
+    }
+
+    /// The drives by their name and size, without touching them: to know if one came or went.
+    fn connected() -> Vec<(String, String)> {
+        let other = |n: &str| ["loop", "ram", "zram", "dm-", "nbd", "sr", "fd"].iter().any(|o| n.starts_with(o));
+        let all = std::fs::read_dir("/sys/block").into_iter().flatten().flatten();
+        let mut all: Vec<_> = all.filter_map(|d| Some((d.file_name().into_string().ok()?, std::fs::read_to_string(d.path().join("size")).ok()?))).filter(|(n, _)| !other(n)).collect();
+        all.sort();
+        all
     }
 
     pub fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -91,7 +101,7 @@ mod linux {
 
         let mut ui = Ui::new();
         let mut mouse = Mouse { x: canvas.width as f32 / 2.0, y: canvas.height as f32 / 2.0, down: false };
-        let (mut seen, mut told, mut half) = (false, None, vec![]);
+        let (mut seen, mut told, mut half, mut drives) = (false, None, vec![], connected());
         loop {
             for v in ui.out.drain(..) {
                 let mut line = serde_json::to_vec(&v)?;
@@ -112,7 +122,19 @@ mod linux {
                 continue;
             }
             // All that has come is done before drawing again.
-            let mut event = Some(events.recv()?);
+            let mut event = loop {
+                match events.recv_timeout(Duration::from_secs(2)) {
+                    Ok(e) => break Some(e),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                let now = connected();
+                if now != drives {
+                    drives = now;
+                    ui.drives_changed();
+                    break None;
+                }
+            };
             while let Some(e) = event {
                 match e {
                     Event::Heard(l) => ui.heard(serde_json::from_str(&l)?)?,

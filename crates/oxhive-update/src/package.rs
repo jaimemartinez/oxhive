@@ -52,7 +52,18 @@ fn release(version: &str, data: &str, machines: &str, store: &str) -> Option<Rel
 /// Whether that version reads the replicated disks as they are now on this node. It is asked just before
 /// installing it: they can change at any time.
 pub fn reads_store(r: &Release) -> Result<(), String> {
+    let read = |p| std::fs::read_to_string(p).unwrap_or_default();
+    if is_away(&read("/etc/fstab"), &read("/proc/self/mountinfo")) {
+        return Err("the volume of /var/lib/oxhive is not mounted, so it is not known how its data are written. Mount it first".into());
+    }
     reads(r, Path::new(STORED))
+}
+
+/// Whether the data have a volume of their own that is not there: what is below is empty, and looks like a new node.
+fn is_away(fstab: &str, mounted: &str) -> bool {
+    const AT: &str = "/var/lib/oxhive";
+    let has = |text: &str, n: usize| text.lines().filter(|l| !l.trim_start().starts_with('#')).any(|l| l.split_whitespace().nth(n) == Some(AT));
+    has(fstab, 1) && !has(mounted, 4)
 }
 
 fn reads(r: &Release, file: &Path) -> Result<(), String> {
@@ -188,6 +199,16 @@ impl Kept {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_volume_that_is_not_mounted_is_not_a_node_without_data() {
+        let fstab = "# UUID=1 /var/lib/oxhive ext4\nUUID=2 / ext4 errors=remount-ro 0 1\n";
+        let apart = format!("{fstab}UUID=3 /var/lib/oxhive ext4 defaults,nofail 0 2\n");
+        let root = "28 1 253:0 / / rw,relatime shared:1 - ext4 /dev/mapper/a rw\n";
+        let both = format!("{root}40 28 253:1 / /var/lib/oxhive rw,relatime shared:9 - ext4 /dev/mapper/b rw\n");
+        assert!(!is_away(fstab, root), "without a volume apart nothing changes");
+        assert!(is_away(&apart, root) && !is_away(&apart, &both));
+    }
 
     #[test]
     fn a_version_that_does_not_read_the_replicated_disks_is_not_installed() {

@@ -21,7 +21,7 @@
       "Acceptance": {
         "properties": {
           "machines": {
-            "description": "They already have that tag, but somebody else put it.",
+            "description": "Machines and containers. They already have that tag, but somebody else put it.",
             "items": {
               "minimum": 0,
               "type": "integer"
@@ -30,6 +30,13 @@
           },
           "tag": {
             "type": "string"
+          },
+          "volumes": {
+            "description": "Volumes of containers with that tag, by name.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -58,6 +65,59 @@
         "required": [
           "role",
           "vms"
+        ],
+        "type": "object"
+      },
+      "Act": {
+        "enum": [
+          "start",
+          "stop",
+          "restart"
+        ],
+        "type": "string"
+      },
+      "ActionPause": {
+        "properties": {
+          "paused": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "paused"
+        ],
+        "type": "object"
+      },
+      "ActionPreview": {
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/NewAction"
+          },
+          "rule": {
+            "description": "The one that is being changed, which is not compared with itself.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "ActionSkip": {
+        "properties": {
+          "at": {
+            "description": "The `at` of its next time, or null to do it after all.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "at"
         ],
         "type": "object"
       },
@@ -103,6 +163,118 @@
             "type": "object"
           }
         ]
+      },
+      "AlertDestination": {
+        "description": "Who is told of the alerts.",
+        "oneOf": [
+          {
+            "description": "An address that receives each message, signed as in Standard Webhooks.",
+            "properties": {
+              "inside": {
+                "description": "Accepts an address of this node or of a private network, which is refused without it.",
+                "type": "boolean"
+              },
+              "kind": {
+                "const": "webhook"
+              },
+              "name": {
+                "description": "Up to 32 lowercase letters, digits or `-`.",
+                "type": "string"
+              },
+              "secret": {
+                "description": "From 16 to 200 characters. It is never shown again.",
+                "type": "string"
+              },
+              "url": {
+                "description": "With `https://`. Afterwards only its host is shown.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "name",
+              "url",
+              "secret"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Mail through a server, always encrypted.",
+            "properties": {
+              "from": {
+                "type": "string"
+              },
+              "inside": {
+                "description": "Accepts an address of this node or of a private network, which is refused without it.",
+                "type": "boolean"
+              },
+              "kind": {
+                "const": "email"
+              },
+              "name": {
+                "description": "Up to 32 lowercase letters, digits or `-`.",
+                "type": "string"
+              },
+              "password": {
+                "description": "Of that server. It is never shown again.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "port": {
+                "description": "465 or 587 if it is not given, as `tls` says.",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "server": {
+                "type": "string"
+              },
+              "tls": {
+                "description": "`implicit`, encrypted from the start, or `starttls`.",
+                "type": "string"
+              },
+              "to": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "user": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "name",
+              "server",
+              "tls",
+              "from",
+              "to"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Approval": {
+        "properties": {
+          "until": {
+            "description": "An earlier last day than the one that was asked for.",
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
       },
       "Arch": {
         "description": "The processor that a machine has, which may not be the one of its node.",
@@ -168,6 +340,65 @@
             "description": "Lowest first; on a tie, by id.",
             "minimum": 0,
             "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "BackChange": {
+        "properties": {
+          "accept": {
+            "description": "Of `way` in a cluster: the `cluster.accept` that was shown, if there was one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "proof": {
+            "$ref": "#/components/schemas/Proof"
+          },
+          "seconds": {
+            "description": "Until it is undone if nobody confirms it. Only counts for what can cut the way to the node.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "sum": {
+            "type": "string"
+          },
+          "thing": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "thing",
+          "sum"
+        ],
+        "type": "object"
+      },
+      "BackupHours": {
+        "description": "As somebody asks for them. Without `from`, at any hour.",
+        "properties": {
+          "from": {
+            "description": "By the clock of the node, as `22:00`; null for any hour.",
+            "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "missed": {
+            "$ref": "#/components/schemas/Missed",
+            "description": "What is done with the ones that this node missed because it was off."
+          },
+          "until": {
+            "description": "None begins from this hour on; null for no end.",
+            "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -486,6 +717,34 @@
         ],
         "type": "object"
       },
+      "Chosen": {
+        "description": "One of the two.",
+        "properties": {
+          "all": {
+            "description": "Any that whoever asks may see. Only for events, and the only one for those that are not of a machine.",
+            "type": "boolean"
+          },
+          "machines": {
+            "description": "Numbers of the machines.",
+            "items": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "tag": {
+            "description": "Those that have the tag, or are of the project, when the time comes.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "Config": {
         "properties": {
           "address": {
@@ -571,6 +830,16 @@
         ],
         "type": "object"
       },
+      "Deed": {
+        "enum": [
+          "start",
+          "stop",
+          "restart",
+          "snapshot",
+          "tell"
+        ],
+        "type": "string"
+      },
       "Destination": {
         "description": "Where to copy the backups, as somebody writes it.",
         "properties": {
@@ -607,7 +876,15 @@
             ]
           },
           "limit": {
-            "description": "KiB each second; null for all that there is.",
+            "description": "KiB each second of the copies that go there; null for all that there is.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "limit_back": {
+            "description": "KiB each second of what is read from there, as when a machine is restored; null for all that there is, whatever `limit` says.",
             "minimum": 0,
             "type": [
               "integer",
@@ -805,6 +1082,18 @@
         ],
         "type": "string"
       },
+      "Drafted": {
+        "properties": {
+          "rules": {
+            "items": {},
+            "type": "array"
+          }
+        },
+        "required": [
+          "rules"
+        ],
+        "type": "object"
+      },
       "Edit": {
         "properties": {
           "accept_risk": {
@@ -840,6 +1129,32 @@
         },
         "required": [
           "name"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "What the machines of a group may begin. Those that no such rule names begin whatever they want.",
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "services": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "to": {
+            "$ref": "#/components/schemas/Goal"
+          }
+        },
+        "required": [
+          "name",
+          "from",
+          "to"
         ],
         "type": "object"
       },
@@ -1002,6 +1317,16 @@
         ],
         "type": "object"
       },
+      "Goal": {
+        "enum": [
+          "group(_string)",
+          "cidr(_string)",
+          "cidr6(_string)",
+          "anywhere",
+          "nowhere"
+        ],
+        "type": "string"
+      },
       "Grant": {
         "properties": {
           "role": {
@@ -1084,6 +1409,66 @@
           "grants"
         ],
         "type": "object"
+      },
+      "Happening": {
+        "description": "Something that happens in this node.",
+        "enum": [
+          "started",
+          "shut_down",
+          "restarted",
+          "created",
+          "deleted",
+          "copied",
+          "moved",
+          "restored",
+          "imported",
+          "exported",
+          "backup",
+          "snapshot",
+          "vm_stopped",
+          "vm_memory",
+          "backup_missing",
+          "attack",
+          "disk_space",
+          "module",
+          "audit",
+          "drive_failing",
+          "drive_worn",
+          "node_memory",
+          "no_data",
+          "sign_in_failed",
+          "access_changed",
+          "network_changed"
+        ],
+        "type": "string"
+      },
+      "HoursPreview": {
+        "description": "Nothing is changed by asking.",
+        "properties": {
+          "every_hours": {
+            "description": "Hours between automatic backups.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "hours": {
+            "$ref": "#/components/schemas/BackupHours"
+          }
+        },
+        "required": [
+          "every_hours",
+          "hours"
+        ],
+        "type": "object"
+      },
+      "How": {
+        "enum": [
+          "ok",
+          "failed",
+          "begins",
+          "ends",
+          "happens"
+        ],
+        "type": "string"
       },
       "Importance": {
         "description": "What a machine is for.",
@@ -1208,12 +1593,68 @@
         ],
         "type": "object"
       },
+      "KeepLonger": {
+        "properties": {
+          "until": {
+            "description": "Its new last day.",
+            "format": "date",
+            "type": "string"
+          },
+          "vm": {
+            "description": "Number of the machine.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "why": {
+            "description": "Why it is still needed.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "vm",
+          "until",
+          "why"
+        ],
+        "type": "object"
+      },
+      "KeepSo": {
+        "properties": {
+          "is": {
+            "description": "How it was when it was decided.",
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "is",
+          "reason"
+        ],
+        "type": "object"
+      },
       "Kind": {
         "enum": [
           "proxmox",
           "vsphere"
         ],
         "type": "string"
+      },
+      "LearnKeys": {
+        "description": "The recovery key of the node that encrypted what is in that location.",
+        "properties": {
+          "location": {
+            "type": "string"
+          },
+          "recovery": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "location",
+          "recovery"
+        ],
+        "type": "object"
       },
       "Leaving": {
         "properties": {
@@ -1275,6 +1716,83 @@
         ],
         "type": "object"
       },
+      "MakeChange": {
+        "properties": {
+          "accept": {
+            "description": "Of `way` in a cluster: the `cluster.accept` that was shown, if there was one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cards": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WayCards"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "points": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "proof": {
+            "$ref": "#/components/schemas/Proof",
+            "description": "The code or the passkey of whoever has a second factor."
+          },
+          "seconds": {
+            "description": "The time to confirm it. 180 without it.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "sum": {
+            "description": "Of what was shown: another change is refused.",
+            "type": "string"
+          },
+          "thing": {
+            "type": "string"
+          },
+          "zone": {
+            "description": "The same that was shown.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "thing",
+          "points",
+          "sum"
+        ],
+        "type": "object"
+      },
+      "Missed": {
+        "enum": [
+          "now",
+          "wait"
+        ],
+        "type": "string"
+      },
+      "Missing": {
+        "properties": {
+          "tag": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "tag"
+        ],
+        "type": "object"
+      },
       "Mount": {
         "properties": {
           "path": {
@@ -1301,11 +1819,36 @@
               "string",
               "null"
             ]
+          },
+          "risk": {
+            "description": "Copies it while the machine runs although it is not known whether its QEMU can lose a write then.",
+            "type": "boolean"
           }
         },
         "required": [
           "location"
         ],
+        "type": "object"
+      },
+      "NameHere": {
+        "description": "How a machine is called here.",
+        "properties": {
+          "name": {
+            "description": "Null for the one that it has there or, if somebody has it here, another one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "number": {
+            "description": "Null for the one that it has there or, if somebody has it here, the first free one.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "Network": {
@@ -1404,6 +1947,65 @@
         ],
         "type": "object"
       },
+      "NewAction": {
+        "properties": {
+          "cut_minutes": {
+            "description": "Minutes after which the power is cut to a machine that does not shut down; null for never.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "on": {
+            "$ref": "#/components/schemas/Chosen"
+          },
+          "then": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NewThen"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only with `when.kind` `event`, which needs it."
+          },
+          "when": {
+            "$ref": "#/components/schemas/When"
+          },
+          "zone": {
+            "description": "Name of the time zone, like `Europe/Madrid`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "on",
+          "when",
+          "zone"
+        ],
+        "type": "object"
+      },
+      "NewAlertDestination": {
+        "properties": {
+          "destination": {
+            "$ref": "#/components/schemas/AlertDestination"
+          },
+          "proof": {
+            "$ref": "#/components/schemas/Proof",
+            "description": "The password and the second factor of whoever asks, who must have one."
+          }
+        },
+        "required": [
+          "destination",
+          "proof"
+        ],
+        "type": "object"
+      },
       "NewBring": {
         "properties": {
           "id": {
@@ -1436,6 +2038,36 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "NewCapture": {
+        "properties": {
+          "machine": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mib": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "network": {
+            "type": "string"
+          },
+          "seconds": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "whole": {
+            "description": "Not only the headers.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "machine",
+          "network",
+          "seconds",
+          "mib"
+        ],
         "type": "object"
       },
       "NewClone": {
@@ -1489,11 +2121,51 @@
           },
           "settings": {
             "$ref": "#/components/schemas/BoxSettings"
+          },
+          "tags": {
+            "description": "Like those of a machine. The module does not know them.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
           "settings",
           "image"
+        ],
+        "type": "object"
+      },
+      "NewCopies": {
+        "properties": {
+          "count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "locations": {
+            "description": "One for all the disks or one for each; if empty, where those of the original are.",
+            "items": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": "array"
+          },
+          "name": {
+            "description": "With several, each one gets a number after it.",
+            "type": "string"
+          },
+          "separate": {
+            "description": "They do not go on sharing the disks of the original.",
+            "type": "boolean"
+          },
+          "start": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name"
         ],
         "type": "object"
       },
@@ -1522,6 +2194,13 @@
         "properties": {
           "bus": {
             "$ref": "#/components/schemas/Bus"
+          },
+          "encrypted": {
+            "description": "If nobody says it, like the other disks of its machine.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "location": {
             "description": "None for the data folder.",
@@ -1570,6 +2249,22 @@
         "required": [
           "url",
           "name"
+        ],
+        "type": "object"
+      },
+      "NewEncryption": {
+        "description": "How this node opens its encrypted disks after a restart, and the recovery key that was shown before.",
+        "properties": {
+          "opens": {
+            "$ref": "#/components/schemas/Opens"
+          },
+          "recovery": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "recovery",
+          "opens"
         ],
         "type": "object"
       },
@@ -1746,6 +2441,13 @@
               "null"
             ]
           },
+          "encrypted": {
+            "description": "If nobody says it, like the image.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "firmware": {
             "anyOf": [
               {
@@ -1790,6 +2492,10 @@
               "null"
             ]
           },
+          "missing_as_zeros": {
+            "description": "Only to rescue what there is of an image that is cut short: what is missing becomes zeros. Without it, it is refused.",
+            "type": "boolean"
+          },
           "name": {
             "type": [
               "string",
@@ -1808,6 +2514,14 @@
             "description": "The one of `POST /access/preview`: if this no longer does the same, it is refused.",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "snapshots": {
+            "description": "The most snapshots that each container of the project keeps: 8 if nobody said another number. Without it, as it was.",
+            "minimum": 0,
+            "type": [
+              "integer",
               "null"
             ]
           }
@@ -1838,6 +2552,55 @@
         },
         "required": [
           "name"
+        ],
+        "type": "object"
+      },
+      "NewOffer": {
+        "description": "A card of the catalogue, as it is written.",
+        "properties": {
+          "about": {
+            "description": "What it is, in a sentence.",
+            "type": "string"
+          },
+          "days": {
+            "description": "The longest time that a machine gets at once, in days.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "projects": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Place"
+            },
+            "description": "The projects that see it, by their tag.",
+            "type": "object"
+          },
+          "sizes": {
+            "items": {
+              "$ref": "#/components/schemas/OfferSize"
+            },
+            "type": "array"
+          },
+          "template": {
+            "description": "Number of the template.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "zone": {
+            "description": "Name of the time zone of its dates, like `Europe/Madrid`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "about",
+          "template",
+          "sizes",
+          "days",
+          "zone",
+          "projects"
         ],
         "type": "object"
       },
@@ -1920,6 +2683,82 @@
         ],
         "type": "object"
       },
+      "NewPlan": {
+        "description": "A plan as somebody asks for it.",
+        "properties": {
+          "here": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/NameHere"
+            },
+            "description": "Names and numbers here of its machines, by their identity. Null leaves them as they are.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "networks": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Networks of there, and which ones they are here. Empty is no network.",
+            "type": "object"
+          },
+          "site": {
+            "type": "string"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/PlanStep"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "site",
+          "steps"
+        ],
+        "type": "object"
+      },
+      "NewPolicy": {
+        "description": "The general policy, as somebody asks for it.",
+        "properties": {
+          "every_hours": {
+            "description": "Hours between automatic backups; null turns them off.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "hours": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BackupHours"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "At which hours they begin; null leaves them as they are."
+          },
+          "keep": {
+            "$ref": "#/components/schemas/Keep",
+            "description": "Good automatic backups kept for each machine. A number means that many of the newest."
+          },
+          "protect_days": {
+            "description": "Days during which nobody can delete a new backup; null for none.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "keep"
+        ],
+        "type": "object"
+      },
       "NewRepository": {
         "description": "To create an encrypted repository where there is none. The recovery key is given only in the reply to the first request, and nothing is created until the second one brings it back.",
         "properties": {
@@ -1931,6 +2770,51 @@
             "type": "string"
           }
         },
+        "type": "object"
+      },
+      "NewRequest": {
+        "properties": {
+          "key": {
+            "description": "A public SSH key that opens it, if its card takes one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "The name of the machine.",
+            "type": "string"
+          },
+          "offer": {
+            "description": "The card of the catalogue.",
+            "type": "string"
+          },
+          "project": {
+            "description": "The project that it is for, by its tag.",
+            "type": "string"
+          },
+          "size": {
+            "description": "Name of one of the sizes of the card.",
+            "type": "string"
+          },
+          "until": {
+            "description": "Its last day.",
+            "format": "date",
+            "type": "string"
+          },
+          "why": {
+            "description": "What it is for.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "offer",
+          "project",
+          "size",
+          "name",
+          "until",
+          "why"
+        ],
         "type": "object"
       },
       "NewRole": {
@@ -2127,6 +3011,37 @@
         ],
         "type": "object"
       },
+      "NewThen": {
+        "description": "What is done when something happens.",
+        "properties": {
+          "destination": {
+            "description": "Name of the destination of the alerts that is told.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "machine": {
+            "description": "Number of the machine that it is done to; null for the one of the event.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Whether the message says why it failed, which may name paths and servers.",
+            "type": "boolean"
+          },
+          "what": {
+            "$ref": "#/components/schemas/Deed"
+          }
+        },
+        "required": [
+          "what"
+        ],
+        "type": "object"
+      },
       "NewToken": {
         "properties": {
           "access": {
@@ -2216,11 +3131,66 @@
           "size_gib": {
             "minimum": 0,
             "type": "integer"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
           "name",
           "size_gib"
+        ],
+        "type": "object"
+      },
+      "NodeDefinition": {
+        "properties": {
+          "dns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "ksm": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "ntp": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "ntp",
+          "dns"
+        ],
+        "type": "object"
+      },
+      "OfferSize": {
+        "description": "One of the sizes to choose from.",
+        "properties": {
+          "cores": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "memory_mib": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "cores",
+          "memory_mib"
         ],
         "type": "object"
       },
@@ -2240,6 +3210,18 @@
         },
         "type": "object"
       },
+      "OpenDisks": {
+        "description": "The passphrase of the encrypted disks, or their recovery key.",
+        "properties": {
+          "secret": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "secret"
+        ],
+        "type": "object"
+      },
       "Opening": {
         "properties": {
           "port": {
@@ -2252,6 +3234,53 @@
           "port"
         ],
         "type": "object"
+      },
+      "Opens": {
+        "description": "How a person wants this node to open its disks.",
+        "oneOf": [
+          {
+            "properties": {
+              "by": {
+                "const": "tpm"
+              }
+            },
+            "required": [
+              "by"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "by": {
+                "const": "passphrase"
+              },
+              "passphrase": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "by",
+              "passphrase"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A new file, which is made here.",
+            "properties": {
+              "by": {
+                "const": "file"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "by",
+              "path"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "Over": {
         "description": "What a role is given over.",
@@ -2445,6 +3474,8 @@
           "vm-start-anyway",
           "vm-clone",
           "vm-export",
+          "vm-ask",
+          "vm-approve",
           "vm-migrate",
           "vm-priority",
           "folder-share",
@@ -2461,6 +3492,8 @@
           "storage-manage",
           "networks-manage",
           "availability-manage",
+          "traffic-capture",
+          "traffic-history",
           "logs-view",
           "audit-view"
         ],
@@ -2498,28 +3531,31 @@
         ],
         "type": "object"
       },
-      "Plan": {
+      "Place": {
+        "description": "Where the machines of a project go, and whether somebody has to say yes.",
         "properties": {
-          "networks": {
-            "additionalProperties": {
-              "type": "string"
-            },
-            "description": "Networks of there, and which ones they are here. Empty is no network.",
-            "type": "object"
+          "approval": {
+            "description": "Whether each request waits for somebody to approve it. Without it, what fits in the limits of the project is made at once.",
+            "type": "boolean"
           },
-          "site": {
-            "type": "string"
+          "location": {
+            "description": "Null for the data folder. It has to be written out.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
-          "steps": {
-            "items": {
-              "$ref": "#/components/schemas/PlanStep"
-            },
-            "type": "array"
+          "network": {
+            "description": "Null for machines without a network card. It has to be written out.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
-          "site",
-          "steps"
+          "network",
+          "location"
         ],
         "type": "object"
       },
@@ -2569,34 +3605,6 @@
         ],
         "type": "string"
       },
-      "Policy": {
-        "properties": {
-          "every_hours": {
-            "description": "Hours between automatic backups; null turns them off.",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "keep": {
-            "$ref": "#/components/schemas/Keep",
-            "description": "Good automatic backups kept for each machine. A number means that many of the newest."
-          },
-          "protect_days": {
-            "description": "Days during which nobody can delete a new backup; null for none.",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "keep"
-        ],
-        "type": "object"
-      },
       "Port": {
         "properties": {
           "guest": {
@@ -2623,6 +3631,27 @@
         ],
         "type": "object"
       },
+      "PriceAsked": {
+        "properties": {
+          "offer": {
+            "description": "The card of the catalogue.",
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "size": {
+            "description": "Name of one of the sizes of the card.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "offer",
+          "project",
+          "size"
+        ],
+        "type": "object"
+      },
       "ProjectChange": {
         "properties": {
           "limits": {
@@ -2636,6 +3665,14 @@
             ],
             "description": "Null to take them away."
           },
+          "snapshots": {
+            "description": "The most snapshots that each container keeps. Without it, as it was.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "tag": {
             "type": "string"
           }
@@ -2647,7 +3684,7 @@
         "type": "object"
       },
       "ProjectLimits": {
-        "description": "The most that the machines of a project have together. Null is without limit, and has to be written out.",
+        "description": "The most that the machines and containers of a project have together. Null is without limit, and has to be written out.",
         "properties": {
           "cores": {
             "minimum": 0,
@@ -2740,6 +3777,10 @@
       },
       "Published": {
         "properties": {
+          "as_it_is": {
+            "description": "Kept even if it is shorter than its own header says. With the right `sha256` it is not needed.",
+            "type": "boolean"
+          },
           "sha256": {
             "description": "The SHA-256 that its author published: what arrives with another one is not kept.",
             "type": [
@@ -2804,6 +3845,29 @@
         },
         "required": [
           "range"
+        ],
+        "type": "object"
+      },
+      "Recovery": {
+        "properties": {
+          "recovery": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "recovery"
+        ],
+        "type": "object"
+      },
+      "Refusal": {
+        "properties": {
+          "why": {
+            "description": "Whoever asked reads it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "why"
         ],
         "type": "object"
       },
@@ -2880,6 +3944,14 @@
       "Resources": {
         "description": "What a machine gets of its node when others want the same. It changes at any time, also while it runs.",
         "properties": {
+          "cpu_guaranteed": {
+            "description": "The processor that it has whenever it wants it, whatever the others do: 100 is one core of the node. Refused if the node has promised too much already. Null without a guarantee.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "cpu_limit": {
             "description": "The most processor that it may use even if there is more free: 100 is one core of the node. Null without limit.",
             "minimum": 0,
@@ -2896,8 +3968,40 @@
               "null"
             ]
           },
+          "disk_limit": {
+            "description": "The most that all its disks may read and write together, in MiB per second. Null without limit.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "disk_operations": {
+            "description": "The most operations per second of all its disks together. Null without limit.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "importance": {
             "$ref": "#/components/schemas/Importance"
+          },
+          "memory_guaranteed": {
+            "description": "Memory in MiB that is never taken from it. While a machine of the node has some, no other one is started that would leave the node without memory for all of them. Null without a guarantee.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "network_limit": {
+            "description": "The most that each of its cards may send, and the most that it may be sent, in Mbit per second. It counts on the networks of the node, not on NAT nor on a bridge. Null without limit.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -3262,6 +4366,13 @@
               "null"
             ]
           },
+          "give_back": {
+            "description": "Whether the memory that its guest has free goes back to the node. New machines do, if every paired node could receive them while they run; those from before have to be asked to, because it is one device more. If it does not come, it stays as it was.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "iso": {
             "type": [
               "string",
@@ -3326,6 +4437,43 @@
         ],
         "type": "object"
       },
+      "SetupChoice": {
+        "properties": {
+          "cards": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WayCards"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only for `way`, whose only point is `way.cards`."
+          },
+          "points": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "thing": {
+            "description": "`time`, `names`, `ssh`, `updates`, `kernel`, `services`, `firewall` or `way`.",
+            "type": "string"
+          },
+          "zone": {
+            "description": "For `time.zone`: the one that is chosen, as `Europe/Madrid`, or `UTC`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "thing",
+          "points"
+        ],
+        "type": "object"
+      },
       "ShareKind": {
         "enum": [
           "nfs",
@@ -3334,6 +4482,18 @@
           "nvme"
         ],
         "type": "string"
+      },
+      "Shared": {
+        "properties": {
+          "everyone": {
+            "description": "Whether everybody who makes rules may send messages to it.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "everyone"
+        ],
+        "type": "object"
       },
       "SharedChange": {
         "properties": {
@@ -3360,6 +4520,16 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "exits": {
+            "description": "Without it, as they were.",
+            "items": {
+              "$ref": "#/components/schemas/Exit"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "gateway": {
             "format": "ipv4",
@@ -3432,6 +4602,17 @@
         },
         "required": [
           "what"
+        ],
+        "type": "object"
+      },
+      "ShowBack": {
+        "properties": {
+          "thing": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "thing"
         ],
         "type": "object"
       },
@@ -3515,6 +4696,21 @@
           "windows"
         ],
         "type": "string"
+      },
+      "TagsOfBox": {
+        "description": "The next tags of a container or a volume.",
+        "properties": {
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "tags"
+        ],
+        "type": "object"
       },
       "Target": {
         "properties": {
@@ -3648,6 +4844,10 @@
               "null"
             ]
           },
+          "lose": {
+            "description": "Also where part of what was chosen for it does not count, because that node has an earlier version.",
+            "type": "boolean"
+          },
           "never_slow": {
             "description": "Without slowing the machine down if it changes faster than it is copied: it gives up instead.",
             "type": "boolean"
@@ -3671,10 +4871,25 @@
               "integer",
               "null"
             ]
+          },
+          "risk": {
+            "description": "Copies its disks while it runs although it is not known whether its QEMU can lose a write then.",
+            "type": "boolean"
           }
         },
         "required": [
           "node"
+        ],
+        "type": "object"
+      },
+      "Turn": {
+        "properties": {
+          "on": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "on"
         ],
         "type": "object"
       },
@@ -3742,6 +4957,17 @@
         ],
         "type": "string"
       },
+      "WaitingChange": {
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
       "Way": {
         "enum": [
           "rehearse",
@@ -3749,6 +4975,183 @@
           "take"
         ],
         "type": "string"
+      },
+      "WayCards": {
+        "description": "Two cards for the way to the node: the one that it uses now, and the one that comes in.",
+        "properties": {
+          "card": {
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/WayMode",
+            "description": "`backup` without it."
+          },
+          "with": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "card",
+          "with"
+        ],
+        "type": "object"
+      },
+      "WayMode": {
+        "description": "`backup`: the new one works and the other one waits. `lacp`: both at once, and the switch needs those ports in one group.",
+        "enum": [
+          "backup",
+          "lacp"
+        ],
+        "type": "string"
+      },
+      "When": {
+        "oneOf": [
+          {
+            "description": "On from one hour to another, which is of the next day if it is earlier.",
+            "properties": {
+              "days": {
+                "items": {
+                  "maximum": 7,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              "from": {
+                "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$",
+                "type": "string"
+              },
+              "kind": {
+                "const": "between"
+              },
+              "to": {
+                "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "days",
+              "from",
+              "to"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "act": {
+                "$ref": "#/components/schemas/Act"
+              },
+              "at": {
+                "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$",
+                "type": "string"
+              },
+              "days": {
+                "items": {
+                  "maximum": 7,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              "kind": {
+                "const": "every"
+              }
+            },
+            "required": [
+              "kind",
+              "act",
+              "days",
+              "at"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "act": {
+                "$ref": "#/components/schemas/Act"
+              },
+              "at": {
+                "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$",
+                "type": "string"
+              },
+              "date": {
+                "format": "date",
+                "type": "string"
+              },
+              "kind": {
+                "const": "once"
+              }
+            },
+            "required": [
+              "kind",
+              "act",
+              "date",
+              "at"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The machine has no more time: it is shut down, and stays off until it gets another date. Only the catalogue makes these, and they are of the project of the machine.",
+            "properties": {
+              "at": {
+                "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$",
+                "type": "string"
+              },
+              "date": {
+                "format": "date",
+                "type": "string"
+              },
+              "kind": {
+                "const": "end"
+              },
+              "offer": {
+                "description": "The card that it came from.",
+                "type": "string"
+              },
+              "project": {
+                "type": "string"
+              },
+              "space": {
+                "description": "What its disks cost in a month, in words.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "date",
+              "at",
+              "project",
+              "offer"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "When something happens in this node. What is done then is in `then`.",
+            "properties": {
+              "event": {
+                "$ref": "#/components/schemas/Happening"
+              },
+              "how": {
+                "$ref": "#/components/schemas/How"
+              },
+              "kind": {
+                "const": "event"
+              }
+            },
+            "required": [
+              "kind",
+              "event",
+              "how"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "Why": {
         "description": "About what: a machine, a network, a storage location, new machines of a project or, without any of them, the whole node.",
@@ -4079,6 +5482,33 @@
           }
         },
         "summary": "Let the tag `tag` give access to machines",
+        "tags": [
+          "Users and accounts"
+        ]
+      }
+    },
+    "/access/tags/forget": {
+      "post": {
+        "description": "Needs: Administrator, only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Missing"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Forget what the tag `tag` had and is no longer there",
         "tags": [
           "Users and accounts"
         ]
@@ -4606,6 +6036,285 @@
         ]
       }
     },
+    "/actions": {
+      "get": {
+        "description": "Needs: Viewer, with what they see",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The rules that do something at an hour ([how](SCHEDULE.md)) or when something happens ([how](REACTIONS.md)): those that whoever asks may touch, with their next dates and how the last times went. Also the events that there are, and the destinations that whoever asks may use",
+        "tags": [
+          "Rules"
+        ]
+      },
+      "post": {
+        "description": "Needs: Operator, with what they see",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewAction"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Make a rule. Not with a token nor from another node",
+        "tags": [
+          "Rules"
+        ]
+      }
+    },
+    "/actions/preview": {
+      "post": {
+        "description": "Needs: Operator, with what they see",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ActionPreview"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The next dates of a rule, the machines that it would touch, those that it would not and the rules that say something else at the same minute. Of one that waits for something, how many of the last tasks it would have acted on. Nothing is saved",
+        "tags": [
+          "Rules"
+        ]
+      }
+    },
+    "/actions/{rule}": {
+      "delete": {
+        "description": "Needs: Operator, with what they see",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "rule",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Delete a rule",
+        "tags": [
+          "Rules"
+        ]
+      },
+      "put": {
+        "description": "Needs: Operator, with what they see",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "rule",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewAction"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change a rule, and answer for it from then on. Not with a token nor from another node",
+        "tags": [
+          "Rules"
+        ]
+      }
+    },
+    "/actions/{rule}/dismiss": {
+      "post": {
+        "description": "Needs: Operator, with what they see",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "rule",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Dismiss what is said of the last time of a rule",
+        "tags": [
+          "Rules"
+        ]
+      }
+    },
+    "/actions/{rule}/pause": {
+      "post": {
+        "description": "Needs: Operator, with what they see",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "rule",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ActionPause"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Pause a rule or go on with it, from its next time. Going on is not done with a token nor from another node",
+        "tags": [
+          "Rules"
+        ]
+      }
+    },
+    "/actions/{rule}/skip": {
+      "post": {
+        "description": "Needs: Operator, with what they see",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "rule",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ActionSkip"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Leave out the next time of a rule, or do it after all",
+        "tags": [
+          "Rules"
+        ]
+      }
+    },
+    "/actions/{rule}/try": {
+      "post": {
+        "description": "Needs: Operator, with what they see",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "rule",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Send the message of a rule, marked as a test. Nothing is done to a machine. Not with a token nor from another node",
+        "tags": [
+          "Rules"
+        ]
+      }
+    },
     "/advice": {
       "get": {
         "description": "Needs: Viewer of all",
@@ -4872,6 +6581,102 @@
           }
         },
         "summary": "The alerts under way, the silences and the destinations",
+        "tags": [
+          "Alerts"
+        ]
+      }
+    },
+    "/alerts/destinations": {
+      "post": {
+        "description": "Needs: Administrator, only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewAlertDestination"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Send the alerts to `destination.name`",
+        "tags": [
+          "Alerts"
+        ]
+      }
+    },
+    "/alerts/destinations/{name}": {
+      "delete": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Stop sending the alerts to `name`",
+        "tags": [
+          "Alerts"
+        ]
+      }
+    },
+    "/alerts/destinations/{name}/everyone": {
+      "put": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Shared"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Say whether everybody who makes rules may send messages to a destination, or only administrators",
         "tags": [
           "Alerts"
         ]
@@ -5520,6 +7325,38 @@
         ]
       }
     },
+    "/backups/hours/preview": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HoursPreview"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "What some hours for the automatic backups mean, without changing anything: the next time, the longest that a machine could go without a backup, and how long one of each takes by the last ones",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
     "/backups/key/{place}": {
       "post": {
         "description": "Needs: Administrator, only from the browser",
@@ -5611,7 +7448,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/Policy"
+                "$ref": "#/components/schemas/NewPolicy"
               }
             }
           },
@@ -5858,6 +7695,70 @@
           }
         },
         "summary": "Delete backup `backup`",
+        "tags": [
+          "Backups"
+        ]
+      }
+    },
+    "/backups/{backup}/earlier": {
+      "delete": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "backup",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Delete them. The last one that is whole stays until the machine that has the number now has a verified one of its own",
+        "tags": [
+          "Backups"
+        ]
+      },
+      "get": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "backup",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "What deleting all the backups of the machine that this one is of, which was deleted here, would do: which would go, which stay and why, and the bytes that they take and that would be freed",
         "tags": [
           "Backups"
         ]
@@ -6382,6 +8283,90 @@
         ]
       }
     },
+    "/catalogue": {
+      "get": {
+        "description": "Needs: Viewer, with what they see",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The cards that whoever asks may use, with their sizes and their longest time ([how](SELF-SERVICE.md)). To administrators of everything, all of them, with where the machines of each project go",
+        "tags": [
+          "Catalogue"
+        ]
+      }
+    },
+    "/catalogue/{offer}": {
+      "delete": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "offer",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Take a card away. The machines made from it stay as they are. Not with a token nor from another node",
+        "tags": [
+          "Catalogue"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator, only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "offer",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewOffer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Write a card of the catalogue. What was asked for with the one that there was has to be asked for again. Not with a token nor from another node",
+        "tags": [
+          "Catalogue"
+        ]
+      }
+    },
     "/cluster": {
       "get": {
         "description": "Needs: Viewer of all",
@@ -6739,6 +8724,87 @@
         ]
       }
     },
+    "/containers/volumes/{name}/resize": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Resize"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Grow the volume `name`",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
+    "/containers/volumes/{name}/tags": {
+      "put": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TagsOfBox"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change the tags of the volume `name`",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
     "/containers/{id}": {
       "delete": {
         "description": "Needs: Administrator of the machine",
@@ -6945,6 +9011,33 @@
           }
         },
         "summary": "Copy container `id` to `name`",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
+    "/containers/{id}/groups/forget": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Forget the groups where container `id` was",
         "tags": [
           "Containers"
         ]
@@ -7210,6 +9303,43 @@
           }
         },
         "summary": "Return container `id` to snapshot `name`",
+        "tags": [
+          "Containers"
+        ]
+      }
+    },
+    "/containers/{id}/tags": {
+      "put": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TagsOfBox"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change the tags of container `id`",
         "tags": [
           "Containers"
         ]
@@ -7738,6 +9868,213 @@
         ]
       }
     },
+    "/encryption": {
+      "get": {
+        "description": "Needs: Administrator of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "How this node opens its encrypted disks: `state` is `never`, `closed`, `open` or `lost`, and `no_tpm` says why the TPM cannot be used, or null ([more](ENCRYPTION.md))",
+        "tags": [
+          "Storage and networks"
+        ]
+      },
+      "post": {
+        "description": "Needs: Administrator, only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewEncryption"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Choose how this node opens its encrypted disks",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/encryption/learn": {
+      "post": {
+        "description": "Needs: Administrator, only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LearnKeys"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Open the disks that another node encrypted in `location`",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/encryption/open": {
+      "post": {
+        "description": "Needs: Administrator, only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpenDisks"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Open the encrypted disks of this node",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/encryption/opening": {
+      "put": {
+        "description": "Needs: Administrator, only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Opens"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change how this node opens its encrypted disks",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/encryption/recovery": {
+      "post": {
+        "description": "Needs: Administrator, only from the browser",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "See a new recovery key for the encrypted disks",
+        "tags": [
+          "Storage and networks"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator, only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Recovery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change the recovery key of the encrypted disks",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/encryption/recovery/try": {
+      "post": {
+        "description": "Needs: Administrator, only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Recovery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Try the recovery key of the encrypted disks",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
     "/fleet": {
       "get": {
         "description": "Needs: Viewer of all. Not from another node",
@@ -8041,7 +10378,35 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "The images that were uploaded to import, and those being converted",
+        "summary": "The images and backups of Proxmox VE that were uploaded to import, and those being converted",
+        "tags": [
+          "Images"
+        ]
+      }
+    },
+    "/imports/look": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {}
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "What there is in a backup of Proxmox VE and how much its disks may take, from its beginning, before uploading the rest",
         "tags": [
           "Images"
         ]
@@ -8240,6 +10605,15 @@
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "Kept even if it is shorter than its own header says. With the right `sha256` it is not needed.",
+            "in": "query",
+            "name": "as_it_is",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -8557,6 +10931,142 @@
         ]
       }
     },
+    "/networks/captures": {
+      "get": {
+        "description": "Needs: Administrator of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The captures of what goes by the card of a machine, which delete themselves after an hour",
+        "tags": [
+          "Storage and networks"
+        ]
+      },
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewCapture"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Captures what goes by the card of a machine on a network, up to 300 seconds and 100 MiB. Only the headers, unless `whole` is asked for: whole packets can hold passwords",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/networks/captures/{capture}": {
+      "delete": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "capture",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Deletes it, and ends it if it goes on",
+        "tags": [
+          "Storage and networks"
+        ]
+      },
+      "get": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "capture",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "One that ended, as a pcap file",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/networks/captures/{capture}/stop": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "capture",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Ends it, and keeps what there is",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
     "/networks/confirm": {
       "post": {
         "description": "Needs: Administrator of all",
@@ -8591,6 +11101,108 @@
         ]
       }
     },
+    "/networks/drafts/{rule}": {
+      "delete": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "rule",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Throws the draft away",
+        "tags": [
+          "Storage and networks"
+        ]
+      },
+      "get": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "rule",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "For a wide rule: what was seen of its machines and what was not covered, narrow rules proposed from it, its draft, and what the draft would have stopped",
+        "tags": [
+          "Storage and networks"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "rule",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Drafted"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Writes the draft. It changes nothing in what may pass, and it is refused if it would let in something that the wide rule does not",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
     "/networks/explain": {
       "post": {
         "description": "Needs: Viewer of all",
@@ -8618,6 +11230,60 @@
           }
         },
         "summary": "Whether a machine may reach another one, and why",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/networks/follow": {
+      "post": {
+        "description": "Needs: Viewer of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Question"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Why what a machine sends does not arrive, or what is sent to it: each step, up to the first one that stops it. A step that the node cannot tell is `unknown`",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/networks/past": {
+      "get": {
+        "description": "Needs: Administrator of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The rules that there were until each change of the last 35 days, from the last one. To go back to them, change the networks as always",
         "tags": [
           "Storage and networks"
         ]
@@ -8674,6 +11340,152 @@
           }
         },
         "summary": "Undo the network change",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/networks/seen": {
+      "get": {
+        "description": "Needs: Administrator of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The networks of this node where who calls whom is kept for 35 days",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/networks/seen/{network}": {
+      "delete": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "network",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Deletes what was seen on the network. It cannot be brought back",
+        "tags": [
+          "Storage and networks"
+        ]
+      },
+      "get": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "network",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "What was seen on the network from this node, on which days, and what was not covered. Reading it is written in the audit log",
+        "tags": [
+          "Storage and networks"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "network",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Turn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Turns keeping it on or off. Off, what there is stays until its days pass",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/networks/services": {
+      "get": {
+        "description": "Needs: Viewer of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Services that several machines give together: where each one is, and which machines answer",
         "tags": [
           "Storage and networks"
         ]
@@ -8904,6 +11716,38 @@
           }
         },
         "summary": "Who talks to whom, and how much. It is counted from the first question until a minute after the last one",
+        "tags": [
+          "Storage and networks"
+        ]
+      }
+    },
+    "/networks/try": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Question"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Follows one real packet for up to 20 seconds, while somebody tries the connection: whether it leaves, which rule drops it, whether it arrives and what is answered",
         "tags": [
           "Storage and networks"
         ]
@@ -9510,7 +12354,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/Plan"
+                "$ref": "#/components/schemas/NewPlan"
               }
             }
           },
@@ -9524,7 +12368,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Which machines of the other site go on here, in what order and with which networks",
+        "summary": "Which machines of the other site go on here, in what order, with which networks, and how they are called here",
         "tags": [
           "Other sites"
         ]
@@ -9682,6 +12526,521 @@
         "summary": "Set the most that the machines with a tag have together, which makes it a project",
         "tags": [
           "Users and accounts"
+        ]
+      }
+    },
+    "/requests": {
+      "get": {
+        "description": "Needs: Viewer, with what they see",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "What whoever asks has asked for, and what they decide about, with its price. Also the machines that have an end",
+        "tags": [
+          "Catalogue"
+        ]
+      },
+      "post": {
+        "description": "Needs: Operator, with what they see, and only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Ask for a machine of a card. It is made at once if nobody has to approve it, and otherwise it waits up to 7 days. Not with a token nor from another node",
+        "tags": [
+          "Catalogue"
+        ]
+      }
+    },
+    "/requests/longer": {
+      "post": {
+        "description": "Needs: Operator, with what they see, and only from the browser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KeepLonger"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Ask for a later end for a machine, also once it has ended. Not with a token nor from another node",
+        "tags": [
+          "Catalogue"
+        ]
+      }
+    },
+    "/requests/price": {
+      "post": {
+        "description": "Needs: Operator, with what they see",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PriceAsked"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "What a card would cost in a month, and whether it fits in the project. What has no price is null, and it is said",
+        "tags": [
+          "Catalogue"
+        ]
+      }
+    },
+    "/requests/{request}": {
+      "delete": {
+        "description": "Needs: Operator, with what they see, and only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Take back what one asked for, while it waits",
+        "tags": [
+          "Catalogue"
+        ]
+      }
+    },
+    "/requests/{request}/approve": {
+      "post": {
+        "description": "Needs: Administrator, with what they see, and only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Approval"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Say yes to what somebody else asked for. It is made once, if they may still ask for it, their card is the same and it fits. Not with a token nor from another node",
+        "tags": [
+          "Catalogue"
+        ]
+      }
+    },
+    "/requests/{request}/refuse": {
+      "post": {
+        "description": "Needs: Administrator, with what they see, and only from the browser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Refusal"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Say no, with the reason that whoever asked reads. Not with a token nor from another node",
+        "tags": [
+          "Catalogue"
+        ]
+      }
+    },
+    "/setup": {
+      "get": {
+        "description": "Needs: Administrator of all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "How the node is set up, how it should be, since when it differs, and the change that waits to be confirmed",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/setup/back": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BackChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Put it back, by the `sum` of what was shown. It asks for the second factor, if there is one",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/setup/back/show": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ShowBack"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The change that would put a thing back as it was before Oxhive changed it",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/setup/confirm": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WaitingChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Keep the change that waits",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/setup/definition": {
+      "put": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NodeDefinition"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "What a site chooses: its servers of time (`ntp`) and of names (`dns`), and whether equal memory is kept once (`ksm`, null not to look at it)",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/setup/drop": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WaitingChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Undo the change that waits",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/setup/kept/{point}": {
+      "delete": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "point",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Tell again that it differs",
+        "tags": [
+          "The node"
+        ]
+      },
+      "put": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "point",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KeepSo"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Keep something as it is, with the reason. It counts only for the value `is`: if it changes, it is told again",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/setup/make": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MakeChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Make the change that was shown, by its `sum`. If it can cut the way to the node it undoes itself after `seconds` unless it is confirmed. It asks for the second factor, if there is one",
+        "tags": [
+          "The node"
+        ]
+      }
+    },
+    "/setup/show": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetupChoice"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The exact change that would repair those points, or that would leave the time zone `zone` for `time.zone`. It touches nothing",
+        "tags": [
+          "The node"
         ]
       }
     },
@@ -10783,6 +14142,38 @@
         ]
       }
     },
+    "/vms/{id}/actions": {
+      "get": {
+        "description": "Needs: Viewer of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "What the rules will do next with a machine",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
     "/vms/{id}/backups": {
       "post": {
         "description": "Needs: Operator of the machine",
@@ -11124,6 +14515,84 @@
           }
         },
         "summary": "The live screen and keyboard of the machine, over a WebSocket ([how](SCREEN.md))",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/copies": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewCopies"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Copy machine `id` as it is now to `name`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
+    "/vms/{id}/copies/separate": {
+      "post": {
+        "description": "Needs: Administrator of all",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Separate the copies of machine `id`",
         "tags": [
           "Machines"
         ]
@@ -11648,6 +15117,40 @@
         ]
       }
     },
+    "/vms/{id}/encrypt": {
+      "post": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Encrypt the disks of machine `id`",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
     "/vms/{id}/export": {
       "get": {
         "description": "Needs: Administrator of the machine",
@@ -11972,7 +15475,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "The template of a machine, or the machines linked to it",
+        "summary": "The template of a machine, or the machines linked to it; and the one that it was copied from while it ran, or the copies that share its disks",
         "tags": [
           "Machines"
         ]
@@ -12588,6 +16091,40 @@
         ]
       }
     },
+    "/vms/{id}/separate": {
+      "post": {
+        "description": "Needs: Administrator of the machine",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "Under way: ask for the task"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Separate machine `id` from the one that it was copied from",
+        "tags": [
+          "Machines"
+        ]
+      }
+    },
     "/vms/{id}/serial": {
       "get": {
         "description": "Needs: Operator of the machine",
@@ -13123,6 +16660,12 @@
   "tags": [
     {
       "name": "Machines"
+    },
+    {
+      "name": "Rules"
+    },
+    {
+      "name": "Catalogue"
     },
     {
       "name": "Containers"

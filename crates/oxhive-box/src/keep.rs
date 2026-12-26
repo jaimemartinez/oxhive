@@ -41,6 +41,9 @@ pub struct Order {
     /// One that already runs, whose keeper died.
     #[serde(default)]
     pub adopt: Option<Alive>,
+    /// The terminal of a system that is adopted comes in the standard input. Without it, nobody can read it any more.
+    #[serde(default)]
+    pub handed: bool,
 }
 
 /// A process that is not mistaken for another one with its number.
@@ -85,6 +88,15 @@ pub fn take_terminal(l: &UnixListener, limit: Duration) -> std::io::Result<File>
     recvmsg(&s, &mut [IoSliceMut::new(&mut [0; 256])], &mut extra, RecvFlags::CMSG_CLOEXEC)?;
     let fd = extra.drain().find_map(|m| if let RecvAncillaryMessage::ScmRights(mut f) = m { f.next() } else { None });
     fd.map(File::from).ok_or_else(late)
+}
+
+/// Another hold of the terminal that the process `keeper` reads, so that it does not go away with that process.
+pub fn console_of(keeper: u32) -> Option<File> {
+    use rustix::process::{Pid, PidfdFlags, PidfdGetfdFlags, pidfd_getfd, pidfd_open};
+    let is = |e: &std::fs::DirEntry| std::fs::read_link(e.path()).is_ok_and(|l| l.to_string_lossy().ends_with("ptmx"));
+    let number = std::fs::read_dir(format!("/proc/{keeper}/fd")).ok()?.flatten().find(is)?.file_name().to_str()?.parse().ok()?;
+    let process = pidfd_open(Pid::from_raw(keeper as i32)?, PidfdFlags::empty()).ok()?;
+    pidfd_getfd(&process, number, PidfdGetfdFlags::empty()).ok().map(File::from)
 }
 
 /// Bytes as they came, in two files that take turns. `base` is how many were in the ones that are gone,
@@ -226,21 +238,29 @@ pub fn main(order: &Order, unit: &str) -> anyhow::Result<()> {
         libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
         libc::setsid();
     }
-    told(&order.cell, "keeper.json", &Alive::of(std::process::id()))?;
     let over = Arc::new(AtomicBool::new(false));
     if let Some(a) = &order.adopt {
-        if !order.terminal {
-            let from = OpenOptions::new().read(true).write(true).open(order.cell.join("out"))?;
-            let (log, over) = (Log::open(&order.log, LOG)?, over.clone());
-            std::thread::spawn(move || follow(from, log, &over));
-        }
+        // First what it writes: with nothing to read, there is nobody in the place of the one that ended.
+        let from = match adopted(order) {
+            Ok(f) => f,
+            Err(e) => return Ok(told(&order.cell, "keeper.fault", &format!("what it writes cannot be read: {e:#}"))?),
+        };
+        told(&order.cell, "keeper.json", &Alive::of(std::process::id()))?;
+        let reader = from.map(|(from, log)| {
+            let over = over.clone();
+            std::thread::spawn(move || follow(from, log, &over))
+        });
         let short = Short::open(&order.group);
         while a.is() {
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(200));
         }
+        // What it wrote last is still on its way.
+        over.store(true, Ordering::Release);
+        let _ = reader.map(|r| r.join());
         // It is a child of somebody else, who is the one that knows its code.
         return Ok(told(&order.cell, "ended.json", &Ended { at: now(), out_of_memory: short.is_some_and(|s| s.just_now()), ..Ended::default() })?);
     }
+    told(&order.cell, "keeper.json", &Alive::of(std::process::id()))?;
     let (pid, reader) = match make(order, over.clone()) {
         Ok(x) => x,
         Err(e) => {
@@ -267,6 +287,17 @@ pub fn main(order: &Order, unit: &str) -> anyhow::Result<()> {
     let _ = reader.join();
     told(&order.cell, "ended.json", &ended)?;
     Ok(())
+}
+
+/// Where one that already runs writes, or nothing if it is a system whose terminal is lost.
+fn adopted(o: &Order) -> anyhow::Result<Option<(File, Log)>> {
+    use std::os::fd::AsFd;
+    let from = match (o.terminal, o.handed) {
+        (true, true) => File::from(std::io::stdin().as_fd().try_clone_to_owned()?),
+        (true, false) => return Ok(None),
+        (false, _) => OpenOptions::new().read(true).write(true).open(o.cell.join("out"))?,
+    };
+    Ok(Some((from, Log::open(&o.log, LOG)?)))
 }
 
 fn make(o: &Order, over: Arc<AtomicBool>) -> anyhow::Result<(u32, std::thread::JoinHandle<()>)> {

@@ -1,5 +1,5 @@
-//! With real pools, because pretending to be LVM would prove nothing. They run only if
-//! `OXHIVE_TEST_VOLUMES` is the socket of an `oxhive-volumes` that serves whoever runs the tests,
+//! With real pools, because pretending to be LVM would prove nothing. They run only when
+//! they are asked for: `OXHIVE_TEST_VOLUMES` is the socket of an `oxhive-volumes` that serves whoever runs the tests,
 //! with pools of at least 1 GiB called `oxt…` whose content does not matter.
 
 use super::super::super::backup::tests::Lab;
@@ -16,7 +16,7 @@ pub async fn labs() -> Vec<Volumed> {
 
 /// The small ones are to be filled: between 200 and 400 MiB.
 async fn labs_of(small: bool) -> Vec<Volumed> {
-    let Ok(socket) = std::env::var("OXHIVE_TEST_VOLUMES") else { return vec![] };
+    let socket = std::env::var("OXHIVE_TEST_VOLUMES").expect("OXHIVE_TEST_VOLUMES is the socket of oxhive-volumes");
     let mut all = vec![];
     for pool in client::ask::<Vec<Pool>>(socket.as_ref(), &Ask::Pools {}, PATIENCE).unwrap() {
         if pool.name.starts_with("oxt") && pool.name.contains("small") == small {
@@ -68,6 +68,7 @@ fn new_disk() -> NewDisk {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real pools, in OXHIVE_TEST_VOLUMES"]
 async fn a_disk_on_a_volume_is_a_disk() {
     for (lab, pool) in labs().await {
         let m = &lab.0;
@@ -103,12 +104,51 @@ async fn a_disk_on_a_volume_is_a_disk() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real pools, in OXHIVE_TEST_VOLUMES"]
+async fn an_encrypted_disk_on_a_volume() {
+    for (lab, _pool) in labs().await {
+        let m = &lab.0;
+        let paper = keys::tests::begin(m).await;
+        let settings = json!({ "name": "locked", "cores": 1, "memory_mib": 64, "networks": [] });
+        let disk = NewDisk { encrypted: Some(true), ..new_disk() };
+        let id = m.create(None, serde_json::from_value(settings).unwrap(), vec![disk]).await.unwrap();
+        // Its disk, and the keys of the location, of which nobody can say that nothing uses them.
+        let (keys, disks): (Vec<_>, Vec<_>) = volumes(m).await.into_iter().partition(|v| v.name.ends_with("-keys"));
+        assert_eq!((keys.len(), disks.len(), keys[0].size), (1, 1, oxhive_keys::place::VOLUME));
+        assert!(location(m).await["unused"].as_array().is_none_or(Vec::is_empty));
+        assert!(message(m.delete_unused("p", &keys[0].name)).await.contains("keys of the encrypted disks"));
+        m.start(id).await.unwrap();
+        keys::tests::guest(m, id, 0, "write -P 1 0 2M").await;
+        m.snapshot_create(id, "old").await.unwrap();
+        keys::tests::guest(m, id, 0, "write -P 2 1M 2M").await;
+        // Another, in the same volume of keys, while it runs.
+        m.add_disk(id, new_disk()).await.unwrap();
+        m.stop(id).await.unwrap();
+        assert_eq!(volumes(m).await.len(), 3);
+        keys::tests::holds(m, id, 0, &[(0, 1), (1, 2), (2, 2), (3, 0)]).await;
+        m.snapshot_rollback(id, "old").await.unwrap_err();
+        m.detach_disk(id, 1, true).await.unwrap();
+        m.delete_detached(id, 1).await.unwrap();
+        m.snapshot_rollback(id, "old").await.unwrap();
+        m.resize_disk(id, 0, 2).await.unwrap();
+        keys::tests::holds(m, id, 0, &[(0, 1), (1, 1), (2, 0)]).await;
+        // With only the paper and the volume.
+        let site = m.storage.site(Some("p")).unwrap();
+        let list = open_disk(&site.file(&keys[0].name), false).unwrap();
+        keys::tests::opens_elsewhere(&lab.1.join("elsewhere"), oxhive_keys::Place::Volume(&list), &paper, keys::head(&m.disk_file(&m.entry(id).unwrap().vm(), 0).unwrap()).unwrap().unwrap());
+        m.delete(id).await.unwrap();
+        assert_eq!(volumes(m).await.len(), 1, "the keys stay");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real pools, in OXHIVE_TEST_VOLUMES"]
 async fn a_new_volume_has_nothing_of_a_deleted_one() {
     for (lab, pool) in labs().await {
         let m = &lab.0;
         for value in [0xa5u8, 0x5a] {
             let site = m.storage.site(Some("p")).unwrap();
-            let new = m.allot(&m.vm_dir(100), 5, "secret", 1, Some("p")).await.unwrap();
+            let new = m.allot(&m.vm_dir(100), 5, "secret", 1, Some("p"), false).await.unwrap();
             let path = new.path.clone();
             let left = tokio::task::spawn_blocking(move || {
                 use std::io::{Read, Seek, SeekFrom, Write};
@@ -142,6 +182,7 @@ async fn a_new_volume_has_nothing_of_a_deleted_one() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real pools, in OXHIVE_TEST_VOLUMES"]
 async fn moves_to_and_from_folders() {
     for (lab, _) in labs().await {
         let m = &lab.0;
@@ -172,6 +213,7 @@ async fn moves_to_and_from_folders() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real pools, in OXHIVE_TEST_VOLUMES"]
 async fn copies_and_clones() {
     for (lab, _) in labs().await {
         let m = &lab.0;
@@ -208,12 +250,13 @@ async fn copies_and_clones() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real pools, in OXHIVE_TEST_VOLUMES"]
 async fn nothing_is_lost_or_deleted_by_itself() {
     for (lab, _) in labs().await {
         let m = lab.0.clone();
         m.add_disk(100, new_disk()).await.unwrap();
         // The server dies after creating one that no machine has yet.
-        std::mem::forget(m.allot(&m.vm_dir(100), 0, "half", 1, Some("p")).await.unwrap());
+        std::mem::forget(m.allot(&m.vm_dir(100), 0, "half", 1, Some("p"), false).await.unwrap());
         assert_eq!(volumes(&m).await.len(), 2);
         assert!(reopen(&lab).storage().await.iter().any(|l| l["name"] == "p" && l["problem"].as_str().is_some_and(|p| p.contains("another Oxhive"))));
         m.disconnect().await;
@@ -249,6 +292,7 @@ async fn nothing_is_lost_or_deleted_by_itself() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real pools, in OXHIVE_TEST_VOLUMES"]
 async fn goes_with_the_node_without_the_module() {
     for (lab, _) in labs().await {
         lab.0.add_disk(100, new_disk()).await.unwrap();
@@ -273,6 +317,7 @@ async fn goes_with_the_node_without_the_module() {
 /// All the devices belong to the same user, so only the confinement keeps them apart.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real pools, in OXHIVE_TEST_VOLUMES"]
 async fn a_confined_machine_reaches_its_volume_and_no_other() {
     use crate::confine::{Mode, sys::check_volume, tests::escape};
     for (lab, pool) in labs().await {
@@ -317,7 +362,7 @@ async fn a_confined_machine_reaches_its_volume_and_no_other() {
         assert!(!format!("{:?}", reach().await).contains(other_disk.to_str().unwrap()));
 
         // One that goes away, and a new one that gets its number while the first is still allowed.
-        let make = async |n: &str| m.allot(&m.vm_dir(100), 5, n, 1, Some("p")).await.unwrap();
+        let make = async |n: &str| m.allot(&m.vm_dir(100), 5, n, 1, Some("p"), false).await.unwrap();
         let old = make("old").await;
         let (tools, dir) = (&m.tools, lab.1.join("apart"));
         std::fs::create_dir_all(&dir).unwrap();
@@ -399,6 +444,7 @@ std::arch::global_asm!(
 /// knows why.
 #[cfg(target_arch = "x86_64")]
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real pools, in OXHIVE_TEST_VOLUMES"]
 async fn a_full_pool_pauses_the_machine() {
     unsafe extern "C" {
         static oxhive_test_writer: u8;
@@ -421,7 +467,7 @@ async fn a_full_pool_pauses_the_machine() {
         let out = std::process::Command::new("qemu-io").args(["-f", "qcow2", "-c", &format!("write -s {} 0 512", raw.display())]).arg(disk).output().unwrap();
         assert!(out.status.success(), "{out:?}");
         // Something else that takes up room, to be deleted later.
-        let ballast = m.allot(&m.vm_dir(id), 7, "ballast", 1, Some("p")).await.unwrap();
+        let ballast = m.allot(&m.vm_dir(id), 7, "ballast", 1, Some("p"), false).await.unwrap();
         let path = ballast.path.clone();
         tokio::task::spawn_blocking(move || {
             use std::io::Write;
@@ -446,7 +492,7 @@ async fn a_full_pool_pauses_the_machine() {
         until_paused().await;
         let first = at().await;
         let l = location(&m).await;
-        assert!(l["problem"].is_null() && l["warnings"].to_string().contains("0 GiB are free"), "{l}");
+        assert!(l["problem"].is_null() && l["warnings"].to_string().contains(" are free. When it fills up"), "{l}");
         let why = fault(&m.entry(id).unwrap().vm(), &m.entry(id).unwrap().qmp("query-block", None).await.unwrap(), false, vec![]).unwrap().text;
         assert!(why.contains("no space left in location p for disk 0"), "{why}");
 
@@ -464,9 +510,9 @@ async fn a_full_pool_pauses_the_machine() {
         e.qmp("quit", None).await.ok();
         m.stop(id).await.ok();
         let file = m.disk_file(&e.vm(), 0).unwrap();
-        m.length(&file).await.unwrap();
+        m.length(0, &file).await.unwrap();
         let out = lab.1.join("out.raw");
-        qemu::img(&m.tools, ["convert".as_ref(), "-O".as_ref(), "raw".as_ref(), file.as_os_str(), out.as_os_str()]).await.unwrap();
+        qemu::img(&m.tools, ["convert".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-O".as_ref(), "raw".as_ref(), file.as_os_str(), out.as_os_str()]).await.unwrap();
         use std::os::unix::fs::FileExt;
         let f = File::open(&out).unwrap();
         let mut buf = vec![0; 127 * 512];

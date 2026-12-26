@@ -131,6 +131,12 @@ impl Trials {
         write_atomic(&self.dir.join("results.json"), &serde_json::to_vec(r)?)
     }
 
+    /// The next one with its number has not been tested.
+    pub(super) fn forget_machine(&self, id: u32) -> anyhow::Result<()> {
+        let mut r = self.results.lock().unwrap();
+        if r.machines.remove(&id).is_some() { self.save(&r) } else { Ok(()) }
+    }
+
     fn screen(&self, backup: &str) -> PathBuf {
         self.dir.join(format!("{backup}.png"))
     }
@@ -376,7 +382,7 @@ impl Manager {
         let free = {
             let mut sys = self.sys.lock().unwrap();
             sys.refresh_memory();
-            sys.available_memory()
+            crate::process::memory(&sys).1
         };
         if free < (vm.settings.memory_mib.min(MAX_MEMORY_MIB) << 20) + SPARE_MEMORY {
             return Err(Error::conflict("There is not enough free memory on this node"));
@@ -396,7 +402,7 @@ impl Manager {
         vm.settings.memory_mib = vm.settings.memory_mib.min(MAX_MEMORY_MIB);
         vm.settings.cores = vm.settings.cores.min(MAX_CORES);
         vm.settings.validate().map_err(|e| anyhow::anyhow!(e.message))?;
-        vm.shape = (vm.settings.arch() != Arch::Aarch64).then(Shape::new);
+        vm.shape = (vm.settings.arch() != Arch::Aarch64).then(|| Shape::new(vm.ports()));
         vm.detached.clear();
 
         // Declared before the machine, so that it is deleted after closing it. If we die, the
@@ -432,7 +438,8 @@ impl Manager {
             a.extend(["-action", "reboot=shutdown,shutdown=pause,panic=pause", "-device", "pvpanic-pci"].map(String::from));
             a
         };
-        let mut q = self.launch_helper_with(&self.tools.of(vm.settings.arch()), &dir.0, &reach::machine(&vm, &dir.0, &drives, &self.iso_dir(), code, &accel)?, args).await?;
+        let keys: Vec<_> = drives.iter().enumerate().filter_map(|(i, d)| Some((qemu::key_name(&qemu::disk_name(&vm, i)), d.key.clone()?))).collect();
+        let mut q = self.launch_helper_with(&self.tools.of(vm.settings.arch()), &dir.0, &reach::machine(&vm, &dir.0, &drives, &self.iso_dir(), code, &accel)?, &keys, args).await?;
         let mut witness = Witness { expected: b.meta.config[AT_REST] == true, ..Default::default() };
         #[cfg(test)]
         {
@@ -600,6 +607,7 @@ mod tests {
     /// It is tried in the data folder, whatever the pool has.
     #[cfg(all(target_arch = "x86_64", unix))]
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs real pools, in OXHIVE_TEST_VOLUMES"]
     async fn a_backup_of_a_volume_starts_too() {
         for (lab, _) in storage::labs().await {
             lab.0.move_disk(100, 0, Some("p".into())).await.unwrap();
@@ -668,6 +676,23 @@ mod tests {
         again.delete_backup(Place::First, good.clone()).await.unwrap();
         assert!(again.trial_state(&good).is_null() && again.trial_screen(&good).await.is_err());
         assert_eq!(std::fs::read_dir(lab.1.join("trials")).unwrap().count(), 4, "three pictures and the results");
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_backup_of_an_encrypted_machine_starts_too() {
+        let lab = Lab::new().await;
+        let m = &lab.0;
+        super::super::keys::tests::begin(m).await;
+        m.encrypt_disks(100).await.unwrap();
+        let id = backup_with(&lab, &system()).await;
+        m.try_with(id.clone(), SHORT).await.unwrap();
+        assert_eq!(m.trial_state(&id)["outcome"], "started");
+        only_the_machine(&lab).await;
+        // With its keys closed it says so, and not that the backup is bad.
+        let closed = Lab::open(&lab.1);
+        assert!(closed.try_with(id.clone(), SHORT).await.unwrap_err().message.contains("are closed"));
+        assert_eq!(closed.trial_state(&id)["outcome"], "unfinished");
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -747,6 +772,10 @@ mod tests {
         assert!(lab.0.next_trial().await.unwrap().is_some());
         tested(8, Outcome::Started);
         assert!(lab.0.next_trial().await.unwrap().is_some());
+        // The next one with its number does not come already tested.
+        tested(3, Outcome::Started);
+        lab.0.delete(100).await.unwrap();
+        assert!(lab.0.trials.results.lock().unwrap().machines.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]

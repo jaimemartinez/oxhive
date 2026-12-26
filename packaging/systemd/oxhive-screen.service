@@ -2,6 +2,8 @@
 [Unit]
 Description=Oxhive address on the console
 After=network.target
+# However many times it fell, or was started again by hand, it is not given up.
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec

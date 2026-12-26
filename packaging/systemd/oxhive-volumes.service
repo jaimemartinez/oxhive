@@ -7,6 +7,8 @@ Documentation=file:///usr/share/doc/oxhive/README.md
 After=local-fs.target zfs.target lvm2-monitor.service blk-availability.service
 Before=oxhive.service
 ConditionPathExists=/etc/oxhive/volumes.toml
+# However many times it fell, or was started again by hand, it is not given up.
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec

@@ -67,7 +67,7 @@ impl Core {
     pub fn want(&self, id: u32, wanted: Wanted) -> Result<Say, String> {
         self.edit(id, |m| {
             m.wanted = wanted;
-            (m.gave_up, m.attempts) = (false, 0);
+            (m.gave_up, m.attempts, m.locked) = (false, 0, None);
             m.avoid.clear();
             m.note = if wanted == Wanted::Running { "a person asked for it to run" } else { "a person asked for it to be off" }.into();
         })
@@ -153,6 +153,9 @@ impl Core {
     fn warnings(&self, now: Ms) -> Vec<String> {
         let mut v: Vec<_> = self.abstainers().map(|n| format!("{n} is in the cluster but does not vote yet: start it, or wait for it to catch up")).collect();
         v.extend(self.no_node_to_spare(now));
+        for (id, (m, _)) in self.machines.iter().filter(|(_, (m, _))| m.locked == Some(Locked::Long)) {
+            v.push(format!("{} ({id}) does not start: its network drive has refused its disk for more than 5 minutes. Another program may have it open: look for it on the nodes that use that drive", m.name));
+        }
         v
     }
 
@@ -239,6 +242,8 @@ impl Core {
             w.clone()
         } else if m.wanted == Wanted::Stopped {
             if m.note.is_empty() { "it is off, as asked".into() } else { m.note.clone() }
+        } else if m.locked.is_some() {
+            m.note.clone()
         } else if homeless {
             match self.world(now).place(Key::Protected(id), &self.s, &|n| self.says_yes(id, n)) {
                 Ok(_) => format!("waiting to be assigned to a node: {}", m.note),

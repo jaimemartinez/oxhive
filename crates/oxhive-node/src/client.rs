@@ -1,14 +1,19 @@
 //! The side of the VM manager. It blocks, for no longer than `limit`.
 
 use crate::proto::{Ask, Fault, Result};
-use serde::de::DeserializeOwned;
+use serde::{Serialize, de::DeserializeOwned};
 use std::path::Path;
 use std::time::Duration;
 
-const NOT_RUNNING: &str = "the service that reads the node (oxhive-node) is not running";
+const READER: &str = "the service that reads the node (oxhive-node)";
 
-#[cfg(unix)]
 pub fn ask<T: DeserializeOwned>(socket: &Path, ask: &Ask, limit: Duration) -> Result<T> {
+    ask_to(READER, socket, ask, limit)
+}
+
+/// The same to another service like it, which `who` names for people.
+#[cfg(unix)]
+pub fn ask_to<T: DeserializeOwned>(who: &str, socket: &Path, ask: &impl Serialize, limit: Duration) -> Result<T> {
     use crate::proto::MAX_ANSWER;
     use std::io::{ErrorKind, Read, Write};
     let talk = || {
@@ -24,16 +29,16 @@ pub fn ask<T: DeserializeOwned>(socket: &Path, ask: &Ask, limit: Duration) -> Re
     };
     let out = talk().map_err(|e| {
         Fault::Absent(match e.kind() {
-            ErrorKind::NotFound | ErrorKind::ConnectionRefused => NOT_RUNNING.into(),
-            ErrorKind::WouldBlock | ErrorKind::TimedOut => "the service that reads the node (oxhive-node) does not answer".into(),
-            _ => format!("cannot talk to the service that reads the node (oxhive-node): {e}"),
+            ErrorKind::NotFound | ErrorKind::ConnectionRefused => format!("{who} is not running"),
+            ErrorKind::WouldBlock | ErrorKind::TimedOut => format!("{who} does not answer"),
+            _ => format!("cannot talk to {who}: {e}"),
         })
     })?;
     // It ends without a word if it dies halfway or does not know who we are.
-    serde_json::from_slice::<Result<T>>(&out).map_err(|_| Fault::Absent("the service that reads the node (oxhive-node) did not give a complete answer".into()))?
+    serde_json::from_slice::<Result<T>>(&out).map_err(|_| Fault::Absent(format!("{who} did not give a complete answer")))?
 }
 
 #[cfg(not(unix))]
-pub fn ask<T: DeserializeOwned>(_: &Path, _: &Ask, _: Duration) -> Result<T> {
-    Err(Fault::Absent(NOT_RUNNING.into()))
+pub fn ask_to<T: DeserializeOwned>(who: &str, _: &Path, _: &impl Serialize, _: Duration) -> Result<T> {
+    Err(Fault::Absent(format!("{who} is not running")))
 }
