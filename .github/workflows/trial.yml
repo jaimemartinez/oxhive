@@ -1,0 +1,81 @@
+# What the trials with separate servers have in common (packaging/trial/servers.py). Oxhive is built once. Then the trial is rehearsed: all its steps
+# with little waiting, to see that the trial itself is right. Only if that is good is the whole one done, with the same package.
+# Both can be shared out among several computers, by parts.
+# In a branch with `rehearse` in its name, only the rehearsal.
+name: trial
+on:
+  workflow_call:
+    inputs:
+      trial: { type: string, required: true, description: "The name of its file, without .py" }
+      arguments: { type: string, default: "", description: "Besides the package and the image" }
+      packages: { type: string, default: "", description: "Of Ubuntu, besides what all of them need" }
+      also: { type: string, default: "", description: "What is done after building, and leaves its files in /var/tmp/now" }
+      parts: { type: string, default: '[""]', description: "Groups of parts, each one in a computer of its own: [\"one,two\", \"three\"]" }
+      minutes: { type: number, default: 200, description: "The most that the whole one may last" }
+permissions:
+  contents: read
+env:
+  RUST: 1.100.1
+  AT: https://cloud.debian.org/images/cloud/trixie/latest
+  IMAGE: debian-13-generic-amd64.qcow2
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v5
+        with: { fetch-depth: 0 }
+      - name: The trials name nothing that does not exist
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy pyflakes3
+          python3 -m compileall -q packaging/trial
+          if pyflakes3 packaging/trial/*.py | grep -E 'undefined|before assignment|redefinition'; then exit 1; fi
+          python3 packaging/trial/names.py packaging/trial/*.py
+          for f in packaging/trial/*.mjs; do node --check "$f"; done
+      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+      - run: |
+          cargo build --release --locked
+          packaging/build-deb.sh --version "0.1.0+$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y%m%d.%H%M%S)" --out /var/tmp/now
+      - run: ${{ inputs.also }}
+        if: inputs.also != ''
+      - uses: actions/upload-artifact@v5
+        with: { name: "${{ inputs.trial }}-package", path: /var/tmp/now, if-no-files-found: error, retention-days: 5 }
+
+  rehearse:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix: { parts: "${{ fromJSON(inputs.parts) }}" }
+    steps: &steps
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: 22 }
+      - uses: actions/download-artifact@v6
+        with: { name: "${{ inputs.trial }}-package", path: /var/tmp/now }
+      - run: sudo apt-get update -q && sudo apt-get install -qy qemu-system-x86 qemu-utils genisoimage nftables openssh-client binutils ${{ inputs.packages }}
+      - name: The image of Debian for the cloud, checked with its list
+        run: |
+          mkdir -p /var/tmp/images && cd /var/tmp/images
+          curl -fsSLO --retry 5 $AT/$IMAGE
+          curl -fsSL --retry 5 $AT/SHA512SUMS | grep " $IMAGE$" | sha512sum -c
+      - run: >
+          sudo env "PATH=$PATH" SHOTS="$PWD/shots" python3 packaging/trial/${{ inputs.trial }}.py --deb /var/tmp/now/oxhive_*_amd64.deb
+          --image /var/tmp/images/$IMAGE ${{ inputs.arguments }}
+          ${{ matrix.parts && format('--only {0}', matrix.parts) || '' }} ${{ github.job == 'rehearse' && '--rehearse' || '' }}
+      - run: sudo chmod -R a+rX /var/tmp/oxhive-servers || true
+        if: ${{ !cancelled() }}
+      - uses: actions/upload-artifact@v5
+        if: ${{ !cancelled() }}
+        with: { name: "${{ inputs.trial }}-${{ github.job }}-${{ strategy.job-index }}", path: "shots\n/var/tmp/oxhive-servers/**/logs", if-no-files-found: ignore }
+
+  whole:
+    needs: rehearse
+    if: ${{ !contains(github.ref_name, 'rehearse') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.minutes }}
+    strategy:
+      fail-fast: false
+      matrix: { parts: "${{ fromJSON(inputs.parts) }}" }
+    steps: *steps

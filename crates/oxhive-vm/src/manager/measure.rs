@@ -241,7 +241,8 @@ impl Manager {
             sys.refresh_memory();
             let since = |t: Instant| (now - t <= STALE).then(|| (now - t).as_secs_f64());
             if let Some(secs) = last.and_then(since) {
-                let (cpu, memory) = (busy.percent(), sys.used_memory());
+                let (total, free) = crate::process::memory(&sys);
+                let (cpu, memory) = (busy.percent(), total - free);
                 self.meter.now.lock().unwrap().usage = Some((now, cpu, memory));
                 self.meter.history.add(wall, &[(Cpu, cpu.clamp(0.0, 100.0).into(), secs), (Memory, memory as f64, secs)]);
             }

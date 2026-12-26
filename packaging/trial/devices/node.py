@@ -92,7 +92,9 @@ files = [os.readlink(f) for f in glob.glob(f"/proc/{pid}/fd/*")]
 check(len({f for f in files if "/dev/bus/usb" in f}) == 1, "QEMU has one device open")
 e = api.task("POST", "/vms/101/devices", {"device": a["serial"]})
 check(e and "machine 100" in e, "another machine cannot have it:", e)
-check(wrote("bios", "one") and driver("OX1234") is None, "it started from the drive, and wrote in it")
+w, d = wrote("bios", "one"), driver("OX1234")
+# usbfs is QEMU, once what started uses the drive.
+check(w and d in (None, "usbfs"), "it started from the drive, and wrote in it:", w, d)
 
 print("--- unplugged and plugged in")
 outside("device_del one")
@@ -154,7 +156,9 @@ def with_firmware(id, firmware):
 def with_settings(id, **new):
     return api.task("PUT", f"/vms/{id}", view(id)["settings"] | new)
 check(with_firmware(100, "uefi") is None and api.task("POST", "/vms/100/power/start") is None and state() == "attached", "it starts")
-check(wrote("uefi", "one") and driver("OX1234") is None, "it started from the drive, and wrote in it")
+w, d = wrote("uefi", "one"), driver("OX1234")
+# usbfs is QEMU, once what started uses the drive.
+check(w and d in (None, "usbfs"), "it started from the drive, and wrote in it:", w, d)
 check(api.task("POST", "/vms/100/power/stop") is None and with_firmware(100, "bios") is None, "off")
 
 print("--- with a system in its disk")

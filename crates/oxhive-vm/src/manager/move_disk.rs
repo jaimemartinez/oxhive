@@ -125,6 +125,11 @@ impl Manager {
 
     /// `location` is none for the data folder.
     pub async fn move_disk(self: &Arc<Self>, id: u32, number: usize, location: Option<String>) -> Result<()> {
+        self.move_disk_knowing(id, number, location, false).await
+    }
+
+    /// `risk`: also if it is not known whether its QEMU can lose a write. See `flaws`.
+    pub async fn move_disk_knowing(self: &Arc<Self>, id: u32, number: usize, location: Option<String>, risk: bool) -> Result<()> {
         // One full copy at a time, so as not to saturate the disks of the node.
         let _turn = self.copy_turn.lock().await;
         let e = self.entry(id)?;
@@ -132,6 +137,7 @@ impl Manager {
         e.require_idle()?;
         e.require_awake()?;
         self.require_unlinked(id)?;
+        self.require_no_copies(&e.vm())?;
         self.require_unshared(&e)?;
         self.release(&e).await?;
         let vm = e.vm();
@@ -139,6 +145,9 @@ impl Manager {
         let source = self.disk_file(&vm, index)?;
         if vm.disks[index].place.as_ref().map(|p| &p.location) == location.as_ref() {
             return Err(Error::bad("The disk is already there"));
+        }
+        if e.runtime().is_some() {
+            self.require_sound(&e, risk).await?;
         }
         self.drive(number, source.clone()).await?;
         let base = match &vm.disks[index].place {
@@ -177,7 +186,7 @@ impl Manager {
 
     async fn copy_stopped(&self, source: &Path, target: &Path, len: u64, busy: &Arc<Busy>) -> Result<()> {
         // It refuses if another QEMU, maybe in another computer, is writing to it.
-        qemu::img(&self.tools, ["info".as_ref(), source.as_os_str()]).await?;
+        qemu::img(&self.tools, ["info".as_ref(), "-f".as_ref(), "qcow2".as_ref(), source.as_os_str()]).await?;
         let (from, to, b) = (source.to_path_buf(), target.to_path_buf(), busy.clone());
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || drop(tx.send(copy_file(&from, &to, len, &b))));
@@ -442,7 +451,7 @@ mod tests {
         async fn holds(&self, disk: usize, wanted: &[(usize, u8)]) {
             let raw = self.root.0.join("contents.raw");
             let file = self.file(&self.lab.0, disk);
-            qemu::img(&self.lab.0.tools, ["convert".as_ref(), "-O".as_ref(), "raw".as_ref(), file.as_os_str(), raw.as_os_str()]).await.unwrap();
+            qemu::img(&self.lab.0.tools, ["convert".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-O".as_ref(), "raw".as_ref(), file.as_os_str(), raw.as_os_str()]).await.unwrap();
             let mut f = File::open(&raw).unwrap();
             let mut buf = vec![0; 1 << 20];
             for (at, value) in wanted {
@@ -508,7 +517,7 @@ mod tests {
             assert_eq!(m.links(100).await.unwrap()["machines"], json!([linked]));
             let file = m.disk_file(&m.entry(linked).unwrap().vm(), 0).unwrap();
             assert!(std::fs::metadata(&file).unwrap().len() < 1 << 20, "it only stores differences");
-            qemu::img(&m.tools, ["compare".as_ref(), d.file(&m, 0).as_os_str(), file.as_os_str()]).await.unwrap();
+            qemu::img(&m.tools, ["compare".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-F".as_ref(), "qcow2".as_ref(), d.file(&m, 0).as_os_str(), file.as_os_str()]).await.unwrap();
         }
     }
 
@@ -631,7 +640,7 @@ mod tests {
         m.stop(id).await.unwrap();
         let file = |id: u32| m.disk_file(&m.entry(id).unwrap().vm(), 0).unwrap();
         assert!(std::fs::metadata(file(id)).unwrap().len() < 1 << 20, "it only stores differences");
-        qemu::img(&m.tools, ["compare".as_ref(), file(id).as_os_str(), file(full).as_os_str()]).await.unwrap();
+        qemu::img(&m.tools, ["compare".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-F".as_ref(), "qcow2".as_ref(), file(id).as_os_str(), file(full).as_os_str()]).await.unwrap();
         assert_eq!((d.count("a").await, d.count("b").await), (1, 0));
     }
 
@@ -796,9 +805,14 @@ mod tests {
 
     /// Waits until the guest has written this much.
     async fn until_written(m: &Manager, sectors: u32) {
-        let deadline = Instant::now() + Duration::from_secs(180);
-        while writes(m).await < sectors.into() {
-            assert!(Instant::now() < deadline, "it does not go on: {}", writes(m).await);
+        // However slow it is, as long as it goes on.
+        let (mut had, mut since) = (writes(m).await, Instant::now());
+        while had < sectors.into() {
+            let now = writes(m).await;
+            if now != had {
+                (had, since) = (now, Instant::now());
+            }
+            assert!(since.elapsed() < Duration::from_secs(60), "it does not go on: {had}");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -806,7 +820,7 @@ mod tests {
     /// With the machine stopped: nothing the guest wrote is missing.
     async fn check_guest(d: &Drives) {
         let raw = d.root.0.join("boot.raw");
-        qemu::img(&d.lab.0.tools, ["convert".as_ref(), "-O".as_ref(), "raw".as_ref(), d.file(&d.lab.0, 0).as_os_str(), raw.as_os_str()]).await.unwrap();
+        qemu::img(&d.lab.0.tools, ["convert".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-O".as_ref(), "raw".as_ref(), d.file(&d.lab.0, 0).as_os_str(), raw.as_os_str()]).await.unwrap();
         let mut start = vec![0; (SECTORS as usize + 1) * 512];
         File::open(&raw).unwrap().read_exact(&mut start).unwrap();
         std::fs::remove_file(raw).unwrap();

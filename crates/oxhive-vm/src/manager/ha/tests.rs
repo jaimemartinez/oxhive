@@ -26,6 +26,13 @@ pub(super) async fn meanwhile(data: &Path) {
     }
 }
 
+/// Data folders whose disks count as being on a network drive.
+static FAR: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
+
+pub(super) fn is_far(data: &Path) -> bool {
+    FAR.lock().unwrap().iter().any(|d| d == data)
+}
+
 impl Pair {
     /// Machine 100 is on `a`, with its disk in the location that `b` calls by another name.
     async fn new(firmware: &str) -> Self {
@@ -211,6 +218,35 @@ async fn it_never_starts_a_suspended_machine_without_its_memory() {
     assert!(e.went_on().is_some() && !e.is_suspended() && !state.exists());
 }
 
+/// With the words of a real QEMU: if a new version changes them, this fails.
+#[tokio::test]
+async fn a_disk_that_another_has_open_is_told_apart() {
+    let p = Pair::new("bios").await;
+    let (m, id, soon) = (&p.a, p.identity(), || guard::now() + 60_000);
+    let e = m.entry(VM).unwrap();
+    let file = m.disk_files(&e.vm()).unwrap().remove(0);
+    let mut other = tokio::process::Command::new(&m.tools.of(e.vm().settings.arch()).system);
+    other.args(["-machine", "pc", "-accel", "tcg", "-S", "-nodefaults", "-display", "none", "-qmp", "stdio", "-drive"]);
+    other.arg(format!("file={},format=qcow2,if=virtio", file.display()));
+    let mut other = other.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+    // It greets once it has opened everything.
+    let mut greeting = [0; 7];
+    tokio::io::AsyncReadExt::read_exact(other.stdout.as_mut().unwrap(), &mut greeting).await.unwrap();
+    let err = m.ha_start(VM, &id, 1, soon()).await.unwrap_err();
+    assert!(err.status == StatusCode::CONFLICT && err.message.contains("open in another program of this node"), "{err:?}");
+    FAR.lock().unwrap().push(m.data.clone());
+    let err = m.ha_start(VM, &id, 2, soon()).await.unwrap_err();
+    assert!(err.status == StatusCode::LOCKED && err.message.contains("locked in its network drive"), "{err:?}");
+    assert!(e.ha.locked.lock().unwrap().is_some() && !m.is_locked_out(VM) && is_off(m).await);
+    // As if it had been so for a while.
+    e.ha.locked.lock().unwrap().as_mut().unwrap().0 -= LOCK_LONG;
+    m.ha_start(VM, &id, 3, soon()).await.unwrap_err();
+    assert!(m.is_locked_out(VM));
+    other.kill().await.unwrap();
+    m.ha_start(VM, &id, 4, soon()).await.unwrap();
+    assert!(!m.is_locked_out(VM) && e.runtime().is_some());
+}
+
 #[tokio::test]
 async fn why_it_ended_is_told_apart() {
     let p = Pair::new("bios").await;
@@ -274,9 +310,14 @@ async fn another_node_takes_it_and_the_first_one_lets_go() {
     assert_eq!(told["yes"], true, "{told}");
 
     // Too early, and with a wrong clock: the lock of QEMU is what is left.
-    let early = p.b.ha_start(VM, &id, 2, guard::now() + 60_000).await;
-    assert!(p.b.entry(VM).is_ok_and(|e| e.runtime().is_none()), "{early:?}");
-    assert!(said(early).to_lowercase().contains("lock"));
+    FAR.lock().unwrap().push(p.b.data.clone());
+    let early = p.b.ha_start(VM, &id, 2, guard::now() + 60_000).await.unwrap_err();
+    let e = p.b.entry(VM).unwrap();
+    assert!(early.status == StatusCode::LOCKED && e.runtime().is_none(), "{early:?}");
+    // QEMU itself refused, because another one has the disk.
+    let log = std::fs::read_to_string(p.b.vm_dir(VM).join("qemu.log")).unwrap();
+    assert!(is_lock_refused(&log) && e.ha.locked.lock().unwrap().is_some(), "{early:?}: {log}");
+    assert!(p.a.entry(VM).unwrap().runtime().is_some(), "it was refused for something else");
 
     // Nobody renews: `a` loses it by itself.
     until("ended", async || is_off(&p.a).await).await;
@@ -305,6 +346,39 @@ async fn another_node_takes_it_and_the_first_one_lets_go() {
     // Without protection nobody else may start it.
     p.a.ha_free(VM, None, 4).await.unwrap();
     until("withdrawn", async || p.b.ha_can_start(VM, &id).await["yes"] == false).await;
+}
+
+/// Nobody can ask a node that died, so its rules are where the others look for the machine.
+#[tokio::test]
+async fn the_rules_of_a_machine_are_known_when_its_node_has_died() {
+    use oxhive_backup::retention::Keep;
+    let p = Pair::new("bios").await;
+    let id = p.identity();
+    let (backups, snapshots) = (OwnRule { keep: Keep::last(9), protect_days: Some(20) }, |h| SnapshotRule { every_hours: Some(h), keep: Keep::last(5) });
+    let own = |m: &Manager| json!([m.own_rules().get(&VM), m.snapshot_rules_view().unwrap()["own"][VM.to_string()]]);
+    p.a.set_own_rule(VM, Some(backups.clone())).unwrap();
+    p.a.start(VM).await.unwrap();
+    p.a.ha_extend(VM, None, 1, guard::now() + 6_000).await.unwrap();
+    // Also what is decided later, while it runs.
+    p.a.set_own_snapshot_rule(VM, Some(snapshots(2))).unwrap();
+    until("ended", async || is_off(&p.a).await).await;
+    p.b.ha_start(VM, &id, 2, guard::now() + 60_000).await.unwrap();
+    assert_eq!(own(&p.b), json!([backups, snapshots(2)]));
+
+    // The first one comes back, and keeps nothing of what is not its own.
+    p.a.check_owner(&p.a.entry(VM).unwrap()).await;
+    assert!(p.a.entry(VM).is_err());
+    for f in ["backup-rules.json", "snapshot-rules.json"] {
+        let v: Value = serde_json::from_slice(&std::fs::read(p.a.data.join(f)).unwrap()).unwrap();
+        assert_eq!(v["machines"], json!({}), "{f}");
+    }
+    // What was changed on the other one is what comes back.
+    p.b.set_own_rule(VM, None).unwrap();
+    p.b.set_own_snapshot_rule(VM, Some(snapshots(3))).unwrap();
+    until("told", async || p.b.entry(VM).unwrap().ha.copied.lock().await.as_ref().is_some_and(|s| s.contains("\"every_hours\":3"))).await;
+    p.b.ha_stop(VM, None, 2).await.unwrap();
+    p.a.ha_start(VM, &id, 3, guard::now() + 60_000).await.unwrap();
+    assert_eq!(own(&p.a), json!([null, snapshots(3)]));
 }
 
 /// What QEMU says that the processor has, for each thing that Windows looks for.

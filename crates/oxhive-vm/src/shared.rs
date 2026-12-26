@@ -366,6 +366,15 @@ impl Definition {
         Ok(new)
     }
 
+    /// Its groups without those cards. A group that is left empty stays, because the rules name it.
+    pub fn without(&self, macs: &BTreeSet<String>) -> Definition {
+        let mut new = self.clone();
+        for g in &mut new.groups {
+            g.macs.retain(|m| !macs.contains(m));
+        }
+        new.after(&[self])
+    }
+
     /// Ends a conflict: `self` stays, and both nodes see it as the one that follows theirs.
     pub fn settled(&self, other: &Definition) -> Definition {
         let mut new = self.clone();

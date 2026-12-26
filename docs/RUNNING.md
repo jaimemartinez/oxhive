@@ -31,7 +31,7 @@ is written on a disk is lost on the way.
 | More processors, up to 4 times those it started with | On Linux nodes | It has to turn them on |
 | More memory, up to 4 times what it started with (or 8 GiB more), and back down to that | On Linux nodes | Yes |
 | Fewer processors, less memory than it started with | At its next start | |
-| Priority and limits ([how](RESOURCES.md)) | Yes | No |
+| Priority, guarantees and limits ([how](RESOURCES.md)) | Yes | No |
 | Firmware, order of start | At its next start | |
 
 The settings dialog asks the node (`POST /vms/{id}/changes/check`) and shows two lists, "Now" and
@@ -76,8 +76,9 @@ with VirtIO drivers as old as that, does not see them: SATA is there for its dis
 ## Processors and memory
 
 A machine starts with room to grow: free places for processors, and a `virtio-mem` device that holds
-nothing until it is asked for. Neither goes over what the node has. Memory given later can be taken
-back; what it started with cannot.
+nothing until it is asked for. Neither goes over what the node has. It is only a place: a machine
+moves with it to a node with less memory than that, and there it can be given what is free. Memory
+given later can be taken back; what it started with cannot.
 
 On a node set to never promise more memory than it has (`vm.overcommit_memory=2`), that room would be
 taken from the other machines before anybody used it. There machines start without it, and more memory

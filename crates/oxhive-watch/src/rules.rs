@@ -2,7 +2,7 @@
 //! could not look at: an alert without data is neither raised nor ended.
 
 use crate::config::Rules;
-use crate::source::{Feed, Observation, Reading};
+use crate::source::{Container, Ended, Feed, Notice, Observation, Reading};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub enum Rule {
     VmStopped,
     VmMemory,
+    ContainerStopped,
+    ContainerSpace,
     DiskSpace,
     Backup,
     BackupStore,
@@ -22,6 +24,8 @@ pub enum Rule {
     Audit,
     DriveFailing,
     DriveWorn,
+    Scheduled,
+    Qemu,
     NoData,
 }
 
@@ -39,13 +43,15 @@ pub struct Spec {
 }
 
 impl Rule {
-    pub const ALL: [Rule; 14] = [Rule::VmStopped, Rule::VmMemory, Rule::DiskSpace, Rule::Backup, Rule::BackupStore, Rule::Attack, Rule::Module, Rule::Node, Rule::Cluster, Rule::ClusterDisk, Rule::Audit, Rule::DriveFailing, Rule::DriveWorn, Rule::NoData];
+    pub const ALL: [Rule; 18] = [Rule::VmStopped, Rule::VmMemory, Rule::ContainerStopped, Rule::ContainerSpace, Rule::DiskSpace, Rule::Backup, Rule::BackupStore, Rule::Attack, Rule::Module, Rule::Node, Rule::Cluster, Rule::ClusterDisk, Rule::Audit, Rule::DriveFailing, Rule::DriveWorn, Rule::Scheduled, Rule::Qemu, Rule::NoData];
 
     pub fn spec(self) -> Spec {
         let (name, label, critical, hold, clear) = match self {
             Rule::VmStopped => ("vm_stopped", "Machine stopped without being asked to", true, 30, 30),
             // The machine may be back in seconds, and it is the same again an hour later.
             Rule::VmMemory => ("vm_memory", "Machine stopped for its memory", true, 0, 0),
+            Rule::ContainerStopped => ("container_stopped", "Container ended or does not stay up", true, 60, 60),
+            Rule::ContainerSpace => ("container_space", "Disk or volume of a container almost full", true, 300, 600),
             Rule::DiskSpace => ("disk_space", "Disk space running out", true, 300, 600),
             Rule::Backup => ("backup", "Backup missing or damaged", false, 60, 60),
             Rule::BackupStore => ("backup_store", "Backups cannot be read", false, 60, 60),
@@ -57,6 +63,9 @@ impl Rule {
             Rule::Audit => ("audit", "Audit log cannot be written", true, 60, 60),
             Rule::DriveFailing => ("drive_failing", "Drive about to fail", true, 0, 3600),
             Rule::DriveWorn => ("drive_worn", "Drive wearing out", false, 60, 3600),
+            Rule::Scheduled => ("scheduled", "Scheduled action not done", false, 0, 60),
+            // A server that has just started has not asked it to its machines yet.
+            Rule::Qemu => ("qemu", "QEMU with a fault that loses data", false, 60, 300),
             Rule::NoData => ("no_data", "No data to watch", true, 120, 30),
         };
         Spec { name, label, critical, hold, clear }
@@ -90,6 +99,8 @@ pub struct Findings {
     pub known: BTreeSet<Rule>,
     /// Alerts to leave as they are, although their rule had data.
     pub unknown: BTreeSet<String>,
+    /// Alerts that are critical although their rule is not.
+    pub critical: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -115,12 +126,21 @@ struct Short {
     over: bool,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SeenBox {
+    since: u64,
+    /// Somebody said that it is meant to be stopped, and it has not run since.
+    accepted: bool,
+}
+
 /// What has to be remembered between observations, also across restarts.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Memory {
     vms: BTreeMap<u32, SeenVm>,
     short: BTreeMap<u32, Short>,
+    boxes: BTreeMap<u32, SeenBox>,
     /// Automatic backups: their interval and since when.
     schedule: Option<(u64, u64)>,
     /// (time, free bytes) of each store, one every few minutes.
@@ -209,9 +229,12 @@ pub fn evaluate(cfg: &Rules, m: &mut Memory, supervised: bool, obs: &Observation
         }
         memory_ends(&mut f, m, obs.at, feed);
         machines(&mut f, cfg, m, obs.at, feed);
+        containers(&mut f, m, obs.at, feed, active);
         space(&mut f, cfg, m, obs.at, feed, active);
         backups(&mut f, m, obs.at, feed);
         drives(&mut f, feed);
+        told(&mut f, Rule::Scheduled, &feed.actions);
+        told(&mut f, Rule::Qemu, &feed.qemu);
         if let Some(a) = &feed.audit {
             f.known.insert(Rule::Audit);
             if a.failing {
@@ -318,6 +341,7 @@ fn machines(f: &mut Findings, cfg: &Rules, m: &mut Memory, now: u64, feed: &Feed
                 }
             }
             "io-error" => problem(format!("Machine {} is halted by a disk error", v.name), "QEMU paused it because it could not read or write its disks, often for lack of space."),
+            "disk-locked" => problem(format!("Machine {} does not start: its disk is open somewhere else", v.name), "Its network drive has refused it for more than 5 minutes, so it does not look like the lock of a node that failed. Another program may have the disk open: look for it on the nodes that use that drive. It is tried again every 10 seconds."),
             "guest-panicked" | "internal-error" => problem(format!("Machine {} is halted", v.name), "Its system failed and it no longer runs."),
             // Still unknown whether it will really run.
             "starting" => {}
@@ -327,6 +351,78 @@ fn machines(f: &mut Findings, cfg: &Rules, m: &mut Memory, now: u64, feed: &Feed
             _ => seen.running = true,
         }
     }
+}
+
+/// Starts in a row after which one that comes back by itself is told: the waits between the first ones are of seconds.
+const FELL: u32 = 3;
+/// Percent of its disk or of a volume, to start and to end.
+const FULL: (u64, u64) = (90, 85);
+
+fn why(e: &Ended) -> String {
+    match e {
+        Ended { problem: Some(p), .. } => p.trim_end_matches('.').into(),
+        Ended { out_of_memory: true, .. } => "It used all the memory that it may use".into(),
+        Ended { signal: Some(s), .. } => format!("It ended because of signal {s}"),
+        Ended { code: Some(c), .. } => format!("It ended by itself with code {c}"),
+        _ => "It ended, and how is not known: nobody was looking".into(),
+    }
+}
+
+fn containers(f: &mut Findings, m: &mut Memory, now: u64, feed: &Feed, active: &BTreeSet<String>) {
+    f.known.extend([Rule::ContainerStopped, Rule::ContainerSpace]);
+    let Some(boxes) = &feed.boxes else {
+        if let Some(e) = &feed.boxes_error {
+            let detail = format!("{}. Those that were running go on, but until it answers nobody is watching them.", e.trim_end_matches('.'));
+            f.problems.push(Problem { rule: Rule::NoData, subject: "containers".into(), title: "The containers module does not answer".into(), detail, acceptable: false });
+        }
+        for id in m.boxes.keys() {
+            f.unknown.extend([key(Rule::ContainerStopped, id), key(Rule::Backup, id)]);
+        }
+        f.unknown.extend(active.iter().filter(|k| covers(Rule::ContainerSpace.spec().name, k)).cloned());
+        return;
+    };
+    m.boxes.retain(|id, _| boxes.iter().any(|b| b.id == *id));
+    for b in boxes {
+        let seen = m.boxes.entry(b.id).or_insert(SeenBox { since: now, accepted: false });
+        seen.accepted &= b.state == "stopped";
+        if let Some((title, detail, acceptable)) = fallen(b).filter(|p| !(p.2 && seen.accepted)) {
+            f.problems.push(Problem { rule: Rule::ContainerStopped, subject: b.id.to_string(), title, detail, acceptable });
+        }
+        let own = (b.id.to_string(), format!("The disk of container {}", b.name), "give it a larger disk in its settings and restart it", b.disk);
+        let volumes = b.volumes.iter().map(|(v, room)| (format!("{}:{v}", b.id), format!("Volume {v} of container {}", b.name), "copy it to a larger volume", *room));
+        for (subject, what, cure, room) in std::iter::once(own).chain(volumes) {
+            // Of one that is stopped it is not measured.
+            let Some((used, total)) = room.filter(|r| r.1 > 0) else {
+                f.unknown.insert(key(Rule::ContainerSpace, subject));
+                continue;
+            };
+            let limit = if active.contains(&key(Rule::ContainerSpace, &subject)) { FULL.1 } else { FULL.0 };
+            if used.saturating_mul(100) / total >= limit {
+                let detail = format!("{} free of {}. When it is full, its programs cannot write. Delete what is not needed, or {cure}.", size(total.saturating_sub(used)), size(total));
+                f.problems.push(Problem { rule: Rule::ContainerSpace, subject, title: format!("{what} is almost full"), detail, acceptable: false });
+            }
+        }
+    }
+}
+
+/// What is wrong with how it runs, how it is told, and whether a person may say that it is meant to be so.
+fn fallen(b: &Container) -> Option<(String, String, bool)> {
+    if b.state == "paused" {
+        return Some((format!("Container {} waits for space", b.name), "The drive of the node is almost full. It goes on by itself when there is room.".into(), false));
+    }
+    if b.tries >= FELL {
+        let why = b.ended.as_ref().map_or("It ended by itself".into(), why);
+        return Some((format!("Container {} does not stay up", b.name), format!("{why}. It was started again {} times and it did not last ten minutes. Its output usually says the reason.", b.tries), false));
+    }
+    if b.state != "stopped" || b.busy {
+        return None;
+    }
+    if let Some(e) = &b.start_failed {
+        return Some((format!("Container {} did not start with the node", b.name), format!("{}.", e.trim_end_matches('.')), true));
+    }
+    // It comes back by itself; it finished its work; or whoever started it was already told why it could not.
+    let e = b.ended.as_ref().filter(|e| !e.asked && !b.restart && e.problem.is_none() && (e.code != Some(0) || e.out_of_memory))?;
+    Some((format!("Container {} ended by itself", b.name), format!("{}. Nothing starts it again, because its settings do not ask for it. Its output usually says the reason.", why(e)), true))
 }
 
 fn space(f: &mut Findings, cfg: &Rules, m: &mut Memory, now: u64, feed: &Feed, active: &BTreeSet<String>) {
@@ -357,10 +453,17 @@ fn space(f: &mut Findings, cfg: &Rules, m: &mut Memory, now: u64, feed: &Feed, a
             if let Some(h) = soon {
                 detail += &format!(" At the present rate it will be full in about {:.0} hours.", h.max(1.0));
             }
-            detail += " A machine that cannot write is paused.";
+            detail += if s.name == "containers" { " When it is almost full, the containers wait until there is room." } else { " A machine that cannot write is paused." };
             f.problems.push(Problem { rule: Rule::DiskSpace, subject: s.name.clone(), title: format!("The drive of {of} is running out of space"), detail, acceptable: false });
         }
     }
+}
+
+/// What the machine manager says in words.
+fn told(f: &mut Findings, rule: Rule, all: &Option<Vec<Notice>>) {
+    let Some(all) = all else { return };
+    f.known.insert(rule);
+    f.problems.extend(all.iter().map(|n| Problem { rule, subject: n.subject.clone(), title: n.title.clone(), detail: n.detail.clone(), acceptable: false }));
 }
 
 /// Two rules, so that one that goes from bad to worse is told again.
@@ -379,7 +482,8 @@ fn drives(f: &mut Findings, feed: &Feed) {
             }
             _ => continue,
         };
-        let on: Vec<String> = d.locations.iter().map(|l| l.as_ref().map_or("the machines".into(), |l| format!("storage location {l}"))).collect();
+        let boxes = (d.containers && feed.boxes.as_ref().is_some_and(|b| !b.is_empty())).then(|| "the containers".to_string());
+        let on: Vec<String> = d.locations.iter().map(|l| l.as_ref().map_or("the machines".into(), |l| format!("storage location {l}"))).chain(boxes).collect();
         let on = if on.is_empty() { String::new() } else { format!(" On it: {}.", on.join(", ")) };
         f.problems.push(Problem { rule, subject: d.id.clone(), title, detail: format!("{}.{on} {act}", d.why.join(". ")), acceptable: false });
     }
@@ -402,33 +506,38 @@ fn backups(f: &mut Findings, m: &mut Memory, now: u64, feed: &Feed) {
     for n in &b.notices {
         store(&n.subject, &n.title, n.detail.clone());
     }
+    f.critical.extend(b.notices.iter().filter(|n| n.critical).map(|n| key(Rule::BackupStore, &n.subject)));
     f.known.insert(Rule::Attack);
     for (id, why) in &b.suspicious {
-        let name = feed.vms.iter().find(|v| v.id == *id).map_or_else(|| id.to_string(), |v| v.name.clone());
+        let machine = feed.vms.iter().find(|v| v.id == *id).map(|v| format!("machine {}", v.name));
+        let container = || feed.boxes.iter().flatten().find(|b| b.id == *id).map(|b| format!("container {}", b.name));
+        let name = machine.or_else(container).unwrap_or_else(|| format!("machine {id}"));
         let detail = format!("{why}. None of its backups is deleted by its rule until somebody looks at them, in Backups.");
-        f.problems.push(Problem { rule: Rule::Attack, subject: id.to_string(), title: format!("The last backup of machine {name} looks like an attack"), detail, acceptable: false });
+        f.problems.push(Problem { rule: Rule::Attack, subject: id.to_string(), title: format!("The last backup of {name} looks like an attack"), detail, acceptable: false });
     }
     f.known.insert(Rule::Backup);
     m.schedule = b.every_hours.map(|h| match m.schedule {
         Some((before, since)) if before == h => (h, since),
         _ => (h, now),
     });
-    for v in &feed.vms {
-        let own = b.vms.get(&v.id).cloned().unwrap_or_default();
-        let mut problem = |title: String, detail: String| f.problems.push(Problem { rule: Rule::Backup, subject: v.id.to_string(), title, detail, acceptable: false });
+    // Since when each one is known, if the automatic backups are also for it.
+    let machines = feed.vms.iter().map(|v| (v.id, format!("Machine {}", v.name), (v.disks > 0).then(|| m.vms.get(&v.id).map_or(now, |s| s.since))));
+    let containers = feed.boxes.iter().flatten().map(|c| (c.id, format!("Container {}", c.name), Some(m.boxes.get(&c.id).map_or(now, |s| s.since))));
+    for (id, name, seen) in machines.chain(containers) {
+        let own = b.vms.get(&id).cloned().unwrap_or_default();
+        let mut problem = |title: String, detail: String| f.problems.push(Problem { rule: Rule::Backup, subject: id.to_string(), title, detail, acceptable: false });
         if own.damaged > 0 {
             let rest = if own.good > 0 { format!("{} good ones remain.", own.good) } else { "There is no good one.".into() };
-            problem(format!("Machine {} has a damaged backup", v.name), format!("{} did not pass the check. {rest} Check the drive, make a new backup and delete the damaged one.", own.damaged));
+            problem(format!("{name} has a damaged backup"), format!("{} did not pass the check. {rest} Check the drive, make a new backup and delete the damaged one.", own.damaged));
             continue;
         }
-        let Some((hours, since)) = m.schedule.filter(|_| v.disks > 0) else { continue };
+        let (Some((hours, since)), Some(seen)) = (m.schedule, seen) else { continue };
         // Counted from when it could have had one, and with time for a retry.
-        let seen = m.vms.get(&v.id).map_or(now, |s| s.since);
         let from = own.last_good.unwrap_or(0).max(since).max(seen);
         let limit = hours * HOUR + (hours * HOUR / 2).clamp(2 * HOUR, 24 * HOUR);
         if now.saturating_sub(from) > limit {
             let last = own.last_good.map_or("It has no good backup at all.".into(), |t| format!("The last good one is from {}.", crate::utc(t)));
-            problem(format!("Machine {} has no recent backup", v.name), format!("{last} One is due every {hours} hours."));
+            problem(format!("{name} has no recent backup"), format!("{last} One is due every {hours} hours."));
         }
     }
 }
@@ -449,6 +558,12 @@ impl Memory {
     pub fn accept_memory(&mut self, id: u32) {
         if let Some(s) = self.short.get_mut(&id) {
             s.over = true;
+        }
+    }
+
+    pub fn accept_box(&mut self, id: u32) {
+        if let Some(b) = self.boxes.get_mut(&id) {
+            b.accepted = true;
         }
     }
 }

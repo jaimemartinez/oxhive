@@ -46,7 +46,7 @@ pub(super) struct Owners {
 }
 
 impl Owners {
-    fn uid<'a>(&'a self, b: &'a Backup) -> Option<&'a str> {
+    pub(super) fn uid<'a>(&'a self, b: &'a Backup) -> Option<&'a str> {
         b.meta.config["identity"].as_str().or_else(|| self.known.claimed.get(&b.id).map(String::as_str))
     }
 
@@ -60,6 +60,10 @@ impl Owners {
             many if number.is_some_and(|n| many.contains(&n)) => (number, Of::Own),
             _ => (number, Of::Earlier),
         }
+    }
+
+    pub(super) fn has(&self, uid: &str) -> bool {
+        self.here.contains_key(uid)
     }
 
     pub(super) fn is_own(&self, b: &Backup, id: u32) -> bool {
@@ -87,6 +91,20 @@ impl Manager {
         let mut k = self.known()?;
         change(&mut k);
         write_atomic(&self.data.join(FILE), &serde_json::to_vec_pretty(&k)?)
+    }
+
+    /// So that a task is never taken for one of the next machine with the same number.
+    pub fn tell_identities(self: &Arc<Self>, tasks: &crate::tasks::Tasks) {
+        let this = Arc::downgrade(self);
+        tasks.know_machines(move |id| {
+            let m = this.upgrade()?;
+            m.entry(id).ok().and_then(|e| e.vm().identity).or_else(|| m.box_identities().remove(&id))
+        });
+    }
+
+    /// Whether that machine was deleted here. Not knowing is an error.
+    pub(super) fn was_deleted(&self, identity: &str) -> anyhow::Result<bool> {
+        Ok(self.known()?.gone.contains_key(identity))
     }
 
     /// If the file is damaged, what only it knew is unknown again, which deletes nothing.

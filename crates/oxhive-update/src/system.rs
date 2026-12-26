@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PROGRAMS: &str = "/usr/lib/oxhive/";
 /// Of their own, with root. They come first: the modules use them.
-const UNITS: [&str; 7] = ["oxhive-node", "oxhive-devices", "oxhive-shares", "oxhive-volumes", "oxhive-folders", "oxhive-box", "oxhive-net"];
+const UNITS: [&str; 9] = ["oxhive-node", "oxhive-devices", "oxhive-keeper", "oxhive-shares", "oxhive-volumes", "oxhive-folders", "oxhive-box", "oxhive-net", "oxhive-front"];
 /// Its socket starts it when somebody asks, and it ends by itself.
 const ON_DEMAND: &str = "oxhive-devices";
 const SUPERVISOR: &str = "oxhive";
@@ -245,7 +245,11 @@ impl Host for System {
                 return if unit(name).0 { Err("it is not in this version, and it goes on running".into()) } else { Ok(()) };
             }
             if !unit(name).1.is_some_and(is_current) {
-                tool("systemctl", &["restart", &format!("{name}.service")])?;
+                let service = format!("{name}.service");
+                // This one can change without cutting what is open. The units of before did not know how.
+                if name != "oxhive-front" || tool("systemctl", &["reload", &service]).is_err() {
+                    tool("systemctl", &["restart", &service])?;
+                }
             }
             return wait(TO_WORK, STEADY, || match unit(name) {
                 (true, Some(pid)) if is_current(pid) => if name == SUPERVISOR { self.modules().map(drop) } else { Ok(()) },
