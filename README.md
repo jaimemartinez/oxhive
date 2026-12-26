@@ -112,7 +112,11 @@ The provider asks for its own second factor. Whoever turned on that of Oxhive is
 because the company account replaces the password and nothing else. At least one administrator always
 keeps a password, so a failure of the provider never locks everybody out.
 
-It has only been tried with a fake provider, not yet with a real one.
+It has been tried with a real Keycloak (26.4) in a real Chrome: the settings and their check, access by
+group and its change, accounts disabled there, the second factor of Keycloak and that of Oxhive, a change
+of its signing key, linking a user, and Keycloak stopped and back. Whoever had come in goes on
+meanwhile, and the administrator still gets in with the password. No other provider has been tried, such as
+Microsoft Entra ID, Google or Okta.
 
 ### LDAP and Active Directory
 
