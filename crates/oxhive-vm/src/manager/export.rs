@@ -10,6 +10,7 @@ use super::*;
 use crate::tasks::now;
 use anyhow::{bail, ensure};
 use axum::body::Bytes;
+use futures_util::StreamExt;
 use oxhive_backup::nbd;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -117,6 +118,7 @@ impl Outgoing {
             taken.fetch_add(piece.as_ref().map_or(0, |b| b.len() as u64), Ordering::SeqCst);
             Some((piece, (from, taken)))
         })
+        .fuse()
     }
 }
 
@@ -521,7 +523,6 @@ impl Manager {
 mod tests {
     use super::super::backup::tests::Lab;
     use super::*;
-    use futures_util::StreamExt;
 
     const MIB: usize = 1 << 20;
     type Task = tokio::task::JoinHandle<Result<String>>;

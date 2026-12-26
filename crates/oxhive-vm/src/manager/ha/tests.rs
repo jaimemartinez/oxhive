@@ -412,6 +412,33 @@ async fn a_machine_created_just_before_the_start_is_not_replaced() {
     assert_eq!(whose(&p.b), "web");
 }
 
+/// Where it is started for the first time it begins without anybody. Where it already was, it keeps them.
+#[tokio::test]
+async fn only_a_machine_that_is_new_here_begins_without_anybody() {
+    let p = Pair::new("bios").await;
+    let id = p.left().await;
+    let began: Arc<Mutex<Vec<&str>>> = Default::default();
+    for (m, name) in [(&p.a, "a"), (&p.b, "b")] {
+        let began = began.clone();
+        m.on_release(Arc::new(move |_| Ok(began.lock().unwrap().push(name))));
+    }
+    p.b.ha_start(VM, &id, 2, guard::now() + 60_000).await.unwrap();
+    assert_eq!(*began.lock().unwrap(), ["b"]);
+    p.b.ha_stop(VM, None, 2).await.unwrap();
+    p.b.ha_start(VM, &id, 3, guard::now() + 60_000).await.unwrap();
+    assert_eq!(*began.lock().unwrap(), ["b"]);
+}
+
+/// If what was written about its number cannot be taken away, it does not start there and leaves nothing.
+#[tokio::test]
+async fn without_an_empty_start_it_does_not_come() {
+    let p = Pair::new("bios").await;
+    let id = p.left().await;
+    p.b.on_release(Arc::new(|_| Err(Error::conflict("cannot be written"))));
+    assert!(said(p.b.ha_start(VM, &id, 2, guard::now() + 60_000).await).contains("cannot be written"));
+    assert!(p.b.entry(VM).is_err() && !p.b.vm_dir(VM).exists());
+}
+
 #[tokio::test]
 async fn a_machine_that_is_being_created_keeps_its_folder() {
     let p = Pair::new("bios").await;

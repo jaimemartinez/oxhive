@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use crate::far::{FLYING, HANDS, LANES};
 use std::collections::{HashMap, HashSet, VecDeque};
-use crate::place::{CHUNKS, Folder, Held, Lock, Place, place};
+use crate::place::{CHUNKS, Folder, Held, Lock, Place, place, refused};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -231,14 +231,14 @@ impl Repo {
     /// Opens an unencrypted repository, creating it if the folder is missing or empty.
     pub fn open(dir: &Path) -> Result<Self> {
         ensure!(!dir.is_file(), "what leaves for another place must be encrypted");
-        fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        fs::create_dir_all(dir).map_err(|e| refused(dir, dir, e))?;
         if dir.join(MARK).exists() {
             return Self::open_existing(dir, None);
         }
         ensure!(!dir.join("backups").exists(), "{} has backups but no format.json", dir.display());
         let repo = Self { dir: dir.to_path_buf(), at: Box::new(Folder(dir.into())), keys: None, indexes: Default::default(), records: Default::default() };
         for d in DIRS {
-            fs::create_dir_all(dir.join(d))?;
+            fs::create_dir_all(dir.join(d)).map_err(|e| refused(dir, dir, e))?;
         }
         repo.at.write(MARK, &serde_json::to_vec(&serde_json::json!({ "format": PLAIN }))?)?;
         Ok(repo)
@@ -256,6 +256,7 @@ impl Repo {
                 bail!("{} is not a backup repository: is its drive connected?", dir.display())
             }
             Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) if e.kind() == ErrorKind::PermissionDenied && !at.far() => return Err(refused(dir, &dir.join(MARK), e)),
             Err(e) => return Err(e).with_context(|| format!("cannot read {MARK} in {}", dir.display())),
         };
         let encrypted = format == Some(ENCRYPTED.into()) || (format.is_none() && spare()?);
@@ -313,11 +314,14 @@ impl Repo {
             repo.write_header(&header)?;
             return Ok(repo);
         }
-        fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        fs::create_dir_all(dir).map_err(|e| refused(dir, dir, e))?;
         // Fails if it exists, so of two at once only one goes on.
-        fs::create_dir(dir.join("backups")).with_context(|| format!("{} is already in use", dir.display()))?;
+        fs::create_dir(dir.join("backups")).map_err(|e| match e.kind() {
+            ErrorKind::AlreadyExists => anyhow::anyhow!("{} is already in use", dir.display()),
+            _ => refused(dir, dir, e),
+        })?;
         for d in DIRS {
-            fs::create_dir_all(dir.join(d))?;
+            fs::create_dir_all(dir.join(d)).map_err(|e| refused(dir, dir, e))?;
         }
         let repo = Self { dir: dir.to_path_buf(), at, keys: Some(keys), indexes: Default::default(), records: Default::default() };
         repo.write_header(&header)?;

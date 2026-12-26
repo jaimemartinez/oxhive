@@ -987,6 +987,14 @@ impl Manager {
 
     // ---- Creation and configuration ----
 
+    pub fn is_location(&self, name: &str) -> bool {
+        self.storage.site(Some(name)).is_ok()
+    }
+
+    pub fn is_iso(&self, name: &str) -> bool {
+        crate::model::is_safe_name(name, 255) && self.iso_dir().join(name).is_file()
+    }
+
     fn check_iso(&self, s: &Settings) -> Result<()> {
         match &s.iso {
             Some(iso) if !self.iso_dir().join(iso).is_file() => Err(Error::bad(format!("ISO {iso} does not exist"))),
