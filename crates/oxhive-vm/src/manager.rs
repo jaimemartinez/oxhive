@@ -5,7 +5,8 @@
 
 use crate::error::{Error, Result};
 use crate::confine::{Level, Program, Reach, Report};
-use crate::model::{Arch, Bus, Detached, Disk, Firmware, MAX_DISKS, MAX_ID, MIN_ID, Network, NewDisk, Settings, Shape, Vm, is_safe_name};
+use crate::devices::Held;
+use crate::model::{Arch, Boot, Bus, Detached, Disk, Firmware, MAX_DISKS, MAX_ID, MIN_ID, Network, NewDisk, Settings, Shape, Vm, is_safe_name};
 use crate::tasks::now;
 use crate::nodes::Nodes;
 use crate::qemu::{self, Tools, build_args, disk_path, port_taken, process_name};
@@ -214,7 +215,7 @@ struct BlockDevice {
 
 #[derive(Serialize)]
 pub struct VmView {
-    #[serde(flatten)]
+    #[serde(flatten, serialize_with = "Vm::whole")]
     vm: Vm,
     /// Addresses of its network cards, in order.
     macs: Vec<String>,
@@ -1114,6 +1115,9 @@ impl Manager {
         let vm = e.vm();
         if vm.isolated.is_some() && !settings.networks.is_empty() {
             return Err(Error::conflict("This machine is isolated until somebody decides that it can be connected: do that first"));
+        }
+        if settings.boot == Boot::Device && ![Some(&vm.settings), vm.next.as_ref()].into_iter().flatten().any(|s| s.boot == Boot::Device) && !vm.devices.iter().any(Held::may_start) {
+            return Err(Error::conflict("It cannot start first from a device of the node: it has none that holds a system, such as a USB drive, an NVMe drive or a drive controller"));
         }
         settings.keep_arch_of(&vm.settings)?;
         settings.settle_resources(vm.settings.resources);

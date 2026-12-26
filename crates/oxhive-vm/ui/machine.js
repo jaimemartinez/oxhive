@@ -19,7 +19,7 @@ import { confinementLines, securityLines } from "./security.js";
 import { snapshotsPanel, suspendedNotes } from "./snapshots.js";
 import { awayNote, awayText, editReplica, lagState } from "./replicas.js";
 import { backupMenu, checked, claim, earlierBackups, ownBackups, progress, unknownBackups } from "./backups.js";
-import { devicePanel, devicesKey } from "./devices.js";
+import { devicePanel, devicesKey, startsFrom } from "./devices.js";
 import { attachDisk, attachTo, changeBus, deleteDetached, detachDisk, discDialog, diskNumber, otherBus, takers, unsettledNotes } from "./change.js";
 import { isolatedNotes } from "./looks.js";
 import { restoredKey, restoredNotes } from "./putback.js";
@@ -136,7 +136,7 @@ export function vmPage(S, id, show) {
     about.textContent = [`Machine ${id}${S.base ? ` on ${S.name}` : ""}`, ...(s.tags ?? [])].join(", ");
     hardware.replaceChildren(panel("Hardware", btn("Edit", () => editVm(find() ?? vm), "plain", { why: a.edit.why })), lines([
       ["Processor", isArm(s) ? [plural(s.cores, "core"), h("small", {}, PROCESSORS.aarch64)] : plural(s.cores, "core")], ["Memory", mib(s.memory_mib)], ["Firmware", s.firmware === "uefi" ? "UEFI" : "Legacy BIOS"], ...preparedLines(vm), ...securityLines(vm), ...confinementLines(vm),
-      ["Disc in the drive", [s.iso ?? "None", " ", btn(s.iso ? "Change or eject…" : "Insert…", () => discDialog(find() ?? vm), "plain", { why: a.edit.why })]], ["Boots from", s.boot === "disk" ? "Disk" : "Installation disc"], ["Automatic start", s.autostart ? startRule(s.autostart) : "No"],
+      ["Disc in the drive", [s.iso ?? "None", " ", btn(s.iso ? "Change or eject…" : "Insert…", () => discDialog(find() ?? vm), "plain", { why: a.edit.why })]], ["Boots from", startsFrom(vm)], ["Automatic start", s.autostart ? startRule(s.autostart) : "No"],
       ...(s.networks.length ? [] : [["Network", networks(s)]]),
       ...s.networks.flatMap((c, i) => [
         [s.networks.length > 1 ? `Network card ${i + 1}` : "Network", [network(c), h("small", { class: "num" }, vm.macs[i])]],

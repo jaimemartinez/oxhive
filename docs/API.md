@@ -461,6 +461,7 @@ Start together with the node.
 
 - `disk`: Disk first; if it is empty, the firmware moves on to the CD.
 - `cdrom`
+- `device`: The drives of the node that it was given, then the disks and the CD. It is only accepted if it has one.
 
 ### BoxAutostart
 

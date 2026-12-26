@@ -77,6 +77,14 @@ function give(N, vm) {
 
 const how = (vm, d) => vm.device_states?.find((s) => s.slot === d.slot) ?? { state: "unknown" };
 export const devicesKey = (vm) => JSON.stringify([vm.devices, vm.device_states]);
+/** Whether a system can be in it: the server says the same. */
+export const mayStart = (d) => ["Drive", "NVMe drive", "Drive controller"].includes(d.what);
+/** What its firmware tries, in its order. A network card is always the last. */
+export function startsFrom({ settings: s, disks, devices }) {
+  const own = disks.length && (disks.length > 1 ? "its disks" : "its disk"), disc = s.iso && `the disc ${s.iso}`, given = (devices ?? []).filter(mayStart).map((d) => d.name);
+  const all = { disk: [own, disc, ...given], cdrom: [disc, own, ...given], device: [...given, own, disc] }[s.boot].concat((devices ?? []).filter((d) => d.what === "Network card").map((d) => d.name)).filter(Boolean).join(", then ");
+  return all ? all[0].toUpperCase() + all.slice(1) : "Nothing: it has no disk and no disc";
+}
 /** What goes in the page of the machine. Nothing if it has none and none can be given. */
 export function devicePanel(S, vm) {
   const mine = vm.devices ?? [], may = can("administrator", "vm-configure", vm.id), giver = may && everywhere("administrator", "devices-use");

@@ -6,7 +6,6 @@
 //! there from the start until the machine is switched off, and QEMU opens them by their name.
 
 use super::*;
-use crate::devices::Held;
 use oxhive_devices::client;
 use std::sync::atomic::AtomicU64;
 use oxhive_devices::proto::{Bus, By, Device, Fault, Given, Id};
@@ -151,6 +150,8 @@ fn look<'a>(all: &'a [Device], id: &Id) -> std::result::Result<&'a Device, Bad> 
 #[derive(Default)]
 pub(super) struct Cards {
     list: Vec<(u8, Given)>,
+    /// The ports of those that may hold a system.
+    start: Vec<u8>,
     #[cfg(target_os = "linux")]
     open: Vec<std::os::fd::OwnedFd>,
 }
@@ -169,7 +170,7 @@ impl Cards {
             device(format!("pcie-root-port,id=cards{slot},bus=pcie.0,addr=0x1f.{1},chassis={0},slot={0}", slot + 100, slot - CARDS.start() + 4));
             for (i, address) in g.parts.iter().enumerate() {
                 let (id, several) = if i == 0 { (String::new(), if g.parts.len() > 1 { ",multifunction=on" } else { "" }) } else { (format!("-{i}"), "") };
-                device(format!("vfio-pci,host={address},id=given{slot}{id},bus=cards{slot},addr=0x0.{i}{several}"));
+                device(format!("vfio-pci,host={address},id=given{slot}{id},bus=cards{slot},addr=0x0.{i}{several},bootindex={}", qemu::given_order(self.start.contains(slot), *slot, i)));
             }
         }
         out
@@ -310,6 +311,10 @@ impl Manager {
                 return Err(Error::conflict(format!("The machine does not start without its devices. {}: {why}", h.said())));
             }
         }
+        // QEMU tells the firmware the order of start when it resets, and it did before they were there.
+        if vm.devices.iter().any(|h| h.device.bus == Bus::Usb) {
+            e.qmp("system_reset", None).await?;
+        }
         e.qmp("cont", None).await.map(drop)
     }
 
@@ -328,6 +333,7 @@ impl Manager {
             match r {
                 Ok((given, open)) => {
                     out.list.push((h.slot, given));
+                    out.start.extend(h.may_start().then_some(h.slot));
                     out.open.push(open);
                 }
                 Err(f) => {
@@ -384,7 +390,7 @@ impl Manager {
         let mark = format!("{MARK} {} {}", h.slot, given.number);
         let set = e.qmp.lock().await.hand(&rt.qmp, &mark, &open).await.map_err(|e| failed(format!("{e:#}")))?;
         drop(open);
-        let device = json!({ "driver": "usb-host", "id": format!("given{}", h.slot), "port": h.slot.to_string(), "hostdevice": format!("/dev/fdset/{set}") });
+        let device = json!({ "driver": "usb-host", "id": format!("given{}", h.slot), "port": h.slot.to_string(), "hostdevice": format!("/dev/fdset/{set}"), "bootindex": qemu::given_order(h.may_start(), h.slot, 0) });
         if let Err(err) = e.qmp("device_add", Some(device)).await {
             // Or the node would not have it back. QEMU forgets to close one that it opened and does not work.
             let _ = e.close_device(h.slot).await;
@@ -694,8 +700,19 @@ mod tests {
         }
         let kept = || std::fs::read_to_string(m.vm_dir(100).join("config.json")).unwrap();
         assert!(!kept().contains("devices"), "an older version reads it as always");
+        let first = |m: &Manager| Settings { boot: Boot::Device, ..m.entry(100).unwrap().vm().settings };
+        assert!(m.update(100, first(m), false).await.unwrap_err().message.contains("none that holds a system"));
         m.give_device(100, STICK.parse().unwrap(), true).await.unwrap();
         assert!(kept().contains(STICK));
+        // A network card is one of those that do not count.
+        let what = |w: &str| m.entry(100).unwrap().vm.write().unwrap().devices[0].what = w.into();
+        what("Network card");
+        assert!(m.update(100, first(m), false).await.unwrap_err().message.contains("none that holds a system"));
+        what("Drive");
+        m.update(100, first(m), false).await.unwrap();
+        let file: Value = serde_json::from_str(&kept()).unwrap();
+        assert_eq!((&file["settings"]["boot"], &file["later"]), (&json!("disk"), &json!({ "now": { "given_first": true } })));
+        assert_eq!((m.entry(100).unwrap().vm().settings.boot, json!(m.view(100).unwrap())["settings"]["boot"].clone()), (Boot::Device, json!("device")));
         let copy = m.clone_vm(100, serde_json::from_value(json!({ "name": "copy" })).unwrap()).await.unwrap();
         assert!(m.entry(copy).unwrap().vm().devices.is_empty());
         assert!(m.set_template(100, true).await.unwrap_err().message.contains("Take them away"));
@@ -712,12 +729,13 @@ mod tests {
         let mut cards = Cards::default();
         assert!(cards.args().is_empty() && cards.groups().is_empty());
         cards.list = vec![(11, given("0000:01:00.0", &["0000:01:00.0", "0000:01:00.1"], 7)), (14, given("0000:02:00.0", &["0000:02:00.0"], 9))];
+        cards.start = vec![14];
         assert_eq!(cards.args().iter().filter(|a| *a != "-device").collect::<Vec<_>>(), [
             "pcie-root-port,id=cards11,bus=pcie.0,addr=0x1f.4,chassis=111,slot=111",
-            "vfio-pci,host=0000:01:00.0,id=given11,bus=cards11,addr=0x0.0,multifunction=on",
-            "vfio-pci,host=0000:01:00.1,id=given11-1,bus=cards11,addr=0x0.1",
+            "vfio-pci,host=0000:01:00.0,id=given11,bus=cards11,addr=0x0.0,multifunction=on,bootindex=3088",
+            "vfio-pci,host=0000:01:00.1,id=given11-1,bus=cards11,addr=0x0.1,bootindex=3089",
             "pcie-root-port,id=cards14,bus=pcie.0,addr=0x1f.7,chassis=114,slot=114",
-            "vfio-pci,host=0000:02:00.0,id=given14,bus=cards14,addr=0x0.0",
+            "vfio-pci,host=0000:02:00.0,id=given14,bus=cards14,addr=0x0.0,bootindex=312",
         ]);
         assert_eq!(cards.groups(), [7, 9]);
     }

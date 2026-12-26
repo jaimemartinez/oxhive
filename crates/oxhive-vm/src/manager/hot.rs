@@ -159,7 +159,7 @@ fn differences(vm: &Vm, new: &Settings, drive: bool, rt: Option<&Runtime>, absen
         wait("other startup protection".into(), "It is only used when it starts");
     }
     if old.boot != new.boot {
-        wait(format!("boots first from {}", if new.boot == Boot::Disk { "the disk" } else { "the disc" }), "It is only read when it starts");
+        wait(format!("boots first from {}", match new.boot { Boot::Disk => "the disk", Boot::Cdrom => "the disc", Boot::Device => "the devices of the node that it has" }), "It is only read when it starts");
     }
     if old.system != new.system {
         let windows = new.system == crate::model::System::Windows;

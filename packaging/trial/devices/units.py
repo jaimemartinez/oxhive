@@ -82,6 +82,7 @@ if check(found, "the devices are seen", api.call("GET", "/devices")[1] if not fo
     check(e is None and v["status"] == "running" and [s["state"] for s in v["device_states"]] == ["attached"] * 2, "it starts with both:", e, v.get("device_states"), v.get("confinement"))
     if e is not None:
         end()
+    check(wrote("bios", "one", "card"), "it started from one of them, and wrote in it")
     time.sleep(6)
     memory("with a card")
     check(api.call("GET", "/vms/100")[1]["status"] == "running", "it goes on")
