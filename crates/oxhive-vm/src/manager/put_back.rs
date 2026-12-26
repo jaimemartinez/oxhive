@@ -379,7 +379,7 @@ impl Manager {
         let _ = std::fs::remove_dir_all(&gone);
         std::fs::rename(&dir, &gone)?;
         *e.restored.write().unwrap() = None;
-        Ok(std::fs::remove_dir_all(&gone)?)
+        Ok(storage::remove_folder(&gone)?)
     }
 
     /// The machine is again as it was before it was restored, and what it did since is lost.

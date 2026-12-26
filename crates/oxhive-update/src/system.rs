@@ -14,7 +14,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PROGRAMS: &str = "/usr/lib/oxhive/";
 /// Of their own, with root. They come first: the modules use them.
-const UNITS: [&str; 6] = ["oxhive-node", "oxhive-shares", "oxhive-volumes", "oxhive-folders", "oxhive-box", "oxhive-net"];
+const UNITS: [&str; 7] = ["oxhive-node", "oxhive-devices", "oxhive-shares", "oxhive-volumes", "oxhive-folders", "oxhive-box", "oxhive-net"];
+/// Its socket starts it when somebody asks, and it ends by itself.
+const ON_DEMAND: &str = "oxhive-devices";
 const SUPERVISOR: &str = "oxhive";
 /// Told to the scripts of the package: whoever restarts here is us.
 pub const GUIDED: (&str, &str) = ("OXHIVE_GUIDED_UPDATE", "1");
@@ -247,6 +249,7 @@ impl Host for System {
             }
             return wait(TO_WORK, STEADY, || match unit(name) {
                 (true, Some(pid)) if is_current(pid) => if name == SUPERVISOR { self.modules().map(drop) } else { Ok(()) },
+                (false, None) if name == ON_DEMAND && tool("systemctl", &["is-failed", "--quiet", &format!("{name}.service")]).is_err() => Ok(()),
                 _ => Err("it does not stay running".into()),
             });
         }

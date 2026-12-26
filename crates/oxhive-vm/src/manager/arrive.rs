@@ -463,9 +463,9 @@ impl Manager {
         }
         let file = json!({ "driver": storage::driver_of(disk), "filename": disk.to_string_lossy() });
         let image = format!("json:{}", json!({ "driver": "qcow2", "backing": null, "file": file }));
-        let out = qemu::img(&self.tools, ["map", "-U", "--output=json", &image]).await?;
-        let all = serde_json::from_str::<Vec<Area>>(&out)?;
-        if all.is_empty() || !all.iter().all(|a| a.present) {
+        let (mut some, mut missing) = (false, false);
+        qemu::map(&self.tools, ["map", "-U", "--output=json", &image], |a: Area| (some, missing) = (true, missing || !a.present)).await?;
+        if !some || missing {
             return Ok(false);
         }
         let disk = disk.to_path_buf();

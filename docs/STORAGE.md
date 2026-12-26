@@ -161,7 +161,9 @@ much of it would not fit. There is a warning when less than a tenth is free (at 
 If there is still no space, or the drive returns an error, QEMU **pauses the machine** with the
 request pending: the guest does not see an error, so it does not go on with a damaged file system.
 Its page says which disk it is and what to do. Free some space or move the disk to another
-location, which works with the machine paused, and resume it: the request is repeated.
+location, which works with the machine paused, and resume it: the request is repeated. Once the disk is moved
+the machine is still paused, and its page says that the disk is already in its new place and that only
+"Resume" is missing.
 
 After an error of the drive, resuming may fail again even if the drive works. An NFS server can forget
 the locks of a node that it does not hear. There is no length of cut that is sure to be harmless: in trials
@@ -189,6 +191,15 @@ leaves one good disk, and whatever is left over is cleaned, even if its drive co
   Here the copy is not read back: QEMU confirms that everything is written, and the original is
   deleted once QEMU has the new one in use and has closed the old one.
 - QEMU cannot copy the snapshots of a running machine, so with them the move is refused.
+- The space of the old file is free as soon as it is deleted, also with the machine on or paused. The kernel
+  keeps every file that a [confined](CONFINEMENT.md) program was allowed to touch until that program ends, even
+  closed and without a name, so the file is emptied before it is deleted. That is done only if it is the
+  same file that was there, it has no other name, no program has it open and no other disk is made from it. If any
+  of that cannot be known, as in a network drive that does not tell who has a file open, it is only
+  deleted: if the server of that drive does not free it, its space comes back when the machine is shut
+  down. The same is done with a disk that is detached and then deleted, with what is left of a
+  move that was cancelled, and with an installation disc that was taken out of the drive of a machine that
+  is on. Deleting a snapshot deletes no file: its space goes back into that of the disk.
 - A linked disk stays linked. The disks of a template do not move while others depend on them.
 - One move, copy or import at a time.
 
@@ -334,6 +345,9 @@ it. That can be switched off in a thin pool, and then `oxhive-volumes` refuses t
   (`lvchange -an`) and `lvextend --poolmetadatasize`. So extend it when the warning appears, which can be done
   with everything running.
 - ZFS gives back the space of a deleted volume some seconds later.
+- A volume is not emptied before it is deleted, because what the kernel keeps for a confined machine is
+  the name of its device and not the volume. This comes from reading how both work, and the space
+  has not been measured with a machine on.
 
 ### When something goes wrong
 

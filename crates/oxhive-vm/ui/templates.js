@@ -7,6 +7,7 @@ import { comesProtected } from "./looks.js";
 import { copiedField, locationField, readCopied, readLocation, readyStorage } from "./storage.js";
 import { checkedAs, disks, downloads, unchecked } from "./downloads.js";
 import { everywhere } from "./users.js";
+import { originPanel } from "./origin.js";
 import { sendFile } from "./upload.js";
 import { meter, table } from "./widgets.js";
 
@@ -82,6 +83,7 @@ export async function copy(vm, linked, name = "") {
       vm.template && select("Disks", "disks", [["linked", "Linked, stores only the differences"], ["full", "Full copy, independent"]], linked ? "linked" : "full"),
       copiedField(vm.home, "The same place as the original"),
       h("p", { class: "muted" }, vm.template ? "While there are machines linked to a template, it cannot be deleted or changed." : "It gets its own network address. Snapshots and published ports are not copied."),
+      vm.suspended && h("p", { class: "alert-text" }, "This machine is suspended, and the copy does not have its memory: it will start from the disks as after a power cut."),
       comesProtected(), copyNote(vm)),
     guestFields(guest, inherit ? "Same as the original, with a new host name" : "None", fixed),
   ], "Create", (f) => {
@@ -173,6 +175,7 @@ export function importsPage(S) {
   });
   const load = async () => list.set(await api(`${S.base}/imports`));
   const far = downloads(S, async () => {}, disks);
+  const other = originPanel(S, () => api(`${S.base}/imports`));
 
   async function upload(file) {
     const text = h("span", {}), bar = h("span");
@@ -192,7 +195,7 @@ export function importsPage(S) {
     if (f && !pick.disabled) KINDS.some((k) => f.name.toLowerCase().endsWith(k)) ? upload(f) : fail(new Error(`${f.name} is not a known disk image`));
   } }, status, far.el, list.el);
   return {
-    el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Import"), h("p", { class: "muted" }, "Machines and disks made on other platforms")), h("div", { class: "tools" }, input, far.pick, pick)), zone],
-    async update() { await far.update(); await load(); },
+    el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Import"), h("p", { class: "muted" }, "Machines and disks made on other platforms")), h("div", { class: "tools" }, input, other.pick, far.pick, pick)), other.el, other.rest, zone],
+    async update() { await far.update(); await load(); await other.update(); },
   };
 }

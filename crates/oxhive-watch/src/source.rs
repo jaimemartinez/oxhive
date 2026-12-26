@@ -62,6 +62,20 @@ pub struct Vm {
     pub disks: u32,
     /// The last thing asked of its power was to stop.
     pub stop_asked: bool,
+    /// What ended it, if it was the system or something outside.
+    #[serde(default)]
+    pub ended: Option<String>,
+}
+
+/// The last time that the system ended a machine for memory. It stays for a day, also if the machine runs again.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct MemoryEnd {
+    pub id: u32,
+    pub name: String,
+    pub at: u64,
+    /// Its own process took too much: it was not for lack of memory in the node.
+    pub own: bool,
+    pub why: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -130,6 +144,8 @@ pub struct Feed {
     pub node: Node,
     pub stores: Vec<Store>,
     pub vms: Vec<Vm>,
+    #[serde(default)]
+    pub memory_ends: Vec<MemoryEnd>,
     pub backups: Option<Backups>,
     pub backups_error: Option<String>,
     pub tasks: Vec<Task>,

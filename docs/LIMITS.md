@@ -34,9 +34,12 @@ those of containers, in [CONTAINERS.md](CONTAINERS.md#limits-that-are-known).
   switched off. Windows does not count as a boot a shutdown with Fast Startup; a restart does.
 - The guest agent is never needed for anything. VMs started by an earlier version connect it the
   next time that they are shut down and started, not when they restart from inside.
-- Snapshots cover the disks, not the memory or the configuration; the UEFI variables, only in
-  machines with a TPM, together with it. Going
-  back to one needs the VM stopped.
+- Snapshots cover the disks, not the configuration; the UEFI variables, only in machines with a TPM,
+  together with it. Going back to one needs the VM stopped. One taken with the memory also keeps the
+  configuration and those variables, and goes back to the VM running, on the same node and with the
+  same version of QEMU and the same processor. If not, its disks can still be used.
+- A suspended VM, and one that goes back to a snapshot with memory, wakes up with the clock of that
+  instant. The guest agent puts it right; without it, that is up to its own system.
 - A backup or snapshot of a running VM is taken with the file systems of the guest at rest if it has
   `qemu-guest-agent`. Without it, or if it does not answer, it is what a power cut would leave, and
   it is marked as such: the guest recovers as it would after one. Databases may still need their own
@@ -68,6 +71,10 @@ those of containers, in [CONTAINERS.md](CONTAINERS.md#limits-that-are-known).
 - Backing up a running linked VM reads the whole disk, even the empty parts.
 - The initial configuration needs cloud-init in the guest. Its password is stored only as a hash,
   which is also in the backups, and cloud-init lets whoever is root in the guest read it.
+- The guest agent that the initial configuration asks for is installed from the distribution. If the first start has no
+  way to the Internet or is cut, it is tried again in the next ones, without making them wait, up to ten.
+- An image that has lists of its own for cloud-init (`packages`, `write_files`) loses those of the same name that Oxhive
+  also gives. The others, such as `runcmd`, count.
 - The initial configuration sets up every network card, known by its address. The first one can have
   its address written. The others, and the first one in automatic, ask for it where somebody answers: NAT, a
   network whose addresses the node gives, a physical one, or one with a machine that may serve DHCP.

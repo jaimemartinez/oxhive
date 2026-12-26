@@ -21,6 +21,8 @@ const NEWEST: ABI = ABI::V10;
 const ENOUGH: u32 = 3;
 const SANDBOX: &str = "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny";
 const MAX_FILES: u64 = 65536;
+/// What Linux gives to any program.
+const MAX_LOCKED: u64 = 8 << 20;
 
 /// Libraries and data of the system, which anyone can read.
 const SYSTEM: [&str; 11] = [
@@ -81,7 +83,7 @@ fn become_it(order: Order, server: &mut File) -> Result<std::convert::Infallible
         Some(false) => missing.push("This QEMU was built without its own filter of system calls".into()),
         None => {}
     }
-    limits()?;
+    limits(&reach)?;
     rustix::thread::set_no_new_privs(true)?;
     let landlock = restrict(&program, &reach).context("Landlock")?;
     match landlock {
@@ -92,7 +94,7 @@ fn become_it(order: Order, server: &mut File) -> Result<std::convert::Infallible
     for fd in &open {
         rustix::io::fcntl_setfd(fd, FdFlags::empty())?;
     }
-    if let Err(e) = sys::filter_calls(reach.nat.is_some()) {
+    if let Err(e) = sys::filter_calls(reach.nat.is_some(), reach.usb) {
         missing.push(format!("The kernel does not filter system calls: {e}"));
     }
     ensure!(!required || missing.is_empty(), "This node requires full confinement and cannot provide it. {}", missing.join(". "));
@@ -139,7 +141,7 @@ fn bridge(name: &str) -> Result<OwnedFd> {
     fd.context("qemu-bridge-helper gave no interface")
 }
 
-fn limits() -> Result<()> {
+fn limits(reach: &Reach) -> Result<()> {
     let set = |what, n: u64| {
         let most = rustix::process::getrlimit(what).maximum.map_or(n, |m| m.min(n));
         rustix::process::setrlimit(what, Rlimit { current: Some(most), maximum: Some(most) })
@@ -149,6 +151,13 @@ fn limits() -> Result<()> {
     set(Resource::Core, 1)?;
     set(Resource::Nofile, MAX_FILES)?;
     set(Resource::Msgqueue, 0)?;
+    // The server may keep all the memory in its place, for the machines that need it.
+    if reach.cards.is_empty() {
+        set(Resource::Memlock, MAX_LOCKED)?;
+    } else {
+        let most = rustix::process::getrlimit(Resource::Memlock).maximum;
+        rustix::process::setrlimit(Resource::Memlock, Rlimit { current: most, maximum: most })?;
+    }
     Ok(())
 }
 
@@ -167,6 +176,16 @@ fn restrict(program: &Path, reach: &Reach) -> Result<Option<u32>> {
     allow(Path::new("/dev/null"), ReadFile | WriteFile);
     if reach.kvm {
         allow(Path::new("/dev/kvm"), ReadFile | WriteFile | IoctlDev);
+    }
+    if reach.usb {
+        // Only their numbers: the devices are handed over open. The library of QEMU ends if it cannot look here.
+        allow(Path::new("/dev/bus/usb"), ReadDir.into());
+    }
+    if !reach.cards.is_empty() {
+        // QEMU can only open them by their name. The kernel does not let two have the same one.
+        for n in reach.cards.iter().map(u32::to_string).chain(["vfio".into()]) {
+            allow(&Path::new("/dev/vfio").join(n), ReadFile | WriteFile | IoctlDev);
+        }
     }
     if reach.nat.is_some() {
         // The guest asks for names through us. The file is replaced when the network changes, so

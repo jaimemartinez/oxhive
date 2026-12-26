@@ -7,6 +7,7 @@ import { namedFields, networkNames, readNamed } from "./networks.js";
 import { locationField, readLocation } from "./storage.js";
 import { readResources, resourceGroup } from "./resources.js";
 import { changePlan } from "./change.js";
+import { mayStart } from "./devices.js";
 import { readSeen, seenFields } from "./guest-tools.js";
 import { followFirmware, needMemory, readSecurity, securityFields, securityMark } from "./security.js";
 
@@ -90,7 +91,8 @@ export const startupFields = (vm, node, isos) => {
   const s = vm && (vm.next ?? vm.settings);
   return followFirmware([
     isos && select("Disc in the drive", "iso", [["", "None"], ...isos.map((i) => [i.name, i.name])], s?.iso ?? ""),
-    select("Boot first from", "boot", [["disk", "Disk"], ["cdrom", "Installation disc"]], s?.boot ?? "disk"),
+    select("Boot first from", "boot", [["disk", "Disk"], ["cdrom", "Installation disc"], ...(vm?.devices?.some(mayStart) || s?.boot === "device" ? [["device", "A device of the node"]] : [])], s?.boot ?? "disk"),
+    vm?.devices?.length > 0 && !vm.devices.some(mayStart) && h("p", { class: "muted" }, "It cannot start first from a device of the node: none of those that it has holds a system, as a USB drive or an NVMe drive does."),
     select("Firmware", "firmware", [...(node.uefi_supported ? [["uefi", "UEFI"]] : []), ["bios", "Legacy BIOS"]], s?.firmware ?? (node.uefi_supported ? "uefi" : "bios")),
     node.uefi_supported && [securityMark(vm?.security_fixed), securityFields(s, node.security, vm?.security_fixed)]]);
 };
@@ -140,7 +142,7 @@ export const readDisk = (f) => ({ size_gib: Number(f.get("size")), bus: f.get("b
 
 const saveVm = (vm, settings, wait) => run(`${vm.url}${wait ? "?at=next-start" : ""}`, { method: "PUT", body: settings });
 /** What was going to change at the next start is forgotten. */
-export const dropNext = (vm) => saveVm(vm, vm.settings, vm.status !== "stopped");
+export const dropNext = (vm) => saveVm(vm, vm.settings, vm.status !== "stopped" || Boolean(vm.suspended));
 /** What will be different at the next start, in words. */
 export function changes(vm) {
   // The node says it with the same words as before saving.
@@ -149,20 +151,21 @@ export function changes(vm) {
   if (!b) return [];
   const same = (x, y) => JSON.stringify(x) === JSON.stringify(y), firmware = (s) => (s.firmware === "uefi" ? "UEFI" : "Legacy BIOS"), disc = (s) => s.iso ?? "no disc";
   return [a.cores !== b.cores && `${plural(b.cores, "core")} instead of ${a.cores}`, a.memory_mib !== b.memory_mib && `${mib(b.memory_mib)} of memory instead of ${mib(a.memory_mib)}`,
-    a.iso !== b.iso && `${disc(b)} in the drive instead of ${disc(a)}`, a.boot !== b.boot && `boots first from ${b.boot === "disk" ? "the disk" : "the disc"}`, a.firmware !== b.firmware && `${firmware(b)} instead of ${firmware(a)}`,
+    a.iso !== b.iso && `${disc(b)} in the drive instead of ${disc(a)}`, a.boot !== b.boot && `boots first from ${{ disk: "the disk", cdrom: "the disc", device: "the devices of the node that it has" }[b.boot]}`, a.firmware !== b.firmware && `${firmware(b)} instead of ${firmware(a)}`,
     !same(a.networks, b.networks) && "other network cards", !same(a.screen, b.screen) && "another screen or pointer",
     (a.system ?? "other") !== (b.system ?? "other") && (b.system === "windows" ? "prepared for Windows" : "no longer prepared for Windows")].filter(Boolean);
 }
 /** Also while it runs: what cannot change then waits for its next start, and it says which before saving. */
 export const editVm = (vm) => attempt((async () => {
   const N = vm.home, [isos, node, names] = await Promise.all([api(`${N.base}/isos`), api(`${N.base}/node`), networkNames(N)]);
-  const live = vm.status !== "stopped", now = vm.settings, s = live ? vm.next ?? now : now;
+  const live = vm.status !== "stopped" || Boolean(vm.suspended), now = vm.settings, s = live ? vm.next ?? now : now;
   const note = h("textarea", { name: "note", rows: 3, maxlength: 2000, class: "prose", placeholder: "Who to ask, what it is for" });
   note.value = now.note ?? "";
   const plan = live && changePlan(vm, (f) => readSettings(f, s));
   const { form } = openDialog(`Settings of ${now.name}`, [
     group("Machine", field("Name", "name", { maxlength: 63, ...NAME, value: now.name, autocomplete: "off" }), tagsField(now.tags ?? []), h("label", { class: "tall" }, h("span", {}, "Note"), note)),
     autostartGroup(now.autostart),
+    vm.suspended && h("p", { class: "next" }, h("b", {}, "It is suspended."), " What you change below is kept, and used when it starts from zero."),
     group("Size", sizeFields(s, node)),
     resourceGroup(vm),
     !s.arch && group("System", select("System inside", "system", [["other", "Linux, BSD or another"], ["windows", "Windows"]], s.system ?? "other"),

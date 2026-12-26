@@ -5,7 +5,7 @@ use super::*;
 use super::far_place;
 use crate::error::NotNow;
 use anyhow::{bail, ensure};
-use oxhive_backup::{Cost, RecoveryKey, Repo, Secret};
+use oxhive_backup::{Cost, RecoveryKey, Repo, Secret, refused};
 
 /// How long what was seen far away is taken for what there is.
 const SEEN: Duration = Duration::from_secs(45);
@@ -254,6 +254,13 @@ impl Vault {
             bail!(self.unreachable(e));
         }
         *open = None;
+        // Its drive is there, and it is not that the backups are gone.
+        if let Err(e) = &format
+            && !self.is_far()
+            && e.kind() == std::io::ErrorKind::PermissionDenied
+        {
+            bail!(NotNow(format!("{:#}", refused(&self.dir, &self.dir.join(FORMAT), std::io::Error::from(e.kind())))));
+        }
         let (at, far) = (self.location(), self.is_far());
         let at = at.display();
         if !self.has_repo()? {

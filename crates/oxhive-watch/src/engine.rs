@@ -350,15 +350,22 @@ impl Engine {
         self.state.silences.len() < before
     }
 
-    /// Ends the alert of a machine that is meant to be stopped.
+    /// Ends the alert of a machine that is meant to be stopped, or of a lack of memory that somebody has seen.
     pub fn accept(&mut self, key: &str, now: u64) -> Result<(), String> {
-        let id = key.strip_prefix("vm_stopped:").and_then(|id| id.parse().ok());
+        let memory = key.starts_with("vm_memory:");
+        let id = key.strip_prefix(if memory { "vm_memory:" } else { "vm_stopped:" }).and_then(|id| id.parse().ok());
         let (Some(id), Some(a)) = (id, self.state.alerts.get(key)) else { return Err("There is no such alert, or it cannot be accepted".into()) };
         if !a.acceptable {
             return Err("The machine is halted, not stopped: it needs attention".into());
         }
-        self.state.memory.accept_stop(id);
-        self.state.end(key, now, Some("Accepted: the machine is meant to be stopped.".into()));
+        let why = if memory {
+            self.state.memory.accept_memory(id);
+            "Accepted: somebody has seen it."
+        } else {
+            self.state.memory.accept_stop(id);
+            "Accepted: the machine is meant to be stopped."
+        };
+        self.state.end(key, now, Some(why.into()));
         Ok(())
     }
 

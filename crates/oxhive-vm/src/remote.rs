@@ -349,7 +349,7 @@ async fn answer(mut app: Router, node: &Peer, from: Option<SocketAddr>, most: Ro
     let read = stream::unfold(rest.clone(), |s| async move {
         let next = s.lock().await.next().await;
         next.map(|c| (c, s))
-    });
+    }).fuse();
     let mut req = Request::new(if empty { Body::empty() } else { patient(Body::from_stream(read), u64::MAX, IDLE * 2, None) });
     (*req.method_mut(), *req.uri_mut()) = (parts.method, parts.uri);
     if let Some(kind) = parts.headers.get(header::CONTENT_TYPE) {
@@ -398,7 +398,8 @@ pub async fn grant(State(app): State<App>, Path(fingerprint): Path<String>, Json
 /// When a body last moved, and whether it has ended.
 type Pace = Arc<Mutex<(Instant, u64, bool)>>;
 
-/// Passed on as it comes, without keeping it, up to a size and without long silences.
+/// Passed on as it comes, without keeping it, up to a size and without long silences. Whoever reads it may ask again after its
+/// end, as they can with the body of a browser: `unfold` alone would panic.
 fn patient(body: Body, most: u64, silence: Duration, pace: Option<Pace>) -> Body {
     if body.is_end_stream() {
         return Body::empty();
@@ -430,7 +431,7 @@ fn patient(body: Body, most: u64, silence: Duration, pace: Option<Pace>) -> Body
             }
         }
     };
-    Body::from_stream(stream::unfold(Some((body.into_data_stream(), 0)), next))
+    Body::from_stream(stream::unfold(Some((body.into_data_stream(), 0)), next).fuse())
 }
 
 /// Without what could disguise it in the page.
@@ -664,7 +665,7 @@ async fn relay(node: &str, path: &str, changes: bool, res: hyper::Response<Incom
                 return Ok(([(header::CONTENT_TYPE, kind.to_string()), (header::CONTENT_DISPOSITION, name)], patient(body, MAX_EXPORT, IDLE, None)).into_response());
             }
             // Files of the machines, with whatever name and contents their guests gave them.
-            Some("application/octet-stream") if path.starts_with("/backups/") && path.contains("/files/") => {
+            Some("application/octet-stream") if path.starts_with("/backups/") && path.contains("/files/") || path.starts_with("/vms/") && path.ends_with("/export/file") => {
                 let name = name.filter(|n| n.as_bytes().starts_with(b"attachment;")).unwrap_or(HeaderValue::from_static("attachment"));
                 let mut out = ([(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream")), (header::CONTENT_DISPOSITION, name)], patient(body, u64::MAX, IDLE, None)).into_response();
                 if let Some(size) = size {
@@ -854,6 +855,7 @@ struct MachineShape {
     migration: Option<MoveShape>,
     disk_move: Option<ProgressShape>,
     folder_trouble: Option<Vec<String>>,
+    export: Option<ExportShape>,
     problem: Option<String>,
     agent: Option<GuestShape>,
     // Not from an older one.
@@ -928,6 +930,15 @@ struct CardShape {
 #[derive(Deserialize)]
 #[allow(dead_code)]
 struct ProgressShape {
+    done: u64,
+    total: u64,
+}
+#[derive(Deserialize)]
+#[allow(dead_code)]
+struct ExportShape {
+    stage: String,
+    name: String,
+    size: Option<u64>,
     done: u64,
     total: u64,
 }

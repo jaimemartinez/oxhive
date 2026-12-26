@@ -1,0 +1,90 @@
+diff --git a/crates/oxhive-vm/src/manager/move_disk.rs b/crates/oxhive-vm/src/manager/move_disk.rs
+index fd4d54b9..745c04f9 100644
+--- a/crates/oxhive-vm/src/manager/move_disk.rs
++++ b/crates/oxhive-vm/src/manager/move_disk.rs
+@@ -9,7 +9,7 @@
+ 
+ use super::backup::{Busy, Job, Occupied};
+ use super::brake::Brake;
+-use super::storage::{aside, capital};
++use super::storage::capital;
+ use super::template::RESERVE;
+ use super::*;
+ use crate::model::Place;
+@@ -203,14 +203,13 @@ impl Manager {
+         // The path to the disk it is made from may be another one from here.
+         let Some(base) = storage::made_from(source).await? else { return Ok(()) };
+         let name = self.base_name(&base, target);
++        let held = storage::hear(target, false).await?;
+         let args = ["rebase", "-u", "-f", "qcow2", "-F", "qcow2", "-b", &name].map(AsRef::<std::ffi::OsStr>::as_ref);
+         qemu::img(&self.tools, args.into_iter().chain([target.as_os_str()])).await?;
+         if storage::made_from(target).await? != Some(base) {
+             return Err(anyhow::anyhow!("the copy does not find the disk of its template").into());
+         }
+-        let file = target.to_path_buf();
+-        aside(Duration::from_secs(30), move || storage::sync_folder(&file)).await.context("the storage location does not answer")??;
+-        Ok(())
++        storage::kept(held, target).await
+     }
+ 
+     // ---- Running machines ----
+diff --git a/crates/oxhive-vm/src/manager/storage.rs b/crates/oxhive-vm/src/manager/storage.rs
+index eca869a1..8f983f84 100644
+--- a/crates/oxhive-vm/src/manager/storage.rs
++++ b/crates/oxhive-vm/src/manager/storage.rs
+@@ -254,6 +254,34 @@ pub(crate) fn sync_folder(file: &Path) -> std::io::Result<()> {
+     Ok(())
+ }
+ 
++/// A disk that another program is going to write, open since before it does: the system tells an error of the drive only to
++/// who has it open. qemu-img does not say it either: 8.2 ends well also if the drive refuses the last of what it wrote.
++pub(super) struct Heard(Option<File>);
++
++/// With `new` it makes the file.
++pub(super) async fn hear(disk: &Path, new: bool) -> Result<Heard> {
++    // On Windows an open file could stop the other program from opening it.
++    if cfg!(not(unix)) {
++        return Ok(Heard(None));
++    }
++    let path = disk.to_path_buf();
++    let open = move || File::options().write(true).create(new && !is_volume(&path)).truncate(false).open(path);
++    Ok(Heard(Some(aside(PATIENCE, open).await.context("the storage location does not answer")??)))
++}
++
++/// Whether the drive has all that was written to it since then, and its name.
++pub(super) async fn kept(held: Heard, disk: &Path) -> Result<()> {
++    let path = disk.to_path_buf();
++    let wait = move || {
++        match held.0 {
++            Some(f) => f.sync_all()?,
++            None => File::options().write(true).open(&path)?.sync_all()?,
++        }
++        if is_volume(&path) { Ok(()) } else { sync_folder(&path) }
++    };
++    Ok(aside(PATIENCE * 6, wait).await.context("the storage location does not answer")?.context("the drive did not keep what was written to it")?)
++}
++
+ /// Whether the file can be read past the cache of the host.
+ fn direct(file: &Path) -> bool {
+     #[cfg(target_os = "linux")]
+diff --git a/crates/oxhive-vm/src/manager/template.rs b/crates/oxhive-vm/src/manager/template.rs
+index 95b09f6b..4be11f5c 100644
+--- a/crates/oxhive-vm/src/manager/template.rs
++++ b/crates/oxhive-vm/src/manager/template.rs
+@@ -395,6 +395,7 @@ impl Manager {
+     async fn copy_image(&self, copy: &Copy, dir: &Path, before: u64, busy: &Busy) -> Result<()> {
+         let Copy { to, source, size } = copy;
+         let (log, pid) = (dir.join("copy.log"), dir.join("copy.pid"));
++        let held = storage::hear(to, true).await?;
+         // `writeback` because by default qemu-img does not make sure that the data reaches the disk.
+         let args = ["convert", "-p", "-t", "writeback", "-O", "qcow2", "--image-opts", source].map(AsRef::<std::ffi::OsStr>::as_ref);
+         let args: Vec<_> = args.into_iter().chain([to.as_os_str()]).collect();
+@@ -448,7 +449,7 @@ impl Manager {
+         if busy.cancelled() {
+             return Err(Error::conflict("Copy cancelled"));
+         }
+-        Ok(())
++        storage::kept(held, to).await
+     }
+ }
+ 

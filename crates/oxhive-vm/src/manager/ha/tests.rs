@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::manager::backup::tests::Lab;
+use crate::devices::with_a_device;
 use crate::manager::backup::{Job, Occupied};
 use crate::model::{Bus, NewDisk};
 
@@ -99,6 +100,31 @@ fn said<T: std::fmt::Debug>(r: Result<T>) -> String {
     r.unwrap_err().message
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn one_without_memory_is_a_crash_that_says_so() {
+    let p = Pair::new("bios").await;
+    let (m, id, e) = (&p.a, p.identity(), p.a.entry(VM).unwrap());
+    let kill = async || {
+        // SAFETY: no pointers; a QEMU of this test.
+        unsafe { libc::kill(e.runtime().unwrap().pid as i32, libc::SIGKILL) };
+        until("it is off", async || is_off(m).await).await;
+    };
+    m.ha_start(VM, &id, 1, guard::now() + 60_000).await.unwrap();
+    kill().await;
+    assert!(state(m)["why"] == "crashed" && state(m)["starved"].is_null(), "{}", state(m));
+    // The proof comes afterwards.
+    m.starved_late(&e, By::Node);
+    let s = state(m);
+    assert!(s["why"] == "crashed" && s["starved"] == true && s["note"].as_str().unwrap().contains("ran out of memory"), "{s}");
+    let saved = std::fs::read_to_string(p.root.join(format!("a/protected/{VM}.json"))).unwrap();
+    assert!(saved.contains(r#""starved":true"#) || saved.contains(r#""starved": true"#), "it outlives the server: {saved}");
+    // The next one is another matter, and what it is told late does not reach it.
+    m.ha_start(VM, &id, 2, guard::now() + 60_000).await.unwrap();
+    m.starved_late(&e, By::Node);
+    kill().await;
+    assert!(state(m)["why"] == "crashed" && state(m)["starved"].is_null(), "{}", state(m));
+}
+
 #[tokio::test]
 async fn only_an_order_with_a_new_epoch_starts_a_protected_machine() {
     let p = Pair::new("bios").await;
@@ -120,6 +146,11 @@ async fn only_an_order_with_a_new_epoch_starts_a_protected_machine() {
     assert!(state(m)["until"].is_null() && state(m)["marked"] == false && m.entry(VM).unwrap().runtime().is_some());
     m.stop(VM).await.unwrap();
     assert!(said(m.ha_mark(VM, None, 3).await).contains("closed"));
+    // Another node does not have its devices.
+    let without = m.entry(VM).unwrap().vm();
+    m.save(&m.entry(VM).unwrap(), with_a_device(&without)).unwrap();
+    assert!(said(m.ha_mark(VM, None, 4).await).contains("DataTraveler (drive)"));
+    m.save(&m.entry(VM).unwrap(), without).unwrap();
     m.ha_mark(VM, None, 4).await.unwrap();
     assert!(state(m)["marked"] == true && state(m)["epoch"] == 4 && state(m)["state"] == "off", "{}", state(m));
 
@@ -155,6 +186,29 @@ async fn only_an_order_with_a_new_epoch_starts_a_protected_machine() {
     m.start(VM).await.unwrap();
     m.stop(VM).await.unwrap();
     m.delete(VM).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn it_never_starts_a_suspended_machine_without_its_memory() {
+    let p = Pair::new("bios").await;
+    let (m, id, soon) = (&p.a, p.identity(), || guard::now() + 60_000);
+    m.start(VM).await.unwrap();
+    m.ha_extend(VM, None, 1, soon()).await.unwrap();
+    assert!(said(m.suspend(VM).await).contains("protected by high availability"));
+    m.ha_free(VM, None, 1).await.unwrap();
+    m.suspend(VM).await.unwrap();
+    assert!(said(m.ha_mark(VM, None, 2).await).contains("suspended"));
+    // Even if it were ordered: with a memory that cannot be used it stays off, and nothing is lost.
+    let (e, state) = (m.entry(VM).unwrap(), m.vm_dir(VM).join("memory/state.json"));
+    let good = std::fs::read(&state).unwrap();
+    std::fs::write(&state, "{").unwrap();
+    e.know_memory(&m.vm_dir(VM));
+    assert!(said(m.ha_start(VM, &id, 3, soon()).await).contains("cannot go on where it was"));
+    assert!(e.runtime().is_none() && e.is_suspended() && state.exists());
+    std::fs::write(&state, good).unwrap();
+    e.know_memory(&m.vm_dir(VM));
+    m.ha_start(VM, &id, 4, soon()).await.unwrap();
+    assert!(e.went_on().is_some() && !e.is_suspended() && !state.exists());
 }
 
 #[tokio::test]

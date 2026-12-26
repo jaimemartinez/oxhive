@@ -88,6 +88,7 @@ async fn nothing_of_others_is_within_reach() {
     attempts.extend([("list", "/home"), ("write", &mine), ("empty", &mine), ("create", &new), ("link", &new), ("create", "/tmp/oxhive-escaped"), ("delete", &own), ("chmod", &own)]);
     attempts.extend([("run", "/bin/true"), ("run", "/bin/sh"), ("root", ""), ("namespace", ""), ("uring", ""), ("tap", "")]);
     attempts.extend(["kill", "trace", "memory", "owner", "owner-ex", "owner-ioctl", "signal", "limit"].map(|a| (a, me.as_str())));
+    attempts.extend([("netlink", "0"), ("netlink", "9"), ("netlink", "16")]);
     attempts.extend([("unix", qmp.as_str()), ("datagram", &log), ("tcp", &web), ("listen", "127.0.0.1:0"), ("udp", "127.0.0.1:0")]);
     n.all(n.machine(json!([])), &attempts, false).await;
     // Nor in the same machine with NAT, except for the network.
@@ -263,6 +264,44 @@ async fn whoever_guards_it_from_outside_can_end_it() {
     let ended = tokio::time::timeout(Duration::from_secs(1), child.wait()).await.expect("it goes on without its guard").unwrap();
     assert_eq!(ended.signal(), Some(libc::SIGKILL));
     guard.wait().unwrap();
+}
+
+/// What the library of USB asks for, and only a machine may.
+#[tokio::test]
+async fn only_a_machine_hears_what_is_plugged_in() {
+    let n = Node::new();
+    n.all(n.machine(json!([])), &[("netlink", "15")], true).await;
+    n.all(n.machine(json!([{ "slot": 0, "mode": "user", "forwards": [] }])), &[("netlink", "15"), ("udp", "127.0.0.1:0")], true).await;
+    n.all(reach::tpm(&n.0.join("vms/100")), &[("netlink", "15"), ("netlink", "0")], false).await;
+}
+
+#[tokio::test]
+#[ignore = "needs OXHIVE_TEST_USB, the file of a device of USB (/dev/bus/usb/001/002) that this user may open"]
+async fn a_device_of_usb_is_handed_over() {
+    let file = std::env::var("OXHIVE_TEST_USB").unwrap();
+    let n = Node::new();
+    let (qmp, log) = (Endpoint::Unix(n.at("vms/100/qmp.sock")), n.0.join("vms/100/qemu.log"));
+    let mut p = Program::qemu(&crate::qemu::Tools::find(None).unwrap(), n.machine(json!([])));
+    p.args(["-machine", "q35", "-accel", "tcg", "-m", "64", "-nodefaults", "-display", "none", "-S", "-device", "qemu-xhci", "-qmp", &crate::qemu::qmp_option(&qmp)])
+        .stderr(std::fs::File::create(&log).unwrap()).kill_on_drop(true);
+    let (mut child, report) = p.spawn().await.unwrap();
+    assert_eq!(report.level, Level::Full, "{report:?}");
+    let mut c = Connection::default();
+    let add = |name: &str| json!({ "driver": "usb-host", "id": "given2", "port": "2", "hostdevice": name });
+    // By its name it cannot.
+    assert!(c.execute(&qmp, "device_add", Some(add(&file))).await.is_err());
+    let device = std::fs::File::options().read(true).write(true).open(&file).unwrap();
+    let set = c.hand(&qmp, "it", &device.into()).await.unwrap();
+    let done = c.execute(&qmp, "device_add", Some(add(&format!("/dev/fdset/{set}")))).await;
+    let said = std::fs::read_to_string(&log).unwrap();
+    done.unwrap_or_else(|e| panic!("{e}: {said}"));
+    let seen = c.execute(&qmp, "human-monitor-command", Some(json!({ "command-line": "info usb" }))).await.unwrap();
+    println!("{seen} {said}");
+    assert!(seen.as_str().unwrap().contains("given2"), "{seen}: {said}");
+    c.execute(&qmp, "device_del", Some(json!({ "id": "given2" }))).await.unwrap();
+    println!("{}", c.execute(&qmp, "query-fdsets", None).await.unwrap());
+    let _ = c.execute(&qmp, "quit", None).await;
+    let _ = child.wait().await;
 }
 
 /// Without a disk, the firmware of the card asks the network for something to start.
