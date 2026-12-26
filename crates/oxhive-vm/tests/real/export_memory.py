@@ -4,7 +4,7 @@
     python3 crates/oxhive-vm/tests/real/export_memory.py target/debug/oxhive-vm [SMALL_MIB BIG_MIB HOLED_GIB]
 
 By default 1024, 8192 and 16. It takes that room in the temporary folder, with data that does not
-compress, and nothing of it goes through memory. It neither starts machines nor needs KVM. If the server
+compress, and nothing of it goes through memory. At the end, what the server took has to have come back too. It neither starts machines nor needs KVM. If the server
 ever takes more than CEILING, it is stopped: whoever runs this may have machines beside it.
 """
 import http.client, json, os, re, secrets, shutil, signal, socket, subprocess, sys, tempfile, threading, time
@@ -12,7 +12,7 @@ import http.client, json, os, re, secrets, shutil, signal, socket, subprocess, s
 BIN = os.path.abspath(sys.argv[1])
 SMALL, BIG, HOLED = map(int, sys.argv[2:5] or [1024, 8192, 16])
 ROOT, MIB = tempfile.mkdtemp(prefix="oxhive-exportmem-"), 1 << 20
-CEILING, MOST, MORE, EACH = 800 * MIB, 64 * MIB, 24 * MIB, 48 * MIB
+CEILING, MOST, MORE, EACH, LEFT = 800 * MIB, 64 * MIB, 24 * MIB, 48 * MIB, 16 * MIB
 DATA, BEGAN, failures, cookie = f"{ROOT}/data", time.time(), [], ""
 
 
@@ -162,6 +162,7 @@ def trial():
             # Every other cluster of the last one is empty.
             write(id, [f"write -s {piece} {at}M 64M" for at in range(0, mib, 64)] if id != 103 else [f"write -P 1 {at}k 64k" for at in range(0, mib << 10, 128)])
         say(f"disks: {SMALL} MiB, {BIG} MiB, and {HOLED} GiB of which every other 64 KiB are empty")
+        before = own(server.pid)
         for how in [{"format": "raw"}, {"format": "qcow2"}, {"format": "ova", "uncompressed": True}, {"format": "ova"}]:
             name = how["format"] + (" uncompressed" if "uncompressed" in how else "")
             small, big = (measured(server, f"{name}, {n} MiB", lambda: export(id, **how)) for id, n in [(100, SMALL), (101, BIG)])
@@ -170,6 +171,10 @@ def trial():
             check(f"{name}: three at once, at most {EACH // MIB} MiB each", three <= 3 * EACH)
         holed = measured(server, f"qcow2, {HOLED} GiB full of holes", lambda: export(103, format="qcow2"))
         check(f"full of holes: at most {MOST // MIB} MiB", holed <= MOST)
+        # Nothing is being exported any more: what is left can only be what is held, or what was freed and never given back.
+        time.sleep(3)
+        after = own(server.pid)
+        check(f"when all have ended: {before / MIB:.1f} MiB before the first and {after / MIB:.1f} after the last, at most {LEFT // MIB} more", after <= before + LEFT)
     finally:
         server.terminate()
         server.wait(60)

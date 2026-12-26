@@ -209,6 +209,10 @@ fn main() -> Result<()> {
     if std::env::args_os().nth(1).is_some_and(|a| a == confine::RELAY) {
         confine::relay::run();
     }
+    // Pictures, exports, firmware and passwords take a few MiB for an instant. By itself the allocator learns from the first ones to keep up to that much, and
+    // more, for each thread: 111 MiB after looking at 200 screens, and with this 8 after 80. With a fixed size it learns nothing.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20) };
     let cli = Cli::parse();
     match &cli.command {
         Cmd::Feed { request } => oxhive_vm::manager::feed::main(request),
