@@ -56,7 +56,7 @@ Each machine is in one and only one of: with problems, on, off, template, not kn
 filters add up to all of them.
 
 Pages that are looked at together are tabs of one entry (`Images`: discs and disk images. `Nodes`: nodes,
-cluster, services. `Users`: users, company account, directory, audit). The bar above has the search, what is going
+placement, cluster, services. `Users`: users, company account, directory, audit). The bar above has the search, what is going
 on and the account.
 
 With several nodes, a page about one node says which one, and has the choice in the same place. Going

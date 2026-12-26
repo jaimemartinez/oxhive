@@ -38,7 +38,8 @@ gives up what follows and then becomes the program, with the same process number
 
 - **Landlock**: only the files above. Nothing else can be opened, created, deleted or run. With NAT,
   it can only listen for TCP on the ports that the machine publishes.
-- **System calls**: no sockets, except IPv4 and IPv6 when the machine has a card with NAT; no signals,
+- **System calls**: no sockets, except IPv4 and IPv6 when the machine has a card with NAT, and in the QEMU of a
+  machine the one where the kernel says what is plugged in (`NETLINK_KOBJECT_UEVENT`); no signals,
   limits or debugging for other processes, which matters because all the machines run as the same user;
   no namespaces, mounts, `io_uring`, changes of permissions or other calls that Landlock does not cover.
 - **QEMU's own filter**, with everything it can deny: `-sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny`.
@@ -49,7 +50,8 @@ What a program would need sockets for is opened by somebody else and handed over
 launcher (control, TPM, network interfaces, the backup that a machine runs from); later, by the server, through the control socket
 (sharing disks for a backup, copying disks and memory to another node, the new file when a disk is
 moved to another location, and the disk, disc or network interface that is added while it runs; see [RUNNING.md](RUNNING.md)). So a running QEMU never needs permission to connect to anything, and it cannot take the interface or the control socket of another
-machine. Files that appear while it runs go in `aside`, which the server fills and empties.
+machine. The same goes for the [devices of the node](DEVICES.md): each one arrives open. The library that takes them does not start
+without listing `/dev/bus/usb`, so the QEMU of a machine can see which numbers there are, and cannot open any. The cards are the exception: QEMU opens them by their name, so the node of each one is within reach of its machine. Files that appear while it runs go in `aside`, which the server fills and empties.
 
 A machine that runs from its backup while its disks arrive cannot connect a second time to what reads
 that backup. So at the other end of its connection there is a small process of ours (`oxhive-vm relay`),
@@ -109,9 +111,8 @@ that starts them, `oxhive-folders`, has root and answers the user that runs Oxhi
 - **The server that listens to it.** The control protocol and the disks it shares are read by
   Oxhive, which is not confined.
 - **Using up the node.** The processor is shared out and the memory of each process has a ceiling, also if somebody controls
-  it ([how](RESOURCES.md)). The disk and the network have no limits yet.
-- **Cards connected to a bridge** need a helper that runs as root. The launcher runs it before giving
-  anything up, which is not possible under `oxhive.service`.
+  it ([how](RESOURCES.md)). The limits of its disks are inside QEMU, so they
+  do not stop whoever controls it, and the network has none.
 
 With NAT, the names that the guest asks for go to the DNS servers of `/etc/resolv.conf`. If that file
 is not a link and is replaced while a machine runs, its guest cannot resolve names until it is

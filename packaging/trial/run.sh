@@ -3,9 +3,11 @@
 # never in the system where it runs. Needs KVM, genisoimage, a cloud image with systemd (Debian or Ubuntu), and
 # the programs already built with the example `sign` of oxhive-update.
 #
-#   packaging/trial/run.sh --image FILE --bin-dir DIR --work DIR [--cuts "0.3 0.8 1.5 ..."] [--before DEB]
+#   packaging/trial/run.sh --image FILE --bin-dir DIR --work DIR [--cuts "0.3 0.8 1.5 ..."] [--before DEB] [--packages DIR]
 #
 # With --before, the version that is updated is that package: what is new since then has to start, and to leave if it goes back.
+# The machine has no network and the images do not bring nftables, without which the networks do not start. It is downloaded here from
+# Debian 13, with docker. For another image, --packages is a folder with that package and those that it needs.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # In seconds since it was asked for; with r, since it was written down that it began.
@@ -17,13 +19,21 @@ while [ $# -gt 0 ]; do
         --work) work=$(realpath -m "$2") ;;
         --cuts) cuts=$2 ;;
         --before) before=$(realpath "$2") ;;
+        --packages) packages=$(realpath "$2") ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift 2
 done
 rm -rf "$work/trial"
-mkdir -p "$work/trial/iso" "$work/trial/bad"
+mkdir -p "$work/trial/iso/packages" "$work/trial/bad"
 cd "$work/trial"
+if [ -n "${packages:-}" ]; then
+    cp "$packages"/*.deb iso/packages/
+else
+    docker run --rm -v "$PWD/iso/packages:/out" debian:13 sh -ec \
+        'apt-get update -q && apt-get install -qy --no-install-recommends --download-only nftables && cp /var/cache/apt/archives/*.deb /out/ && chmod 644 /out/*.deb' >packages.log 2>&1 || { tail -20 packages.log; echo "nftables could not be downloaded" >&2; exit 1; }
+fi
+ls iso/packages/nftables_*.deb >/dev/null || { echo "nftables is not among the packages, and without it the networks do not start" >&2; exit 1; }
 build() { "$here/../build-deb.sh" --bin-dir "$1" --out "$PWD/iso" --version "$2" >/dev/null; }
 export PATH="$PATH:/usr/sbin:/sbin"
 # They are thrown away: fast is better than small.
@@ -88,7 +98,7 @@ count() { grep -ac "TRIAL $1" serial.log || true; }
 await() {
     for _ in $(seq 1 1800); do
         [ "$(count "$1")" -ge "$2" ] && return 0
-        grep -aq "TRIAL FAIL .*Traceback" serial.log && { echo "the trial itself broke"; return 1; }
+        grep -aq "TRIAL FAIL .*Traceback" serial.log && { echo "the trial itself broke"; grep -a "TRIAL FAIL" serial.log; return 1; }
         kill -0 "$pid" 2>/dev/null || { echo "the machine ended by itself"; return 1; }
         sleep 0.5
     done

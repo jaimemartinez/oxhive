@@ -35,9 +35,10 @@ async function edit(vm) {
     h("ul", { class: "notes" }, [
       "While it runs it cannot be moved to another node, nor protected by high availability.",
       "It does not get more memory without restarting.",
+      "It cannot be suspended, and its snapshots do not have its memory.",
       "Its snapshots and backups do not include what is in the folders.",
     ].map((t) => h("li", {}, t))),
-    vm.status !== "stopped" && h("p", {}, "It is running: this counts from its next start."),
+    vm.suspended ? h("p", {}, "It is suspended: this counts once it starts from zero, not when it goes on.") : vm.status !== "stopped" && h("p", {}, "It is running: this counts from its next start."),
   ], "Save", (f) => run(`${vm.url}/folders`, { method: "PUT", body: { folders: f.getAll("folder").map((name) => ({ name, write: f.has(`write-${name}`) })) } }), { wide: true });
 }
 
@@ -46,7 +47,7 @@ export function folderPanel(find) {
   const el = h("section", { class: "panel" });
   let key = "";
   return { el, update(vm, reached) {
-    const list = wanted(vm), on = vm.status !== "stopped";
+    const list = wanted(vm), on = vm.status !== "stopped" || Boolean(vm.suspended);
     el.hidden = !known(vm) || (!list.length && !vm.settings.folders && !may());
     const now = JSON.stringify([el.hidden, list, vm.settings.folders, on, vm.folder_trouble, reached, may()]);
     if (now === key) return;

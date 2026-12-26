@@ -116,18 +116,32 @@ impl Auth {
     /// A session left open is not enough to leave a way in of one's own.
     pub fn add_device(&self, ip: IpAddr, who: &Identity, password: &str, second: &Second, wanted: Wanted) -> Result<PersonalDevice> {
         crate::vpn::read_key(wanted.key)?;
-        let managed = user(&mut self.state().users, &who.user)?.managed();
-        let hash = if managed { String::new() } else { self.prove(ip, who, password, second)? };
+        let hash = self.prove_somehow(ip, who, password, second)?;
         let mut s = self.state();
-        if managed && !who.session.as_ref().and_then(|k| s.sessions.get(k)).is_some_and(|x| now() < x.began + JUST_NOW) {
-            return Err(forbidden("Log out and sign in again with the company account, and add the device within 15 minutes: that proves that it is you"));
-        }
         let u = s.users.get(&who.user).filter(|u| !u.disabled && u.hash == hash).ok_or_else(|| Error::conflict("Start again: your user has changed"))?;
         let (mark, id) = (mark(u), random_hex(6)?);
         if !s.devices.file.settings.on {
             return Err(Error::conflict("Remote access is off on this node"));
         }
         s.devices.edit(|f| f.add(&who.user, &mark, id, wanted))
+    }
+
+    /// Somebody with a company account has no password here: they must have signed in just now. Returns the hash of the one there is.
+    fn prove_somehow(&self, ip: IpAddr, who: &Identity, password: &str, second: &Second) -> Result<String> {
+        let mut s = self.state();
+        if !user(&mut s.users, &who.user)?.managed() {
+            drop(s);
+            return self.prove(ip, who, password, second);
+        }
+        if !who.session.as_ref().and_then(|k| s.sessions.get(k)).is_some_and(|x| now() < x.began + JUST_NOW) {
+            return Err(forbidden("Log out, sign in again with the company account and repeat this within 15 minutes: that proves that it is you"));
+        }
+        Ok(String::new())
+    }
+
+    /// For what cannot be undone.
+    pub fn prove_again(&self, ip: IpAddr, who: &Identity, password: &str, second: &Second) -> Result<()> {
+        self.prove_somehow(ip, who, password, second).map(|_| ())
     }
 
     /// Without the password: whoever has lost a phone is in a hurry. Returns its name.
