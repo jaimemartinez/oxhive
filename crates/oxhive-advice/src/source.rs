@@ -23,6 +23,15 @@ pub struct Node {
     pub hostname: Option<String>,
     pub cores: u32,
     pub memory_total: u64,
+    /// Nodes of before do not say it.
+    #[serde(default)]
+    pub for_machines: Option<oxhive_placement::promise::Memory>,
+}
+
+impl Node {
+    pub fn memory_for_machines(&self) -> oxhive_placement::promise::Memory {
+        self.for_machines.clone().unwrap_or_else(|| oxhive_placement::promise::Room::of(self.cores.into(), self.memory_total >> 20, 0, None).memory())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]

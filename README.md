@@ -18,8 +18,8 @@ with Linux.
 ## What it does
 
 **Machines.** Linux and [Windows](docs/WINDOWS.md) guests, with UEFI or BIOS, Secure Boot and TPM 2.0. Templates, full and
-linked copies, cloud-init, and import of disk images, OVA files and machines [from Proxmox VE, ESXi and vCenter](docs/BRING.md) (tried only
-against servers made for the tests). [Export](docs/EXPORT.md) as OVA, qcow2 or raw (read by the tools of VMware and VirtualBox, not yet started
+linked copies, cloud-init, and import of disk images, OVA files and machines [from Proxmox VE, ESXi and vCenter](docs/BRING.md) (tried with a real Proxmox VE 9 and small Linux machines;
+ESXi and vCenter only against servers made for the tests). [Export](docs/EXPORT.md) as OVA, qcow2 or raw (read by the tools of VMware and VirtualBox, not yet started
 there; a Linux with its database starts when it is imported here again). A machine can be [suspended](docs/SNAPSHOTS.md#suspending-a-machine) and go on later where it was. Processors, memory, disks and network cards
 [change while it runs](docs/RUNNING.md), with [priorities and limits](docs/RESOURCES.md) for each machine. A [screen in the browser](docs/SCREEN.md)
 with sound and clipboard. Machines for ARM also run, [translated and slow](docs/ARM.md).
@@ -156,7 +156,7 @@ To encrypt existing backups, give a new folder: the page offers to bring the pre
 
 Virtual networks need [`oxhive-net`](crates/oxhive-net/README.md) running as root, with the user
 that runs `oxhive-vm`: `oxhive-net serve --node NAME --restore --vm-user USER`. Without it, the
-machines on NAT or on a bridge work all the same.
+machines on NAT work all the same.
 
 ## Development
 

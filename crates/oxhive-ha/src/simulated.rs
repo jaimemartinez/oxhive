@@ -4,6 +4,7 @@
 use crate::clock::Ms;
 use crate::driver::{Ask, BoxFut, Driver, Failure, Got, Local, Machines, NodeRef, Off, State};
 use crate::model::Answer;
+use oxhive_placement::promise::Memory;
 use axum::extract::{Path, State as With};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -23,21 +24,34 @@ pub struct Host {
     pub closed: BTreeMap<u32, u64>,
     /// Why it cannot start or receive a machine.
     pub cannot: BTreeMap<u32, String>,
+    /// It answers whether it can start one from what it saw before, if it is told that nothing changed.
+    pub remembers: bool,
     /// On their way to another host. If this one dies meanwhile, they do not start with it.
     pub leaving: BTreeSet<u32>,
     /// The next starts fail.
     pub broken: bool,
+    /// Until when its server keeps the disks of each one locked.
+    pub locked: BTreeMap<u32, Ms>,
+    /// How long each one takes to start, and until when those that are starting.
+    pub slow: BTreeMap<u32, Ms>,
+    pub ready: BTreeMap<u32, Ms>,
     /// What runs cannot be moved away.
     pub stays: bool,
+    /// Machines whose guest does not shut down when it is asked.
+    pub ignore: BTreeSet<u32>,
+    /// How many of the next questions about moving each machine are not answered in time.
+    pub late: BTreeMap<u32, u32>,
     /// Without deadlines there is nothing to hold on to when the other modules die.
     pub no_deadlines: bool,
     /// Who it is for the server of each drive.
     pub drives: BTreeMap<String, String>,
+    /// A manager of before does not say it.
+    pub for_machines: Option<Memory>,
 }
 
 pub fn machine(id: u32, memory_mib: u64) -> Local {
     let (identity, name) = (format!("uuid-{id}"), format!("m{id}"));
-    Local { id, identity, name, cpu: 1, memory_mib, marked: false, epoch: 0, note: String::new(), drives: BTreeSet::new(), state: State::Off { why: Off::Idle } }
+    Local { id, identity, name, cpu: 1, memory_mib, cpu_guaranteed: 0, memory_guaranteed: 0, marked: false, epoch: 0, note: String::new(), drives: BTreeSet::new(), starting: false, seen: String::new(), starved: false, state: State::Off { why: Off::Idle } }
 }
 
 impl Host {
@@ -63,10 +77,19 @@ impl Host {
             };
         }
         match ask {
-            Ask::List => Ok(Got::Machines(self.machines.values().cloned().collect(), self.drives.clone())),
-            Ask::CanStart { id, identity } => Ok(Got::Answer(self.can_start(*id, identity))),
+            Ask::List { .. } => {
+                let machines = self.machines.values().map(|l| Local { starting: self.is_starting(l.id, now), ..l.clone() }).collect();
+                Ok(Got::Machines(machines, self.drives.clone(), self.for_machines.clone()))
+            }
+            Ask::CanStart { id, seen, .. } if self.remembers && !seen.is_empty() && self.reachable.contains_key(id) => Ok(Got::Answer(Answer::yes())),
+            Ask::CanStart { id, identity, .. } => Ok(Got::Answer(self.can_start(*id, identity))),
+            Ask::CanMove { id, .. } if self.late.get(id).is_some_and(|n| *n > 0) => {
+                self.late.entry(*id).and_modify(|n| *n -= 1);
+                Ok(Got::Answer(Answer { late: true, ..Answer::no("the other node does not answer in time") }))
+            }
             Ask::CanMove { id, .. } => Ok(Got::Answer(match self.machines.get(id) {
-                Some(_) if self.stays => Answer::no("the other node does not answer"),
+                Some(_) if self.is_starting(*id, now) => Answer { late: true, ..Answer::no("it is still starting") },
+                Some(_) if self.stays => Answer::no("the other node does not see its disk"),
                 Some(l) if matches!(l.state, State::Running { .. }) => Answer::yes(),
                 _ => Answer::no("it is not running here"),
             })),
@@ -89,11 +112,12 @@ impl Host {
                 if *epoch <= l.epoch {
                     return no("that epoch is closed");
                 }
-                (l.epoch, l.marked) = (*epoch, true);
+                (l.epoch, l.marked, l.starved) = (*epoch, true, false);
                 self.leaving.remove(id);
                 // The last thing looked at before launching it: the order may have waited in a queue. Its epoch
                 // is used up.
                 if now >= *until {
+                    l.state = State::Off { why: Off::Idle };
                     self.machines.insert(*id, l);
                     return no("its deadline has already passed");
                 }
@@ -103,8 +127,15 @@ impl Host {
                     self.machines.insert(*id, l);
                     return no("QEMU did not start");
                 }
+                if self.locked.get(id).is_some_and(|t| now < *t) {
+                    l.note = "its disk is locked".into();
+                    l.state = State::Off { why: Off::Crashed };
+                    self.machines.insert(*id, l);
+                    return Ok(Got::Locked("its disk is locked".into()));
+                }
                 l.note.clear();
                 l.state = State::Running { until: Some(*until) };
+                self.ready.insert(*id, now + self.slow.get(id).copied().unwrap_or(0));
                 self.machines.insert(*id, l);
                 Ok(Got::Done)
             }
@@ -146,7 +177,13 @@ impl Host {
                 self.leaving.remove(id);
                 Ok(Got::Done)
             }
-            Ask::Shutdown { .. } => Ok(Got::Done),
+            Ask::Shutdown { id, .. } => {
+                // It has no guest to ask.
+                if self.is_starting(*id, now) {
+                    self.machines.get_mut(id).unwrap().state = State::Off { why: Off::Ended };
+                }
+                Ok(Got::Done)
+            }
             Ask::Stop { id, epoch, .. } => {
                 let Some(l) = self.machines.get_mut(id) else { return self.close(*id, *epoch) };
                 if l.epoch > *epoch {
@@ -162,6 +199,9 @@ impl Host {
                 Ok(Got::Done)
             }
             Ask::Free { id, epoch, .. } => {
+                if self.is_starting(*id, now) {
+                    return no("it is still starting");
+                }
                 let Some(l) = self.machines.get_mut(id) else { return self.close(*id, *epoch) };
                 if l.epoch > *epoch {
                     return no("it has a higher epoch");
@@ -229,6 +269,10 @@ impl Host {
         }
     }
 
+    pub fn is_starting(&self, id: u32, now: Ms) -> bool {
+        self.machines.get(&id).is_some_and(|l| matches!(l.state, State::Running { until: Some(_) })) && self.ready.get(&id).is_some_and(|t| now < *t)
+    }
+
     pub fn runs(&self, id: u32) -> bool {
         self.machines.get(&id).is_some_and(|l| matches!(l.state, State::Running { .. } | State::Moving))
     }
@@ -254,6 +298,7 @@ impl Cloud {
         let r = host.call(crate::clock::now(), ask)?;
         match ask {
             // Its guests obey at once.
+            Ask::Shutdown { id, .. } if host.ignore.contains(id) => {}
             Ask::Shutdown { id, .. } => {
                 if let Some(l) = host.machines.get_mut(id).filter(|l| matches!(l.state, State::Running { .. })) {
                     l.state = State::Off { why: Off::Asked };
@@ -277,6 +322,8 @@ pub fn hand_over(hosts: &mut BTreeMap<u64, Host>, id: u32, from: u64, to: u64) {
     hosts.get_mut(&from).unwrap().leaving.remove(&id);
     let there = hosts.get_mut(&to).unwrap();
     let epoch = there.machines.get(&id).map(|l| l.epoch).or(there.closed.get(&id).copied()).unwrap_or(0);
+    // Whatever start of it was cut short there is over.
+    there.ready.remove(&id);
     there.machines.insert(id, Local { epoch, ..arriving });
 }
 
@@ -298,7 +345,7 @@ pub fn router(host: Arc<Simulated>, token: String) -> Router {
         if !allowed(&headers, &token) {
             return StatusCode::UNAUTHORIZED.into_response();
         }
-        reply(h.cloud.call(h.node, &Ask::List))
+        reply(h.cloud.call(h.node, &Ask::List { given: None }))
     };
     let order = async |With((h, token)): With<(Arc<Simulated>, String)>, Path((id, what)): Path<(u32, String)>, headers: HeaderMap, Json(b): Json<Value>| -> Response {
         if !allowed(&headers, &token) {
@@ -308,7 +355,7 @@ pub fn router(host: Arc<Simulated>, token: String) -> Router {
         let identity = b["identity"].as_str().unwrap_or_default().to_string();
         let to = NodeRef { id: b["to"]["id"].as_u64().unwrap_or_default(), name: b["to"]["name"].as_str().unwrap_or_default().into() };
         let ask = match what.as_str() {
-            "can-start" => Ask::CanStart { id, identity },
+            "can-start" => Ask::CanStart { id, identity, seen: b["seen"].as_str().unwrap_or_default().into() },
             "can-move" => Ask::CanMove { id, to },
             "start" => Ask::Start { id, identity, epoch: n("epoch"), until: n("until") },
             "extend" => Ask::Extend { id, identity, epoch: n("epoch"), until: n("until") },
@@ -330,9 +377,10 @@ fn allowed(headers: &HeaderMap, token: &str) -> bool {
 
 fn reply(r: Result<Got, Failure>) -> Response {
     match r {
-        Ok(Got::Machines(machines, drives)) => Json(Machines { now: crate::clock::now(), machines, drives }).into_response(),
+        Ok(Got::Machines(machines, drives, for_machines)) => Json(Machines { now: crate::clock::now(), machines, highest: 0, drives, for_machines }).into_response(),
         Ok(Got::Answer(a)) => Json(a).into_response(),
         Ok(Got::Done) => Json(json!({})).into_response(),
+        Ok(Got::Locked(m)) => (StatusCode::LOCKED, Json(json!({ "message": m }))).into_response(),
         Err(Failure::Refused(m)) => (StatusCode::CONFLICT, Json(json!({ "message": m }))).into_response(),
         Err(Failure::Unknown(m)) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "message": m }))).into_response(),
     }

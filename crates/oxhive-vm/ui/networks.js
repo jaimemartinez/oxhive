@@ -3,10 +3,12 @@
 import { off, onLinux } from "./steps.js";
 import { api, attempt, btn, field, h, icon, openDialog, plural, run, select, state } from "./lib.js";
 import { menuButton, table } from "./widgets.js";
-import { everywhere, lessHere } from "./users.js";
+import { everywhere, guests, isBox, lessHere } from "./users.js";
+import { placeOf } from "./machines.js";
 import { sharedNetworks } from "./shared.js";
 import { physicalCards } from "./cards.js";
 import { conversations } from "./talks.js";
+import { sharedServices } from "./services.js";
 
 const words = (text) => text.split(/[\s,]+/).filter(Boolean);
 
@@ -102,10 +104,13 @@ export function networksPage(S) {
   const between = sharedNetworks(S);
   let N = null, shown = "", noteKey = "", pendingKey = "", last = 0, keeping = null, stopped = false;
 
-  const vmName = (id) => S.vms.find((v) => `vm-${v.id}` === id)?.settings.name ?? id;
-  /** The module only knows machines by number. */
+  /** Containers have cards, groups and rules like the machines. */
+  const guest = (id) => guests(S).find((v) => `vm-${v.id}` === id);
+  const kind = (id) => (isBox(Number(id.slice(3))) ? ["box", "Container"] : ["vm", "Machine"]);
+  const vmName = (id) => guest(id)?.settings.name ?? `${kind(id)[1]} ${id.slice(3)}`;
+  /** The module only knows them by number. */
   const named = (text) => text.replace(/\bvm-\d+\b/g, vmName);
-  const link = (id) => (vmName(id) === id ? id : h("a", { href: `${S.link}/vm/${id.slice(3)}` }, vmName(id)));
+  const link = (id) => (!guest(id) ? vmName(id) : h("a", { href: placeOf(Number(id.slice(3)), S) }, vmName(id)));
   const links = (ids) => ids.flatMap((id, i) => [i ? ", " : null, link(id)]);
 
   // ---- Changes: always seen before they are made ----
@@ -275,7 +280,7 @@ export function networksPage(S) {
       { id: "state", label: "State", value: (n) => healthOf(n)[1], cell: (n) => state(...healthOf(n)) },
       { id: "kind", label: "Reaches", value: kindName },
       { id: "cidrs", label: "Addresses", hide: "narrow", value: (n) => [...n.cidrs, ...(n.ipv6 ? [n.ipv6.cidr] : [])].join(", "), sig: (n) => JSON.stringify([n.cidrs, n.ipv6, n.door]), cell: (n) => [[...n.cidrs, ...(n.ipv6 ? [n.ipv6.cidr] : [])].join(", "), n.door && h("small", {}, "Open to remote access")] },
-      { id: "vms", label: "Machines", hide: "medium", value: (n) => usersOf(n.name).map(vmName).join(", "), cell: (n) => links(usersOf(n.name)) },
+      { id: "vms", label: "Connected", hide: "medium", value: (n) => usersOf(n.name).map(vmName).join(", "), cell: (n) => links(usersOf(n.name)) },
       { id: "more", label: "", value: () => 0, cell: (n) => menuButton(() => networkMenu(N.intent.networks.find((x) => x.name === n.name) ?? n), `Actions for ${n.name}`) },
     ],
     empty: () => [h("p", {}, "No networks yet. Machines can use NAT meanwhile."), admin && btn("New network", () => networkDialog())],
@@ -284,28 +289,30 @@ export function networksPage(S) {
   // ---- Firewall ----
 
   function groupDialog(old) {
-    const ids = [...new Set([...S.vms.filter((v) => !v.template).map((v) => `vm-${v.id}`), ...(old?.vms ?? [])])];
+    const ids = [...new Set([...guests(S).filter((v) => !v.template).map((v) => `vm-${v.id}`), ...(old?.vms ?? [])])];
+    // One that is gone, or that whoever looks may not see, stays in the group until somebody takes it out.
+    const called = (id) => `${vmName(id)}${guest(id) ? "" : ", not seen here"}`;
     openDialog(old ? `Group ${old.name}` : "New group", [
       field("Name", "name", { ...LABEL, value: old?.name ?? "", readonly: Boolean(old) }),
-      h("div", { class: "choices" }, ids.length ? ids.map((id) => h("label", {}, h("input", { type: "checkbox", name: "vm", value: id, checked: old?.vms.includes(id) }), vmName(id))) : h("p", { class: "muted" }, "There are no machines")),
+      h("div", { class: "choices" }, ids.length ? ids.map((id) => h("label", {}, h("input", { type: "checkbox", name: "vm", value: id, checked: old?.vms.includes(id) }), h("span", { class: "of", title: kind(id)[1] }, icon(kind(id)[0]), h("span", { class: "sr" }, `${kind(id)[1]} `), called(id)))) : h("p", { class: "muted" }, "There are no machines or containers")),
     ], "Continue", (f) => propose(old ? `Change group ${old.name}` : `Create group ${f.get("name")}`, (i) => {
       const next = { name: f.get("name"), vms: f.getAll("vm") };
       i.groups = old ? i.groups.map((g) => (g.name === old.name ? next : g)) : [...i.groups, next];
     }));
   }
-  const inUse = (g) => N.intent.rules.some((r) => r.to === g.name || r.from.group === g.name);
+  const inUse = (g) => (N.intent.rules.some((r) => r.to === g.name || r.from.group === g.name) ? "rule" : N.intent.networks.some((n) => n.fronts?.some((f) => f.to === g.name || f.from === g.name)) && "service");
   const groupMenu = (g) => [
     { label: "Edit…", icon: "edit", why: lacks, run: () => groupDialog(g) },
-    { label: "Delete…", icon: "trash", danger: true, why: lacks ?? (inUse(g) && "A rule uses it: delete the rule first"), run: () => attempt(propose(`Delete group ${g.name}`, (i) => { i.groups = i.groups.filter((x) => x.name !== g.name); }, true)) },
+    { label: "Delete…", icon: "trash", danger: true, why: lacks ?? (inUse(g) && `A ${inUse(g)} uses it: delete the ${inUse(g)} first`), run: () => attempt(propose(`Delete group ${g.name}`, (i) => { i.groups = i.groups.filter((x) => x.name !== g.name); }, true)) },
   ];
   const groupList = table({
     label: "Groups", id: (g) => g.name, sort: "name", menu: groupMenu,
     columns: [
       { id: "name", label: "Group", value: (g) => g.name },
-      { id: "vms", label: "Machines", value: (g) => g.vms.map(vmName).join(", "), cell: (g) => (g.vms.length ? links(g.vms) : h("span", { class: "muted" }, "None")) },
+      { id: "vms", label: "Members", value: (g) => g.vms.map(vmName).join(", "), cell: (g) => (g.vms.length ? links(g.vms) : h("span", { class: "muted" }, "None")) },
       { id: "more", label: "", value: () => 0, cell: (g) => menuButton(() => groupMenu(N.intent.groups.find((x) => x.name === g.name) ?? g), `Actions for ${g.name}`) },
     ],
-    empty: () => h("p", {}, "Rules are written between groups of machines, such as web and db."),
+    empty: () => h("p", {}, "Rules are written between groups of machines and containers, such as web and db."),
   });
 
   function ruleDialog(old) {
@@ -359,7 +366,7 @@ export function networksPage(S) {
     e.preventDefault();
     const f = new FormData(question);
     const end = (text) => {
-      const found = S.vms.filter((v) => v.settings.name === text.trim() || String(v.id) === text.trim());
+      const found = guests(S).filter((v) => v.settings.name === text.trim() || String(v.id) === text.trim());
       return found.length === 1 ? `vm-${found[0].id}` : text.trim();
     };
     try {
@@ -380,38 +387,82 @@ export function networksPage(S) {
   const newRule = add("New rule", () => (N.intent.groups.length ? ruleDialog() : groupDialog()));
   const physical = physicalCards({ now: () => N, propose, admin });
   const talks = conversations(S);
+  const services = sharedServices({ S, now: () => N, propose, lacks, vmName });
   const section = (title, ...tools) => h("div", { class: "bar" }, h("h2", {}, title), h("span", { class: "grow" }), tools);
   const content = [pending, notes, nets.el,
     section("Who may reach whom", newRule), ruleList.el,
     section("Groups", add("New group", () => groupDialog())), groupList.el,
+    section("Services of several machines", services.tool), services.el,
     section("Check a connection"), question, answer,
     section("Conversations", talks.tool), talks.el,
     section("Physical cards", physical.tool), physical.el, between.el];
-  // Without the service, what is still true: how each machine reaches the outside.
+  // Without the service, what is still true: how each one reaches the outside.
+  const macOf = (c) => (isBox(c.v.id) ? c.n.mac : c.v.macs[c.i]) ?? "";
   const cards = table({
     label: "Network cards", id: (c) => c.key, sort: "name",
     columns: [
-      { id: "name", label: "Machine", value: (c) => c.v.settings.name, cell: (c) => h("a", { href: c.v.href }, c.v.settings.name) },
-      { id: "kind", label: "Connected by", value: (c) => ({ user: "NAT", bridge: `Bridge ${c.n.bridge}`, named: `Network ${c.n.name}` })[c.n.mode] ?? c.n.mode },
-      { id: "ports", label: "Published ports", hide: "narrow", value: (c) => (c.n.forwards ?? []).map((f) => `${f.host} to ${f.guest}`).join(", ") },
-      { id: "mac", label: "Address of the card", hide: "medium", value: (c) => c.v.macs[c.i] ?? "", cell: (c) => h("span", { class: "num" }, c.v.macs[c.i] ?? "") },
-      { id: "ip", label: "Addresses", hide: "narrow", value: (c) => (c.v.agent?.addresses ?? []).filter((a) => a.card === c.i).map((a) => a.ip).join(", ") },
+      { id: "name", label: "Name", value: (c) => c.v.settings.name, cell: (c) => h("a", { href: placeOf(c.v.id, S) }, c.v.settings.name) },
+      { id: "kind", label: "Connected by", value: (c) => ({ user: "NAT", nat: "NAT", bridge: `Bridge ${c.n.bridge}`, named: `Network ${c.n.network}` })[c.n.mode] ?? c.n.mode },
+      { id: "ports", label: "Published ports", hide: "narrow", value: (c) => (c.n.forwards ?? c.n.ports ?? []).map((f) => `${f.host} to ${f.guest}`).join(", ") },
+      { id: "mac", label: "Address of the card", hide: "medium", value: (c) => macOf(c), cell: (c) => h("span", { class: "num" }, macOf(c)) },
+      { id: "ip", label: "Addresses", hide: "narrow", value: (c) => (isBox(c.v.id) ? [c.n.mode === "nat" ? c.v.address : c.v.held?.find((x) => x.network === c.n.network)?.address].filter(Boolean) : (c.v.agent?.addresses ?? []).filter((a) => a.card === c.i).map((a) => a.ip)).join(", ") },
     ],
-    empty: () => h("p", {}, "No machine has a network card yet"),
+    empty: () => h("p", {}, "Nothing has a network card yet"),
   });
-  const allCards = () => S.vms.flatMap((v) => v.settings.networks.map((n, i) => ({ key: `${v.id}-${i}`, v, n, i })));
+  const allCards = () => guests(S).flatMap((v) => v.settings.networks.map((n, i) => ({ key: `${v.id}-${i}`, v, n, i })));
+
+  // ---- Restored containers: no rule lets one in until a person says so ----
+
+  const forget = (c) => api(`${S.base}/containers/${c.id}/groups/forget`, { method: "POST" }).then(() => { c.was_in = null; if (N) draw({ state: "ok", data: N }); });
+  function putBack(c, into) {
+    return propose(`Put ${c.settings.name} in ${into.map((g) => g.name).join(", ")}`, (i) => {
+      i.groups = i.groups.map((g) => (into.some((x) => x.name === g.name) ? { ...g, vms: [...g.vms, `vm-${c.id}`] } : g));
+    });
+  }
+  /** Of each one, the groups where it is not, and those that are no longer there. */
+  const outside = () => (!admin ? [] : guests(S).filter((c) => c.was_in?.length).map((c) => {
+    const there = c.was_in.map((n) => [n, N.intent.groups.find((g) => g.name === n)]);
+    return { c, into: there.map(([, g]) => g).filter((g) => g && !g.vms.includes(`vm-${c.id}`)), gone: there.filter(([, g]) => !g).map(([n]) => n) };
+  }));
+  function drawOutside(list) {
+    return list.map(({ c, into, gone }) => h("li", {}, h("div", { class: "line" },
+      h("span", { class: "grow" }, h("b", {}, c.settings.name), " was restored, and is not in the groups where it was. ",
+        into.length > 0 && `The rules of ${into.map((g) => g.name).join(", ")} do not reach it. `, gone.length > 0 && `${gone.length === 1 ? "The group" : "The groups"} ${gone.join(", ")} no longer ${gone.length === 1 ? "exists" : "exist"}.`),
+      btn("Leave it out", () => attempt(forget(c))), into.length > 0 && btn("Put it back…", () => attempt(putBack(c, into)), "primary"))));
+  }
+
+  // ---- Machines that came from another node without some of their groups ----
+
+  const forgetMoved = (id) => api(`${S.base}/networks/groups/${id}/forget`, { method: "POST" }).then(load);
+  function drawLeft() {
+    return (N.left_groups ?? []).map((l) => {
+      const v = S.vms.find((x) => x.id === l.vm), into = l.groups.filter((n) => N.intent.groups.some((g) => g.name === n)), gone = l.groups.filter((n) => !into.includes(n));
+      if (!v) return null;
+      const back = () => propose(`Put ${v.settings.name} in ${into.join(", ")}`, (i) => {
+        i.groups = i.groups.map((g) => (into.includes(g.name) ? { ...g, vms: [...new Set([...g.vms, `vm-${l.vm}`])] } : g));
+      });
+      return h("li", {}, h("div", { class: "line" }, h("span", { class: "grow" }, h("a", { href: v.href }, v.settings.name), ` came from ${l.from}, and is not in the groups where it was. `,
+        into.length > 0 && `Nothing that the rules allow to ${into.join(", ")} counts for it. `,
+        gone.length > 0 && `This node has no ${gone.length === 1 ? "group" : "groups"} ${gone.join(", ")}: if its rules are needed here, make ${gone.length === 1 ? "it" : "them"} with this machine.`),
+      btn("Leave it out", () => attempt(forgetMoved(l.vm))), into.length > 0 && btn("Put it back…", () => attempt(back()), "primary")));
+    }).filter(Boolean);
+  }
 
   function drawNotes() {
+    const left = outside(), done = left.filter((x) => !x.into.length && !x.gone.length);
+    // It is in all of them and that stays: there is nothing left to decide.
+    if (!N.pending) for (const { c } of done) attempt(forget(c));
     const wrong = [...N.networks.flatMap((n) => (n.here ? n.problems.map((p) => `${n.name}: ${p}`) : [])), ...N.problems];
     // Of any machine, also one that waits for its next start.
     const open = admin ? S.vms.flatMap((v) => [...new Set([v.settings, v.next].flatMap((s) => s?.networks ?? []).filter((c) => c.any_address || c.dhcp_server).map((c) => `${c.network}: ${[c.any_address && "spoofing protection off", c.dhcp_server && "may serve DHCP"].filter(Boolean).join(", ")}`))].map((what) => ({ v, what }))) : [];
-    const key = JSON.stringify([wrong, N.warnings, N.crossing, S.vms.map((v) => v.settings.name), open.map((o) => o.what)]);
+    const key = JSON.stringify([wrong, N.warnings, N.crossing, N.left_groups, guests(S).map((v) => v.settings.name), left.map((x) => [x.c.id, x.into.map((g) => g.name), x.gone]), open.map((o) => o.what)]);
     if (key !== noteKey) {
       noteKey = key;
       notes.replaceChildren(...(wrong.length ? [h("li", {}, h("div", { class: "line" }, h("b", { class: "grow" }, "The node is not as it was decided"),
         admin && btn("Repair", () => attempt(propose("Repair the networks", () => {})), "plain")), h("ul", { class: "steps" }, wrong.map((p) => h("li", {}, named(p)))))] : []),
       ...(N.crossing ? [crossingNote(N.crossing)] : []),
-      ...N.warnings.map((w) => h("li", {}, named(w))),
+      ...drawOutside(left.filter((x) => !done.includes(x))), ...N.warnings.map((w) => h("li", {}, named(w))),
+      ...(admin ? drawLeft() : []),
       ...(open.length ? [h("li", { class: "plain" }, h("b", {}, "Cards that can affect the other machines of their network"),
         h("p", {}, "It is what a router or a DHCP server needs. If one of these is neither, turn it off in its settings."),
         h("ul", { class: "steps names" }, open.map((o) => h("li", {}, h("a", { href: o.v.href }, o.v.settings.name), ` on ${o.what}`))))] : []));
@@ -431,10 +482,13 @@ export function networksPage(S) {
       shown = kind;
       out.replaceChildren(...(v.state === "ok" ? content : [v.state === "absent"
         ? !onLinux(S) ? off("Networks of your own need Linux", "Their service only exists for it. On this node, machines go out by NAT, and their ports can be published in the settings of each one.")
+        : v.skipped ? off("Networks of your own do not work: nftables is missing", "Their service is turned on, but it does not start without that package of the system.",
+          "Machines on NAT work all the same. Those on a network of this page or on a bridge cannot start, and the services of several machines do not answer.",
+          admin && [["Install it, and start their service.", "sudo apt install nftables\nsudo systemctl restart oxhive-net"]])
         : off("Networks of your own are turned off", "With them, machines have switches with addresses and names of their own, VLAN, a firewall by groups, and networks that reach other nodes.",
-          "Machines on NAT or on a bridge work all the same. Those on a network of this page keep their traffic while they run, but cannot start.",
+          "Machines on NAT work all the same. Those on a network of this page or on a bridge keep their traffic while they run, but cannot start.",
           admin && [["Their service changes the network of the node, so it is apart and has to be allowed.", "sudo apt install nftables\nsudo systemctl enable --now oxhive-net"]])
-        : off("The network service is not answering", v.message, "The machines that run keep their traffic.", onLinux(S) && [["See what it says.", "journalctl -u oxhive-net -n 50 --no-pager"]]), section("How the machines are connected now"), cards.el]));
+        : off("The network service is not answering", v.message, "The machines that run keep their traffic.", onLinux(S) && [["See what it says.", "journalctl -u oxhive-net -n 50 --no-pager"]]), section("How each one is connected now"), cards.el]));
     }
     if (!N) { cards.set(allCards()); return; }
     drawNotes();
@@ -442,7 +496,8 @@ export function networksPage(S) {
     ruleList.set(N.intent.rules);
     groupList.set(N.intent.groups);
     physical.update();
-    ends.replaceChildren(...S.vms.filter((x) => usersOfAny(x.id)).map((x) => h("option", { value: x.settings.name })));
+    services.update();
+    ends.replaceChildren(...guests(S).filter((x) => usersOfAny(x.id)).map((x) => h("option", { value: x.settings.name })));
   }
 
   return {

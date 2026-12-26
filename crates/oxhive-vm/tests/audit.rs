@@ -230,7 +230,7 @@ async fn no_secret_reaches_it() {
     let everything = json!({
         "password": MARK, "current": MARK, "new": MARK, "code": MARK, "recovery": MARK, "token": MARK, "secret": MARK, "reason": MARK, "user": MARK, "key": MARK,
         "guest": guest, "intent": { "networks": [MARK] }, "revision": MARK, "from": MARK, "to": MARK, "service": MARK, "id": { "x": MARK }, "name": { "x": MARK },
-        "order": MARK, "machine": MARK, "restart": MARK, "accept_risk": MARK, "limit": MARK,
+        "order": MARK, "machine": MARK, "restart": MARK, "accept_risk": MARK, "accept_stops": MARK, "leave": [MARK], "stop": [MARK], "accept_power_cut": MARK, "limit": MARK,
         "client_secret": MARK, "ca": MARK, "issuer": format!("https://x:{MARK}@x"),
         "settings": { "password": MARK, "name": { "x": MARK } }, "disks": [{ "password": MARK }], "networks": [{ "password": MARK, "forwards": [MARK] }], "access": { "secret": MARK },
     });
@@ -251,6 +251,12 @@ async fn no_secret_reaches_it() {
     s.call(&s.admin, "PUT", "/ha/machines/100", Some(json!({ "order": 7 }))).await;
     let asked = s.log("action=ha.protect").await;
     assert!(asked.iter().any(|e| e["fields"]["order"] == 7), "{asked:?}");
+    s.call(&s.admin, "POST", "/ha/machines/100/move", Some(json!({ "to": 2, "restart": true }))).await;
+    let asked = s.log("action=ha.move").await;
+    assert!(asked.iter().any(|e| e["fields"]["to"] == 2 && e["fields"]["restart"] == true), "{asked:?}");
+    s.call(&s.admin, "POST", "/ha/maintenance", Some(json!({ "plan": "x", "accept_stops": true, "stop": [101, 102] }))).await;
+    let asked = s.log("action=ha.maintenance").await;
+    assert!(asked.iter().any(|e| e["fields"]["accept_stops"] == true && e["fields"]["stop"].to_string().contains("101")), "{asked:?}");
     // Asked for by its name: the calls above fill more than a page.
     let changed = Value::from(s.log("action=user.update&result=ok").await).to_string();
     assert!(changed.contains("\"password\":true"), "it does say that the password was changed");

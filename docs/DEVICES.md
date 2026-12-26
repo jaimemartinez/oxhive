@@ -63,7 +63,7 @@ tried the last, because it takes a while. An older version of Oxhive does not kn
 - The console of the node.
 - A serial port, a camera or a disk that a program of the node has open, with the name of the program.
 - One that another program uses through `libusb`, such as that of a UPS.
-- One that another machine has.
+- One that another machine has. While the files of a machine cannot be read in such a way that it is not known which it has, none is given to any other.
 - Hubs. What is plugged in them is given one by one.
 
 A keyboard or a mouse is given, but it says that whoever sits at the node will not be able to use it there.

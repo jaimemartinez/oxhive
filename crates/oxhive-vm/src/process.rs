@@ -27,6 +27,39 @@ pub fn wait(pid: Pid) {
     }
 }
 
+/// Bytes of memory of the node, and those that can be had now, as of the last time that it was read.
+pub fn memory(sys: &System) -> (u64, u64) {
+    let (total, free) = (sys.total_memory(), sys.available_memory());
+    let cache = std::fs::read_to_string("/proc/spl/kstat/zfs/arcstats").map_or(0, |s| spare(&s));
+    (total, free.saturating_add(cache).min(total))
+}
+
+/// The cache of ZFS is given back when somebody needs memory, in seconds and not all of it: neither what is being used
+/// nor a minimum. Linux counts all of it as in use. Bytes that can be had, or none if that is not known.
+fn spare(stats: &str) -> u64 {
+    let of = |name| figure(stats, name);
+    let unused = || ["mru_evictable_data", "mru_evictable_metadata", "mfu_evictable_data", "mfu_evictable_metadata"].into_iter().try_fold(0u64, |sum, n| Some(sum.saturating_add(of(n)?)));
+    let all = || Some(of("size")?.saturating_sub(of("c_min")?).min(unused()?));
+    all().unwrap_or(0)
+}
+
+fn figure(stats: &str, name: &str) -> Option<u64> {
+    stats.lines().find_map(|l| match l.split_whitespace().collect::<Vec<_>>()[..] {
+        [n, _, v] if n == name => v.parse().ok(),
+        _ => None,
+    })
+}
+
+/// The least that the cache of ZFS keeps, in bytes, on a node with some pool. It counts from the beginning, although it
+/// is not that large yet: it would be too late to say so to a machine that was promised that memory.
+pub fn cache_that_stays() -> u64 {
+    let zfs = std::path::Path::new("/proc/spl/kstat/zfs");
+    // Each pool has a folder there.
+    let pools = std::fs::read_dir(zfs).is_ok_and(|d| d.flatten().any(|e| e.path().is_dir()));
+    let stats = || std::fs::read_to_string(zfs.join("arcstats")).ok();
+    if pools { stats().and_then(|s| figure(&s, "c_min")).unwrap_or(0) } else { 0 }
+}
+
 /// The node, with its processors and its memory already read: until then there are none.
 pub fn node() -> System {
     let mut sys = System::new();
@@ -117,6 +150,17 @@ mod tests {
         assert_eq!(look(pid), (ProcessStatus::Zombie, false));
         // SAFETY: the same.
         unsafe { libc::waitpid(id, std::ptr::null_mut(), 0) };
+    }
+
+    #[test]
+    fn the_cache_of_zfs_can_be_had() {
+        let stats = "13 1 0x01 147 39984 5127 9000\nname                            type data\nhits                            4    900\nc                               4    8000\nc_min                           4    500\nc_max                           4    9000\nsize                            4    7500\ncompressed_size                 4    7000\nmru_evictable_data              4    3000\nmru_evictable_metadata          4    100\nmfu_evictable_data              4    3900\nmfu_evictable_metadata          4    50\n";
+        assert_eq!(spare(stats), 7000, "not the minimum, although nobody uses it");
+        assert_eq!(spare(&stats.replace("3900", "900")), 4050, "nor what is being used");
+        assert_eq!(spare(&stats.replace("7500", "300")), 0, "never below what it keeps");
+        assert_eq!((spare(""), spare(&stats.replace("c_min", "other")), spare(&stats.replace("mfu_evictable_data", "other"))), (0, 0, 0), "what is not understood is not counted");
+        let (total, free) = memory(&node());
+        assert!(free > 0 && free <= total);
     }
 
     #[test]

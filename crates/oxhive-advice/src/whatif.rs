@@ -4,6 +4,7 @@
 
 use crate::{bytes, plural};
 use oxhive_placement as engine;
+use oxhive_placement::promise::{Memory, Room};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -16,7 +17,10 @@ const FAILS: &str = "it is the one that fails";
 pub struct Node {
     pub name: String,
     pub cores: u64,
+    /// All that it has.
     pub memory_mib: u64,
+    /// What of it is for its machines.
+    pub memory: Memory,
     /// Where new disks go. `None` if it is not known.
     pub disk_free: Option<u64>,
     /// Why it cannot be counted on now.
@@ -104,7 +108,7 @@ fn place(nodes: &[Node], machines: &[Machine], new: &Machine, refuse: &dyn Fn(&N
     }
     let cluster = engine::model::Cluster {
         nodes: nodes.iter().zip(&closed).map(|(n, closed)| engine::model::Node {
-            id: n.name.clone(), domain: None, cpu: clamp(n.cores.saturating_mul(OVERCOMMIT)).max(1), memory_mib: clamp(n.memory_mib).max(1),
+            id: n.name.clone(), domain: None, cpu: clamp(n.cores.saturating_mul(OVERCOMMIT)).max(1), memory_mib: clamp(n.memory.mib).max(1),
             storage_gib: BTreeMap::new(), reserved: Default::default(), online: true, maintenance: closed.is_some(),
         }).collect(),
         // What is taken on each node, as if it was one machine: only the sums count, and a thousand of
@@ -193,11 +197,13 @@ impl World {
                 if !(1..=1024).contains(cores) || !(1024..=64 << 20).contains(memory_mib) {
                     return Err("The new node needs from 1 to 1024 cores and from 1 GiB to 64 TiB of memory".into());
                 }
-                (after.nodes[n].cores, after.nodes[n].memory_mib, after.nodes[n].away) = (*cores, *memory_mib, None);
+                let memory = Room::of(*cores, *memory_mib, 0, None).memory();
+                let room = memory.mib;
+                after.nodes[n] = Node { cores: *cores, memory_mib: *memory_mib, memory, away: None, ..after.nodes[n].clone() };
                 let mut mine = take(&mut after, node);
                 let many = mine.len();
                 // Whatever fits stays, and only the rest looks for another place.
-                let (mut c, mut r) = (cores * OVERCOMMIT, *memory_mib);
+                let (mut c, mut r) = (cores * OVERCOMMIT, room);
                 mine.retain(|m| {
                     let fits = m.cores <= c && m.memory_mib <= r;
                     if fits {
@@ -244,13 +250,21 @@ impl World {
             (false, n, l) => format!("Not for all: of {subject}, {} {} without room{}", l, if l == 1 { "is left" } else { "are left" }, if n > 0 { format!(" and {n} would go to another node") } else { String::new() }),
         };
         let text = if let (false, Question::Add { count, .. }) = (fits, q) { format!("No: there is room for {} of {count}", placed.len()) } else { text };
+        let mut rest: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for n in after.nodes.iter().filter(|n| n.away.is_none()) {
+            rest.entry(&n.memory.rest).or_default().push(&n.name);
+        }
+        but.push(match rest.len() {
+            1 => format!("Only the memory that each node has for its machines is counted. {}.", rest.keys().next().unwrap()),
+            _ => format!("Only the memory that each node has for its machines is counted. {}.", rest.iter().map(|(why, on)| format!("On {}: {why}", on.join(", "))).collect::<Vec<_>>().join(". ")),
+        });
         let away: Vec<&str> = self.nodes.iter().filter(|n| n.away.is_some()).map(|n| n.name.as_str()).collect();
         if !away.is_empty() {
             but.push(format!("Not counted on, because they do not answer now: {}.", away.join(", ")));
         }
         let nodes = after.nodes.iter().zip(&self.nodes).map(|(n, was)| {
             let ((cb, mb), (ca, ma)) = (self.assigned(&was.name), after.assigned(&n.name));
-            Load { name: n.name.clone(), away: n.away.clone(), cores: n.cores * OVERCOMMIT, cores_before: cb, cores_after: ca, memory_mib: n.memory_mib, memory_before: mb, memory_after: ma }
+            Load { name: n.name.clone(), away: n.away.clone(), cores: n.cores * OVERCOMMIT, cores_before: cb, cores_after: ca, memory_mib: n.memory.mib, memory_before: mb, memory_after: ma }
         }).collect();
         Ok(Answer { fits, text, placed, left, nodes, but })
     }
@@ -261,7 +275,7 @@ mod tests {
     use super::*;
 
     fn world() -> World {
-        let node = |name: &str| Node { name: name.into(), cores: 4, memory_mib: 32768, disk_free: Some(100 << 30), away: None };
+        let node = |name: &str| Node { name: name.into(), cores: 4, memory_mib: 32768, memory: Memory { mib: 32768, rest: "All of it".into() }, disk_free: Some(100 << 30), away: None };
         let vm = |id, node: &str, memory_mib| Machine { id, name: format!("m{id}"), node: node.into(), on: true, cores: 2, memory_mib, disk: 30 << 30 };
         World { nodes: vec![node("a"), node("b")], machines: vec![vm(100, "a", 8192), vm(101, "a", 20480), vm(100, "b", 16384), Machine { on: false, ..vm(102, "b", 32768) }] }
     }
@@ -274,6 +288,32 @@ mod tests {
         assert_eq!((a.nodes[1].memory_before, a.nodes[1].memory_after, a.nodes[0].memory_after), (16384, 24576, 0));
         assert!(world().ask(&Question::Fail { node: "b".into() }).unwrap().left[0].why.contains("a: 12 GiB of memory short"));
         assert!(world().ask(&Question::Fail { node: "x".into() }).is_err());
+    }
+
+    #[test]
+    fn what_the_nodes_keep_is_not_given_away() {
+        let mut w = world();
+        // Exactly what there is on b.
+        w.machines[0].memory_mib = 16384;
+        w.machines.remove(1);
+        let fail = |w: &World| w.ask(&Question::Fail { node: "a".into() }).unwrap();
+        assert!(fail(&w).fits);
+        let of = |cache, given| Room::of(4, 32768, cache, given).memory();
+        for (memory, short, why) in [
+            (of(0, None), "b: 2 GiB of memory short", "The rest is for the node itself."),
+            (of(1024, None), "b: 3 GiB of memory short", "The rest is for the node itself and for the least that the cache of ZFS keeps."),
+            // It was chosen, so nothing else is taken from it.
+            (of(1024, Some(oxhive_placement::promise::Given { mib: 24576, chosen: true })), "b: 8 GiB of memory short", "It was given that much for the cluster."),
+        ] {
+            (w.nodes[0].memory, w.nodes[1].memory) = (of(0, None), memory.clone());
+            let a = fail(&w);
+            assert!(!a.fits && a.left[0].why == short && a.nodes[1].memory_mib == memory.mib, "{a:?}");
+            let said = a.but.iter().find(|b| b.contains("Only the memory")).unwrap();
+            // The one that fails has nothing for anybody.
+            assert!(said.ends_with(&format!("is counted. {why}")), "{said}");
+        }
+        let said = w.ask(&Question::Add { count: 1, cores: 1, memory_mib: 64, disk_gib: 0 }).unwrap().but;
+        assert!(said.iter().any(|b| b.contains("On b: It was given that much for the cluster. On a: The rest is for the node itself.")), "{said:?}");
     }
 
     #[test]
@@ -293,8 +333,8 @@ mod tests {
     fn another_node_or_another_place() {
         let replace = |memory_mib| world().ask(&Question::Replace { node: "a".into(), cores: 4, memory_mib }).unwrap();
         let a = replace(65536);
-        assert!(a.fits && a.placed.is_empty() && a.nodes[0].memory_mib == 65536);
-        let a = replace(20480);
+        assert!(a.fits && a.placed.is_empty() && a.nodes[0].memory_mib == 61440);
+        let a = replace(22 << 10);
         assert_eq!((a.fits, a.placed.as_slice()), (true, &[Place { name: "m100".into(), node: "b".into() }][..]));
         let go = |vm, node: &str, to: &str| world().ask(&Question::Move { vm, node: node.into(), to: to.into() });
         assert!(go(100, "a", "b").unwrap().fits);

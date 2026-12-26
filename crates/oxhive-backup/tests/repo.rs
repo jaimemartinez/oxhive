@@ -77,9 +77,12 @@ fn remains_of_an_interrupted_backup_are_never_trusted() {
     s.read = Box::new(move |at, b| if at >= 2 * CHUNK as u64 { bail!("unplugged") } else { read(at, b) });
     assert!(r.create(meta(), vec![s], &mut |_| Ok(())).is_err());
     assert!(r.list().unwrap().0.is_empty());
-    // As after a power cut: files with the right name and nothing useful inside.
+    assert_eq!(d.left(), 0, "what the drive did not have yet has no name, and goes with the one that failed");
+    // Files with the right name and nothing useful inside, that no backup answers for.
+    let gone = save(&r, &data);
+    r.delete(&gone.id).unwrap();
     let left = d.chunks();
-    assert_eq!(left.len(), 2);
+    assert!(left.len() >= 3);
     left.iter().for_each(|p| fs::write(p, b"").unwrap());
     let b = save(&r, &data);
     assert_eq!(r.read_all(&b.disks[0]).unwrap(), data);
@@ -87,13 +90,16 @@ fn remains_of_an_interrupted_backup_are_never_trusted() {
 
 #[test]
 fn cancelling_leaves_no_backup() {
-    let (d, data) = (Dir::new("cancel"), noise(3, 4));
+    let (d, data) = (Dir::new("cancel"), noise(70, 4));
     let r = open(&d.0);
-    let mut stop = |done: u64| -> Result<()> { if done > CHUNK as u64 { bail!("cancelled") } else { Ok(()) } };
+    let mut stop = |done: u64| -> Result<()> { if done > 68 * CHUNK as u64 { bail!("cancelled") } else { Ok(()) } };
     assert!(r.create(meta(), vec![source(&data)], &mut stop).is_err());
     assert!(r.list().unwrap().0.is_empty());
+    // Some were on the drive already, and the rest never got a name.
+    let there = d.chunks().len();
+    assert!(there > 0 && there < 68 && d.left() == there, "{there}");
     assert!(clean(&r) > 0);
-    assert!(d.chunks().is_empty());
+    assert_eq!(d.left(), 0);
 }
 
 /// Another test that starts a program holds a copy of the lock for an instant, until that program begins.
@@ -608,4 +614,12 @@ fn a_check_does_not_write_over_what_another_found() {
     });
     assert!(error(e).contains("another check"));
     assert!(r.list().unwrap().0.iter().all(|l| l.verified.as_ref().is_some_and(|v| v.damaged > 0)));
+}
+
+/// For `packaging/trial/backup-drive.py`: a repository in the folder OXHIVE_SOURCE, with one backup of OXHIVE_MIB.
+#[test]
+#[ignore]
+fn make_a_source() {
+    let of = |n: &str| std::env::var(n).unwrap();
+    save(&Repo::open(std::path::Path::new(&of("OXHIVE_SOURCE"))).unwrap(), &noise(of("OXHIVE_MIB").parse().unwrap(), 77));
 }

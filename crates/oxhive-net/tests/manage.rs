@@ -139,6 +139,27 @@ fn ports_follow_the_machines_and_survive_restarts() {
 }
 
 #[test]
+fn a_card_with_a_limit_has_it_both_ways() {
+    let lab = Lab::with_networks();
+    let with = |limit: Value| { let mut c = card(100, "lan", true); c["limit"] = limit; json!([c, card(101, "lan", true)]) };
+    let filter = || lab.state(|s, _| s.filter.clone());
+    let out = lab.sync(&[100, 101], with(json!(10))).unwrap();
+    let (tap, limited) = (out[0].tap.clone().unwrap(), filter());
+    let d = lab.engine().current().unwrap().unwrap().desired;
+    let text = oxhive_net::compile(&d, "a").unwrap().rules.render();
+    let line = "limit rate over 1250000 bytes/second burst 65536 bytes counter drop";
+    for way in ["in", "out", "to"] {
+        assert!(text.contains(&format!("chain {way}_{tap} {{\n\t\t{line}")), "{way}: {text}");
+    }
+    assert_eq!(text.matches(line).count(), 3, "the other one has none: {text}");
+    lab.sync(&[100, 101], with(Value::Null)).unwrap();
+    assert_ne!(filter(), limited, "it is taken off");
+    assert!(!serde_json::to_string(&lab.engine().current().unwrap().unwrap().desired).unwrap().contains("limit"), "an earlier version reads what has none");
+    let out = lab.sync(&[100, 101], with(json!(0))).unwrap();
+    assert!(out[0].error.as_ref().unwrap().contains("goes from 1") && out[1].error.is_none());
+}
+
+#[test]
 fn a_container_gets_a_cable_with_the_same_filter() {
     let lab = Lab::with_networks();
     let mut c = card(1_000_001, "lan", true);
@@ -297,6 +318,27 @@ fn permissions_are_not_inherited_by_number_and_manual_ports_are_left_alone() {
     let d = lab.engine().current().unwrap().unwrap().desired;
     assert_eq!(d.ports, [by_hand]);
     assert_eq!(d.groups[0].vms, ["vm-101", "router"].map(String::from).into());
+}
+
+#[test]
+fn a_machine_that_comes_is_in_the_groups_with_the_name_of_those_it_had() {
+    let lab = Lab::with_networks();
+    let e = lab.engine();
+    let mut d = e.current().unwrap().unwrap().desired;
+    let group = |name: &str, vms: &[&str]| Group { name: name.into(), vms: vms.iter().map(|v| v.to_string()).collect() };
+    d.groups = vec![group("web", &["vm-101"]), group("db", &["vm-100"])];
+    e.apply(&d, &Default::default(), &|_| Ok(())).unwrap();
+    let sync = |came: Value| {
+        let m: Machines = serde_json::from_value(json!({ "vms": [100, 101], "cards": [card(100, "lan", true), card(101, "lan", false)], "came": came })).unwrap();
+        let out = lab.engine().sync(&m, &lab.limits).unwrap();
+        let vms: Vec<_> = lab.engine().current().unwrap().unwrap().desired.groups.iter().map(|g| g.vms.iter().cloned().collect::<Vec<_>>().join(" ")).collect();
+        (out.iter().map(|p| p.groups.iter().cloned().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>(), vms)
+    };
+    // One that this node does not have is not made, and one of a machine that is not here is nothing.
+    let after = (vec!["web".to_string(), "web".into()], vec!["vm-100 vm-101".to_string(), String::new()]);
+    assert_eq!(sync(json!({ "100": ["web", "cache"], "102": ["db"] })), after);
+    // Without them nothing changes.
+    assert_eq!(sync(json!({})), after);
 }
 
 #[test]
@@ -540,6 +582,20 @@ fn a_network_does_not_take_what_the_node_needs() {
             }
         }
     }
+    // That of a service too.
+    let service = |ip: &str| {
+        let mut c = add(vlan(None, "eno2"), "10.9.0.0/24", None);
+        c.intent.groups.push(Group { name: "web".into(), vms: ["vm-100".to_string()].into() });
+        c.intent.networks.last_mut().unwrap().fronts = vec![serde_json::from_value(json!({ "name": "shop", "address": ip, "port": 80, "to": "web" })).unwrap()];
+        c
+    };
+    for (ip, why) in [("10.9.0.1", "is the router of this node"), ("10.9.0.7", "is of this node, in eno1")] {
+        for e in [lab.engine().preview_change(&service(ip), &lab.limits).unwrap_err(), lab.apply(&service(ip), true).unwrap_err()] {
+            assert!(e.to_string().contains(why) && e.to_string().contains("The service shop of new"), "{e}");
+        }
+    }
+    assert!(seen(&service("10.9.0.9")).contains("The service shop of new is at 10.9.0.9: if a computer"));
+
     let c = add(vlan(None, "eno2"), "10.9.0.0/24", Some("10.9.0.9"));
     assert!(seen(&c).contains("has that address, the node no longer reaches it"));
 

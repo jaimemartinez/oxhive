@@ -21,6 +21,7 @@ pub use compare::Changes;
 pub use far::{Powers, try_key};
 pub use guard::{Guard, LONGEST};
 pub use key::{Confirmed, Cost, RecoveryKey, Secret};
+pub use place::refused;
 pub use reader::Reader;
 pub use repo::{Backup, Base, CHUNK, Damage, Disk, Id, Listed, Meta, Repo, Report, Source, Unclear, Untold, Verified};
 pub use s3::Bucket;

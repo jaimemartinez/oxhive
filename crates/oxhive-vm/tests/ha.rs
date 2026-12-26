@@ -46,6 +46,12 @@ async fn only_the_module_of_this_computer_gives_orders() {
         assert_eq!(list(here, &[good, h]).await, 404, "{h:?}");
     }
     let (_, v) = ask(&app, here, "GET", "/ha/machines", &[good], "").await;
+    // What is given to this node for the cluster counts, if it was chosen.
+    let given = async |mib: u64| ask(&app, here, "GET", &format!("/ha/machines?given_mib={mib}"), &[good], "").await.1["for_machines"].clone();
+    assert!(v["for_machines"]["mib"].as_u64().unwrap() > 1 && v["for_machines"]["rest"].as_str().unwrap().starts_with("The rest is for the node itself"), "{v}");
+    assert_eq!(given(1).await, json!({ "mib": 1, "rest": "It was given that much for the cluster" }));
+    assert_eq!(manager.node()["for_machines"]["mib"], 1, "the same figure for everybody");
+    assert_eq!(given(1 << 40).await, v["for_machines"]);
     let m = &v["machines"][0];
     assert!(v["now"].is_u64() && m["identity"].as_str().unwrap().len() == 32, "{v}");
     assert_eq!((&m["id"], &m["state"], &m["why"], &m["marked"], &m["epoch"]), (&json!(100), &json!("off"), &json!("idle"), &json!(false), &json!(0)));
@@ -73,6 +79,11 @@ async fn only_the_module_of_this_computer_gives_orders() {
     assert!(v["here"]["100"]["alone"].as_str().unwrap().contains("no disks"));
     assert_eq!(v["missing"].is_null(), cfg!(target_os = "linux"));
     assert_eq!(ask(&app, here, "PUT", "/api/ha/machines/100", &session, "{}").await.0, 409);
+    for (path, body) in [("places", ""), ("move", r#"{"to":2}"#)] {
+        let mut said = session.to_vec();
+        said.push(("content-type", "application/json"));
+        assert_eq!(ask(&app, here, "POST", &format!("/api/ha/machines/100/{path}"), &said, body).await.0, 409, "{path}");
+    }
     follow.abort();
     manager.disconnect().await;
     std::fs::remove_dir_all(&data).unwrap();

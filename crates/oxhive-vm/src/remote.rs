@@ -217,7 +217,7 @@ fn rule(method: &Method, path: &str) -> Option<(&'static str, &'static Need)> {
 /// decided by `authorize` at the managed node; this only keeps the rest from travelling.
 fn travels(method: &Method, path: &str) -> bool {
     let strange = |s: &str| matches!(s, "." | "..") || s.to_ascii_lowercase().contains("%2e") || s.contains('\\');
-    path.len() <= 1024 && !path.split('/').any(strange) && !matches!(rule(method, path), None | Some((_, Need::Session | Need::Users | Need::Here(_))))
+    path.len() <= 1024 && !path.split('/').any(strange) && !matches!(rule(method, path), None | Some((_, Need::Session | Need::Users | Need::Person(_) | Need::Here(_))))
 }
 
 /// A request for another node, as it is told in the audit log of this one.
@@ -1025,7 +1025,7 @@ mod tests {
         assert!(get("/vms") && get("/vms/100") && get("/vms/100/screen") && get("/backups/copy") && get("/me"));
         assert!(travels(&Method::PUT, "/isos/a.iso") && travels(&Method::DELETE, "/backups/previous"));
         for (method, path, need) in RULES {
-            let open = !matches!(need, Need::Session | Need::Users | Need::Here(_));
+            let open = !matches!(need, Need::Session | Need::Users | Need::Person(_) | Need::Here(_));
             assert_eq!(travels(&method.parse().unwrap(), &path.replace(['{', '}', '*'], "")), open, "{method} {path}");
         }
         for bad in ["", "/", "vms", "/vms/", "/vms/100/", "/isos/", "//vms", "/login", "/vms/100/nothing", "/isos/..", "/isos/.", "/isos/%2e%2E", "/isos/a\\b", "/at/x/vms", "/fleet", "/users", "/account/tokens", "/nodes/x", "/backups/key/first"] {

@@ -338,3 +338,27 @@ async fn one_challenge_opens_one_session_however_many_ask_at_once() {
     }
     assert_eq!(good, 1);
 }
+
+#[tokio::test]
+async fn a_passkey_also_proves_who_says_who_is_told_of_the_alerts() {
+    let s = Server::new().await;
+    s.watched().await;
+    let d = s.add(&s.admin, &s.admin_password, "laptop").await;
+    let new = |name: &str, password: &str, passkey: Value| Some(json!({ "destination": { "kind": "webhook", "name": name, "url": "http://127.0.0.1:1/x", "secret": "0123456789-S3CRET", "inside": true }, "proof": { "password": password, "passkey": passkey } }));
+    let begin = async || s.call(&s.admin, "POST", "/account/second-factor", None).await.1;
+    let add = async |body: Option<Value>| s.call(&s.admin, "POST", "/alerts/destinations", body).await.0.as_u16();
+    // Having one is not yet asking for it.
+    assert_eq!(add(new("early", &s.admin_password, d.sign(&begin().await, &GOOD))).await, 403);
+    assert_eq!(s.require(&s.admin, &s.admin_password, &d).await.0, 200);
+
+    let (other, options) = (Device::new(), begin().await);
+    assert_eq!(add(new("a", &s.admin_password, json!(null))).await, 403);
+    assert_eq!(add(new("a", &s.admin_password, other.sign(&options, &GOOD))).await, 403, "of nobody");
+    assert_eq!(add(new("a", &s.admin_password, d.sign(&begin().await, &Say { origin: "https://localhost.example.com", ..GOOD }))).await, 403, "from a page that copies this one");
+    assert_eq!(add(new("a", "wrong", d.sign(&begin().await, &GOOD))).await, 403);
+    let good = d.sign(&begin().await, &GOOD);
+    assert_eq!(add(new("a", &s.admin_password, good.clone())).await, 200);
+    assert_eq!(add(new("b", &s.admin_password, good)).await, 403, "used once");
+    let there = s.get(&s.admin, "/alerts").await["data"]["destinations"].clone();
+    assert_eq!((there.as_array().unwrap().len(), &there[0]["name"]), (1, &json!("a")));
+}

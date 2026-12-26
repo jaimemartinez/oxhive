@@ -34,6 +34,8 @@ pub struct Reading {
     /// Microseconds with something that wanted the processor and did not have it. None if the kernel does
     /// not say.
     pub waited: Option<u64>,
+    /// Microseconds of processor that it has used.
+    pub used: u64,
     /// Microseconds of the periods in which its own limit stopped it. Not `throttled_usec`, which adds up
     /// those of every processor.
     pub held: u64,
@@ -211,10 +213,12 @@ impl Groups {
 
     pub fn read(&self, id: u32) -> Option<Reading> {
         let text = |f: &str| get(&self.of(id).join(f)).ok();
+        let stat = text("cpu.stat")?;
         Some(Reading {
             at: Instant::now(),
+            used: number(&stat, "usage_usec")?,
             waited: text("cpu.pressure").and_then(|t| pressure(&t)),
-            held: number(&text("cpu.stat")?, "nr_throttled").unwrap_or(0) * PERIOD,
+            held: number(&stat, "nr_throttled").unwrap_or(0) * PERIOD,
             memory: text("memory.current")?.parse().ok()?,
         })
     }

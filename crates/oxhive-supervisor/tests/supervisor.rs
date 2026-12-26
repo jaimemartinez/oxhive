@@ -185,6 +185,50 @@ async fn restarts_a_hung_module_without_killing_its_children() {
     assert_eq!(knock(&d.read("grandchild")), "alive");
 }
 
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test(flavor = "multi_thread")]
+async fn one_that_works_without_answering_is_waited_for() {
+    let d = Dir::new();
+    let mut c = config(vec![with_health(module("a", &["busy".into(), d.arg("hang", "hang")]))]);
+    c.policy.slow_secs = 4.0;
+    let s = Supervisor::start(c, &d.0).unwrap();
+    until("running", || get(&s, "a").state == State::Running).await;
+    let pid = get(&s, "a").pid;
+    std::fs::write(d.0.join("hang"), "").unwrap();
+    until("slow", || get(&s, "a").silent_since.is_some()).await;
+    // Well after it would have been taken for hung.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let m = get(&s, "a");
+    assert!(m.pid == pid && m.healthy == Some(false) && m.last_exit.is_none(), "{m:?}");
+    std::fs::remove_file(d.0.join("hang")).unwrap();
+    until("back", || get(&s, "a").healthy == Some(true)).await;
+    let m = get(&s, "a");
+    assert!(m.pid == pid && m.restarts == 0 && m.silent_since.is_none(), "{m:?}");
+    // But not for ever.
+    let t = Instant::now();
+    std::fs::write(d.0.join("hang"), "").unwrap();
+    until("restarted", || get(&s, "a").last_exit.is_some()).await;
+    let why = get(&s, "a").last_exit.unwrap();
+    assert!(why.contains("hung (it was working, but it has not answered for") && t.elapsed() > Duration::from_millis(3500), "{why} {:?}", t.elapsed());
+    s.shutdown().await;
+}
+
+/// The leases of the machines do not wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_availability_is_not_waited_for() {
+    let d = Dir::new();
+    let mut m = with_health(module("ha", &["busy".into(), d.arg("hang", "hang")]));
+    m.command = d.0.join(format!("oxhive-ha{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(fake(), &m.command).unwrap();
+    let mut c = config(vec![m]);
+    c.policy.slow_secs = 1000.0;
+    let s = Supervisor::start(c, &d.0).unwrap();
+    until("running", || get(&s, "ha").state == State::Running).await;
+    std::fs::write(d.0.join("hang"), "").unwrap();
+    until("restarted", || get(&s, "ha").last_exit.is_some()).await;
+    s.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_short_of_memory_gives_its_modules_time() {
     let d = Dir::new();
@@ -347,4 +391,50 @@ async fn only_what_goes_first_keeps_the_priority() {
     }
     assert_eq!(own, -10, "it has to run as root");
     assert_eq!(seen, [("oxhive-cluster", -10, -10), ("oxhive-ha", -10, -10), ("oxhive-vm", 0, 0)]);
+}
+
+/// Handed over as `oxhive.service` asks for it: those two apart, also after a start of their own, and the rest where systemd left it.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root and systemd 254"]
+async fn what_goes_first_has_a_group_of_its_own() {
+    let names = ["oxhive-cluster", "oxhive-ha", "oxhive-vm"];
+    for (without, there) in [(false, "first"), (true, "manager")] {
+        let d = Dir::new();
+        let mut text = format!("listen = '127.0.0.1:{}'\n", free_port());
+        for name in names {
+            std::fs::copy(fake(), d.0.join(name)).unwrap();
+            text += &format!("[[modules]]\nname = '{name}'\ncommand = '{}'\nargs = {:?}\n", d.0.join(name).display(), [d.arg("pids", &format!("{name}.pid"))]);
+        }
+        std::fs::write(d.0.join("oxhive.toml"), text).unwrap();
+        let unit = format!("oxhive-first-{}-{there}", std::process::id());
+        let mut c = Command::new("systemd-run");
+        c.args(["--quiet", "--collect", "--unit", &unit, "-p", "Delegate=cpu memory", "-p", "DelegateSubgroup=manager"]);
+        if without {
+            c.args(["-E", "OXHIVE_WITHOUT_FIRST=1"]);
+        }
+        c.args([env!("CARGO_BIN_EXE_oxhive"), "run", "--data"]).arg(&d.0).arg("--config").arg(d.0.join("oxhive.toml"));
+        assert!(c.status().unwrap().success());
+
+        let last = |name: &str| d.read(&format!("{name}.pid")).lines().last().unwrap_or_default().to_string();
+        let group = |pid: &str| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default().trim().to_string();
+        for name in names {
+            until("it runs", || !last(name).is_empty()).await;
+        }
+        let seen = names.map(|n| group(&last(n)));
+        let root = format!("/sys/fs/cgroup/system.slice/{unit}.service");
+        let limit = std::fs::read_to_string(format!("{root}/first/cpu.max")).ok();
+        let weight = std::fs::read_to_string(format!("{root}/first/cpu.weight")).ok();
+        // One that ends is started again by the supervisor alone.
+        let before = last(names[0]);
+        assert!(Command::new("kill").args(["-9", &before]).status().unwrap().success());
+        until("it runs again", || last(names[0]) != before).await;
+        let again = group(&last(names[0]));
+        assert!(Command::new("systemctl").args(["stop", &unit]).status().unwrap().success());
+
+        let at = |g: &str| format!("0::/system.slice/{unit}.service/{g}");
+        assert_eq!(seen, [at(there), at(there), at("manager")]);
+        assert_eq!(again, at(there));
+        assert_eq!((limit.is_some_and(|l| !l.starts_with("max")), weight.as_deref()), if without { (false, None) } else { (true, Some("10000\n")) });
+    }
 }

@@ -92,10 +92,10 @@ impl Machine {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         invite = f.create_invite(Duration::from_secs(60));
                     }
-                    noise::join_cluster(&invite.unwrap(), spec).await.unwrap()
+                    noise::join_cluster(&invite.unwrap(), spec, 0).await.unwrap()
                 }
             };
-            me.save(&own).unwrap();
+            me.save(&own, (me.id == 1).then_some(0)).unwrap();
             let me = Arc::new(me);
             let transport = Arc::new(NoiseTransport(me.clone()));
             let node = Node::open(me, &identity::log_path(&own), transport, Settings::default()).await.unwrap();
@@ -103,7 +103,7 @@ impl Machine {
             let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
             std::fs::write(own.join("api.addr"), http.local_addr().unwrap().to_string()).unwrap();
             let token = std::fs::read_to_string(identity::token_path(&own)).unwrap();
-            tokio::spawn(axum::serve(http, oxhive_cluster::api::routes(node.clone(), token.trim().into())).into_future());
+            tokio::spawn(axum::serve(http, oxhive_cluster::api::routes(node.clone(), token.trim().into(), own.clone())).into_future());
             node
         });
         wait_until("it votes", || node.has_quorum() && node.voters() as u64 == number);
@@ -240,6 +240,18 @@ fn three_nodes() {
         t.contains("could not start anywhere else")
     });
 
+    // Somebody starts one and protects it at once, over and over: what it answers is not from before.
+    for id in 11..=14 {
+        cloud.hosts().get_mut(&b.id).unwrap().machines.insert(id, machine(id, 16));
+        assert!(b.api("PUT", &format!("/v1/machines/{id}"), Some(json!({}))).1["message"].as_str().unwrap().contains("it is off"));
+        cloud.hosts().get_mut(&b.id).unwrap().machines.get_mut(&id).unwrap().state = on.clone();
+        let (code, v) = b.api("PUT", &format!("/v1/machines/{id}"), Some(json!({})));
+        assert!(code == 204 || code == 504, "{code} {v}");
+        b.insist("DELETE", &format!("/v1/machines/{id}"), None);
+        wait_until("it is no longer protected", || b.machine(id) == Value::Null);
+        cloud.hosts().get_mut(&b.id).unwrap().machines.remove(&id);
+    }
+
     // The module dies and comes back before the deadline: nobody notices. If this computer is so
     // busy that it comes back later, the machine has to have ended, and it is tried again.
     let (mut b, mut c) = (b, c);
@@ -293,7 +305,7 @@ fn three_nodes() {
         assert_eq!(code, 200, "{plan}");
         plan
     };
-    let start = |plan: &Value, risk: bool| b.api("POST", "/v1/maintenance", Some(json!({ "plan": plan["id"], "accept_risk": risk })));
+    let start = |plan: &Value, risk: bool| b.api("POST", "/v1/maintenance", Some(json!({ "plan": plan["id"], "accept_risk": risk, "accept_stops": risk, "accept_power_cut": [1, 2, 3] })));
     let p = plan();
     assert!(p["accepted"] == false && p["summary"].as_str().unwrap().contains("not a majority"), "{p}");
     assert!(start(&p, false).1["message"].as_str().unwrap().contains("not a majority"));
