@@ -190,6 +190,29 @@ async fn another_person_with_the_same_name_inherits_nothing() {
     assert_eq!((s.sees(&ana).await, s.status(&ana, "GET", "/users", None).await), (vec![], 403));
 }
 
+/// How the copies are kept is part of what is asked for, not of the name that was given.
+#[tokio::test]
+async fn a_location_kept_in_several_nodes_is_the_same_with_any_number_of_copies() {
+    let s = Server::new().await;
+    s.role("project", json!(["vm-configure"])).await;
+    let ana = s.user("ana", "viewer", json!([])).await;
+    s.grants("ana", json!([over("project", json!([100])), { "role": "user", "on": { "kind": "location", "location": "safe" } }])).await;
+    let to = async |l: &str| s.status(&ana, "POST", "/vms/100/disks/0/move", Some(json!({ "location": l }))).await;
+    assert_ne!((to("safe").await, to("safe:3/1").await), (403, 403));
+    assert_ne!(to("safe:3/1").await, 403);
+    assert_eq!((to("other:3/1").await, to("safest").await), (403, 403));
+
+    // Whoever takes care of the locations does not make, change nor forget those of several nodes.
+    s.role("keeper", json!(["storage-manage", "node-view"])).await;
+    let bob = s.user("bob", "viewer", json!([])).await;
+    s.grants("bob", json!([{ "role": "keeper", "on": { "kind": "all" } }])).await;
+    assert_eq!((s.status(&bob, "GET", "/storage/replicated", None).await, s.status(&bob, "GET", "/storage/pools", None).await), (200, 200));
+    for (method, path) in [("POST", "/storage/replicated"), ("DELETE", "/storage/replicated/safe"), ("DELETE", "/storage/replicated/safe/disks/one"), ("POST", "/storage/replicated/safe/disks/one/go-on"), ("GET", "/storage/replicated/safe/disks/one/aside/file"), ("POST", "/storage/replicated/safe/disks/one/aside/discard")] {
+        assert_eq!(s.status(&bob, method, path, Some(json!({}))).await, 403, "{method} {path}");
+        assert_ne!(s.status(&s.admin, method, path, Some(json!({}))).await, 403, "{method} {path}");
+    }
+}
+
 #[tokio::test]
 async fn networks_and_locations_that_were_not_given_cannot_be_used() {
     let s = Server::new().await;
@@ -426,7 +449,7 @@ async fn somebody_creates_machines_only_inside_their_project() {
         assert_eq!(s.status(&ana, method, "/projects/lab", body).await, 403);
     }
     // Importing, copying and restoring go on taking the whole node.
-    for path in ["/imports/x".into(), format!("/vms/{}/clone", mine[0]), "/backups/x/restore".into()] {
+    for path in ["/imports/x".into(), format!("/vms/{}/clone", mine[0]), format!("/vms/{}/copies", mine[0]), "/backups/x/restore".into()] {
         assert_eq!(s.status(&ana, "POST", &path, Some(json!({ "name": "x" }))).await, 403, "{path}");
     }
     // A token of some machines makes no others; one of everything is more than she has.
@@ -634,6 +657,39 @@ async fn what_a_machine_gets_of_the_node_is_not_up_to_whoever_has_only_that_one(
     assert!(now().await.get("resources").is_none());
 }
 
+#[tokio::test]
+async fn a_copy_is_no_way_to_get_what_only_others_may_give() {
+    let s = Server::new().await;
+    s.role("copier", json!(["vm-view", "vm-clone", "vm-restore"])).await;
+    let ana = s.user("ana", "viewer", json!([])).await;
+    s.grants("ana", json!([{ "role": "copier", "on": { "kind": "all" } }])).await;
+    let all = json!({ "importance": "critical", "cpu_share": 900, "cpu_limit": 50, "disk_limit": 5 });
+    assert_eq!(s.set(&s.admin, 100, json!({ "resources": all })).await.0, 202);
+    s.settled().await;
+    s.done(&s.admin, "POST", "/vms/100/backups", None).await;
+    let backup = s.get(&s.admin, "/backups").await["items"][0]["id"].as_str().unwrap().to_string();
+    let less = json!({ "importance": "normal", "cpu_limit": 50, "disk_limit": 5 });
+    // The number of the new one, and what the answer says of it.
+    let make = async |who: &str, path: &str, id: u32| {
+        s.done(who, "POST", path, Some(if path.contains("clone") { json!({ "name": format!("c{id}"), "id": id }) } else { json!({ "id": id, "new_address": true }) })).await;
+        let said = s.get(who, "/tasks").await[0]["message"].clone();
+        (s.get(&s.admin, &format!("/vms/{id}")).await["settings"]["resources"].clone(), said)
+    };
+    for (i, path) in ["/vms/100/clone".to_string(), format!("/backups/{backup}/restore")].iter().enumerate() {
+        let id = 200 + 10 * i as u32;
+        let (has, said) = make(&ana, path, id).await;
+        assert_eq!(has, less, "{path}");
+        assert!(said.as_str().is_some_and(|t| t.contains("normal importance") && t.contains(&id.to_string())), "{path}: {said}");
+        assert_eq!(make(&s.admin, path, id + 1).await, (all.clone(), json!(null)), "{path}");
+    }
+    assert_eq!(s.get(&s.admin, "/vms/100").await["settings"]["resources"], all, "the original goes on as it was");
+    // What gives it less than a normal machine is no favour.
+    let few = json!({ "importance": "background", "cpu_limit": 20 });
+    assert_eq!(s.set(&s.admin, 100, json!({ "resources": few })).await.0, 202);
+    s.settled().await;
+    assert_eq!(make(&ana, "/vms/100/clone", 230).await, (few, json!(null)));
+}
+
 /// Each way there is to get a card, for somebody who has everything over a project and nothing else.
 #[tokio::test]
 async fn a_project_does_not_give_cards_without_protection() {
@@ -669,7 +725,7 @@ async fn a_project_does_not_give_cards_without_protection() {
     let b = s.get(&ana, "/backups").await["items"][0]["id"].as_str().unwrap().to_string();
     let boxed = json!({ "image": "x", "settings": { "name": "c", "cpu": 100, "memory_mib": 64, "disk_gib": 1, "networks": named(json!({ "address": "192.0.2.9" })) } });
     for (path, body) in [
-        (format!("/vms/{id}/clone"), json!({ "name": "x" })), (format!("/vms/{id}/clone"), json!({ "name": "x", "linked": true })), ("/imports/x.ova".into(), json!({})),
+        (format!("/vms/{id}/clone"), json!({ "name": "x" })), (format!("/vms/{id}/clone"), json!({ "name": "x", "linked": true })), (format!("/vms/{id}/copies"), json!({ "name": "x" })), ("/imports/x.ova".into(), json!({})),
         (format!("/backups/{b}/restore"), json!({})), (format!("/backups/{b}/run"), json!({ "isolated": true })), (format!("/backups/copy/{b}/restore"), json!({})), (format!("/backups/{b}/trial"), json!({})),
         (format!("/vms/{id}/migrate"), json!({})), ("/containers".into(), boxed),
     ] {

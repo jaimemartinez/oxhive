@@ -69,11 +69,14 @@ pub(super) fn kill_stray_copy(dir: &Path) -> bool {
     let (pid, target) = text.split_once('\n').unwrap_or((&text, ""));
     let Some(pid) = pid.trim().parse().ok().map(Pid::from_u32) else { return true };
     let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    end_stray(pid, "qemu-img", |a| a.contains(&name) || (!target.is_empty() && a == target))
+    end_stray(pid, "qemu-img", |a| a.contains(&name) || (!target.is_empty() && a.contains(target)))
 }
 
 /// The disk that `disk` was made from, if its header names one.
 pub(crate) fn backing(disk: &Path) -> std::io::Result<Option<PathBuf>> {
+    if storage::is_replicated(disk) {
+        return Ok(None);
+    }
     let mut f = std::fs::File::open(disk)?;
     let mut head = vec![];
     f.by_ref().take(20).read_to_end(&mut head)?;
@@ -135,7 +138,7 @@ fn percent(text: &str) -> Option<f64> {
 }
 
 /// Everything but what two machines cannot have at once.
-fn settings_for_copy(old: &Settings, name: String) -> Settings {
+pub(super) fn settings_for_copy(old: &Settings, name: String) -> Settings {
     let mut s = Settings { name, ..old.clone() };
     s.autostart = None;
     s.note.clear();
@@ -212,8 +215,17 @@ impl Manager {
         let (this, vm) = (self.clone(), self.entry(id)?.vm());
         let links = blocking(move || {
             let recorded = vm.disks.iter().find_map(|d| d.place.as_ref()?.base);
-            let base = recorded.or(bases(&this.vm_dir(id))?.first().and_then(|b| this.owner_of(b)));
-            Ok(json!({ "template": base, "machines": this.dependents(id)? }))
+            let base = recorded.or(bases(&this.vm_dir(id))?.first().and_then(|b| this.owner_of(b)).filter(|b| *b != id));
+            let shared = this.entry(id).ok().and_then(|e| e.shared_with()).map(|s| s.original);
+            let mut v = json!({ "template": base, "machines": this.dependents(id)? });
+            if let Some(o) = shared {
+                v["original"] = json!(o);
+            }
+            let copies = this.copies_of(&vm);
+            if !copies.is_empty() {
+                v["copies"] = json!(copies);
+            }
+            Ok(v)
         });
         Ok(links.await?)
     }
@@ -221,6 +233,8 @@ impl Manager {
     pub async fn set_template(&self, id: u32, template: bool) -> Result<()> {
         let e = self.entry(id)?;
         let _op = self.turn_of(&e).await?;
+        // Before asking to switch it off: that would be for nothing.
+        self.require_no_copies(&e.vm())?;
         e.require_stopped()?;
         e.require_arrived()?;
         let vm = e.vm();
@@ -228,6 +242,10 @@ impl Manager {
             return Err(Error::bad("A machine without disks cannot be a template"));
         }
         self.require_unlinked(id)?;
+        e.require_joined()?;
+        if template {
+            vm.require_no_devices("Templates do not start")?;
+        }
         let mut vm = Vm { template, next: None, ..vm };
         if template {
             self.cancel_autostart(id);
@@ -266,7 +284,7 @@ impl Manager {
     }
 
     /// An id whose network address no restored machine is using.
-    fn pick_new_id(&self, id: Option<u32>) -> Result<u32> {
+    pub(super) fn pick_new_id(&self, id: Option<u32>) -> Result<u32> {
         let taken: Vec<u32> = self.entries().iter().filter_map(|e| e.vm().address_of).collect();
         match id {
             Some(id) if taken.contains(&id) => Err(Error::conflict(format!("Another machine uses the network address of id {id}"))),
@@ -281,21 +299,34 @@ impl Manager {
         door::whole_machine(&mut vm)?;
         let _guard = self.create.lock().await;
         let id = self.pick_new_id(id)?;
-        let vm = Vm { id, identity: None, address_of: None, template: false, next: None, detached: vec![], ..vm };
+        let vm = Vm { id, identity: None, address_of: None, template: false, next: None, devices: vec![], detached: vec![], ..vm };
         let _held = self.hold_disks(&vm)?;
         write_atomic(&dir.0.join("config.json"), &serde_json::to_vec_pretty(&vm)?)?;
         std::fs::rename(&dir.0, self.vm_dir(id))?;
-        self.vms.write().unwrap().insert(id, Entry::new(vm, None));
+        let e = Entry::new(vm, None);
+        *e.arriving.write().unwrap() = arrive::read(&self.vm_dir(id));
+        *e.apart.write().unwrap() = copy_live::read(&self.vm_dir(id));
+        self.vms.write().unwrap().insert(id, e);
         Ok(id)
     }
 
     /// Creates a machine with the disks of a stopped one. Snapshots are not copied.
     pub async fn clone_vm(self: &Arc<Self>, id: u32, new: NewClone) -> Result<u32> {
+        Ok(self.clone_as(id, new, false).await?.0)
+    }
+
+    /// If it is to be `modest`, without what puts the original before other machines, and says whether there was any.
+    pub async fn clone_as(self: &Arc<Self>, id: u32, new: NewClone, modest: bool) -> Result<(u32, bool)> {
         // One full copy at a time, so as not to saturate the disks of the node.
         let _turn = if new.linked { None } else { Some(self.copy_turn.lock().await) };
         let e = self.entry(id)?;
         let op = self.turn_of(&e).await?;
-        e.require_stopped()?;
+        // The disks of a suspended one are still, and only read. Those of one that is returning to a snapshot are not.
+        e.require_off()?;
+        e.require_joined()?;
+        if e.is_returning() {
+            e.require_awake()?;
+        }
         let old = e.vm();
         if new.linked && !old.template {
             return Err(Error::conflict("Only templates can have linked machines: turn it into one, or make a full copy"));
@@ -303,7 +334,11 @@ impl Manager {
         if new.id.is_some() {
             self.pick_new_id(new.id)?;
         }
-        let settings = settings_for_copy(&old.settings, new.name);
+        let mut settings = settings_for_copy(&old.settings, new.name);
+        let dropped = modest && settings.drop_favours();
+        if !self.without_returns().is_empty() {
+            settings.give_back = None;
+        }
         // Said before copying anything.
         door::whole_machine(&mut Vm { settings: settings.clone(), ..old.clone() })?;
         settings.validate()?;
@@ -341,16 +376,20 @@ impl Manager {
             files.push(file);
         }
         if new.linked {
+            // The disks of a template are in this node, and theirs could start in others.
+            if originals.iter().map(|o| &o.path).chain(files.iter().map(|f| &f.path)).any(|p| storage::is_replicated(p)) {
+                return Err(Error::conflict("Disks kept in several nodes cannot depend on others: make a full copy, or put the template and the machine in another location"));
+            }
             for (original, file) in originals.iter().zip(&files) {
                 self.create_image(&file.path, None, Some(&self.base_name(&original.path, &file.path))).await?;
             }
         } else {
-            let source = |p: &Path| format!("driver=qcow2,file.driver={},file.filename={}", storage::driver_of(p), qemu::esc(p));
+            let source = |p: &Path| format!("driver=qcow2,{}", storage::file_options(p, None));
             let copies = originals.iter().zip(&files).zip(&disks);
             let sources: Vec<_> = copies.map(|((o, f), d)| Copy { to: f.path.clone(), source: source(&o.path), size: d.size_gib << 30 }).collect();
             self.copy_images(&sources, &dir.0, &busy).await?;
         }
-        self.adopt_new(dir, Vm { settings, guest, disks, ..old }, new.id).await
+        Ok((self.adopt_new(dir, Vm { settings, guest, disks, ..old }, new.id).await?, dropped))
     }
 
     pub fn cancel_clone(&self, id: u32) -> Result<()> {
@@ -389,8 +428,14 @@ impl Manager {
         let Copy { to, source, size } = copy;
         let (log, pid) = (dir.join("copy.log"), dir.join("copy.pid"));
         // `writeback` because by default qemu-img does not make sure that the data reaches the disk.
-        let args = ["convert", "-p", "-t", "writeback", "-O", "qcow2", "--image-opts", source].map(AsRef::<std::ffi::OsStr>::as_ref);
-        let args: Vec<_> = args.into_iter().chain([to.as_os_str()]).collect();
+        let mut args = ["convert", "-p", "-t", "writeback"].map(std::ffi::OsString::from).to_vec();
+        if storage::is_replicated(to) {
+            // It has to be there, and `create` is the only one that can make it.
+            self.create_image(to, Some(*size), None).await?;
+            args.extend(["-n".into(), "--image-opts".into(), source.into(), "--target-image-opts".into(), qemu::image_options(to).into()]);
+        } else {
+            args.extend(["-O".into(), "qcow2".into(), "--image-opts".into(), source.into(), to.into()]);
+        }
         let mut cmd = Program::new(&self.tools.img, self.tools.confine, reach::image_tool(&self.tools.templates, &args).await?.0);
         cmd.args(args)
             .stdout(std::process::Stdio::piped())

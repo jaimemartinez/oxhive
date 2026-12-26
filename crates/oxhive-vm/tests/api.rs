@@ -497,6 +497,32 @@ async fn templates_and_initial_configuration() {
     assert_eq!(s.json("/api/vms/101").await["guest"], Value::Null);
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn copies_of_a_machine_that_runs() {
+    let s = Server::new().await;
+    s.task("POST", "/api/vms", Some(vm(100))).await.unwrap();
+    let ask = json!({ "name": "web", "count": 2, "start": false });
+    assert!(s.task("POST", "/api/vms/100/copies", Some(ask.clone())).await.unwrap_err().contains("not running"));
+    assert_eq!(s.call("POST", "/api/vms/999/copies", Some(ask.clone())).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(s.call("POST", "/api/vms/100/copies", Some(json!({ "name": "web", "memory": true }))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    s.task("POST", "/api/vms/100/power/start", None).await.unwrap();
+    assert!(s.task("POST", "/api/vms/100/copies", Some(json!({ "name": "web", "count": 21 }))).await.is_err());
+    assert!(s.task("POST", "/api/vms/100/copies/separate", None).await.is_err() && s.task("POST", "/api/vms/100/separate", None).await.is_err());
+    s.task("POST", "/api/vms/100/copies", Some(ask)).await.unwrap();
+    let list = s.json("/api/vms").await;
+    assert_eq!((&list[0]["copies"]["count"], &list[1]["settings"]["name"], &list[2]["settings"]["name"]), (&json!(2), &json!("web-1"), &json!("web-2")));
+    assert_eq!((&list[1]["sharing"]["separate"], &list[1]["apart"]["state"], &list[1]["status"]), (&json!(false), &json!("waiting"), &json!("stopped")));
+    assert_eq!(s.json("/api/vms/100/links").await["copies"], json!([101, 102]));
+    assert_eq!(s.json("/api/vms/101/links").await["original"], 100);
+    assert!(s.task("DELETE", "/api/vms/100", None).await.unwrap_err().contains("copies"), "before saying that it runs");
+    for id in [101, 102] {
+        s.task("DELETE", &format!("/api/vms/{id}"), None).await.unwrap();
+    }
+    assert_eq!(s.json("/api/vms/100/snapshots").await[0]["copies"], 0);
+    s.task("POST", "/api/vms/100/power/stop", None).await.unwrap();
+}
+
 #[tokio::test]
 async fn image_upload_and_import() {
     let s = Server::new().await;

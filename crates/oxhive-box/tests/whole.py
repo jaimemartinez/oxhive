@@ -216,6 +216,9 @@ def application(image):
     assert SECRET not in json.dumps(call("GET", "/containers")), "the secret is told"
     assert SECRET not in subprocess.run(["ps", "axww"], capture_output=True, text=True).stdout, "the secret is in the list of processes"
     before = look(id)["started"]
+    good("POST", "/containers/volumes/site/resize", {"size_gib": 2})
+    assert next(v for v in call("GET", "/containers/volumes") if v["name"] == "site")["size_gib"] == 2
+    assert page() and look(id)["started"] == before, "it was stopped to grow its volume"
     die("box", "vm")
     assert page(), "the page goes on without us"
     begin("vm")
@@ -224,6 +227,7 @@ def application(image):
     begin("box")
     until("it is found again", lambda: look(id)["state"] == "running")
     assert look(id)["started"] == before
+    networks(lambda i: i.update(groups=i.get("groups", []) + [{"name": n, "vms": [f"vm-{id}"]} for n in ("kept", "gone")]))
     good("POST", f"/containers/{id}/backups")
     backup = next(b for b in call("GET", "/backups")["items"] if b["vm"] == id)
     assert backup["container"] and backup["of"] == "own" and backup["verified"]["damaged"] == 0, backup
@@ -231,6 +235,7 @@ def application(image):
     good("POST", f"/backups/{backup['id']}/restore", {})
     twin = next(c for c in boxes() if c["settings"]["name"].startswith("web-restored"))
     assert twin["settings"]["mounts"][0]["volume"].startswith("site-restored") and not twin["settings"]["networks"][0]["ports"], twin
+    assert twin["was_in"] is None, "a copy beside the original is not to be put in its groups"
     assert page(), "the original was touched"
     pid = json.load(open(f"{RUN}/b/{id}/made.json"))["pid"]
     os.kill(pid, signal.SIGKILL)
@@ -238,9 +243,15 @@ def application(image):
     good("POST", f"/containers/{id}/power/shutdown")
     good("DELETE", f"/containers/{id}")
     good("DELETE", "/containers/volumes/site")
+    networks(lambda i: i.update(groups=[g for g in i["groups"] if g["name"] != "gone"]))
     good("POST", f"/backups/{backup['id']}/restore", {})
     new = next(c for c in boxes() if c["settings"]["name"] == "web")
     assert new["id"] != id and new["missing"] == ["TOKEN"], new
+    # It is only remembered: no rule lets it in, and the group that is gone is not made again.
+    groups = call("GET", "/networks")["data"]["intent"]["groups"]
+    assert new["was_in"] == ["kept", "gone"] and not any(f"vm-{new['id']}" in g["vms"] or g["name"] == "gone" for g in groups), (new, groups)
+    call("POST", f"/containers/{new['id']}/groups/forget")
+    assert look(new["id"])["was_in"] is None
     assert "TOKEN" in task("POST", f"/containers/{new['id']}/power/start")
     found = subprocess.run(["grep", "-rlF", SECRET, f"{WORK}/vm", f"{WORK}/log"], capture_output=True, text=True).stdout
     assert not found, f"the secret is written in {found}"

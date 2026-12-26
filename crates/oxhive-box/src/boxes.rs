@@ -13,12 +13,12 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, chown};
+use std::os::unix::fs::{PermissionsExt, chown};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -131,6 +131,8 @@ pub struct Boxes {
     taps: Mutex<HashMap<u32, Tap>>,
     restoring: Mutex<HashMap<u32, Restoring>>,
     health: Mutex<Option<(Instant, Status)>>,
+    /// Tried once: the drive of the data does not change while this runs.
+    direct: OnceLock<bool>,
 }
 
 fn read<T: serde::de::DeserializeOwned>(p: &Path) -> Option<T> {
@@ -198,6 +200,13 @@ fn delete_door(door: &Path) -> Result<()> {
     }
 }
 
+const INDIRECT: &str = "The file system where the containers are kept does not let their disks be written directly, so what they write goes through the memory once more and counts as theirs. A container with less than 512 MiB that writes fast can be ended for lack of memory. Give it more, or keep the data of Oxhive on ext4 or XFS";
+
+/// The part of its memory that may wait to be written to each of its disks: one of this many.
+fn waiting(volumes: usize) -> u64 {
+    (2 * (volumes as u64 + 1)).max(4)
+}
+
 /// Never goes through a link, and goes on if it is not there.
 fn delete_tree(p: &Path) -> Result<()> {
     match std::fs::remove_dir_all(p) {
@@ -215,7 +224,7 @@ impl Boxes {
         }
         let this = Self {
             images: Images::open(c.clone())?, c, terms: Terms::default(), map: RwLock::default(), naming: Mutex::default(), volumes: Mutex::default(), filter: Mutex::default(),
-            taps: Mutex::default(), restoring: Mutex::default(), health: Mutex::default(),
+            taps: Mutex::default(), restoring: Mutex::default(), health: Mutex::default(), direct: OnceLock::new(),
         };
         this.recover()?;
         Ok(Arc::new(this))
@@ -260,6 +269,9 @@ impl Boxes {
         disk::forget_loops(&self.c);
         for f in std::fs::read_dir(self.c.data.join("volumes"))?.flatten().filter(|f| f.file_name().to_string_lossy().starts_with('.')) {
             told(&f.path().display().to_string(), delete_tree(&f.path()));
+        }
+        for v in self.volumes()? {
+            told(&format!("volume {}", v.name), self.level(&v.name).map(drop));
         }
         if self.all().iter().any(|x| x.running().is_some_and(|r| r.with.has_nat())) {
             self.publish()?;
@@ -329,6 +341,7 @@ impl Boxes {
             used: taken(&dir.join("disk.img")),
             snapshots: self.snapshots(x.id),
             missing: r.settings.missing(),
+            has: run.as_ref().map(|w| (w.with.cpu, w.with.memory_mib)),
             pending: run.is_some_and(|w| w.with != Settings { name: w.with.name.clone(), autostart: w.with.autostart, restart: w.with.restart, ..r.settings.clone() }),
             settings: r.settings.without_secrets(),
             image: r.image,
@@ -377,6 +390,9 @@ impl Boxes {
         s.problems.extend(disk::Users::new(c, c.owner(FIRST_ID)).err().map(|e| e.message));
         if net::resolvers(&[], true).is_empty() {
             s.warnings.push("This node has no name servers that a container behind NAT could use".into());
+        }
+        if !self.direct.get_or_init(|| disk::writes_directly(c, &c.data).unwrap_or(true)) {
+            s.warnings.push(INDIRECT.into());
         }
         s
     }
@@ -523,6 +539,7 @@ impl Boxes {
                     .map_err(|e| busy(format!("The new limits could not be set: {}", e.message)))?;
                 (run.with.cpu, run.with.memory_mib, run.with.tasks) = (s.cpu, s.memory_mib, s.tasks);
                 put(&self.state(id).join("running.json"), &run)?;
+                self.hold_writes(id, &run.with);
                 *x.running.lock().unwrap() = Some(run);
             }
         }
@@ -561,6 +578,16 @@ impl Boxes {
         Ok(at)
     }
 
+    /// So that one that writes fast waits for the drive instead of being ended for lack of memory: a quarter of its memory for
+    /// each of its disks, and never more than half for all of them.
+    fn hold_writes(&self, id: u32, s: &Settings) {
+        let most = (s.memory_mib << 20) / waiting(s.mounts.len());
+        disk::hold_back(&self.c.name(id), most);
+        for m in &s.mounts {
+            disk::hold_back(&self.c.volume(&m.volume), most);
+        }
+    }
+
     fn volume_dir(&self, name: &str) -> PathBuf {
         self.c.data.join("volumes").join(name)
     }
@@ -595,6 +622,72 @@ impl Boxes {
         Ok(())
     }
 
+    /// Its container goes on with it, or it is opened for a moment if nobody has it.
+    pub fn volume_grow(&self, name: &str, size_gib: u64) -> Result<()> {
+        check_volume(name, size_gib)?;
+        let _one = self.volumes.lock().unwrap();
+        let naming = self.naming.lock().unwrap();
+        if !self.volume_dir(name).exists() {
+            return Err(missing(format!("There is no volume {name}")));
+        }
+        // The one that has it in its settings and the one that runs with it may not be the same.
+        let has = |s: &Settings| s.mounts.iter().any(|m| m.volume == name);
+        let of: Vec<_> = self.all().into_iter().filter(|x| has(&x.record().settings) || x.running().is_some_and(|r| has(&r.with))).collect();
+        let _held = of.iter().map(|x| x.hold("having a volume grown")).collect::<Result<Vec<_>>>()?;
+        // Nobody can take one that has no container while it is open.
+        let _naming = of.is_empty().then_some(naming);
+        let dev = self.c.volume(name);
+        if self.taps.lock().unwrap().values().any(|t| t.disks.iter().any(|(n, _)| *n == dev)) {
+            return Err(busy("The volume is being backed up: wait until it ends"));
+        }
+        let now = self.level(name)?;
+        if size_gib <= now {
+            return Err(refused(format!("A volume can only grow, and {name} already has {now} GiB")));
+        }
+        self.require_room(0)?;
+        self.with_volume(name, now, || {
+            let done = disk::grow(&self.c, &self.volume_dir(name).join("disk.img"), &dev, size_gib);
+            match (self.level(name), done) {
+                (Ok(n), _) if n == size_gib => Ok(()),
+                (Ok(n), done) => Err(failed(format!("The volume {name} could not grow, and has {n} GiB as before. {}", done.err().map_or(String::new(), |e| e.message)))),
+                (Err(e), done) => Err(done.err().unwrap_or(e)),
+            }
+        })
+    }
+
+    /// What a cut left halfway while a volume grew, put right. Says its size.
+    fn level(&self, name: &str) -> Result<u64> {
+        let (file, image) = (self.volume_dir(name).join("volume.json"), self.volume_dir(name).join("disk.img"));
+        let mut s: Store = read(&file).ok_or_else(|| missing(format!("There is no volume {name}")))?;
+        if std::fs::metadata(&image)?.len() > s.size_gib * GIB {
+            let now = self.with_volume(name, s.size_gib, || disk::level(&self.c, &image, &self.c.volume(name), s.size_gib))?;
+            if now != s.size_gib {
+                s.size_gib = now;
+                put(&file, &s)?;
+            }
+        }
+        Ok(s.size_gib)
+    }
+
+    /// While it is mounted, as it is by its container or only for this: a file system that grows
+    /// without being mounted has no journal of it.
+    fn with_volume<T>(&self, name: &str, size_gib: u64, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        let (c, dev, image) = (&self.c, self.c.volume(name), self.volume_dir(name).join("disk.img"));
+        let raw = c.run.join("raw").join(&dev);
+        if disk::mounts().contains(&raw) {
+            return work();
+        }
+        disk::close(c, &dev)?;
+        disk::prepare(c, &image, size_gib)?;
+        disk::open(c, &image, &dev)?;
+        let done = disk::mount_raw(c, &dev, &raw).and_then(|()| work());
+        if let Err(e) = disk::unmount(c, &raw).and_then(|()| disk::close(c, &dev)) {
+            eprintln!("The volume {name} could not be closed: {e}");
+        }
+        let _ = std::fs::remove_dir(&raw);
+        done
+    }
+
     pub fn volume_delete(&self, name: &str) -> Result<()> {
         check_volume(name, 1)?;
         let _one = (self.volumes.lock().unwrap(), self.naming.lock().unwrap());
@@ -611,7 +704,7 @@ impl Boxes {
     }
 
     /// The first time, it belongs to whoever has that folder in the image, or a program that does not
-    /// run as root could not write in it.
+    /// run as root could not write in it. And it is empty: databases do not begin in a folder that has something.
     fn settle(&self, root: &Path, m: &Mount, at: &Path) -> Result<()> {
         use rustix::fs::{Mode, OFlags, ResolveFlags, fstat, openat2};
         use std::os::unix::fs::MetadataExt;
@@ -625,6 +718,7 @@ impl Boxes {
             }
             to.set_permissions(std::fs::Permissions::from_mode(like.st_mode & 0o7777))?;
         }
+        let _ = std::fs::remove_dir(at.join("lost+found"));
         s.fresh = false;
         put(&file, &s)
     }
@@ -764,9 +858,14 @@ impl Boxes {
             let v: Store = read(&self.volume_dir(&m.volume).join("volume.json")).ok_or_else(|| missing(format!("There is no volume {}", m.volume)))?;
             open(&self.volume_dir(&m.volume).join("disk.img"), &c.volume(&m.volume), v.size_gib)?;
             let at = self.mount_disk(id, &c.volume(&m.volume), &format!("v{n}"))?;
+            // It opens with one size or with the other: this is no reason not to start.
+            if let Err(e) = self.level(&m.volume) {
+                eprintln!("Could not put volume {} right: {e}", m.volume);
+            }
             self.settle(&root, m, &at)?;
             volumes.push(at);
         }
+        self.hold_writes(id, s);
         let files = self.write_files(id, s, wires)?;
         let config = spec::build(c, &Given { id, settings: s, image: &r.image, root: &root, files: &files, volumes: &volumes })?;
         // It has the secrets: only root can read it, and it goes away with the container.
@@ -944,10 +1043,19 @@ impl Boxes {
     /// Notices those that ended, and stops them all for a while when the drive is about to fill up: a file
     /// system that cannot write what it already accepted loses it.
     pub fn watch(&self) {
-        let mut tight = false;
+        let (mut tight, mut held) = (false, None::<Instant>);
         loop {
             std::thread::sleep(Duration::from_millis(500));
             self.terms.forget_lonely();
+            // Every ten seconds, and at once those that another run of ours left.
+            if held.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+                held = Some(Instant::now());
+                for x in self.all() {
+                    if let Some(run) = x.running() {
+                        self.hold_writes(x.id, &run.with);
+                    }
+                }
+            }
             if let Ok((free, _)) = disk::room(&self.c.data) {
                 tight = free < if tight { self.c.reserve / 4 * 5 } else { self.c.reserve };
             }
@@ -985,6 +1093,7 @@ impl Boxes {
             // What can be let go at any moment is not in use.
             u.memory = one("memory.current").saturating_sub(field(&text("memory.stat"), "inactive_file "));
             u.tasks = one("pids.current");
+            u.short = Some(field(&text("memory.events"), "oom_kill "));
             // Each write goes through several devices of ours, one over another: only what it asked for counts.
             let mine: Vec<String> = std::iter::once(self.c.name(x.id)).chain(run.with.mounts.iter().map(|m| self.c.volume(&m.volume))).filter_map(|n| {
                 use std::os::unix::fs::MetadataExt;
@@ -999,9 +1108,9 @@ impl Boxes {
                 u.writes += n("wios=");
             }
             (u.received, u.sent) = net::traffic(run.alive.pid);
-            if let Ok((free, total)) = disk::room(&self.c.run.join("raw").join(self.c.name(x.id))) {
-                u.disk = (total - free, total);
-            }
+            let room = |name: String| disk::room(&self.c.run.join("raw").join(name)).ok().map(|(free, total)| (total - free, total));
+            u.disk = room(self.c.name(x.id)).unwrap_or_default();
+            u.volumes = Some(run.with.mounts.iter().filter_map(|m| Some((m.volume.clone(), room(self.c.volume(&m.volume))?))).collect());
             Some((x.id, u))
         }).collect()
     }
@@ -1048,7 +1157,7 @@ impl Boxes {
         self.require_room(taken(&own.1))?;
         let size = std::fs::metadata(&own.1)?.len();
         let _ = std::fs::remove_file(to);
-        let new = OpenOptions::new().write(true).create_new(true).mode(0o600).open(to)?;
+        let new = disk::new_file(to)?;
         let mut step = |_| self.require_room(0);
         if x.running().is_none() {
             return disk::copy(&File::open(&own.1)?, &new, size, &mut step);
@@ -1112,7 +1221,7 @@ impl Boxes {
         self.require_room(taken(&dir.join("snaps").join(format!("{name}.img"))))?;
         let new = dir.join("disk.new");
         let _ = std::fs::remove_file(&new);
-        let to = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
+        let to = disk::new_file(&new)?;
         let done = disk::copy(&from, &to, from.metadata()?.len(), &mut |_| self.require_room(0)).and_then(|()| disk::close(&self.c, &self.c.name(id)));
         if let Err(e) = done {
             let _ = std::fs::remove_file(&new);
@@ -1250,7 +1359,7 @@ impl Boxes {
         let mut disks = vec![dir.join("disk.img")];
         disks.extend((0..settings.mounts.len()).map(|n| dir.join(format!("volume-{n}.img"))));
         for (d, size) in disks.iter().zip(sizes) {
-            OpenOptions::new().write(true).create_new(true).mode(0o600).open(d)?.set_len(*size)?;
+            disk::new_file(d)?.set_len(*size)?;
         }
         let record = Record { id, identity: new_identity()?, settings, image, created: now(), ended: None };
         self.restoring.lock().unwrap().insert(id, Restoring { record, disks });
@@ -1337,6 +1446,12 @@ impl Boxes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_waits_to_be_written_is_at_most_half_of_the_memory() {
+        assert_eq!((waiting(0), waiting(1), waiting(2)), (4, 4, 6));
+        assert!((0..=16).all(|n| (n + 1) * 2 <= waiting(n as usize)));
+    }
 
     #[test]
     fn a_disk_that_is_still_in_its_place_is_not_deleted() {

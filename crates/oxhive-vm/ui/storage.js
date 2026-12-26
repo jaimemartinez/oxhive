@@ -5,6 +5,7 @@ import { everywhere, limitTo } from "./users.js";
 import { actions } from "./machines.js";
 import { copyText } from "./steps.js";
 import { fleet } from "./nodes.js";
+import { keeping, replicatedPanel } from "./replicated.js";
 import { menuButton, meter, table } from "./widgets.js";
 
 const DATA = "Data folder";
@@ -14,7 +15,7 @@ export async function loadStorage(N) {
   const all = await api(`${N.base}/storage`, N.base ? { signal: AbortSignal.timeout(20000) } : {});
   const name = (n) => n === null || typeof n === "string";
   if (!Array.isArray(all) || !all.every((l) => l && name(l.name))) throw new Error(`${N.name} sent an answer that is not understood`);
-  N.storage = all.map((l) => ({ ...l, warnings: Array.isArray(l.warnings) ? l.warnings.map(String) : [], unused: Array.isArray(l.unused) ? l.unused.filter((v) => typeof v?.name === "string") : [] }));
+  N.storage = all.map((l) => ({ ...l, choices: Array.isArray(l.several?.choices) ? l.several.choices : [], warnings: Array.isArray(l.warnings) ? l.warnings.map(String) : [], unused: Array.isArray(l.unused) ? l.unused.filter((v) => typeof v?.name === "string") : [] }));
 }
 const onlyByHost = (S, l) => l.kind === "nfs4" && !!S.node?.nfs && !S.node.nfs.own;
 /** Other nodes that an NFS server cannot tell apart from this one: they would take each other's locks. The locations of another
@@ -33,10 +34,17 @@ export async function readyStorage(N) {
   }
 }
 const title = (name) => name ?? DATA;
+/** The first moments of a replicated one. */
+const JOINING = "Connecting its nodes";
+/** The worst first: a location whose disks stopped does not only need attention. */
+const stateOf = (l) => (l.problem ? ["failed", "Not available"] : l.several?.health === "stopped" ? ["failed", "Disks stopped"] : l.several?.health === "at_risk" ? ["failed", "Disks at risk"]
+  : l.warnings.length ? ["warn", "Needs attention"] : l.several?.connecting ? ["busy", JOINING] : ["running", "Ready"]);
+/** The nodes of a replicated one that do not answer have their own sign. */
+const told = (l) => l.warnings.filter((w) => !l.several?.away?.some((n) => w.startsWith(`${n} `)));
 export function storageSigns(N) {
   const act = { label: "Open storage", href: `${N.link}/storage` };
   return N.storage.flatMap((l) => (l.problem ? [{ key: `storage:${l.name}`, place: l.name ?? "", level: "bad", path: "/storage", title: `The storage ${title(l.name)} is not available`, detail: l.problem, act }]
-    : l.warnings.map((w, i) => ({ key: `storage:${l.name}:${i}`, level: "warn", path: "/storage", title: `The storage ${title(l.name)} needs attention`, detail: w, ...(/free|fill|space/i.test(w) ? { place: l.name ?? "", act: { label: "Free space…", run: () => freeSpace(N, l.name) }, also: act } : { act }) }))));
+    : told(l).map((w, i) => ({ key: `storage:${l.name}:${i}`, level: "warn", path: "/storage", title: `The storage ${title(l.name)} needs attention`, detail: w, ...(/free|fill|space/i.test(w) ? { place: l.name ?? "", act: { label: "Free space…", run: () => freeSpace(N, l.name) }, also: act } : { act }) }))));
 }
 const where = (d) => d.place?.location ?? "";
 /** For a machine that QEMU paused because its disk could not be written. */
@@ -72,13 +80,17 @@ export function freeSpace(N, name = null) {
     list.length ? h("ul", { class: "plan" }, list) : h("p", {}, "No machine has disks there."),
     h("ul", { class: "plan" }, (l?.unused ?? []).some((v) => v.ours) && row("Volumes without a machine", plural((l.unused ?? []).filter((v) => v.ours).length, "volume"), btn("Look…", (e) => close(e, () => unused(N, l)), "plain")),
       row("Old backups", N.backups.beside_machines ? "They are on the same drive as the machines" : "Only if they are on that same drive", look(`${N.link}/backups`)),
+      !name && N.containers?.state === "ok" && row("Images and volumes of containers", "Those that no container uses, if they are on that same drive", look(`${N.link}/containers/images`)),
       row("Installation discs and images", "Those that are no longer used", look(`${N.link}/isos`)))], "Done", () => {}, { wide: true, only: true });
 }
 
 /** `extra` are choices to put first. Without other locations there is nothing to choose. */
 export function locationField(N, value = "", { label = "Location", name = "location", extra = [] } = {}) {
-  const free = (l) => (!l.ready ? ", not available" : l.free === undefined ? "" : `, ${bytes(l.free)} free`);
-  const el = select(label, name, [...extra, ...N.storage.map((l) => [l.name ?? "", title(l.name) + free(l)])], value);
+  const free = (l) => (!l.ready ? ", not available" : l.several?.health === "stopped" ? ", its disks are stopped" : l.several?.health === "at_risk" ? ", its disks are at risk" : l.free === undefined ? "" : `, ${bytes(l.free)} free`);
+  const el = select(label, name, [...extra, ...N.storage.flatMap((l) => (l.choices?.length ? l.choices.map((c) => [`${l.name}:${c.copies}/${c.failures}`, `${l.name}, ${keeping(c)}${free(l)}`]) : [[l.name ?? "", title(l.name) + free(l)]]))], value);
+  const list = el.querySelector("select");
+  // A replicated one is there once for each way of keeping the copies.
+  if (list.selectedIndex < 0) list.value = [...list.options].find((o) => o.value.startsWith(`${value}:`))?.value ?? "";
   el.hidden = N.storage.length < 2 && !extra.length;
   return el;
 }
@@ -100,7 +112,7 @@ export async function moveDisk(vm, i) {
   await readyStorage(N);
   const from = where(vm.disks[i]), n = vm.numbers?.[i] ?? i;
   const choice = locationField(N, N.storage.map((l) => l.name ?? "").find((n) => n !== from), { label: "Move to" });
-  choice.querySelector(`option[value="${CSS.escape(from)}"]`)?.remove();
+  if (choice.querySelectorAll("option").length > 1) choice.querySelector(`option[value="${CSS.escape(from)}"]`)?.remove();
   openDialog(`Move disk ${n} of ${vm.settings.name}`, [
     choice,
     h("p", { class: "muted" }, vm.status === "stopped" ? "The copy is read back and compared before the original is deleted. The machine cannot start meanwhile."
@@ -113,7 +125,7 @@ const share = (p) => (p.total ? Math.min(99, (p.done / p.total) * 100) : 0);
 export const diskMoveProgress = (vm, allowed) => h("p", { class: "use" }, `Moving a disk, ${pct(share(vm.disk_move))}`, meter(share(vm.disk_move), true),
   btn("Cancel", () => attempt(api(`${vm.url}/move/cancel`, { method: "POST" })), "plain", { disabled: !allowed }));
 
-const KIND = { lvm: "LVM", zfs: "ZFS" };
+const KIND = { lvm: "LVM", zfs: "ZFS", replicated: "Several nodes" };
 
 /** What is left in a pool of machines that are not here. */
 function unused(S, l) {
@@ -230,21 +242,22 @@ export async function addLocation(S) {
 }
 
 export function storagePage(S) {
+  const between = replicatedPanel(S);
   const notes = h("ul", { class: "notes" });
   const admin = () => everywhere("administrator", "storage-manage");
-  const menu = (l) => [{ label: "Free space…", icon: "disk", run: () => freeSpace(S, l.name) }, { label: "Copy the path", icon: "copy", run: () => copyText(l.path) },
+  const menu = (l) => [{ label: "Free space…", icon: "disk", run: () => freeSpace(S, l.name) }, l.path && { label: "Copy the path", icon: "copy", run: () => copyText(l.path) },
     (l.unused ?? []).length > 0 && { label: "Volumes without a machine…", icon: "log", run: () => unused(S, l) },
     l.safe_writes && { label: "Confirmed writes…", icon: "disk", why: !admin() && "It needs an administrator", run: () => askKeeps(S, l) },
     l.share?.kind === "smb" && { label: "User and password…", icon: "user", why: !admin() && "It needs an administrator", run: () => changePassword(S, l) },
-    { label: l.share ? "Disconnect…" : "Remove…", icon: "trash", danger: true, why: l.name === null ? "The data folder is always there" : l.disks ? `${plural(l.disks, "disk")} of machines are there. Move them first` : !everywhere("administrator", "storage-manage") && "It needs an administrator",
+    { label: l.share ? "Disconnect…" : "Remove…", icon: "trash", danger: true, why: l.replicated ? "Leave it from the list of its nodes, below" : l.name === null ? "The data folder is always there" : l.disks ? `${plural(l.disks, "disk")} of machines are there. Move them first` : !everywhere("administrator", "storage-manage") && "It needs an administrator",
     run: () => l.share ? disconnect(S, l) : ask(`Remove ${l.name}`, "Oxhive stops using this location. What is in it stays as it is.", "Remove", () => run(`${S.base}/storage/${encodeURIComponent(l.name)}`, { method: "DELETE" })) }].filter(Boolean);
   const used = (l) => (l.total ? ((l.total - l.free) / l.total) * 100 : 0);
   const list = table({
     label: "Locations", id: (l) => l.name ?? "",
     columns: [
       { id: "name", label: "Name", value: (l) => title(l.name) },
-      { id: "state", label: "State", value: (l) => (l.problem ? "Not available" : l.warnings.length ? "Needs attention" : "Ready"), cell: (l) => (l.problem ? state("failed", "Not available") : l.warnings.length ? state("warn", "Needs attention") : state("running", "Ready")) },
-      { id: "path", label: "Place", hide: "medium", value: (l) => l.path, sig: (l) => `${l.path} ${l.kind} ${onlyByHost(S, l)}`, cell: (l) => [h("span", { class: "place" }, middle(l.share ? `${l.share.server}: ${l.share.path ?? l.share.share ?? l.share.target ?? l.share.nqn}` : l.path), l.kind && h("span", { class: "muted" }, KIND[l.kind] ?? l.kind)), onlyByHost(S, l) && h("small", { class: "muted", title: "Fine while no other node that uses the same server has the same host name. With the same one, their locks are not respected. A drive connected from here as a network drive does not depend on it" }, `Its server knows this node as ${S.node.hostname}`)] },
+      { id: "state", label: "State", value: (l) => stateOf(l)[1], cell: (l) => state(...stateOf(l)) },
+      { id: "path", label: "Place", hide: "medium", value: (l) => l.path ?? l.several?.nodes.join(", ") ?? "", sig: (l) => `${l.path} ${l.kind} ${l.several?.nodes} ${onlyByHost(S, l)}`, cell: (l) => [h("span", { class: "place" }, l.path === undefined || l.path === null ? l.several?.nodes.join(", ") : middle(l.share ? `${l.share.server}: ${l.share.path ?? l.share.share ?? l.share.target ?? l.share.nqn}` : l.path), l.kind && h("span", { class: "muted" }, KIND[l.kind] ?? l.kind)), onlyByHost(S, l) && h("small", { class: "muted", title: "Fine while no other node that uses the same server has the same host name. With the same one, their locks are not respected. A drive connected from here as a network drive does not depend on it" }, `Its server knows this node as ${S.node.hostname}`)] },
       { id: "disks", label: "Disks", num: true, hide: "narrow", value: (l) => l.disks },
       { id: "written", label: "Stored", num: true, hide: "medium", value: (l) => l.written ?? -1, cell: (l) => (l.written === null ? "" : bytes(l.written)) },
       { id: "promised", label: "If disks fill up", num: true, hide: "medium", value: (l) => l.promised, sig: (l) => `${l.promised} ${l.missing_space >> 20}`,
@@ -256,7 +269,7 @@ export function storagePage(S) {
   });
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Storage"), h("p", { class: "muted" }, "Where the disks of the machines are. They take up space as they are written to, not all at once")),
-      h("div", { class: "tools" }, everywhere("administrator", "storage-manage") && btn([icon("plus"), "Add location"], () => attempt(addLocation(S)), "primary"))), notes, list.el],
+      h("div", { class: "tools" }, everywhere("administrator", "storage-manage") && btn([icon("plus"), "Add location"], () => attempt(addLocation(S)), "primary"))), notes, list.el, between.el],
     async update() {
       // Those of other servers are not a problem of this one.
       const left = (l) => { const n = (l.unused ?? []).filter((v) => v.ours).length; return n ? [`In ${title(l.name)} there ${n === 1 ? "is" : "are"} ${plural(n, "volume")} without a machine. Oxhive does not delete them by itself`] : []; };
@@ -266,13 +279,14 @@ export function storagePage(S) {
       const going = S.tasks.filter((t) => t.state === "running" && t.action.startsWith("disconnect network drive ")).map((t) => `${t.action.slice(25)} is being disconnected. If its server does not answer, it takes up to half a minute. Nothing else waits for it`);
       const coming = S.tasks.some((t) => t.state === "running" && t.action.startsWith("connect network drive ")) ? ((await api(`${S.base}/shares`).catch(() => ({}))).shares ?? []).filter((s) => s.state === "changing" && s.problem && !S.storage.some((l) => l.name === s.name)) : [];
       const waits = coming.map((s) => ({ text: `${s.name} is being connected: ${s.problem}`, name: s.name }));
-      const warnings = alike.concat(going, waits, S.storage.flatMap((l) => (l.problem ? [[l.problem]] : [...l.warnings.map((w) => `${title(l.name)}: ${w}`), ...left(l)])));
+      const warnings = alike.concat(going, waits, S.storage.flatMap((l) => (l.problem ? [[l.problem]] : [...(l.several ? [] : l.warnings).map((w) => `${title(l.name)}: ${w}`), ...left(l)])));
       const key = warnings.map((w) => w.text ?? w).join();
       if (notes.dataset.key !== key) {
         notes.dataset.key = key;
         notes.replaceChildren(...warnings.map((w) => h("li", { class: Array.isArray(w) && "bad" }, w.text ?? w, w.name && everywhere("administrator", "storage-manage") && [" ", btn("Cancel", () => attempt(run(`${S.base}/shares/${encodeURIComponent(w.name)}`, { method: "DELETE" })), "plain")])));
       }
       list.set(S.storage);
+      between.update();
     },
   };
 }

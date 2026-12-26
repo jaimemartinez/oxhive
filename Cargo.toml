@@ -17,6 +17,8 @@ opt-level = 2
 # Its tests simulate thousands of clusters.
 [profile.dev.package.oxhive-ha]
 opt-level = 2
+[profile.dev.package.oxhive-store]
+opt-level = 2
 [profile.dev.package.oxhive-placement]
 opt-level = 2
 [profile.dev.package.serde_json]
@@ -33,6 +35,11 @@ opt-level = 3
 [profile.dev.package.lz4_flex]
 opt-level = 3
 [profile.dev.package.sha2]
+opt-level = 3
+# Each password is slow to check on purpose: without this, seconds.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
 opt-level = 3
 # The pictures of the screens of the machines.
 [profile.dev.package.jpeg-encoder]

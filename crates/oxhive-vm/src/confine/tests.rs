@@ -39,7 +39,7 @@ impl Node {
         let vm: Vm = serde_json::from_value(json!({ "id": 100, "disks": [{ "size_gib": 1 }],
             "settings": { "name": "a", "cores": 1, "memory_mib": 64, "iso": "mine.iso", "networks": networks } })).unwrap();
         // One disk in the data folder and another in a location, beside that of another machine.
-        let drives = ["vms/100/disk-0.qcow2", "drive/oxhive-disks/me/a-1.qcow2"].map(|f| Drive { path: self.0.join(f), direct: false, bases: vec![], behind: None });
+        let drives = ["vms/100/disk-0.qcow2", "drive/oxhive-disks/me/a-1.qcow2"].map(|f| Drive { path: self.0.join(f), direct: false, session: None, bases: vec![], behind: None });
         reach::machine(&vm, &self.0.join("vms/100"), &drives, &self.0.join("iso"), None, &["kvm".into()]).unwrap()
     }
 
@@ -88,6 +88,7 @@ async fn nothing_of_others_is_within_reach() {
     attempts.extend([("list", "/home"), ("write", &mine), ("empty", &mine), ("create", &new), ("link", &new), ("create", "/tmp/oxhive-escaped"), ("delete", &own), ("chmod", &own)]);
     attempts.extend([("run", "/bin/true"), ("run", "/bin/sh"), ("root", ""), ("namespace", ""), ("uring", ""), ("tap", "")]);
     attempts.extend(["kill", "trace", "memory", "owner", "owner-ex", "owner-ioctl", "signal", "limit"].map(|a| (a, me.as_str())));
+    attempts.extend([("netlink", "0"), ("netlink", "9"), ("netlink", "16")]);
     attempts.extend([("unix", qmp.as_str()), ("datagram", &log), ("tcp", &web), ("listen", "127.0.0.1:0"), ("udp", "127.0.0.1:0")]);
     n.all(n.machine(json!([])), &attempts, false).await;
     // Nor in the same machine with NAT, except for the network.
@@ -216,6 +217,22 @@ async fn a_real_qemu_cannot_leave_either() {
 
 /// High availability ties each machine to a process of its own, outside: QEMU holds one end of a
 /// pipe, and when that process ends the kernel ends QEMU.
+/// Each process that has `file` open, with the number of its descriptor and how it was opened.
+fn holders(file: &Path) -> Vec<String> {
+    let mut all = vec![];
+    for p in std::fs::read_dir("/proc").unwrap().flatten().map(|p| p.path()) {
+        for fd in std::fs::read_dir(p.join("fd")).into_iter().flatten().flatten() {
+            if std::fs::read_link(fd.path()).is_ok_and(|f| f == file) {
+                let of = |f: String| std::fs::read_to_string(p.join(f)).unwrap_or_default();
+                let n = fd.file_name().to_string_lossy().into_owned();
+                let how = of(format!("fdinfo/{n}")).lines().find_map(|l| l.strip_prefix("flags:").map(|f| f.trim().to_string()));
+                all.push(format!("{} {} ({n}, {})", p.file_name().unwrap().to_string_lossy(), of("comm".into()).trim(), how.unwrap_or_default()));
+            }
+        }
+    }
+    all
+}
+
 #[tokio::test]
 async fn whoever_guards_it_from_outside_can_end_it() {
     use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
@@ -231,6 +248,7 @@ async fn whoever_guards_it_from_outside_can_end_it() {
     assert!(std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap().starts_with("qemu-system"));
 
     let (theirs, ours) = std::io::pipe().unwrap();
+    let pipe = std::fs::read_link(format!("/proc/self/fd/{}", theirs.as_raw_fd())).unwrap();
     let mut guard = std::process::Command::new("sleep").arg("60").stdin(Stdio::from(ours)).spawn().unwrap();
     let mut s = std::os::unix::net::UnixStream::connect(n.at("vms/100/qmp.sock")).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -260,14 +278,62 @@ async fn whoever_guards_it_from_outside_can_end_it() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(child.try_wait().unwrap().is_none());
     guard.kill().unwrap();
-    let ended = tokio::time::timeout(Duration::from_secs(1), child.wait()).await.expect("it goes on without its guard").unwrap();
+    let ended = match tokio::time::timeout(Duration::from_secs(1), child.wait()).await {
+        Ok(e) => e.unwrap(),
+        Err(_) => {
+            // Another test that was starting a program when the pipe was made has it too, until that
+            // program runs. It is said also if this ends well, past what is kept of a test.
+            let of = |f: &str| std::fs::read_to_string(format!("/proc/{pid}/{f}")).unwrap_or_default();
+            let why = format!("a second without its guard, and these have the pipe: {}. {} {}", holders(&pipe).join(", "), of("status"), of("wchan"));
+            let _ = writeln!(std::io::stderr(), "{why}");
+            tokio::time::timeout(Duration::from_secs(19), child.wait()).await.unwrap_or_else(|_| panic!("it goes on without its guard: {why}")).unwrap()
+        }
+    };
     assert_eq!(ended.signal(), Some(libc::SIGKILL));
     guard.wait().unwrap();
 }
 
+/// What the library of USB asks for, and only a machine may.
+#[tokio::test]
+async fn only_a_machine_hears_what_is_plugged_in() {
+    let n = Node::new();
+    n.all(n.machine(json!([])), &[("netlink", "15")], true).await;
+    n.all(n.machine(json!([{ "slot": 0, "mode": "user", "forwards": [] }])), &[("netlink", "15"), ("udp", "127.0.0.1:0")], true).await;
+    n.all(reach::tpm(&n.0.join("vms/100")), &[("netlink", "15"), ("netlink", "0")], false).await;
+}
+
+#[tokio::test]
+#[ignore = "needs OXHIVE_TEST_USB, the file of a device of USB (/dev/bus/usb/001/002) that this user may open"]
+async fn a_device_of_usb_is_handed_over() {
+    let file = std::env::var("OXHIVE_TEST_USB").unwrap();
+    let n = Node::new();
+    let (qmp, log) = (Endpoint::Unix(n.at("vms/100/qmp.sock")), n.0.join("vms/100/qemu.log"));
+    let mut p = Program::qemu(&crate::qemu::Tools::find(None).unwrap(), n.machine(json!([])));
+    p.args(["-machine", "q35", "-accel", "tcg", "-m", "64", "-nodefaults", "-display", "none", "-S", "-device", "qemu-xhci", "-qmp", &crate::qemu::qmp_option(&qmp)])
+        .stderr(std::fs::File::create(&log).unwrap()).kill_on_drop(true);
+    let (mut child, report) = p.spawn().await.unwrap();
+    assert_eq!(report.level, Level::Full, "{report:?}");
+    let mut c = Connection::default();
+    let add = |name: &str| json!({ "driver": "usb-host", "id": "given2", "port": "2", "hostdevice": name });
+    // By its name it cannot.
+    assert!(c.execute(&qmp, "device_add", Some(add(&file))).await.is_err());
+    let device = std::fs::File::options().read(true).write(true).open(&file).unwrap();
+    let set = c.hand(&qmp, "it", &device.into()).await.unwrap();
+    let done = c.execute(&qmp, "device_add", Some(add(&format!("/dev/fdset/{set}")))).await;
+    let said = std::fs::read_to_string(&log).unwrap();
+    done.unwrap_or_else(|e| panic!("{e}: {said}"));
+    let seen = c.execute(&qmp, "human-monitor-command", Some(json!({ "command-line": "info usb" }))).await.unwrap();
+    println!("{seen} {said}");
+    assert!(seen.as_str().unwrap().contains("given2"), "{seen}: {said}");
+    c.execute(&qmp, "device_del", Some(json!({ "id": "given2" }))).await.unwrap();
+    println!("{}", c.execute(&qmp, "query-fdsets", None).await.unwrap());
+    let _ = c.execute(&qmp, "quit", None).await;
+    let _ = child.wait().await;
+}
+
 /// Without a disk, the firmware of the card asks the network for something to start.
 #[tokio::test]
-#[ignore = "needs OXHIVE_TEST_NETWORK, a tap of this user (tap,ifname=NAME) or a bridge that qemu-bridge-helper may use (bridge,br=NAME)"]
+#[ignore = "needs OXHIVE_TEST_NETWORK, a tap of this user (tap,ifname=NAME)"]
 async fn network_interfaces_are_handed_over() {
     let network = std::env::var("OXHIVE_TEST_NETWORK").unwrap();
     let name = network.rsplit('=').next().unwrap();

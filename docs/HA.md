@@ -12,7 +12,7 @@ page *Availability* before anything else, with its reason:
 
 | Situation | What happens |
 |---|---|
-| All its disks are in a location that another node sees now | It starts there |
+| All its disks are in a location that another node sees now, or [kept on several nodes](REPLICATED.md) with enough of them left | It starts there |
 | Any of its disks is in the data folder of its node, on a volume of LVM or ZFS, or depends on a template | It is not started anywhere else. It says so from the first day, not on the day of the failure |
 | It has a TPM | The same: if its node dies, nobody else has its keys. It can only be started again where it is. It can be [moved](MIGRATION.md#machines-with-a-tpm) by hand, off or running |
 | The machine stops by itself and its node is fine | It starts again on the same node, wherever its disks are |
@@ -224,7 +224,8 @@ is done, and the rest are refused. The protected machine then starts on another 
 
 Each machine of the list has `id`, `identity`, `name`, `cpu`, `memory_mib`, `marked`, `epoch`, `note`
 (why the last start or move failed) and `state`: `running` with `until` (or `null` without a
-deadline), `off` with `why` (`idle`, `asked`, `crashed`, `ended`), `moving`, or `moved` with `to` (the
+deadline), `off` with `why` (`idle`, `asked`, `crashed`, `ended`) and, with a crash that has [proof](RESOURCES.md) of being because the node had no
+memory left, `starved` (that proof may come some seconds after the crash), `moving`, or `moved` with `to` (the
 identifier of the node in the cluster).
 
 Besides, and the safety of everything depends on it:
@@ -276,6 +277,9 @@ over what another one wrote: the highest counts, and a node that wakes up late w
 nobody reads any more. It is written before the machine is armed, and brought up to date when
 something changes: up to 5 seconds of changes of UEFI variables may be lost.
 
+If its disks are [kept on several nodes](REPLICATED.md) there is no folder. Then more than half of the nodes of the location keep
+that configuration, with its epoch, and a node reads it by asking more than half: the highest counts too.
+
 When a node that lost a machine sees there a higher epoch of another, it removes its own old
 description of it, without touching the disks. Until it can read it, it lets nobody start that machine
 or change anything of it.
@@ -308,6 +312,9 @@ that had to start it and once for the third. Now it has not happened in 60. A te
 nodes know at that moment fails 59 times of 60 without this, and never with it.
 
 ### Two nodes with the same disk
+
+For disks [kept on several nodes](REPLICATED.md#starting-on-another-node) the second barrier does not depend on any lock: the start writes
+its epoch in the copies, which refuse anyone with an older one. What follows is about network drives.
 
 What keeps two copies apart is the deadline. **The lock that QEMU puts on its images is only a second
 barrier**, and how much it is worth depends on where they are:
@@ -376,6 +383,13 @@ upgrade does, takes much less.
 - `can-start` says whether the disk is within reach, not whether another program is using it. If
   somebody starts by hand, outside Oxhive, a machine with the same disk, this does not see it.
 - All nodes need the same version of `oxhive-cluster`: the records are a new type of entry in its log.
+- A server of network drives keeps the locks of a node that failed for a while: the one of Linux, 90 s with NFS 4
+  unless it is set otherwise, and a node cannot see how long. A start that is refused for that is not a failed
+  attempt: it is tried on the other nodes and then every 10 s, without an end. After 5 minutes there is a warning
+  and an alert, because another program may have the disk open. On a disk of the node itself it is a failure like
+  any other, and it says so.
+- If that server has just started as well, it gives no locks for a while. QEMU may be alive meanwhile without
+  having written anything, and *Availability* says that the machine runs.
 - An order to set maintenance that arrives after it ended may leave the node marked. The interface
   says so, and ending maintenance again clears it.
 

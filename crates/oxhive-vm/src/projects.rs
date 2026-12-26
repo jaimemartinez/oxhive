@@ -1,12 +1,14 @@
 //! Projects: a tag with limits. What the machines accepted for that tag have together does not go
 //! past them, and whoever may create machines with that tag does it alone.
 //!
-//! What is counted is what the machines are given, on or off, not what they use at the moment.
+//! What is counted is what the machines and containers are given, on or off, not what they use at the moment.
+//! A volume of containers counts as disk. The snapshots of a container do not, and each project says how many
+//! each one may keep. What cannot be counted now is refused, never taken for nothing.
 
 use crate::access::{Permission::*, What};
 use crate::access_api::save;
 use crate::api::App;
-use crate::auth::{Auth, Change, ProjectChange};
+use crate::auth::{Auth, Change, Project, ProjectChange};
 use crate::error::{Error, Result};
 use crate::manager::{Manager, VmView};
 use crate::model::{NewDisk, Settings};
@@ -16,13 +18,14 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
+use oxhive_box::proto::is_box;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tokio::sync::OwnedMutexGuard;
 
-/// The most that the machines of a project have together. Null is without limit, and has to be written out.
+/// The most that the machines and containers of a project have together. Null is without limit, and has to be written out.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectLimits {
@@ -47,9 +50,11 @@ impl ProjectLimits {
 }
 
 /// What a machine, or several, are given.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Size {
+    /// And containers.
     machines: u64,
+    /// In hundredths, because a container may have half of one.
     cores: u64,
     memory_mib: u64,
     disk_gib: u64,
@@ -65,14 +70,23 @@ impl Size {
         let all = || [Some(v.settings()), v.next()].into_iter().flatten();
         Self {
             machines: 1,
-            cores: all().map(|s| s.cores.into()).max().unwrap_or(0),
+            cores: all().map(|s| u64::from(s.cores) * 100).max().unwrap_or(0),
             memory_mib: all().map(|s| s.memory_mib).max().unwrap_or(0),
             disk_gib: disks.iter().fold(0, |n, d| n.saturating_add(*d)),
         }
     }
 
     pub fn new(s: &Settings, disks: &[NewDisk]) -> Self {
-        Self { machines: 1, cores: s.cores.into(), memory_mib: s.memory_mib, disk_gib: disks.iter().fold(0, |n, d| n.saturating_add(d.size_gib)) }
+        Self { machines: 1, cores: u64::from(s.cores) * 100, memory_mib: s.memory_mib, disk_gib: disks.iter().fold(0, |n, d| n.saturating_add(d.size_gib)) }
+    }
+
+    /// `cpu` in hundredths of a processor.
+    pub fn of_box(cpu: u64, memory_mib: u64, disk_gib: u64) -> Self {
+        Self { machines: 1, cores: cpu, memory_mib, disk_gib }
+    }
+
+    fn view(self) -> Value {
+        json!({ "machines": self.machines, "cores": cores(self.cores), "memory_mib": self.memory_mib, "disk_gib": self.disk_gib })
     }
 
     fn plus(self, o: Self) -> Self {
@@ -81,8 +95,20 @@ impl Size {
     }
 }
 
+/// As a whole number if it is one, as it always was.
+fn cores(hundredths: u64) -> Value {
+    if hundredths.is_multiple_of(100) { json!(hundredths / 100) } else { json!(hundredths as f64 / 100.0) }
+}
+
+fn kind(id: Option<u32>) -> &'static str {
+    if id.is_some_and(is_box) { "container" } else { "machine" }
+}
+
 /// None for one that has just been deleted.
 fn size_of(m: &Manager, id: u32) -> Result<Option<(Size, Vec<u64>)>> {
+    if is_box(id) {
+        return Ok(m.box_size(id)?.map(|(cpu, memory, disk)| (Size::of_box(cpu, memory, disk), vec![])));
+    }
     let Ok(v) = m.view(id) else { return Ok(None) };
     let disks = match m.largest_disks(id) {
         Err(e) if e.status == StatusCode::NOT_FOUND => return Ok(None),
@@ -91,23 +117,37 @@ fn size_of(m: &Manager, id: u32) -> Result<Option<(Size, Vec<u64>)>> {
     Ok(Some((Size::of(&v, &disks), disks)))
 }
 
+/// What a project has, leaving one out.
+fn total(m: &Manager, p: &Project, but: Option<u32>) -> Result<Size> {
+    let mut out = Size::default();
+    for id in p.vms.iter().filter(|id| Some(**id) != but) {
+        out = out.plus(size_of(m, *id)?.map(|(s, _)| s).unwrap_or_default());
+    }
+    for v in &p.volumes {
+        out.disk_gib = out.disk_gib.saturating_add(m.volume_size(v)?);
+    }
+    Ok(out)
+}
+
 /// What is about to change.
 #[derive(Clone, Copy, Debug)]
 pub enum Step {
     Create(Size),
     Settings { cores: u64, memory_mib: u64 },
+    /// A container, whose settings say all of it.
+    Becomes(Size),
     AddDisk(u64),
     Resize(usize, u64),
 }
 
 impl Step {
     pub fn settings(s: &Settings) -> Self {
-        Self::Settings { cores: s.cores.into(), memory_mib: s.memory_mib }
+        Self::Settings { cores: u64::from(s.cores) * 100, memory_mib: s.memory_mib }
     }
 
     fn after(self, now: Size, disks: &[u64]) -> Size {
         match self {
-            Self::Create(size) => size,
+            Self::Create(size) | Self::Becomes(size) => size,
             Self::Settings { cores, memory_mib } => Size { cores, memory_mib, ..now },
             Self::AddDisk(gib) => Size { disk_gib: now.disk_gib.saturating_add(gib), ..now },
             Self::Resize(index, gib) => match disks.get(index) {
@@ -123,9 +163,12 @@ fn fits(limits: &ProjectLimits, others: Size, now: Size, then: Size) -> std::res
     let total = others.plus(then).each();
     for (i, limit) in limits.each().into_iter().enumerate() {
         let Some(limit) = limit else { continue };
-        if then.each()[i] > now.each()[i] && total[i] > limit {
-            let what = ["machines", "cores", "MiB of memory", "GiB of disk"][i];
-            return Err(format!("it would have {} {what}, and its limit is {limit}", total[i]));
+        // Of the cores, hundredths.
+        let part = if i == 1 { 100 } else { 1 };
+        if then.each()[i] > now.each()[i] && total[i] > limit.saturating_mul(part) {
+            let what = ["machines and containers", "cores", "MiB of memory", "GiB of disk"][i];
+            let has = if i == 1 { cores(total[i]) } else { json!(total[i]) };
+            return Err(format!("it would have {has} {what}, and its limit is {limit}"));
         }
     }
     Ok(())
@@ -180,13 +223,18 @@ impl Bound {
         self.joins.iter().cloned().collect()
     }
 
-    fn projects(&self) -> BTreeMap<String, (ProjectLimits, BTreeSet<u32>)> {
+    fn projects(&self) -> BTreeMap<String, Project> {
         if self.free {
             return BTreeMap::new();
         }
         let mut all = self.auth.projects();
-        all.retain(|t, (_, members)| self.joins.contains(t) || self.vm.is_some_and(|id| members.contains(&id)));
+        all.retain(|t, p| self.joins.contains(t) || self.vm.is_some_and(|id| p.vms.contains(&id)));
         all
+    }
+
+    /// The most that this container may keep, if anything limits it.
+    pub fn snapshots(&self) -> Option<u32> {
+        self.projects().into_values().map(|p| p.snapshots).min()
     }
 
     /// To answer at once. What decides is the same inside `turn`.
@@ -196,26 +244,28 @@ impl Bound {
         if self.joins.iter().any(|t| !all.contains_key(t)) {
             return Err(Error::conflict("That project no longer exists"));
         }
-        for (tag, (limits, members)) in all {
-            let mut others = Size::default();
-            for id in members.iter().filter(|id| Some(**id) != self.vm) {
-                let size = size_of(&self.manager, *id).map_err(|e| {
-                    // Not to whoever asks, who may not know of that machine.
-                    eprintln!("Warning: the project {tag} cannot be counted: {}", e.message);
-                    Error::conflict("What the project of this machine has cannot be counted now: the log of the server says why")
-                })?;
-                others = others.plus(size.map(|(s, _)| s).unwrap_or_default());
-            }
-            let (now, disks) = match self.vm {
-                Some(id) => size_of(&self.manager, id)?.ok_or_else(|| Error::not_found(format!("Machine {id} does not exist")))?,
-                None => Default::default(),
-            };
-            if let Err(why) = fits(&limits, others, now, step.after(now, &disks)) {
+        let what = kind(self.vm);
+        let (now, disks) = match self.vm {
+            Some(id) if !all.is_empty() => size_of(&self.manager, id)?.ok_or_else(|| Error::not_found(format!("That {what} no longer exists")))?,
+            _ => Default::default(),
+        };
+        let then = step.after(now, &disks);
+        // What does not grow needs no count, so another one that is not known now does not stop it.
+        if then.each().iter().zip(now.each()).all(|(then, now)| *then <= now) {
+            return Ok(());
+        }
+        for (tag, p) in all {
+            let others = total(&self.manager, &p, self.vm).map_err(|e| {
+                // Not to whoever asks, who may not know of that machine.
+                eprintln!("Warning: the project {tag} cannot be counted: {}", e.message);
+                Error::conflict(format!("What the project of this {what} has cannot be counted now: the log of the server says why"))
+            })?;
+            if let Err(why) = fits(&p.limits, others, now, then) {
                 return Err(Error::conflict(if self.told.contains(&tag) {
                     format!("This does not fit in the project {tag}: {why}")
                 } else {
                     // The numbers would tell what the machines that they do not see have.
-                    "This does not fit in the limits of the project of this machine".into()
+                    format!("This does not fit in the limits of the project of this {what}")
                 }));
             }
         }
@@ -237,7 +287,7 @@ impl Bound {
     /// Taking the tag off would take the machine out of what is counted.
     pub fn check_tags(&self, tags: &[String]) -> Result<()> {
         match self.projects().into_keys().find(|t| !tags.contains(t)) {
-            Some(t) => Err(Error { status: StatusCode::FORBIDDEN, message: format!("The tag {t} is the project of this machine: only whoever may change every machine takes it off") }),
+            Some(t) => Err(Error { status: StatusCode::FORBIDDEN, message: format!("The tag {t} is the project of this {}: only whoever may change every machine takes it off", kind(self.vm)) }),
             None => Ok(()),
         }
     }
@@ -247,13 +297,12 @@ impl Bound {
 pub async fn list(State(app): State<App>) -> Result<Json<Value>> {
     let access = &me().access;
     let mut out = vec![];
-    for (tag, (limits, members)) in app.auth.projects().into_iter().filter(|(t, _)| access.in_project(t)) {
-        let mut used = Size::default();
-        for id in members {
-            used = used.plus(size_of(&app.manager, id)?.map(|(s, _)| s).unwrap_or_default());
-        }
+    for (tag, p) in app.auth.projects().into_iter().filter(|(t, _)| access.in_project(t)) {
+        // Null if it is not known now, which is not that it has nothing.
+        let used = total(&app.manager, &p, None).map(Size::view).inspect_err(|e| eprintln!("Warning: the project {tag} cannot be counted: {}", e.message)).ok();
         let create = access.may(VmCreate, What::Project(&tag));
-        out.push(json!({ "tag": tag, "limits": limits, "used": used, "create": create }));
+        let copies: u64 = p.vms.iter().filter(|id| is_box(**id)).map(|id| app.manager.box_snapshots_size(*id)).sum();
+        out.push(json!({ "tag": tag, "limits": p.limits, "used": used, "create": create, "snapshots": p.snapshots, "snapshot_bytes": copies }));
     }
     Ok(Json(Value::Array(out)))
 }
@@ -262,6 +311,9 @@ pub async fn list(State(app): State<App>) -> Result<Json<Value>> {
 #[serde(deny_unknown_fields)]
 pub struct NewLimits {
     limits: ProjectLimits,
+    /// The most snapshots that each container of the project keeps: 8 if nobody said another number. Without it, as it was.
+    #[serde(default)]
+    snapshots: Option<u32>,
     /// The one of `POST /access/preview`: if this no longer does the same, it is refused.
     #[serde(default)]
     seen: Option<String>,
@@ -269,13 +321,13 @@ pub struct NewLimits {
 
 pub async fn set(State(app): State<App>, Path(tag): Path<String>, Json(b): Json<NewLimits>) -> Result<StatusCode> {
     let what = format!("change the limits of the project {}", tag.escape_debug());
-    save(&app, what, Change { project: Some(ProjectChange { tag, limits: Some(b.limits) }), ..Default::default() }, b.seen).await?;
+    save(&app, what, Change { project: Some(ProjectChange { tag, limits: Some(b.limits), snapshots: b.snapshots }), ..Default::default() }, b.seen).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn remove(State(app): State<App>, Path(tag): Path<String>) -> Result<StatusCode> {
     let what = format!("remove the limits of the project {}", tag.escape_debug());
-    save(&app, what, Change { project: Some(ProjectChange { tag, limits: None }), ..Default::default() }, None).await?;
+    save(&app, what, Change { project: Some(ProjectChange { tag, limits: None, snapshots: None }), ..Default::default() }, None).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -284,7 +336,7 @@ mod tests {
     use super::*;
 
     fn size(machines: u64, cores: u64, memory_mib: u64, disk_gib: u64) -> Size {
-        Size { machines, cores, memory_mib, disk_gib }
+        Size { machines, cores: cores * 100, memory_mib, disk_gib }
     }
 
     #[test]
@@ -296,6 +348,10 @@ mod tests {
         assert!(fits(&limits, one, none, size(1, 1, u64::MAX, 51)).unwrap_err().contains("101 GiB"));
         assert!(fits(&limits, size(2, 0, 0, 0), none, size(1, 0, 0, 0)).is_err());
         assert!(fits(&limits, one, none, size(1, 1, 0, u64::MAX)).is_err(), "it does not wrap around");
+        // Half a core of a container is not nothing, nor a whole one.
+        let half = |n: u64| Size::of_box(n * 50, 0, 0);
+        assert!(fits(&limits, one, none, half(4)).is_ok());
+        assert!(fits(&limits, one, none, half(5)).unwrap_err().contains("4.5 cores, and its limit is 4"));
         // Already past them, because the limits came later.
         let past = size(5, 9, 0, 500);
         assert!(fits(&limits, past, one, size(1, 1, 9999, 50)).is_ok());

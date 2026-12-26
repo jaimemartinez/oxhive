@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::manager::backup::tests::Lab;
+use crate::devices::with_a_device;
 use crate::manager::backup::{Job, Occupied};
 use crate::model::{Bus, NewDisk};
 
@@ -23,6 +24,13 @@ pub(super) async fn meanwhile(data: &Path) {
     if let Some(p) = person {
         p.await;
     }
+}
+
+/// Data folders whose disks count as being on a network drive.
+static FAR: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
+
+pub(super) fn is_far(data: &Path) -> bool {
+    FAR.lock().unwrap().iter().any(|d| d == data)
 }
 
 impl Pair {
@@ -99,6 +107,31 @@ fn said<T: std::fmt::Debug>(r: Result<T>) -> String {
     r.unwrap_err().message
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn one_without_memory_is_a_crash_that_says_so() {
+    let p = Pair::new("bios").await;
+    let (m, id, e) = (&p.a, p.identity(), p.a.entry(VM).unwrap());
+    let kill = async || {
+        // SAFETY: no pointers; a QEMU of this test.
+        unsafe { libc::kill(e.runtime().unwrap().pid as i32, libc::SIGKILL) };
+        until("it is off", async || is_off(m).await).await;
+    };
+    m.ha_start(VM, &id, 1, guard::now() + 60_000).await.unwrap();
+    kill().await;
+    assert!(state(m)["why"] == "crashed" && state(m)["starved"].is_null(), "{}", state(m));
+    // The proof comes afterwards.
+    m.starved_late(&e, By::Node);
+    let s = state(m);
+    assert!(s["why"] == "crashed" && s["starved"] == true && s["note"].as_str().unwrap().contains("ran out of memory"), "{s}");
+    let saved = std::fs::read_to_string(p.root.join(format!("a/protected/{VM}.json"))).unwrap();
+    assert!(saved.contains(r#""starved":true"#) || saved.contains(r#""starved": true"#), "it outlives the server: {saved}");
+    // The next one is another matter, and what it is told late does not reach it.
+    m.ha_start(VM, &id, 2, guard::now() + 60_000).await.unwrap();
+    m.starved_late(&e, By::Node);
+    kill().await;
+    assert!(state(m)["why"] == "crashed" && state(m)["starved"].is_null(), "{}", state(m));
+}
+
 #[tokio::test]
 async fn only_an_order_with_a_new_epoch_starts_a_protected_machine() {
     let p = Pair::new("bios").await;
@@ -120,6 +153,11 @@ async fn only_an_order_with_a_new_epoch_starts_a_protected_machine() {
     assert!(state(m)["until"].is_null() && state(m)["marked"] == false && m.entry(VM).unwrap().runtime().is_some());
     m.stop(VM).await.unwrap();
     assert!(said(m.ha_mark(VM, None, 3).await).contains("closed"));
+    // Another node does not have its devices.
+    let without = m.entry(VM).unwrap().vm();
+    m.save(&m.entry(VM).unwrap(), with_a_device(&without)).unwrap();
+    assert!(said(m.ha_mark(VM, None, 4).await).contains("DataTraveler (drive)"));
+    m.save(&m.entry(VM).unwrap(), without).unwrap();
     m.ha_mark(VM, None, 4).await.unwrap();
     assert!(state(m)["marked"] == true && state(m)["epoch"] == 4 && state(m)["state"] == "off", "{}", state(m));
 
@@ -155,6 +193,58 @@ async fn only_an_order_with_a_new_epoch_starts_a_protected_machine() {
     m.start(VM).await.unwrap();
     m.stop(VM).await.unwrap();
     m.delete(VM).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn it_never_starts_a_suspended_machine_without_its_memory() {
+    let p = Pair::new("bios").await;
+    let (m, id, soon) = (&p.a, p.identity(), || guard::now() + 60_000);
+    m.start(VM).await.unwrap();
+    m.ha_extend(VM, None, 1, soon()).await.unwrap();
+    assert!(said(m.suspend(VM).await).contains("protected by high availability"));
+    m.ha_free(VM, None, 1).await.unwrap();
+    m.suspend(VM).await.unwrap();
+    assert!(said(m.ha_mark(VM, None, 2).await).contains("suspended"));
+    // Even if it were ordered: with a memory that cannot be used it stays off, and nothing is lost.
+    let (e, state) = (m.entry(VM).unwrap(), m.vm_dir(VM).join("memory/state.json"));
+    let good = std::fs::read(&state).unwrap();
+    std::fs::write(&state, "{").unwrap();
+    e.know_memory(&m.vm_dir(VM));
+    assert!(said(m.ha_start(VM, &id, 3, soon()).await).contains("cannot go on where it was"));
+    assert!(e.runtime().is_none() && e.is_suspended() && state.exists());
+    std::fs::write(&state, good).unwrap();
+    e.know_memory(&m.vm_dir(VM));
+    m.ha_start(VM, &id, 4, soon()).await.unwrap();
+    assert!(e.went_on().is_some() && !e.is_suspended() && !state.exists());
+}
+
+/// With the words of a real QEMU: if a new version changes them, this fails.
+#[tokio::test]
+async fn a_disk_that_another_has_open_is_told_apart() {
+    let p = Pair::new("bios").await;
+    let (m, id, soon) = (&p.a, p.identity(), || guard::now() + 60_000);
+    let e = m.entry(VM).unwrap();
+    let file = m.disk_files(&e.vm()).unwrap().remove(0);
+    let mut other = tokio::process::Command::new(&m.tools.of(e.vm().settings.arch()).system);
+    other.args(["-machine", "pc", "-accel", "tcg", "-S", "-nodefaults", "-display", "none", "-qmp", "stdio", "-drive"]);
+    other.arg(format!("file={},format=qcow2,if=virtio", file.display()));
+    let mut other = other.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+    // It greets once it has opened everything.
+    let mut greeting = [0; 7];
+    tokio::io::AsyncReadExt::read_exact(other.stdout.as_mut().unwrap(), &mut greeting).await.unwrap();
+    let err = m.ha_start(VM, &id, 1, soon()).await.unwrap_err();
+    assert!(err.status == StatusCode::CONFLICT && err.message.contains("open in another program of this node"), "{err:?}");
+    FAR.lock().unwrap().push(m.data.clone());
+    let err = m.ha_start(VM, &id, 2, soon()).await.unwrap_err();
+    assert!(err.status == StatusCode::LOCKED && err.message.contains("locked in its network drive"), "{err:?}");
+    assert!(e.ha.locked.lock().unwrap().is_some() && !m.is_locked_out(VM) && is_off(m).await);
+    // As if it had been so for a while.
+    e.ha.locked.lock().unwrap().as_mut().unwrap().0 -= LOCK_LONG;
+    m.ha_start(VM, &id, 3, soon()).await.unwrap_err();
+    assert!(m.is_locked_out(VM));
+    other.kill().await.unwrap();
+    m.ha_start(VM, &id, 4, soon()).await.unwrap();
+    assert!(!m.is_locked_out(VM) && e.runtime().is_some());
 }
 
 #[tokio::test]
@@ -251,6 +341,39 @@ async fn another_node_takes_it_and_the_first_one_lets_go() {
     // Without protection nobody else may start it.
     p.a.ha_free(VM, None, 4).await.unwrap();
     until("withdrawn", async || p.b.ha_can_start(VM, &id).await["yes"] == false).await;
+}
+
+/// Nobody can ask a node that died, so its rules are where the others look for the machine.
+#[tokio::test]
+async fn the_rules_of_a_machine_are_known_when_its_node_has_died() {
+    use oxhive_backup::retention::Keep;
+    let p = Pair::new("bios").await;
+    let id = p.identity();
+    let (backups, snapshots) = (OwnRule { keep: Keep::last(9), protect_days: Some(20) }, |h| SnapshotRule { every_hours: Some(h), keep: Keep::last(5) });
+    let own = |m: &Manager| json!([m.own_rules().get(&VM), m.snapshot_rules_view().unwrap()["own"][VM.to_string()]]);
+    p.a.set_own_rule(VM, Some(backups.clone())).unwrap();
+    p.a.start(VM).await.unwrap();
+    p.a.ha_extend(VM, None, 1, guard::now() + 6_000).await.unwrap();
+    // Also what is decided later, while it runs.
+    p.a.set_own_snapshot_rule(VM, Some(snapshots(2))).unwrap();
+    until("ended", async || is_off(&p.a).await).await;
+    p.b.ha_start(VM, &id, 2, guard::now() + 60_000).await.unwrap();
+    assert_eq!(own(&p.b), json!([backups, snapshots(2)]));
+
+    // The first one comes back, and keeps nothing of what is not its own.
+    p.a.check_owner(&p.a.entry(VM).unwrap()).await;
+    assert!(p.a.entry(VM).is_err());
+    for f in ["backup-rules.json", "snapshot-rules.json"] {
+        let v: Value = serde_json::from_slice(&std::fs::read(p.a.data.join(f)).unwrap()).unwrap();
+        assert_eq!(v["machines"], json!({}), "{f}");
+    }
+    // What was changed on the other one is what comes back.
+    p.b.set_own_rule(VM, None).unwrap();
+    p.b.set_own_snapshot_rule(VM, Some(snapshots(3))).unwrap();
+    until("told", async || p.b.entry(VM).unwrap().ha.copied.lock().await.as_ref().is_some_and(|s| s.contains("\"every_hours\":3"))).await;
+    p.b.ha_stop(VM, None, 2).await.unwrap();
+    p.a.ha_start(VM, &id, 3, guard::now() + 60_000).await.unwrap();
+    assert_eq!(own(&p.a), json!([null, snapshots(3)]));
 }
 
 /// What QEMU says that the processor has, for each thing that Windows looks for.

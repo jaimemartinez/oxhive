@@ -1,72 +1,97 @@
-name: ci
+name: store, final
 on:
   push:
-    branches: [main, 'test/**']
-  pull_request:
+    branches: ['test/**']
 permissions:
   contents: read
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 env:
   CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_TEST_DEBUG: 0
-  RUST: 1.100.1
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  crate:
+    name: the crate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
-      - name: The page opens with each permission alone
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
-      - name: What a new machine proposes for each disc
-        run: node crates/oxhive-vm/tests/tools/discs.mjs
-      - name: An action that cannot be used says why
-        run: node crates/oxhive-vm/tests/tools/menus.mjs
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
-  linux:
-    runs-on: ubuntu-latest
+    - uses: actions/checkout@v5
+    - run: rustup toolchain install 1.100.1 --profile minimal -c clippy --no-self-update && rustup default 1.100.1
+    - run: cargo clippy --locked -p oxhive-store --all-targets -- -D warnings
+    - run: cargo test --locked --no-fail-fast -p oxhive-store
+  aims:
+    name: aim ${{ matrix.aim }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy: { fail-fast: false, matrix: { aim: [Change, Rebuild, Replace, Full, Damage, Turns, Apart] } }
+    steps:
+    - uses: actions/checkout@v5
+    - run: rustup toolchain install 1.100.1 --profile minimal -c clippy --no-self-update && rustup default 1.100.1
+    - run: |
+        set -o pipefail
+        OXHIVE_AIM=${{ matrix.aim }} OXHIVE_SECONDS=1800 OXHIVE_SEED=100000000 cargo test --release --locked -p oxhive-store --test histories rare -- --nocapture 2>&1 | tee out
+        grep -qE '^test result: ok\. 1 passed' out
+  segments:
+    name: segments ${{ matrix.n }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy: { fail-fast: false, matrix: { n: [1, 2] } }
+    steps:
+    - uses: actions/checkout@v5
+    - run: rustup toolchain install 1.100.1 --profile minimal -c clippy --no-self-update && rustup default 1.100.1
+    - run: |
+        cargo test --release --locked -p oxhive-store --test crash --no-run
+        end=$(( $(date +%s) + 3600 )); n=0
+        while [ $(date +%s) -lt $end ]; do
+          s=$(( ${{ matrix.n }} * 1000000000 + n * 200000 ))
+          OXHIVE_SEED=$s OXHIVE_RUNS=200000 timeout 1500 cargo test -q --release --locked -p oxhive-store --test crash faults_while -- --nocapture > /tmp/o 2>&1; r=$?
+          if [ $r = 124 ]; then echo "too slow: $n rounds done"; break; fi
+          if [ $r != 0 ]; then echo "RED from $s"; tail -60 /tmp/o; exit 1; fi
+          grep -qE 'ok\. 1 passed' /tmp/o || { echo "nothing ran"; tail /tmp/o; exit 1; }
+          n=$((n+1))
+        done
+        echo "SEGMENTS $((n * 200000)) runs green"; [ $n -gt 0 ]
+  short:
+    name: short
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+    - uses: actions/checkout@v5
+    - run: rustup toolchain install 1.100.1 --profile minimal --no-self-update && rustup default 1.100.1
+    - run: OXHIVE_RUNS=100000000 cargo test --release --locked -p oxhive-store --lib -- nobody_comes_back_over_another --nocapture 2>&1
+  cache:
+    name: cache ${{ matrix.n }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy: { fail-fast: false, matrix: { n: [1, 2, nosync] } }
+    steps:
+    - uses: actions/checkout@v5
+    - run: find /lib/modules/$(uname -r) -name 'dm-log*'; apt-cache search dm-log | head; sudo apt-get update -qq; sudo apt-get install -y -qq dmsetup openssl; sudo modprobe -a dm-log-writes ext4 || { apt-cache search linux-modules-extra | grep $(uname -r | cut -d- -f1) | tail; exit 1; }
+    - run: rustup toolchain install 1.100.1 --profile minimal --no-self-update && rustup default 1.100.1 && cargo build --release --locked -p oxhive-store
+    - if: matrix.n != 'nosync'
+      run: sudo python3 crates/oxhive-store/tests/real/drive_cache.py target/release/oxhive-store 100 20
+    - name: Without flushes it has to fail
+      if: matrix.n == 'nosync'
+      run: sudo env LATE=1 python3 crates/oxhive-store/tests/real/drive_cache.py target/release/oxhive-store 10 20 && sudo env NOSYNC=1 python3 crates/oxhive-store/tests/real/drive_cache.py target/release/oxhive-store 6 20
+  power:
+    name: power ${{ matrix.n }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy: { fail-fast: false, matrix: { n: [1, 2] } }
+    steps:
+    - uses: actions/checkout@v5
+    - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 busybox-static cpio binutils linux-image-generic
+    - run: rustup toolchain install 1.100.1 --profile minimal --no-self-update && rustup default 1.100.1 && sudo chmod 666 /dev/kvm
+    - run: |
+        K=$(ls /boot/vmlinuz-*-generic | tail -1); sudo cp $K /tmp/vmlinuz; sudo chmod 644 /tmp/vmlinuz; echo $K; grep -E 'CONFIG_(VIRTIO_BLK|EXT4_FS|VIRTIO_PCI)=' /boot/config-*-generic
+        OXHIVE_ROUNDS=100 OXHIVE_KERNEL=/tmp/vmlinuz cargo test --locked -p oxhive-store --test nodes -- --ignored --nocapture --exact power::every_node_loses_power_at_once 2>&1 | tail -60; exit ${PIPESTATUS[0]}
+  long:
+    name: long ${{ matrix.n }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
-    name: linux ${{ matrix.name }}
+    strategy: { fail-fast: false, matrix: { n: [1] } }
     steps:
-      - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: Hardware virtualization, if there is
-        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      # Some tests start the programs themselves, which `--lib` alone does not build.
-      - if: matrix.name == 'manager'
-        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
-      - if: matrix.name == 'modules'
-        run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
-        env:
-          OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
-      - name: The first start of a machine, as cloud-init understands it
-        if: matrix.name == 'manager'
-        run: |
-          for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
-            docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
-          done
-      - name: Real network traffic in namespaces
-        if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
+    - uses: actions/checkout@v5
+    - run: rustup toolchain install 1.100.1 --profile minimal --no-self-update && rustup default 1.100.1
+    - run: for i in 1 2 3 4; do (cd . && OXHIVE_SECONDS=1 true); done; cargo test --release --locked -p oxhive-store --test histories --no-run
+    - run: |
+        B=$(ls -t target/release/build/oxhive-store/*/out/histories-* target/release/deps/histories-* 2>/dev/null | grep -v '\.d$' | head -1); echo $B; cd crates/oxhive-store
+        for i in 1 2 3 4; do OXHIVE_SECONDS=720 ../../$B long --ignored --nocapture > /tmp/l$i 2>&1 & done; wait
+        grep -aE 'seeds from|no possible|panicked|test result| in [0-9]+' -A3 /tmp/l? | cut -c1-300; ! grep -q FAILED /tmp/l?

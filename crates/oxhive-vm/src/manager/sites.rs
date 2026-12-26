@@ -136,7 +136,7 @@ pub(super) struct Sites {
 fn network_key(n: &Network) -> Option<String> {
     match n {
         Network::User { .. } => None,
-        Network::Bridge { bridge } => Some(format!("bridge:{bridge}")),
+        Network::Bridge { bridge, .. } => Some(format!("bridge:{bridge}")),
         Network::Named { network, .. } => Some(format!("network:{network}")),
     }
 }
@@ -152,7 +152,7 @@ fn translate(cards: Vec<crate::model::Card>, networks: &BTreeMap<String, String>
         let to = networks.get(&key).ok_or_else(|| Error::conflict(format!("The plan does not say which network is {key} here")))?;
         c.network = match (to.split_once(':'), c.network) {
             (None, _) if to.is_empty() => continue,
-            (Some(("bridge", b)), _) => Network::Bridge { bridge: b.into() },
+            (Some(("bridge", b)), _) => Network::Bridge { bridge: b.into(), tap: None },
             (Some(("network", n)), Network::Named { addresses, any_address, dhcp_server, .. }) => Network::Named { network: n.into(), addresses, any_address, dhcp_server, tap: None },
             (Some(("network", n)), _) => Network::Named { network: n.into(), addresses: vec![], any_address: false, dhcp_server: false, tap: None },
             _ => return Err(Error::bad(format!("{to} is not a network: write bridge:NAME or network:NAME"))),
@@ -504,7 +504,7 @@ impl Manager {
         if !rehearsal && let Some(id) = self.here(&plan.site, identity) {
             let e = self.entry(id)?;
             if e.runtime().is_none()
-                && let Err(err) = self.start(id).await
+                && let Err(err) = self.start_unseen(id).await
                 // Somebody else was starting it.
                 && e.runtime().is_none()
             {
@@ -533,7 +533,7 @@ impl Manager {
             Ok(write_atomic(&dir.join(CAME), &serde_json::to_vec(&note)?)?)
         }).await?;
         self.told_of(identity, |t| t.vm = Some(id))?;
-        self.start(id).await?;
+        self.start_unseen(id).await?;
         Ok(id)
     }
 
@@ -908,7 +908,10 @@ mod tests {
 
     impl Two {
         async fn new() -> Self {
-            let (a, b) = (Lab::new().await, Lab::new().await);
+            Self::of(Lab::new().await, Lab::new().await).await
+        }
+
+        async fn of(a: Lab, b: Lab) -> Self {
             b.0.delete(100).await.unwrap();
             let keys = Keys::open(&b.1.join("received")).unwrap();
             let k = keys.add("office", May::Add, None).unwrap();
@@ -1224,6 +1227,41 @@ mod tests {
         back().await.unwrap();
         until("it starts in its site again", async || two.a.0.entry(100).unwrap().runtime().is_some()).await;
         assert!(!two.a.0.is_away(100));
+        two.end();
+    }
+
+    /// Both sites have a location with the same name, which keeps the disks in several nodes. There they
+    /// cannot arrive while the machine runs, and a disaster is no moment to say no.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_with_replicated_disks_goes_on_in_the_other_site() {
+        use super::super::storage::replicated::tests::served::{Site, safe};
+        let (mut here, mut there) = (Site::new(3).await, Site::new(1).await);
+        for i in 0..2 {
+            here.d.lab.0.move_disk(100, i, safe("")).await.unwrap();
+        }
+        let a = std::mem::replace(&mut here.d.lab, Lab::new().await);
+        let b = std::mem::replace(&mut there.d.lab, Lab::new().await);
+        let mut two = Two::of(a, b).await;
+        two.plan().await;
+        two.run(Way::Rehearse, false).await.unwrap();
+        assert!(two.b.0.entries().is_empty() && two.a.0.entry(100).unwrap().runtime().is_some());
+        two.follow(true);
+        two.a.guest(1, "write -P 42 200M 1M").await;
+        two.run(Way::Move, false).await.unwrap();
+        let r = two.last_run().await;
+        assert!(r["ok"] == true && r["machines"][0]["behind"] == 0, "{r}");
+        two.is_there("moved").await;
+        let e = two.b.0.entries()[0].clone();
+        assert!(e.vm().disks.iter().all(|d| d.place.is_none()), "{:?}", e.vm().disks);
+        // Once it has everything, to where they were, without stopping.
+        let id = e.vm().id;
+        let arrivals = tokio::spawn(two.b.0.clone().follow_arrivals());
+        until("its disks arrive", async || e.arriving().is_none()).await;
+        arrivals.abort();
+        two.b.0.move_disk(id, 1, safe("")).await.unwrap();
+        assert!(e.runtime().is_some() && e.vm().disks[1].place.as_ref().is_some_and(|p| p.location == "safe"));
+        two.b.0.stop(id).await.unwrap();
         two.end();
     }
 
@@ -1640,11 +1678,11 @@ mod tests {
     #[test]
     fn a_network_that_the_plan_does_not_name_stops_it() {
         let card = |network| Card { slot: Some(0), mac: None, seat: None, network };
-        let cards = vec![card(Network::Bridge { bridge: "br0".into() }), card(Network::User { forwards: vec![] })];
+        let cards = vec![card(Network::Bridge { bridge: "br0".into(), tap: None }), card(Network::User { forwards: vec![] })];
         assert!(translate(cards.clone(), &BTreeMap::new()).unwrap_err().message.contains("bridge:br0"));
         let to = |s: &str| BTreeMap::from([("bridge:br0".to_string(), s.to_string())]);
         assert_eq!(translate(cards.clone(), &to("")).unwrap().len(), 1, "without network, if somebody wants it so");
-        assert_eq!(translate(cards.clone(), &to("bridge:lan")).unwrap()[0].network, Network::Bridge { bridge: "lan".into() });
+        assert_eq!(translate(cards.clone(), &to("bridge:lan")).unwrap()[0].network, Network::Bridge { bridge: "lan".into(), tap: None });
         assert_eq!(network_key(&translate(cards.clone(), &to("network:dmz")).unwrap()[0].network).unwrap(), "network:dmz");
         assert!(translate(cards, &to("dmz")).is_err());
     }

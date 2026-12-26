@@ -8,7 +8,7 @@
 //! be done written first in `swap.json`: each step can be repeated, so if the server dies in the
 //! middle the next one finishes it before the machine can be used.
 
-use super::backup::{Job, Occupied, is_disk};
+use super::backup::{Full, Job, Occupied, is_disk};
 use super::identity::Of;
 use super::*;
 use crate::tasks::now;
@@ -248,6 +248,7 @@ impl Manager {
             return Err(Error::conflict(format!("The machine {id} is another one now")));
         }
         self.settle_restore(&e)?;
+        self.require_no_copies(&e.vm())?;
         e.require_stopped()?;
         e.require_settled()?;
         e.require_arrived()?;
@@ -298,6 +299,9 @@ impl Manager {
                 d.place = now.place.clone();
             }
         }
+        if start {
+            self.require_arrival(&built, &[], &places.iter().map(|(from, _)| *from).collect::<Vec<_>>())?;
+        }
         let (_occupied, busy) = Occupied::new(&e, Job::Restore);
         busy.total.store(b.disks.iter().enumerate().filter(|(i, d)| is_disk(&d.name) && places.iter().any(|(from, _)| from == i)).map(|(_, d)| d.size).sum(), Ordering::Relaxed);
         drop(op);
@@ -315,7 +319,7 @@ impl Manager {
         if busy.cancelled() {
             return Err(Error::conflict("Restore cancelled. The machine is as it was"));
         }
-        filled?;
+        filled.map_err(|e| if e.is::<Full>() { NotNow(format!("{e}. The machine is as it was")).into() } else { e })?;
         for (from, to) in places {
             let (new, d) = (&built.disks[from], &mut after.disks[to]);
             (d.size_gib, d.place) = (new.size_gib, new.place.clone());
@@ -379,7 +383,7 @@ impl Manager {
         let _ = std::fs::remove_dir_all(&gone);
         std::fs::rename(&dir, &gone)?;
         *e.restored.write().unwrap() = None;
-        Ok(std::fs::remove_dir_all(&gone)?)
+        Ok(storage::remove_folder(&gone)?)
     }
 
     /// The machine is again as it was before it was restored, and what it did since is lost.
@@ -387,6 +391,7 @@ impl Manager {
         let e = self.entry(id)?;
         let _op = self.turn_of(&e).await?;
         self.settle_restore(&e)?;
+        self.require_no_copies(&e.vm())?;
         e.require_stopped()?;
         e.require_settled()?;
         self.require_free(&e)?;
@@ -714,7 +719,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn dying_at_any_step_loses_nothing() {
         for back in [false, true] {
-            for cut in 0.. {
+            let (mut cut, mut slow) = (0, 0);
+            loop {
                 let lab = Lab::new().await;
                 write(&lab, 0, 1).await;
                 write(&lab, 1, 2).await;
@@ -733,6 +739,16 @@ mod tests {
                     })
                 });
                 CUT.with(|c| c.set(usize::MAX));
+                if let Err(e) = &done
+                    && e.message.contains("did not answer") && e.message.contains("in time") && slow < 3
+                {
+                    // Too much work for this computer. It was not cut there, but nothing is lost either: once more.
+                    println!("step {cut} again: {}", e.message);
+                    slow += 1;
+                    holds(&m, if back { [1, 2] } else { [3, 4] }).await;
+                    continue;
+                }
+                slow = 0;
                 if let Err(e) = &done {
                     assert!(e.message.contains("cut"), "{}", e.message);
                 }
@@ -761,6 +777,7 @@ mod tests {
                     assert!(cut > 8, "{cut}");
                     break;
                 }
+                cut += 1;
             }
         }
     }

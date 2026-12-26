@@ -75,7 +75,7 @@ fn as_io(e: Fault) -> io::Error {
 impl Site {
     /// Where a disk of this location is, from what its machine says.
     pub(super) fn file(&self, file: &str) -> PathBuf {
-        let folder = if self.spec.pool.is_some() { self.spec.path.clone() } else { self.spec.path.join(FOLDER) };
+        let folder = if self.spec.pool.is_some() || self.spec.replicated.is_some() { self.spec.path.clone() } else { self.spec.path.join(FOLDER) };
         folder.join(file.split('/').collect::<PathBuf>())
     }
 
@@ -104,7 +104,7 @@ impl Site {
         drop(lock);
         *self.volumes.recent.lock().unwrap() = Some((Instant::now(), s.free));
         let used = |f: &PathBuf| s.volumes.iter().find(|v| f.file_name().is_some_and(|n| n == v.name.as_str())).map(|v| v.used);
-        Ok(Space { free: s.free, total: s.total, files: files.iter().map(used).collect(), notes: s.warnings, volumes: s.volumes })
+        Ok(Space { free: s.free, total: s.total, files: files.iter().map(used).collect(), notes: s.warnings, volumes: s.volumes, several: None })
     }
 
     /// Asking a pool starts a program: too much for every step of a copy.
@@ -119,9 +119,12 @@ impl Site {
     }
 
     /// Nothing if there is no answer.
-    pub(super) async fn remove(&self, file: PathBuf) -> Option<io::Result<()>> {
+    pub(super) async fn remove(&self, file: PathBuf, empty: When) -> Option<io::Result<()>> {
+        if let Some(id) = file.file_name().and_then(|n| n.to_str()).and_then(oxhive_store::api::Disk::parse) {
+            return self.remove_replicated(id).await;
+        }
         let Some((pool, volume)) = self.volume(&file) else {
-            return aside(PATIENCE * 6, move || std::fs::remove_file(file)).await;
+            return aside(PATIENCE * 6, move || discard(&file, empty)).await;
         };
         match ask::<()>(&self.volumes.socket, Ask::Delete { pool, volume }, CHANGE).await {
             Err(e) if e.why == Why::Absent => None,
@@ -166,7 +169,7 @@ impl Manager {
         if let Some(s) = sites.iter().find(|x| x.spec.id == s.id || x.spec.path == s.folder) {
             return Err(Error::conflict(format!("That pool is already location {}", s.spec.name)));
         }
-        self.keep_location(Spec { name: name.into(), path: s.folder, id: s.id, pool: Some(found), safe_writes: Default::default() }).await
+        self.keep_location(Spec { name: name.into(), path: s.folder, id: s.id, pool: Some(found), safe_writes: Default::default(), replicated: None }).await
     }
 
     pub(super) async fn allot_volume(self: &Arc<Self>, site: &Arc<Site>, index: usize, name: &str, size_gib: u64) -> Result<NewFile> {
@@ -209,6 +212,21 @@ impl Manager {
 
     /// What a disk would take up elsewhere.
     pub(in crate::manager) async fn stored(&self, file: &Path) -> Result<u64> {
+        if is_replicated(file) {
+            let start = Instant::now();
+            loop {
+                let seen = self.storage.site_of(file).probe(&self.storage.server, vec![file.into()]).await?;
+                let stored = seen.files[0].context("the disk is missing")?;
+                if stored > 0 {
+                    return Ok(stored);
+                }
+                // Not known, which is common just after opening it. Whoever asks is going to need the room.
+                if start.elapsed() > PATIENCE {
+                    return Err(Error::conflict("It is not known how much this disk takes up, because no node with all of it has said so lately: try again in a moment"));
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
         if !is_volume(file) {
             let file = file.to_path_buf();
             return Ok(aside(PATIENCE, move || allocated(&file)).await.context("the storage location does not answer")??);
@@ -220,11 +238,11 @@ impl Manager {
 
     /// Up to where there is something in the file of a disk that nobody is using.
     pub(in crate::manager) async fn length(&self, file: &Path) -> Result<u64> {
-        if !is_volume(file) {
+        if !is_fixed(file) {
             let file = file.to_path_buf();
             return Ok(aside(PATIENCE, move || std::fs::metadata(file)).await.context("the storage location does not answer")??.len());
         }
-        let args = ["check", "--output=json", "-f", "qcow2"].map(std::ffi::OsStr::new).into_iter().chain([file.as_os_str()]).collect::<Vec<_>>();
+        let args = qemu::image_args(["check", "--output=json", "-f", "qcow2"].map(std::ffi::OsStr::new).into_iter().chain([file.as_os_str()]));
         let mut cmd = Program::new(&self.tools.img, self.tools.confine, reach::image_tool(&self.tools.templates, &args).await?.0);
         cmd.args(args).kill_on_drop(true);
         let out = tokio::time::timeout(Duration::from_secs(600), cmd.output()).await.context("the disk takes too long to check")??;
@@ -235,7 +253,7 @@ impl Manager {
 
     // ---- Volumes of nobody ----
 
-    fn is_wanted(&self, spot: &Spot) -> bool {
+    pub(super) fn is_wanted(&self, spot: &Spot) -> bool {
         self.storage.leftovers.lock().unwrap().iter().any(|(s, _)| s == spot)
             || self.entries().iter().map(|e| e.vm()).chain(self.arriving()).any(|v| Self::spots_of(&v).any(|s| s == *spot))
     }
