@@ -194,7 +194,7 @@ export function duration(s) {
   return d ? `${d}d ${hh}h` : hh ? `${hh}h ${m}m` : m ? `${m}m ${s % 60}s` : `${s}s`;
 }
 
-const STATUS = { running: "Running", stopped: "Stopped", paused: "Paused", starting: "Starting" };
+const STATUS = { running: "Running", stopped: "Stopped", paused: "Paused", starting: "Starting", "finish-migrate": "Writing its memory", postmigrate: "Writing its memory", inmigrate: "Reading its memory" };
 export const statusName = (s) => STATUS[s] ?? "Not responding";
 export const statusClass = (s) => (s === "running" || s === "stopped" || s === "paused" ? s : "busy");
 /** Shape and text carry the state; colour only reinforces it. */

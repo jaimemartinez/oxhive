@@ -77,7 +77,7 @@ async fn listen() -> (TcpListener, SocketAddr) {
 }
 
 fn hook(url: String) -> Webhook {
-    Webhook { name: "ops".into(), url, secret_file: "x".into(), allow_private: true, ca_file: None, secret: Secret("a shared secret".into()) }
+    Webhook { name: "ops".into(), url, secret_file: "x".into(), allow_private: true, ca_file: None, secret: Secret("a shared secret".into()), page: false }
 }
 
 fn message() -> Message {
@@ -213,7 +213,7 @@ async fn talk<S: AsyncRead + AsyncWrite + Unpin>(s: S, seen: &Mutex<String>, gre
 fn mail(port: u16, tls: Tls, ca: Option<PathBuf>) -> Sender {
     Sender::email(&Email {
         name: "admins".into(), server: "localhost".into(), port: Some(port), tls, from: "Oxhive <a@example.com>".into(), to: vec!["b@example.com".into()],
-        user: Some("u".into()), password_file: None, ca_file: ca, password: Secret("pa55word".into()),
+        user: Some("u".into()), password_file: None, ca_file: ca, password: Secret("pa55word".into()), allow_private: false, page: false,
     }).unwrap()
 }
 
@@ -243,7 +243,7 @@ async fn mail_travels_encrypted_or_not_at_all() {
 
 fn observation(at: u64, status: &str) -> Observation {
     let vm = Vm { id: 100, name: "web".into(), status: status.into(), cores: 1, memory: 1, disks: 1, ..Vm::default() };
-    let feed = Feed { node: Node { hostname: Some("hive1".into()), ..Node::default() }, stores: vec![], vms: vec![vm], backups: Some(Backups::default()), backups_error: None, tasks: vec![], audit: None, drives: None };
+    let feed = Feed { node: Node { hostname: Some("hive1".into()), ..Node::default() }, stores: vec![], vms: vec![vm], memory_ends: vec![], boxes: None, boxes_error: None, backups: Some(Backups::default()), backups_error: None, tasks: vec![], audit: None, drives: None, actions: None };
     Observation { at, vm: Reading::Ok(feed), supervisor: Reading::Absent, cluster: Reading::Absent }
 }
 
@@ -398,4 +398,83 @@ async fn another_module_tells_everybody_something_that_is_not_an_alert() {
     assert!(subject(&m).ends_with("] Week of hive1: nothing to do") && text(&m).starts_with("Week of hive1: nothing to do\n\nOne\nTwo\n\nNode "), "{}", text(&m));
     // It is not an alert: nothing is under way because of it.
     assert_eq!(w.engine().firing().count(), 0);
+}
+
+#[tokio::test]
+async fn a_destination_is_added_tried_and_removed_from_the_page() {
+    let dir = Dir::new();
+    let file = dir.0.join("state.json");
+    let config = Config { webhooks: vec![hook("http://127.0.0.1:1/".into())], ..Config::default() };
+    let (l, addr) = listen().await;
+    let seen = receiver(l, vec![OK], None).await;
+    let w = Watch::open(Engine::new(config.clone(), false), file.clone());
+    let (l, api) = listen().await;
+    let app = router(w.clone(), "own", "reader").merge(notices_router(w.clone(), "notice"));
+    tokio::spawn(async move { axum::serve(l, app).await });
+    let http = client().unwrap();
+    let ask = async |method: &str, path: &str, token: &str, body: Value| {
+        let r = http.request(method.parse().unwrap(), format!("http://{api}{path}")).bearer_auth(token).json(&body).send().await.unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    };
+    let new = |name: &str, inside: bool| json!({ "kind": "webhook", "name": name, "url": format!("http://{addr}/T0KEN"), "secret": "0123456789-S3CRET", "inside": inside });
+    for token in ["", "reader", "notice"] {
+        assert_eq!(ask("POST", "/v1/destinations", token, new("mine", true)).await.0, 401);
+        assert_eq!(ask("DELETE", "/v1/destinations/ops", token, Value::Null).await.0, 401);
+    }
+    let mut encrypted = new("mine", false);
+    encrypted["url"] = json!(format!("https://{addr}/T0KEN"));
+    for bad in [new("mine", false), encrypted, new("ops", true), json!({ "kind": "webhook", "name": "mine", "url": ["S3CRET"] })] {
+        let (code, why) = ask("POST", "/v1/destinations", "own", bad).await;
+        assert!(code == 400 && !why.contains("S3CRET") && !why.contains("T0KEN"), "{code} {why}");
+    }
+    assert!(!dir.0.join("destinations.json").exists());
+    let (code, reply) = ask("POST", "/v1/destinations", "own", new("mine", true)).await;
+    assert_eq!((code, reply.as_str()), (200, "{\"name\":\"mine\",\"target\":\"127.0.0.1\"}"));
+    assert_eq!(ask("POST", "/v1/destinations", "own", new("mine", true)).await.0, 400, "the name is taken");
+    let view = ask("GET", "/v1/alerts", "own", Value::Null).await.1;
+    assert!(!view.contains("S3CRET") && !view.contains("T0KEN"), "{view}");
+    let v: Value = serde_json::from_str(&view).unwrap();
+    assert_eq!((&v["destinations"][0]["page"], &v["destinations"][1]["page"], &v["destinations"][1]["target"]), (&json!(false), &json!(true), &json!("127.0.0.1")));
+
+    assert_eq!(ask("POST", "/v1/destinations/mine/test", "own", Value::Null).await.0, 204);
+    until("the test", || seen.lock().unwrap().len() == 1).await;
+    // Only one is told, and one that is not there is never taken for everybody.
+    let notice = json!({ "title": "Only for you", "text": "x" });
+    assert_eq!(ask("POST", "/v1/notices/other", "notice", notice.clone()).await.0, 404);
+    assert_eq!(ask("POST", "/v1/notices/mine", "own", notice.clone()).await.0, 401);
+    assert_eq!(ask("POST", "/v1/notices/mine", "notice", notice).await.0, 204);
+    until("the notice", || seen.lock().unwrap().len() == 2).await;
+    assert_eq!(w.engine().delivery("ops").1, 0);
+
+    // After a restart it is still there, and attended.
+    let again = Watch::open(Engine::new(config, false), file);
+    assert_eq!(again.engine().destinations(), ["ops", "mine"]);
+    again.attend_added();
+    again.engine().test("mine", now()).unwrap();
+    until("the test after a restart", || seen.lock().unwrap().len() == 3).await;
+
+    assert_eq!(ask("DELETE", "/v1/destinations/ops", "own", Value::Null).await.0, 409, "the one of root stays");
+    assert_eq!(ask("DELETE", "/v1/destinations/other", "own", Value::Null).await.0, 404);
+    assert_eq!(ask("DELETE", "/v1/destinations/mine", "own", Value::Null).await.0, 204);
+    assert_eq!(w.engine().destinations(), ["ops"]);
+    assert!(!std::fs::read_to_string(dir.0.join("destinations.json")).unwrap().contains("S3CRET"));
+    assert_eq!(ask("POST", "/v1/destinations", "own", new("mine", true)).await.0, 200, "the name is free again");
+}
+
+#[tokio::test]
+async fn the_mail_of_the_page_stays_out_of_what_nobody_accepted() {
+    let dir = Dir::new();
+    let (tls, ca) = certificate(&dir);
+    let (l, addr) = listen().await;
+    let seen = smtp(l, tls, true, false).await;
+    let mut e = Email {
+        name: "admins".into(), server: "localhost".into(), port: Some(addr.port()), tls: Tls::Implicit, from: "a@example.com".into(), to: vec!["b@example.com".into()],
+        user: None, password_file: None, ca_file: Some(ca), password: Secret::default(), allow_private: false, page: true,
+    };
+    assert!(Sender::email(&e).unwrap().send(&message(), now()).await.unwrap_err().text.contains("not allowed"));
+    assert!(seen.lock().unwrap().is_empty());
+    // Accepted: the certificate goes on being checked by the name, though it connects to the address that was looked at.
+    e.allow_private = true;
+    Sender::email(&e).unwrap().send(&message(), now()).await.map_err(|f| f.text).unwrap();
+    assert!(seen.lock().unwrap().contains("RCPT TO:<b@example.com>"));
 }
