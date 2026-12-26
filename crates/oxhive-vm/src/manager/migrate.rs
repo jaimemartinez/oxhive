@@ -498,7 +498,7 @@ fn missing(r: &std::io::Result<()>) -> bool {
 }
 
 fn remove_dir(path: &Path) -> anyhow::Result<()> {
-    let r = std::fs::remove_dir_all(path);
+    let r = storage::remove_folder(path);
     if missing(&r) { Ok(()) } else { r.with_context(|| format!("could not delete {}", path.display())) }
 }
 

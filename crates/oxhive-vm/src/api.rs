@@ -1284,7 +1284,8 @@ async fn delete_iso(State(app): State<App>, Path(name): Path<String>) -> Result<
     if !path.is_file() {
         return Err(Error::not_found("That ISO does not exist"));
     }
-    tokio::fs::remove_file(path).await?;
+    // A machine that started with it may still be running, although it is not in its drive any more.
+    tokio::task::spawn_blocking(move || crate::manager::discard(&path, crate::manager::When::After)).await??;
     // What was known of where it came from goes with it.
     let _ = app.manager.downloads.release(&name);
     Ok(StatusCode::NO_CONTENT)

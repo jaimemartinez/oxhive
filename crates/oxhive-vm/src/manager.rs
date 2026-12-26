@@ -76,7 +76,7 @@ pub use files::{Download, this_is_the_program};
 pub use retain::{OwnRule, Policy};
 pub use snap_rule::SnapshotRule;
 pub use storage::{SafeWrites, free_space};
-pub(crate) use storage::{aside as apart, is_volume, normal, sync_folder};
+pub(crate) use storage::{aside as apart, When, discard, is_volume, normal, sync_folder};
 pub use template::NewClone;
 pub(crate) use template::backing;
 pub use trial::TrialPolicy;
@@ -771,10 +771,11 @@ impl Manager {
                 let problem = if paused_itself {
                     let blocks = c.execute(&rt.qmp, "query-block", None).await.unwrap_or_default();
                     // Once it stopped, it is known whether that was because of the resume, and it stays so.
-                    let known = entry.problem.lock().unwrap().as_ref().map(|p| p.again);
+                    let (known, moved) = entry.problem.lock().unwrap().as_ref().map(|p| (p.again, p.moved.clone())).unzip();
+                    let moved = moved.unwrap_or_default();
                     let again = known.unwrap_or_else(|| entry.resumed.lock().unwrap().take().is_some_and(|(pid, at)| pid == rt.pid && at.elapsed() < AGAIN));
-                    let arriving = entry.arriving_problem().map(|text| storage::Fault { text, failed: false, again: false });
-                    arriving.or(storage::fault(&entry.vm(), &blocks, again))
+                    let arriving = entry.arriving_problem().map(|text| storage::Fault { text, failed: false, again: false, moved: moved.clone() });
+                    arriving.or(storage::fault(&entry.vm(), &blocks, again, moved))
                 } else {
                     None
                 };
@@ -1056,7 +1057,8 @@ impl Manager {
             self.vms.write().unwrap().insert(id, e.clone());
             return Err(err);
         }
-        if let Err(err) = tokio::fs::remove_dir_all(self.vm_dir(id)).await {
+        let dir = self.vm_dir(id);
+        if let Err(err) = tokio::task::spawn_blocking(move || storage::remove_folder(&dir)).await.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
             if self.vm_dir(id).join("config.json").exists() {
                 self.vms.write().unwrap().insert(id, e.clone());
             }
