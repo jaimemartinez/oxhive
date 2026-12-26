@@ -287,6 +287,7 @@ impl Manager {
         let vm = Vm { id, identity: None, address_of: None, template: false, next: None, devices: vec![], detached: vec![], ..vm };
         let _held = self.hold_disks(&vm)?;
         write_atomic(&dir.0.join("config.json"), &serde_json::to_vec_pretty(&vm)?)?;
+        self.begin_number(id).await?;
         std::fs::rename(&dir.0, self.vm_dir(id))?;
         self.vms.write().unwrap().insert(id, Entry::new(vm, None));
         Ok(id)
