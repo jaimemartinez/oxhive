@@ -56,6 +56,16 @@ pub enum Cond {
     DhcpRequest,
     IpNotIn(Vec<Cidr>),
     IpIn(Vec<Cidr>),
+    /// Where it goes.
+    MacTo(Vec<Mac>),
+    IpTo(Vec<Cidr>),
+    Ip6To(Vec<Cidr6>),
+    /// Of a connection that was let in or out when it began, or of one that hangs from it.
+    Open,
+    /// What a system says when it wakes up somewhere else, so that switches learn where it is.
+    WakesUp,
+    /// Which groups it listens to in IPv6. Without it, some switches do not take it the questions of its neighbours.
+    Listens,
     ArpMacIn(Vec<Mac>),
     ArpIpIn(Vec<Cidr>),
     Service(Service),
@@ -106,6 +116,8 @@ pub enum Action {
     ByMac(BTreeMap<Mac, String>),
     /// What goes over so many packets per second.
     DropOver(u32),
+    /// What goes over so many Mbit per second.
+    DropFaster(u32),
     /// Replies in; inconsistent packets out.
     ByState,
 }
@@ -185,6 +197,12 @@ impl Cond {
             Self::IpNotIn(c) => format!("ip saddr != {}", set(c)),
             Self::IpIn(c) if c.len() == 1 => format!("ip saddr {}", c[0]),
             Self::IpIn(c) => format!("ip saddr {}", set(c)),
+            Self::MacTo(m) => format!("ether daddr {}", set(m)),
+            Self::IpTo(c) => format!("ip daddr {}", set(c)),
+            Self::Ip6To(c) => format!("ip6 daddr {}", set(c)),
+            Self::Open => "ct state { established, related }".into(),
+            Self::WakesUp => "ether type 0x8035".into(),
+            Self::Listens => "icmpv6 type { mld-listener-query, mld-listener-report, mld-listener-done, mld2-listener-report }".into(),
             Self::ArpMacIn(m) => format!("arp saddr ether {}", set(m)),
             Self::ArpIpIn(c) => format!("arp saddr ip {}", set(c)),
             Self::Service(Service::Icmp) => "ip protocol icmp".into(),
@@ -207,6 +225,12 @@ impl Action {
             Self::ByInput(m) => map("iifname", m.iter().map(|(i, c)| format!("\"{i}\" : goto {c}")).collect()),
             Self::ByMac(m) => map("ether saddr", m.iter().map(|(m, c)| format!("{m} : goto {c}")).collect()),
             Self::DropOver(n) => format!("limit rate over {n}/second burst {n} packets counter drop"),
+            Self::DropFaster(mbit) => {
+                let rate = u64::from(*mbit) * 125_000;
+                // To what is said here the kernel always adds a whole second: after a pause, that much goes at
+                // once. So one connection to somewhere far reaches the limit too. Here, only the largest packet.
+                format!("limit rate over {rate} bytes/second burst 65536 bytes counter drop")
+            }
             Self::ByOutput(m) => map(
                 "oifname",
                 m.iter()
@@ -261,17 +285,60 @@ impl Ruleset {
     }
 }
 
-/// First IPv4 packet of a connection. The source may be a set of addresses.
+/// A block of either of the two kinds. One of IPv4 has nothing to do with one of IPv6.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Block {
+    Four(Cidr),
+    Six(Cidr6),
+}
+
+impl From<Cidr> for Block {
+    fn from(c: Cidr) -> Self {
+        Self::Four(c)
+    }
+}
+
+impl From<Cidr6> for Block {
+    fn from(c: Cidr6) -> Self {
+        Self::Six(c)
+    }
+}
+
+impl Block {
+    fn contains(self, o: Self) -> bool {
+        match (self, o) {
+            (Self::Four(a), Self::Four(b)) => a.contains(b),
+            (Self::Six(a), Self::Six(b)) => a.contains(b),
+            _ => false,
+        }
+    }
+    fn overlaps(self, o: Self) -> bool {
+        self.contains(o) || o.contains(self)
+    }
+}
+
+/// First packet of a connection. The source may be a set of addresses.
 #[derive(Clone, Debug)]
 pub struct Packet<'a> {
     pub input: &'a str,
     pub output: &'a str,
     /// `None`: a machine outside, whose MAC we do not know.
     pub mac: Option<Mac>,
-    pub sources: &'a [Cidr],
+    pub sources: &'a [Block],
     /// Those of `sources` that did not get this far.
-    pub stopped: &'a [Cidr],
+    pub stopped: &'a [Block],
+    /// `None`: whatever comes after our networks.
+    pub mac_to: Option<Mac>,
+    pub targets: &'a [Block],
+    /// Those of `targets` that are of other machines.
+    pub taken: &'a [Block],
     pub service: Service,
+}
+
+impl Packet<'_> {
+    fn is_six(&self) -> bool {
+        self.sources.iter().chain(self.targets).any(|b| matches!(b, Block::Six(_)))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -280,10 +347,12 @@ pub struct Trace {
     pub chain: String,
     pub note: String,
     pub rule: Option<String>,
-    /// Rules that would accept it only from some of the possible IPs.
+    /// The one that let it leave, if its machine needs one for that.
+    pub exit: Option<String>,
+    /// Rules that would accept it only for some of the possible IPs.
     pub partial: Vec<String>,
     /// Source addresses that do not get past here, for the next leg.
-    pub stopped: Vec<Cidr>,
+    pub stopped: Vec<Block>,
 }
 
 #[derive(PartialEq)]
@@ -293,7 +362,8 @@ enum Match {
     Some,
 }
 
-fn within(sources: &[Cidr], allowed: &[Cidr]) -> Match {
+fn within<T: Copy + Into<Block>>(sources: &[Block], allowed: &[T]) -> Match {
+    let allowed: Vec<Block> = allowed.iter().map(|a| (*a).into()).collect();
     if sources.iter().all(|s| allowed.iter().any(|a| a.contains(*s))) {
         Match::Yes
     } else if sources.iter().any(|s| allowed.iter().any(|a| a.overlaps(*s))) {
@@ -304,18 +374,46 @@ fn within(sources: &[Cidr], allowed: &[Cidr]) -> Match {
 }
 
 impl Cond {
+    /// The blocks where it comes from, if it is about that.
+    fn from(&self) -> Vec<Block> {
+        match self {
+            Self::IpIn(v) => v.iter().map(|c| (*c).into()).collect(),
+            Self::Ip6In(v) => v.iter().map(|c| (*c).into()).collect(),
+            _ => vec![],
+        }
+    }
+
+    /// The same of where it goes.
+    fn to(&self) -> Vec<Block> {
+        match self {
+            Self::IpTo(v) => v.iter().map(|c| (*c).into()).collect(),
+            Self::Ip6To(v) => v.iter().map(|c| (*c).into()).collect(),
+            _ => vec![],
+        }
+    }
+
     fn check(&self, p: &Packet) -> Match {
+        let six = p.is_six();
         let yes = match self {
             Self::FromOurBridge | Self::ToOurBridge => true,
-            Self::ForeignBridge | Self::OtherProtocol | Self::Arp | Self::ArpMacNot(_) | Self::ArpIpNotIn(_) | Self::DhcpRequest => false,
-            // What is followed is always IPv4.
-            Self::OtherThanIp | Self::Ip6 | Self::Ip6In(_) | Self::Ip6NotIn(_) | Self::Neighbour(..) | Self::AnyOf(_) | Self::AboutIn(_) | Self::AboutNotIn(_) => false,
-            Self::AnyNeighbour | Self::HeardNeighbour | Self::AsksRouter | Self::Announces | Self::Midway | Self::Echo6 | Self::Names => false,
-            Self::ArpMacIn(_) | Self::ArpIpIn(_) | Self::Broadcast | Self::FromMesh | Self::ToMesh(_) | Self::OutMesh => false,
+            Self::ForeignBridge | Self::Arp | Self::ArpMacNot(_) | Self::ArpIpNotIn(_) | Self::DhcpRequest => false,
+            Self::OtherProtocol | Self::Ip6 => six,
+            Self::Ip6In(c) => return within(p.sources, c),
+            Self::Ip6To(c) => return within(p.targets, c),
+            Self::Ip6NotIn(c) => six && within(p.sources, c) != Match::Yes,
+            Self::Echo6 => six && p.service == Service::Icmp,
+            // What is followed is the first packet of a connection, and not what neighbours say.
+            Self::OtherThanIp | Self::Neighbour(..) | Self::AnyOf(_) | Self::AboutIn(_) | Self::AboutNotIn(_) => false,
+            Self::AnyNeighbour | Self::HeardNeighbour | Self::AsksRouter | Self::Announces | Self::Midway | Self::Names => false,
+            Self::ArpMacIn(_) | Self::ArpIpIn(_) | Self::Broadcast | Self::Open | Self::WakesUp | Self::Listens | Self::FromMesh | Self::ToMesh(_) | Self::OutMesh => false,
             Self::MacNot(m) => p.mac != Some(*m),
             Self::MacIn(v) => p.mac.is_some_and(|m| v.contains(&m)),
             Self::IpIn(c) => return within(p.sources, c),
-            Self::IpNotIn(c) => within(p.sources, c) != Match::Yes,
+            Self::MacTo(v) => p.mac_to.is_some_and(|m| v.contains(&m)),
+            Self::IpTo(c) => return within(p.targets, c),
+            Self::IpNotIn(c) => !six && within(p.sources, c) != Match::Yes,
+            // The ping of IPv6 is another one.
+            Self::Service(Service::Icmp) => !six && p.service == Service::Icmp,
             Self::Service(s) => s.covers(p.service),
         };
         if yes { Match::Yes } else { Match::No }
@@ -325,11 +423,18 @@ impl Cond {
 impl Ruleset {
     /// Walks the forward filter as the kernel would.
     pub fn evaluate(&self, p: &Packet) -> Trace {
+        self.evaluate_from(FORWARD, p)
+    }
+
+    pub(crate) fn evaluate_from(&self, start: &str, p: &Packet) -> Trace {
         let mut partial = Vec::new();
+        let mut exit: Option<String> = None;
         let mut stopped = p.stopped.to_vec();
-        let mut name = FORWARD;
+        let mut name = start;
         'chain: loop {
+            let left = exit.clone();
             let end = |accepted, l: Option<&Line>, partial, stopped| Trace {
+                exit: left.clone(),
                 accepted,
                 chain: name.to_string(),
                 note: l.map(|l| l.note.clone()).unwrap_or_default(),
@@ -346,10 +451,10 @@ impl Ruleset {
                     continue;
                 }
                 if m.contains(&Match::Some) {
-                    let blocks = l.conds.iter().filter_map(|c| if let Cond::IpIn(v) = c { Some(v) } else { None }).flatten();
+                    let mut blocks = l.conds.iter().flat_map(Cond::from);
                     if l.action == Action::Drop {
                         stopped.extend(blocks);
-                    } else if !blocks.clone().all(|b| stopped.iter().any(|s| s.contains(*b))) {
+                    } else if l.conds.iter().zip(&m).any(|(c, m)| *m == Match::Some && c.to().iter().any(|b| p.targets.iter().any(|t| t.overlaps(*b)) && !p.taken.iter().any(|t| t.contains(*b)))) || !blocks.all(|b| stopped.iter().any(|s| s.contains(b))) {
                         partial.extend(l.rule.clone());
                     }
                     continue;
@@ -357,7 +462,14 @@ impl Ruleset {
                 match &l.action {
                     Action::Accept => return end(true, Some(l), partial, stopped),
                     Action::Drop => return end(false, Some(l), partial, stopped),
-                    Action::Goto(c) => name = c,
+                    Action::Goto(c) => {
+                        // Once it is out, what only let some of it out no longer matters.
+                        if l.rule.is_some() {
+                            exit.clone_from(&l.rule);
+                            partial.clear();
+                        }
+                        name = c;
+                    }
                     Action::ByInput(m) => match m.get(p.input) {
                         Some(c) => name = c,
                         None => continue,
@@ -368,7 +480,7 @@ impl Ruleset {
                         None => continue,
                     },
                     // Neither is on the way that `explain` follows.
-                    Action::ByMac(_) | Action::DropOver(_) => continue,
+                    Action::ByMac(_) | Action::DropOver(_) | Action::DropFaster(_) => continue,
                     Action::ByState => continue, // always a new connection
                 }
                 continue 'chain;

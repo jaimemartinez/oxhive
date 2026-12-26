@@ -230,7 +230,7 @@ async fn no_secret_reaches_it() {
     let everything = json!({
         "password": MARK, "current": MARK, "new": MARK, "code": MARK, "recovery": MARK, "token": MARK, "secret": MARK, "reason": MARK, "user": MARK, "key": MARK,
         "guest": guest, "intent": { "networks": [MARK] }, "revision": MARK, "from": MARK, "to": MARK, "service": MARK, "id": { "x": MARK }, "name": { "x": MARK },
-        "order": MARK, "machine": MARK, "restart": MARK, "accept_risk": MARK, "limit": MARK,
+        "order": MARK, "machine": MARK, "restart": MARK, "accept_risk": MARK, "accept_stops": MARK, "leave": [MARK], "stop": [MARK], "accept_power_cut": MARK, "limit": MARK,
         "client_secret": MARK, "ca": MARK, "issuer": format!("https://x:{MARK}@x"),
         "settings": { "password": MARK, "name": { "x": MARK } }, "disks": [{ "password": MARK }], "networks": [{ "password": MARK, "forwards": [MARK] }], "access": { "secret": MARK },
     });
@@ -251,6 +251,12 @@ async fn no_secret_reaches_it() {
     s.call(&s.admin, "PUT", "/ha/machines/100", Some(json!({ "order": 7 }))).await;
     let asked = s.log("action=ha.protect").await;
     assert!(asked.iter().any(|e| e["fields"]["order"] == 7), "{asked:?}");
+    s.call(&s.admin, "POST", "/ha/machines/100/move", Some(json!({ "to": 2, "restart": true }))).await;
+    let asked = s.log("action=ha.move").await;
+    assert!(asked.iter().any(|e| e["fields"]["to"] == 2 && e["fields"]["restart"] == true), "{asked:?}");
+    s.call(&s.admin, "POST", "/ha/maintenance", Some(json!({ "plan": "x", "accept_stops": true, "stop": [101, 102] }))).await;
+    let asked = s.log("action=ha.maintenance").await;
+    assert!(asked.iter().any(|e| e["fields"]["accept_stops"] == true && e["fields"]["stop"].to_string().contains("101")), "{asked:?}");
     // Asked for by its name: the calls above fill more than a page.
     let changed = Value::from(s.log("action=user.update&result=ok").await).to_string();
     assert!(changed.contains("\"password\":true"), "it does say that the password was changed");
@@ -262,6 +268,31 @@ async fn no_secret_reaches_it() {
             assert!(!text.contains(secret.as_str()), "{place}: {}", text.split('\n').find(|l| l.contains(secret.as_str())).unwrap());
         }
     }
+}
+
+/// Anything can be typed or pasted in those fields: only what is known to be what it says is written.
+#[tokio::test]
+async fn what_is_asked_about_the_traffic_is_written_once_it_is_known() {
+    let s = Server::new().await;
+    s.machine(100, "web").await;
+    for (from, to, service) in [("vm-100", "192.0.2.9", "tcp/443"), ("vm-999", "correct horse", "hunter2"), ("web", "192.0.2.9 x", "tcp/443 x")] {
+        assert_ne!(s.call(&s.admin, "POST", "/networks/try", Some(json!({ "from": from, "to": to, "service": service }))).await.0, 200);
+    }
+    assert_eq!(s.texts("action=network.try").await, [
+        "admin could not follow a packet from (not known) to (not known) on (not known)",
+        "admin could not follow a packet from (not known) to (not known) on (not known)",
+        "admin could not follow a packet from vm-100 to 192.0.2.9 on tcp/443",
+    ]);
+    for body in [json!({ "machine": 100, "network": MARK, "seconds": 10, "mib": 1 }), json!({ "machine": MARK, "network": [MARK], "seconds": MARK, "mib": MARK, "whole": MARK })] {
+        s.call(&s.admin, "POST", "/networks/captures", Some(body)).await;
+    }
+    s.call(&s.admin, "DELETE", &format!("/networks/captures/{MARK}"), None).await;
+    for (method, body) in [("GET", None), ("PUT", Some(json!({ "on": MARK }))), ("PUT", Some(json!({ "on": true }))), ("DELETE", None)] {
+        s.call(&s.admin, method, &format!("/networks/seen/{MARK}"), body).await;
+    }
+    assert_eq!(s.texts("action=traffic.history").await, ["admin could not look at what was seen on (not known)"]);
+    assert_eq!(s.log("action=traffic.capture").await[1]["fields"]["machine"], 100);
+    assert!(!s.written().contains(MARK));
 }
 
 #[tokio::test]

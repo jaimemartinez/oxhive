@@ -109,6 +109,31 @@ two machines with the same name have none, wherever they are, and each node asks
 of the network, which therefore cannot be machines of it. They can only be turned on when every node has
 said that it understands them, and a node that has not cannot join afterwards.
 
+## What may leave
+
+The [rules for what leaves a machine](../crates/oxhive-net/README.md#what-may-leave) are the same as in the networks of one
+node, with the groups of this network. Both nodes look at them: the one where the machine is, and the one where the packet
+arrives, which does not trust the other.
+
+**Every node has to know them.** Each one says in its greeting what it understands, and the first rule cannot be written
+until all have said so. The page says which one is missing.
+
+If a node goes back later to a version from before them, it opens its networks as always and does not apply them. Its machines
+begin whatever they want there. The others see it: the network shows which node it is, and two versions of the
+definition, one with the rules and one without them. They go on applying the rules to what comes from that node, so
+between machines of the network nothing gets through that they do not allow. What goes out by a router of that same node does.
+
+## The groups and the machines that are gone
+
+A group of a network between nodes has cards, because the number of a machine is only of its node. The card of a
+deleted machine leaves its groups by itself, and the audit log says it. So does that of a machine that moved to a node
+that is not in the network. For that, every node of the network has to be heard and to be sure of which machines it has, for a
+minute: the card of a machine that is off, or whose node is, keeps its place. While a node is missing, or has a version that
+does not say it, the card stays in the group.
+
+It lets nobody in meanwhile. A machine that is made, copied or imported on such a network has cards of its own, which
+nobody has had, whatever its number.
+
 ## The way out
 
 The network has no way out by itself. If one is needed, a machine is the router: a card on this network

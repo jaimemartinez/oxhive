@@ -269,7 +269,7 @@ function whatIfPart(N) {
       h("div", { class: "scroll" }, h("table", { "aria-label": "How each node would be" }, h("thead", {}, h("tr", {}, ["Node", "Memory now", "Memory then", "Cores now", "Cores then"].map((t, i) => h("th", { class: i % 2 ? "narrow" : "" }, t)))),
         h("tbody", {}, a.nodes.map((x) => h("tr", {}, h("td", {}, x.name, x.away && h("span", { class: "muted" }, `, ${x.away}`)), h("td", { class: "narrow" }, share(`${mib(x.memory_before)}`, (x.memory_before / x.memory_mib) * 100)),
           h("td", {}, share(`${mib(x.memory_after)} of ${mib(x.memory_mib)}`, (x.memory_after / x.memory_mib) * 100)), h("td", { class: "narrow num" }, x.cores_before), h("td", { class: "num" }, `${x.cores_after} of ${x.cores}`)))))),
-      h("ul", { class: "muted but" }, a.but.map((b) => h("li", {}, b)), h("li", {}, "What counts is what each machine has assigned, with four virtual cores on each real one, as high availability does.")));
+      h("ul", { class: "muted but" }, a.but.map((b) => h("li", {}, b)), h("li", {}, "What counts is what each machine has assigned and what its QEMU takes besides, with four virtual cores on each real one, as high availability does.")));
     for (const x of [...out.childNodes]) if (x.nodeType === 3) x.remove();
   }
   return { el: h("div", {}, form, out), update() {

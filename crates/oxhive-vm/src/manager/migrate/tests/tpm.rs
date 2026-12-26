@@ -1,5 +1,5 @@
 //! A machine whose guest leaves a value in its TPM and does not stop looking at what it has there.
-//! See tests/tools/tpm-guest.S. They need swtpm and the UEFI firmware, and pass without them.
+//! See tests/tools/tpm-guest.S. They need swtpm and the UEFI firmware.
 
 use super::*;
 
@@ -73,15 +73,10 @@ fn disk() -> Vec<u8> {
     b
 }
 
-/// None if this computer lacks something for it.
-fn lab() -> Option<Lab> {
+fn lab() -> Lab {
     let mut lab = Lab::new();
     let tools = &lab.a.m().tools;
-    if tools.swtpm.is_none() || tools.uefi.is_none() {
-        assert!(std::env::var_os("OXHIVE_TEST_TPM").is_none(), "install swtpm and ovmf");
-        println!("without swtpm or the UEFI firmware");
-        return None;
-    }
+    assert!(tools.swtpm.is_some() && tools.uefi.is_some(), "install swtpm and ovmf");
     let raw = lab.a.data.join("boot.raw");
     std::fs::write(&raw, disk()).unwrap();
     std::fs::File::options().write(true).open(&raw).unwrap().set_len(1 << 30).unwrap();
@@ -91,7 +86,7 @@ fn lab() -> Option<Lab> {
     let s = Settings { firmware: Firmware::Uefi, tpm: true, memory_mib: 128, ..lab.a.m().entry(VM).unwrap().vm().settings };
     lab.a.run(lab.a.m().update(VM, s, false)).unwrap();
     lab.keys = true;
-    Some(lab)
+    lab
 }
 
 fn word(side: &Side, at: u32) -> u32 {
@@ -129,7 +124,7 @@ fn processes(side: &Side) -> usize {
 
 #[test]
 fn the_keys_travel_with_a_running_machine() {
-    let Some(lab) = lab() else { return };
+    let lab = lab();
     lab.start();
     assert_eq!(word(&lab.a, 0x8004), 1, "it is the first time");
     let before = lab.a.number();
@@ -147,7 +142,7 @@ fn the_keys_travel_with_a_running_machine() {
 
 #[test]
 fn the_keys_travel_with_a_stopped_machine() {
-    let Some(lab) = lab() else { return };
+    let lab = lab();
     lab.start();
     lab.a.run(lab.a.m().stop(VM)).unwrap();
     let state = crate::tpm::read(&lab.a.dir()).unwrap().unwrap();
@@ -167,7 +162,7 @@ fn the_keys_travel_with_a_stopped_machine() {
 /// Nothing is lost if the other node cannot open them, and it is known before copying anything.
 #[test]
 fn keys_that_the_other_node_cannot_open_stay() {
-    let Some(lab) = lab() else { return };
+    let lab = lab();
     lab.start();
     lab.a.run(lab.a.m().stop(VM)).unwrap();
     let state = crate::tpm::read(&lab.a.dir()).unwrap().unwrap();
@@ -188,7 +183,7 @@ fn a_move_with_keys_that_is_cut_leaves_one_owner_with_all_of_them() {
         ("source handed*", KillServers, Target), ("target armed*", PowerTarget, Source), ("source handed", AllDown, SourceOff),
     ] {
         let Some(point) = chosen(point) else { continue };
-        let Some(mut lab) = lab() else { return };
+        let mut lab = lab();
         fault_in(&mut lab, false, point, what, expect);
         let one = lab.settled();
         let other = if std::ptr::eq(one, &lab.a) { &lab.b } else { &lab.a };
@@ -204,7 +199,7 @@ fn a_move_with_keys_that_is_cut_leaves_one_owner_with_all_of_them() {
 fn a_stopped_machine_with_keys_survives_dead_servers() {
     for (point, at_source, there) in [("source copying", true, false), ("source handed", true, true), ("target arriving", false, false), ("target owned", false, true)] {
         println!("stopped, dies at {point}");
-        let Some(mut lab) = lab() else { return };
+        let mut lab = lab();
         lab.start();
         lab.a.run(lab.a.m().stop(VM)).unwrap();
         let state = crate::tpm::read(&lab.a.dir()).unwrap().unwrap();
@@ -227,7 +222,7 @@ fn a_stopped_machine_with_keys_survives_dead_servers() {
 fn what_a_tpm_adds_to_the_pause() {
     let mut all = [vec![], vec![]];
     for i in 0..2 * std::env::var("OXHIVE_TEST_TURNS").map_or(5, |n| n.parse().unwrap()) {
-        let Some(lab) = lab() else { return };
+        let lab = lab();
         let with = i % 2 == 1;
         if with {
             lab.start();

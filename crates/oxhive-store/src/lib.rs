@@ -1,5 +1,10 @@
 //! Replicated blocks with checksums. Design and invariants are in the README.
 
+#[cfg(not(test))]
+#[macro_use]
+#[path = "../../oxhive-supervisor/src/shared/say.rs"]
+mod say;
+
 pub mod client;
 pub mod disk;
 pub mod engine;

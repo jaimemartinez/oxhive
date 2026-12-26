@@ -261,12 +261,13 @@ impl Volumes {
 
     /// For the administrator: what is allowed and how it is.
     pub fn check(&self) -> bool {
+        let size = |b: u64| if b < 1 << 30 { format!("{} MiB", b >> 20) } else { format!("{} GiB", b >> 30) };
         let mut good = true;
         println!("Served to user {}", self.config.uid);
         for p in &self.config.pools {
             match self.look(&p.name) {
                 Ok(h) => {
-                    println!("{} ({}): {} GiB free of {}, {} volumes", p.name, p.of, h.state.free >> 30, h.state.total >> 30, h.state.volumes.len());
+                    println!("{} ({}): {} free of {}, {} volumes", p.name, p.of, size(h.state.free), size(h.state.total), h.state.volumes.len());
                     h.state.warnings.iter().for_each(|w| println!("  {w}"));
                 }
                 Err(e) => {

@@ -55,6 +55,8 @@ StateDirectoryMode=0700
 # Where oxhive-acme.service finds it. Closed, so that nobody else can answer there.
 RuntimeDirectory=oxhive
 RuntimeDirectoryMode=0700
+# What oxhive-cluster notes here about an error of the drive has to last until the node is restarted.
+RuntimeDirectoryPreserve=yes
 UMask=0077
 ProtectSystem=strict
 ProtectHome=yes
