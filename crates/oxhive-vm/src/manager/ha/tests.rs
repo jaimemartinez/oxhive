@@ -26,6 +26,13 @@ pub(super) async fn meanwhile(data: &Path) {
     }
 }
 
+/// Data folders whose disks count as being on a network drive.
+static FAR: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
+
+pub(super) fn is_far(data: &Path) -> bool {
+    FAR.lock().unwrap().iter().any(|d| d == data)
+}
+
 impl Pair {
     /// Machine 100 is on `a`, with its disk in the location that `b` calls by another name.
     async fn new(firmware: &str) -> Self {
@@ -211,6 +218,35 @@ async fn it_never_starts_a_suspended_machine_without_its_memory() {
     assert!(e.went_on().is_some() && !e.is_suspended() && !state.exists());
 }
 
+/// With the words of a real QEMU: if a new version changes them, this fails.
+#[tokio::test]
+async fn a_disk_that_another_has_open_is_told_apart() {
+    let p = Pair::new("bios").await;
+    let (m, id, soon) = (&p.a, p.identity(), || guard::now() + 60_000);
+    let e = m.entry(VM).unwrap();
+    let file = m.disk_files(&e.vm()).unwrap().remove(0);
+    let mut other = tokio::process::Command::new(&m.tools.of(e.vm().settings.arch()).system);
+    other.args(["-machine", "pc", "-accel", "tcg", "-S", "-nodefaults", "-display", "none", "-qmp", "stdio", "-drive"]);
+    other.arg(format!("file={},format=qcow2,if=virtio", file.display()));
+    let mut other = other.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+    // It greets once it has opened everything.
+    let mut greeting = [0; 7];
+    tokio::io::AsyncReadExt::read_exact(other.stdout.as_mut().unwrap(), &mut greeting).await.unwrap();
+    let err = m.ha_start(VM, &id, 1, soon()).await.unwrap_err();
+    assert!(err.status == StatusCode::CONFLICT && err.message.contains("open in another program of this node"), "{err:?}");
+    FAR.lock().unwrap().push(m.data.clone());
+    let err = m.ha_start(VM, &id, 2, soon()).await.unwrap_err();
+    assert!(err.status == StatusCode::LOCKED && err.message.contains("locked in its network drive"), "{err:?}");
+    assert!(e.ha.locked.lock().unwrap().is_some() && !m.is_locked_out(VM) && is_off(m).await);
+    // As if it had been so for a while.
+    e.ha.locked.lock().unwrap().as_mut().unwrap().0 -= LOCK_LONG;
+    m.ha_start(VM, &id, 3, soon()).await.unwrap_err();
+    assert!(m.is_locked_out(VM));
+    other.kill().await.unwrap();
+    m.ha_start(VM, &id, 4, soon()).await.unwrap();
+    assert!(!m.is_locked_out(VM) && e.runtime().is_some());
+}
+
 #[tokio::test]
 async fn why_it_ended_is_told_apart() {
     let p = Pair::new("bios").await;
@@ -274,9 +310,14 @@ async fn another_node_takes_it_and_the_first_one_lets_go() {
     assert_eq!(told["yes"], true, "{told}");
 
     // Too early, and with a wrong clock: the lock of QEMU is what is left.
-    let early = p.b.ha_start(VM, &id, 2, guard::now() + 60_000).await;
-    assert!(p.b.entry(VM).is_ok_and(|e| e.runtime().is_none()), "{early:?}");
-    assert!(said(early).to_lowercase().contains("lock"));
+    FAR.lock().unwrap().push(p.b.data.clone());
+    let early = p.b.ha_start(VM, &id, 2, guard::now() + 60_000).await.unwrap_err();
+    let e = p.b.entry(VM).unwrap();
+    assert!(early.status == StatusCode::LOCKED && e.runtime().is_none(), "{early:?}");
+    // QEMU itself refused, because another one has the disk.
+    let log = std::fs::read_to_string(p.b.vm_dir(VM).join("qemu.log")).unwrap();
+    assert!(is_lock_refused(&log) && e.ha.locked.lock().unwrap().is_some(), "{early:?}: {log}");
+    assert!(p.a.entry(VM).unwrap().runtime().is_some(), "it was refused for something else");
 
     // Nobody renews: `a` loses it by itself.
     until("ended", async || is_off(&p.a).await).await;
@@ -307,6 +348,125 @@ async fn another_node_takes_it_and_the_first_one_lets_go() {
     until("withdrawn", async || p.b.ha_can_start(VM, &id).await["yes"] == false).await;
 }
 
+/// Nobody can ask a node that died, so its rules are where the others look for the machine.
+#[tokio::test]
+async fn the_rules_of_a_machine_are_known_when_its_node_has_died() {
+    use oxhive_backup::retention::Keep;
+    let p = Pair::new("bios").await;
+    let id = p.identity();
+    let (backups, snapshots) = (OwnRule { keep: Keep::last(9), protect_days: Some(20) }, |h| SnapshotRule { every_hours: Some(h), keep: Keep::last(5) });
+    let own = |m: &Manager| json!([m.own_rules().get(&VM), m.snapshot_rules_view().unwrap()["own"][VM.to_string()]]);
+    p.a.set_own_rule(VM, Some(backups.clone())).unwrap();
+    p.a.start(VM).await.unwrap();
+    p.a.ha_extend(VM, None, 1, guard::now() + 6_000).await.unwrap();
+    // Also what is decided later, while it runs.
+    p.a.set_own_snapshot_rule(VM, Some(snapshots(2))).unwrap();
+    until("ended", async || is_off(&p.a).await).await;
+    p.b.ha_start(VM, &id, 2, guard::now() + 60_000).await.unwrap();
+    assert_eq!(own(&p.b), json!([backups, snapshots(2)]));
+
+    // The first one comes back, and keeps nothing of what is not its own.
+    p.a.check_owner(&p.a.entry(VM).unwrap()).await;
+    assert!(p.a.entry(VM).is_err());
+    for f in ["backup-rules.json", "snapshot-rules.json"] {
+        let v: Value = serde_json::from_slice(&std::fs::read(p.a.data.join(f)).unwrap()).unwrap();
+        assert_eq!(v["machines"], json!({}), "{f}");
+    }
+    // What was changed on the other one is what comes back.
+    p.b.set_own_rule(VM, None).unwrap();
+    p.b.set_own_snapshot_rule(VM, Some(snapshots(3))).unwrap();
+    until("told", async || p.b.entry(VM).unwrap().ha.copied.lock().await.as_ref().is_some_and(|s| s.contains("\"every_hours\":3"))).await;
+    p.b.ha_stop(VM, None, 2).await.unwrap();
+    p.a.ha_start(VM, &id, 3, guard::now() + 60_000).await.unwrap();
+    assert_eq!(own(&p.a), json!([null, snapshots(3)]));
+}
+
+/// Nothing proves who wrote the shared folder, so there nobody has it by a tag until a person of that node says so.
+#[tokio::test]
+async fn what_the_shared_copy_says_is_accepted_waits_for_a_person() {
+    use crate::manager::tags::lab::{accept, counts, follow};
+    let p = Pair::new("bios").await;
+    let id = p.identity();
+    let (a, b) = (follow(&p.a, Some(&["a", "b"])), follow(&p.b, Some(&["a", "b"])));
+    let tagged = crate::model::Settings { tags: vec!["web".into()], ..p.a.entry(VM).unwrap().vm().settings };
+    p.a.update(VM, tagged, false).await.unwrap();
+    p.a.start(VM).await.unwrap();
+    p.a.ha_extend(VM, None, 1, guard::now() + 6_000).await.unwrap();
+    accept(&p.a, &a, VM, "ana");
+    until("told", async || p.a.entry(VM).unwrap().ha.copied.lock().await.as_ref().is_some_and(|s| s.contains("\"by\":\"ana\""))).await;
+    until("ended", async || is_off(&p.a).await).await;
+    let brought = p.b.ha_start(VM, &id, 2, guard::now() + 60_000).await.unwrap();
+    assert!(!counts(&b, VM) && p.b.accepted_tags().is_empty());
+    let said = p.b.tell_brought(VM, brought).await.unwrap();
+    assert!(said.contains("Its tag web has to be accepted here"), "{said}");
+    let told = p.b.left_notices();
+    assert!(told.len() == 1 && told[0]["subject"] == VM.to_string() && told[0]["detail"].as_str().unwrap().contains("nobody has accepted on this node: web."), "{told:?}");
+    accept(&p.b, &b, VM, "eva");
+    assert!(counts(&b, VM) && p.b.left_notices().is_empty());
+
+    // Back where it was accepted once, neither: it may have been taken off meanwhile.
+    p.b.publish(&p.b.entry(VM).unwrap(), 2).await.unwrap();
+    p.b.ha_stop(VM, None, 2).await.unwrap();
+    p.a.ha_start(VM, &id, 3, guard::now() + 60_000).await.unwrap();
+    assert!(p.a.entry(VM).unwrap().vm().settings.tags == ["web"] && !counts(&a, VM));
+    // And what a person says after that is newer than anything that the folder said.
+    accept(&p.a, &a, VM, "ana");
+    let v = p.a.tags_to_send(&p.a.entry(VM).unwrap().vm()).unwrap();
+    assert!(v["web"]["on"] == true && v["web"]["rev"].as_u64().unwrap() > 2, "{v}");
+}
+
+/// Whoever writes the highest number there is in the folder does not take the tag away for ever.
+#[tokio::test]
+async fn a_number_written_in_the_folder_does_not_close_a_tag() {
+    use crate::manager::tags::{Word, lab::{accept, counts, follow}};
+    let p = Pair::new("bios").await;
+    let a = follow(&p.a, Some(&["a", "b"]));
+    let tagged = crate::model::Settings { tags: vec!["web".into()], ..p.a.entry(VM).unwrap().vm().settings };
+    p.a.update(VM, tagged, false).await.unwrap();
+    let vm = p.a.entry(VM).unwrap().vm();
+    let lie = json!({ "web": { "rev": u64::MAX, "on": true, "by": "ana", "node": "b", "at": 1 } });
+    p.a.take_tags_of(&vm, "b", Some(&lie), Word::Folder).await;
+    assert!(!counts(&a, VM));
+    accept(&p.a, &a, VM, "ana");
+    let v = p.a.tags_to_send(&vm).unwrap();
+    assert!(v["web"]["on"] == true && v["web"]["rev"].as_u64().unwrap() < u64::MAX / 2, "{v}");
+}
+
+/// It is moved all the same, because one that is off serves nobody, and who is without it is told by name.
+#[tokio::test]
+async fn an_alert_names_who_is_without_the_machine_that_came() {
+    use crate::manager::tags::lab::{follow, people};
+    let p = Pair::new("bios").await;
+    let root = ("root", None, "administrator", None);
+    people(&p.a, &[root, ("ana", None, "operator", Some(VM)), ("eva", Some("e1"), "operator", Some(VM)), ("leo", Some("l1"), "operator", Some(VM)), ("off", None, "viewer", Some(VM + 1))]);
+    // Leo is somebody else's name here, and he has all the machines. Another ana is not that one.
+    people(&p.b, &[root, ("ana", None, "administrator", None), ("eva.b", Some("e1"), "viewer", None), ("l", Some("l1"), "operator", None)]);
+    let a = follow(&p.a, None);
+    let id = p.left().await;
+    follow(&p.b, None);
+    let brought = p.b.ha_start(VM, &id, 2, guard::now() + 60_000).await.unwrap();
+    assert!(p.b.entry(VM).unwrap().runtime().is_some());
+    let told = p.b.left_notices();
+    let text = told[0]["detail"].as_str().unwrap();
+    // The folder has no names. Eva is known here, by another one, and this node was not told who the other is.
+    let copy = p.b.entry(VM).unwrap().ha.copied.lock().await.clone();
+    assert!(!copy.unwrap_or_default().contains("ana") && !json!(p.b.all_that_came()).to_string().contains("ana"));
+    assert!(text.contains("it was of eva.b and 1 person or token whose name is not known here, who do not"), "{text}");
+    // It was told when its node lived.
+    let names = [(id.clone(), a.holders(VM).people.into_iter().map(|h| h.name).collect::<Vec<_>>())];
+    std::fs::write(p.b.data.join("names-of-others.json"), json!({ "ab": BTreeMap::from(names) }).to_string()).unwrap();
+    let told = p.b.left_notices();
+    let text = told[0]["detail"].as_str().unwrap();
+    assert!(text.contains("it was of ana and eva, who do not have all of that here") && !["leo", "root", "off"].iter().any(|n| text.contains(n)), "{text}");
+    let said = p.b.tell_brought(VM, brought).await.unwrap();
+    assert!(said.contains("also of 2 people") && !said.contains("eva"), "{said}");
+    // It is told after starting again too, and not once the machine is gone from here.
+    assert!(p.b.data.join("left-behind.json").exists());
+    p.b.ha_stop(VM, None, 2).await.unwrap();
+    p.b.vms.write().unwrap().remove(&VM);
+    assert!(p.b.left_notices().is_empty());
+}
+
 /// What QEMU says that the processor has, for each thing that Windows looks for.
 async fn helps(m: &Manager) -> Vec<Value> {
     let e = m.entry(VM).unwrap();
@@ -328,6 +488,8 @@ async fn a_machine_for_windows_starts_the_same_on_another_node() {
     let without = helps(&p.a).await;
     p.a.stop(VM).await.unwrap();
     p.a.update(VM, crate::model::Settings { system: crate::model::System::Windows, ..settings }, false).await.unwrap();
+    let e = p.a.entry(VM).unwrap();
+    p.a.save(&e, Vm { clock: Some(-28_800), ..e.vm() }).unwrap();
     p.a.start(VM).await.unwrap();
     let with = helps(&p.a).await;
     if p.a.entry(VM).unwrap().qmp("query-kvm", None).await.unwrap()["enabled"] == true {
@@ -338,6 +500,8 @@ async fn a_machine_for_windows_starts_the_same_on_another_node() {
     p.b.ha_start(VM, &id, 2, guard::now() + 60_000).await.unwrap();
     assert_eq!(helps(&p.b).await, with);
     assert_eq!(p.b.entry(VM).unwrap().vm().settings.system, crate::model::System::Windows);
+    // With the clock as its system keeps it.
+    assert_eq!(p.b.entry(VM).unwrap().vm().clock, Some(-28_800));
 }
 
 #[tokio::test]
@@ -410,6 +574,33 @@ async fn a_machine_created_just_before_the_start_is_not_replaced() {
     assert!(said(p.b.ha_start(VM, &id, 2, guard::now() + 60_000).await).contains("closed"));
     p.b.ha_start(VM, &id, 3, guard::now() + 60_000).await.unwrap();
     assert_eq!(whose(&p.b), "web");
+}
+
+/// Where it is started for the first time it begins without anybody. Where it already was, it keeps them.
+#[tokio::test]
+async fn only_a_machine_that_is_new_here_begins_without_anybody() {
+    let p = Pair::new("bios").await;
+    let id = p.left().await;
+    let began: Arc<Mutex<Vec<&str>>> = Default::default();
+    for (m, name) in [(&p.a, "a"), (&p.b, "b")] {
+        let began = began.clone();
+        m.on_release(Arc::new(move |_| Ok(began.lock().unwrap().push(name))));
+    }
+    p.b.ha_start(VM, &id, 2, guard::now() + 60_000).await.unwrap();
+    assert_eq!(*began.lock().unwrap(), ["b"]);
+    p.b.ha_stop(VM, None, 2).await.unwrap();
+    p.b.ha_start(VM, &id, 3, guard::now() + 60_000).await.unwrap();
+    assert_eq!(*began.lock().unwrap(), ["b"]);
+}
+
+/// If what was written about its number cannot be taken away, it does not start there and leaves nothing.
+#[tokio::test]
+async fn without_an_empty_start_it_does_not_come() {
+    let p = Pair::new("bios").await;
+    let id = p.left().await;
+    p.b.on_release(Arc::new(|_| Err(Error::conflict("cannot be written"))));
+    assert!(said(p.b.ha_start(VM, &id, 2, guard::now() + 60_000).await).contains("cannot be written"));
+    assert!(p.b.entry(VM).is_err() && !p.b.vm_dir(VM).exists());
 }
 
 #[tokio::test]

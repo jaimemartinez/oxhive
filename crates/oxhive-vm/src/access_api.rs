@@ -2,7 +2,7 @@
 
 use crate::access::{Given, GroupOfPeople, Permission, Tagged, What};
 use crate::api::App;
-use crate::auth::{Change, GroupChange, PersonChange, RoleChange};
+use crate::auth::{Change, GroupChange, Lost, PersonChange, RoleChange};
 use crate::error::{Error, Result};
 use crate::users_api::{change, me};
 use axum::{
@@ -15,13 +15,27 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 fn tagged(app: &App) -> Tagged {
-    let mut out = Tagged::new();
-    for v in app.manager.list() {
-        for t in &v.settings().tags {
-            out.entry(t.clone()).or_default().insert(v.id());
+    let mut out = Tagged::default();
+    let machines = app.manager.list().into_iter().map(|v| (v.id(), v.settings().tags.clone()));
+    for (id, tags) in machines.chain(app.manager.tagged_boxes()) {
+        for t in tags {
+            out.vms.entry(t).or_default().insert(id);
+        }
+    }
+    for (id, tags) in app.manager.tagged_volumes() {
+        for t in tags {
+            out.volumes.entry(t).or_default().insert(id.clone());
         }
     }
     out
+}
+
+/// What was accepted for some tag and the module no longer has.
+fn lost(app: &App) -> Lost {
+    let (mut boxes, mut volumes) = app.auth.accepted();
+    boxes.retain(|id| app.manager.is_lost_box(*id));
+    volumes.retain(|id| app.manager.is_lost_volume(id));
+    Lost { boxes, volumes }
 }
 
 fn exists(app: &App, vm: u32) -> Result<()> {
@@ -49,7 +63,12 @@ fn check_change(app: &App, c: &Change) -> Result<()> {
 }
 
 pub async fn view(State(app): State<App>) -> Result<Json<Value>> {
-    Ok(Json(app.auth.grants(&tagged(&app))?))
+    let mut v = app.auth.grants(&tagged(&app), &lost(&app))?;
+    let mut whose = app.manager.accepted_tags();
+    for t in v["tags"].as_array_mut().into_iter().flatten() {
+        t["accepted"] = json!(t["tag"].as_str().and_then(|n| whose.remove(n)).unwrap_or_default());
+    }
+    Ok(Json(v))
 }
 
 pub async fn preview(State(app): State<App>, Json(c): Json<Change>) -> Result<Json<Value>> {
@@ -63,6 +82,8 @@ pub(crate) async fn save(app: &App, what: String, c: Change, seen: Option<String
     check_change(app, &c)?;
     let tagged = tagged(app);
     change(app, move |auth, _| Ok((what, auth.change_grants(c, &tagged, seen.as_deref())?))).await?;
+    // A tag that begins to give something counts at once for those that have it.
+    app.manager.sign_tags(None, &me().user);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -127,13 +148,33 @@ pub async fn set_person(State(app): State<App>, Path(name): Path<String>, Json(b
 #[serde(deny_unknown_fields)]
 pub struct Acceptance {
     tag: String,
-    /// They already have that tag, but somebody else put it.
+    /// Machines and containers. They already have that tag, but somebody else put it.
     machines: BTreeSet<u32>,
+    /// Volumes of containers with that tag, by name.
+    #[serde(default)]
+    volumes: BTreeSet<String>,
 }
 
 pub async fn accept(State(app): State<App>, Json(b): Json<Acceptance>) -> Result<StatusCode> {
     let tagged = tagged(&app);
-    change(&app, move |auth, _| Ok((format!("accept machines with the tag {}", b.tag.escape_debug()), auth.accept_tag(&b.tag, &b.machines, &tagged)?))).await?;
+    change(&app, move |auth, _| Ok((format!("accept machines with the tag {}", b.tag.escape_debug()), auth.accept_tag(&b.tag, &b.machines, &b.volumes, &tagged)?))).await?;
+    app.manager.sign_tags(None, &me().user);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Missing {
+    tag: String,
+}
+
+/// So that what is lost does not keep a project from being counted for ever.
+pub async fn forget(State(app): State<App>, Json(b): Json<Missing>) -> Result<StatusCode> {
+    // As the module has them now, not as of a while ago.
+    app.manager.look_at_boxes().await?;
+    app.manager.look_at_volumes().await?;
+    let lost = lost(&app);
+    change(&app, move |auth, _| Ok((format!("forget what is missing with the tag {}", b.tag.escape_debug()), auth.forget_lost(&b.tag, &lost)?))).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -171,7 +212,7 @@ pub async fn explain(State(app): State<App>, Json(q): Json<Why>) -> Result<Json<
     let mut v = app.auth.explain(&q.user, what)?;
     if let Some(id) = q.machine {
         // A tag on the machine that gives nothing yet is the first thing to look at.
-        let all = app.auth.grants(&tagged(&app))?;
+        let all = app.auth.grants(&tagged(&app), &Lost::default())?;
         let waiting: Vec<_> = all["tags"].as_array().into_iter().flatten().filter(|t| t["waiting"].as_array().is_some_and(|l| l.contains(&json!(id)))).map(|t| t["tag"].clone()).collect();
         v["waiting"] = json!(waiting);
     }

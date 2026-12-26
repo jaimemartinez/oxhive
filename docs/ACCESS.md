@@ -12,7 +12,7 @@ somebody adds up. Nothing takes away: there are no rules that forbid, so there i
 |---|---|
 | Everything | The node itself and every machine |
 | Some machines | Chosen one by one |
-| A tag | The machines with that tag that were [accepted](#tags) |
+| A tag | The machines and containers with that tag that were [accepted](#tags) |
 | A network | Connecting machines to it |
 | A storage location | Putting disks there |
 
@@ -42,7 +42,9 @@ request, also in the sessions and tokens that were open. What had already starte
 - **What somebody does not see answers like what does not exist.** So do networks and storage locations:
   whoever may only use some is told only of those.
 - **A name or a number that is used again inherits nothing**: what was given to a deleted user or over a deleted
-  machine is taken away before the name or the number is free. A network or a storage location is given by
+  machine is taken away before the name or the number is free, and every machine that is new on a node begins without
+  anybody. What is given over a machine is of each node: one that goes to another has to be given again there, and also
+  if it comes back. A network or a storage location is given by
   its name, so another one made later with the same name is covered too.
 
 An administrator of some machines by the access of the user itself may connect them to any network and use any
@@ -79,7 +81,7 @@ everything, at the browser.
 ## Containers
 
 [Containers](CONTAINERS.md) have the same permissions as machines and are chosen in the same list, with numbers of their own.
-They have no tags, so they are not in projects: creating or copying one takes the whole node.
+They have [tags](#tags) and count in [projects](#projects) like machines, but creating or copying one takes the whole node.
 
 - **The terminal is a permission apart from the console.** A machine asks who it is; the terminal of a container gives its
   administrator at once, without a password. The console of a container only shows what it writes.
@@ -94,7 +96,10 @@ They have no tags, so they are not in projects: creating or copying one takes th
   nodes is only done at the browser or with a token of the node that begins it.
 - **[The devices of the node](DEVICES.md)** are given with a permission of their own, over everything: with a drive
   goes what is in it, and the node loses it. Taking one away from a machine is changing that machine.
+- **[How the node should be](SETUP.md) takes the same**, and also the second factor of whoever has one to change something.
 - **[The drives](DRIVES.md) and their health** are seen with the node, by whoever sees its alerts.
+- **Who is told of the alerts** is decided by an administrator of the whole node, at its own page and with a
+  second factor at that moment ([how](../crates/oxhive-watch/README.md#deliveries)). No role of one's own gives it.
 - **[Images from their address](IMAGES.md)** go with managing images. The places inside the network that they may come from do
   not: only an administrator of everything, at the browser of that node, writes that list.
 - **Reading the [logs](LOGS.md)** is a permission of its own, for the page and for the report, and is only given over
@@ -103,7 +108,7 @@ They have no tags, so they are not in projects: creating or copying one takes th
 
 ## What each machine gets of the node
 
-**[Its importance and its limits](RESOURCES.md)** are a permission of their own, only given over everything: what one machine gets
+**[Its importance, its guarantees and its limits](RESOURCES.md)** are a permission of their own, only given over everything: what one machine gets
 the others do not. Whoever may change the settings of a machine can save them, and those stay as they were.
 
 ## A machine that could be running somewhere else
@@ -126,9 +131,61 @@ be deciding who gets in. So a tag gives access to a machine only once it is **ac
 Taking the tag off, by anybody who may change the machine, takes the access away at once. Putting it back does
 not return it.
 
+Containers have tags too, and so do their volumes. The tag of a volume gives nothing to anybody: it says that the volume
+counts in a project. What is accepted for containers and volumes is written beside, in `access-later.json`. An earlier version
+does not read it, and if it changes the groups or roles meanwhile, on coming back the containers and volumes have to be accepted
+again. If the tags of the containers cannot be read, the log of the server says so and nothing is given.
+
+If the node loses a container or a volume that counted, by a drive that is missing for example, what the project has is not
+known: nothing of it grows until it comes back, or until somebody says in *Roles and groups* that it is to be forgotten.
+
+### When the machine goes to another node
+
+Who has a machine is written in each node, by its number, and does not go with it. Only accepted tags do, and only in a move between
+nodes of the same cluster.
+
+**Who loses it is said before.**
+
+- The dialog of a move, the plan of a maintenance and the update of several nodes say who would lose the machine, or part of what they may
+  do with it. Whoever has all the machines of the node is not counted. Somebody is known on the other node only by their company account:
+  the same user name there may be another person.
+- Access tokens are only good on their node, and the rules of company accounts and of the directory name machines of their node, so they are
+  always counted.
+- An administrator of everything sees the names, and anybody else how many they are. If the other node cannot say it, that is what is said.
+- Nothing of this prevents the move.
+
+**With high availability it goes all the same**, because a machine that is off serves nobody. The alert `access_lost` on the node that starts
+it says who has not got it there, and it ends when they have it, when the machine leaves or after a day.
+
+- Each node tells the others of its cluster the user names of those who have its protected machines, about every half a minute if they change.
+  Each one keeps them in `names-of-others.json`, for the day that the other one is gone. A node that is only paired is told nothing.
+- The shared copy of the configuration of a protected machine has no names, because others may read that folder. It has digests of the names and of
+  the company accounts. Somebody who already has a name can find out from them whether it is there.
+- Those whose names the node does not know are only counted: the other node died before telling it, or this one was off.
+
+**Accepted tags:**
+
+- **In a move between nodes of the same cluster, what was accepted stays accepted.** *Roles and groups* says of each machine where it was
+  accepted and by whom, and the audit of the node that receives it has a record.
+- **When high availability starts it, its tags wait** until an administrator of that node accepts them, and the same alert asks for it. The
+  configuration comes from a shared folder, and nothing proves who wrote it: whoever can write there could give themselves access. This is
+  also so when it comes back to a node where they had been accepted.
+- **Only what counts at the source goes.** A tag that waits there waits here too.
+- **The newest decision wins, by its revision and not by a clock.** Each one gets a number higher than all the ones before it of that
+  machine. A tag taken off on a node that came back later is not brought back by an older copy, and in doubt it is not accepted.
+- **The receiving node decides whom it believes**: the other one has to be in the cluster as this node knows it, by
+  the name that an administrator of this node gave to its certificate when linking them, and not by what it says of itself. So do not
+  give a node that is only linked the name of one of the cluster. What one that is only paired says does not count: an administrator of the
+  node that receives it accepts the tag there, at its browser. Nobody does it from another node.
+- **A full project keeps nothing out.** The machine counts, and the project is shown past its limit.
+- An older version does not send it nor listens to it, so there the tag has to be accepted, and the dialog says that too.
+
+`accepted-tags.json` has who decided each one, where and its revision. What gives access is only `access.json`. `left-behind.json` has who
+had the machines that high availability brought in the last day, as the shared copy said it.
+
 ## Projects
 
-A **project** is a tag with limits: how many machines, cores, memory and disk the machines accepted for that tag
+A **project** is a tag with limits: how many machines, cores, memory and disk the machines and containers accepted for that tag
 have together. Whoever has a role that creates machines over that tag can create them there without having the
 node. A tag without limits does not let anybody create, so nothing is open by an oversight.
 
@@ -148,7 +205,12 @@ node. A tag without limits does not let anybody create, so nothing is open by an
   comes protected and without fixed addresses for whoever may not configure the whole node.
 - The number of the machine is not chosen by whoever creates it there, because a number that is taken would tell
   of a machine they do not see. The numbers of a project are told only to those who have something over its tag.
-- Limits are of this node. The same tag on another node has nothing to do with them.
+- **Containers count** as one machine each, with their part of a core, their memory and their disk. Each of their volumes counts as
+  disk with its own tag, on or off, whoever has it. While a change waits for the next start, the largest of both counts.
+- **The snapshots of a container are not counted**, and each one is a whole copy. So each project says how many each container may
+  keep: 8, unless an administrator writes another number. The page shows apart what they take. Those of machines are not counted either.
+- **Whoever cannot create may ask**, for a machine that an administrator prepared and for a time ([the catalogue](SELF-SERVICE.md)).
+- Limits are of this node. The same tag on another node has limits of its own, or none.
 
 `largest-disks.json`, beside the configuration of a machine that went back to a snapshot, has the largest size of each disk. It is
 apart so that an earlier version, which ignores it, still reads the machine.

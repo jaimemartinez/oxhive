@@ -4,6 +4,7 @@
 //! What is being done is on the disk before it is done, because this node restarts too, the last one.
 
 use crate::api::{App, CSRF_HEADER};
+use crate::audit_api::BROKEN;
 use crate::auth::Identity;
 use crate::error::{Error, Result};
 use crate::manager::write_atomic;
@@ -43,6 +44,9 @@ struct Part {
     /// Its maintenance was begun from here, so it is ended from here.
     ours: bool,
     why: Option<String>,
+    /// Who was going to lose some machine when it was emptied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    people: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +134,16 @@ async fn maintenance(n: &impl Net, node: &Option<String>) -> Step<Option<(u64, O
     }
 }
 
+/// Why a node did not take the package. The first versions failed with any that another node sent them, and only knew how to say
+/// that something had failed.
+fn taken(e: No) -> String {
+    if e.status == Some(500) && e.message == BROKEN {
+        "it failed while the package was arriving. Its version is probably one of the first, which do not take it from another node: update it once on its own page, and after that it can be done from here".into()
+    } else {
+        e.message
+    }
+}
+
 /// Written down before the step is made.
 fn to(n: &impl Net, r: &mut Rollout, i: usize, stage: Stage) -> Step {
     r.nodes[i].stage = stage;
@@ -147,7 +161,7 @@ async fn one(n: &impl Net, r: &mut Rollout, i: usize) -> Step {
         if v["installed"]["version"] != version.as_str() {
             if v["ready"]["version"] != version.as_str() {
                 to(n, r, i, Stage::Sending)?;
-                n.send(&node).await?;
+                n.send(&node).await.map_err(taken)?;
             }
             let v = state(n, &node).await?;
             if v["ready"]["data"] != v["installed"]["data"] {
@@ -193,6 +207,7 @@ async fn empty(n: &impl Net, r: &mut Rollout, i: usize) -> Step {
         if !no.is_empty() { return Err(format!("it cannot be emptied: {}", no.join(". "))) }
         // Before, so that it is known after a cut. Ending one that did not begin does no harm.
         r.nodes[i].ours = true;
+        r.nodes[i].people = texts("people");
         to(n, r, i, Stage::Emptying)?;
         n.ask(&node, Method::POST, "/ha/maintenance", Some(json!({ "plan": plan["id"] }))).await?;
     }
@@ -389,7 +404,11 @@ pub fn busy(app: &App) -> bool {
 }
 
 pub fn view(app: &App) -> Value {
-    json!(*app.manager.rollouts.now.lock().unwrap())
+    let mut v = json!(*app.manager.rollouts.now.lock().unwrap());
+    if !me().access.rules() {
+        v["nodes"].as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut).for_each(|n| drop(n.remove("people")));
+    }
+    v
 }
 
 #[derive(Deserialize)]
@@ -410,7 +429,7 @@ pub async fn start(State(app): State<App>, Json(b): Json<NewRollout>) -> Result<
     if !folder(&app).join(format!("{}.deb", crate::updates::plain(&b.version)?)).is_file() {
         return Err(Error::conflict("That package is no longer on this node: choose it again"));
     }
-    let part = |node: Option<String>, name: String| Part { node, name, stage: Stage::Waiting, ours: false, why: None };
+    let part = |node: Option<String>, name: String| Part { node, name, stage: Stage::Waiting, ours: false, why: None, people: vec![] };
     let mut nodes = vec![];
     for f in b.nodes {
         let p = app.manager.nodes.peer(&f)?;
@@ -455,6 +474,8 @@ mod tests {
         maintenance: Option<&'static str>,
         blockers: Vec<&'static str>,
         lost: bool,
+        /// What it says when the package arrives, if it does not take it.
+        refuses: Option<(u16, &'static str)>,
     }
 
     #[derive(Default)]
@@ -493,7 +514,7 @@ mod tests {
                     if seen == Some("draining") { o.maintenance = Some("ready") }
                     json!({ "ha": { "state": "ok", "data": { "node": 1, "maintenance": seen.map_or(json!({}), |p| json!({ "1": { "phase": p } })) } } })
                 }
-                "/ha/plan" => json!({ "id": "p", "blockers": o.blockers, "risks": [] }),
+                "/ha/plan" => json!({ "id": "p", "blockers": o.blockers, "risks": [], "people": [format!("db (100): somebody would lose it, from {name}")] }),
                 "/ha/maintenance" => { o.maintenance = Some("draining"); Value::Null }
                 "/ha/maintenance/1" => { o.maintenance = None; Value::Null }
                 "/updates/start" => {
@@ -506,7 +527,10 @@ mod tests {
             })
         }
         async fn send(&self, node: &Option<String>) -> std::result::Result<Value, No> {
-            self.0.lock().unwrap().nodes.get_mut(node.as_deref().unwrap_or("me")).unwrap().ready = true;
+            let mut w = self.0.lock().unwrap();
+            let o = w.nodes.get_mut(node.as_deref().unwrap_or("me")).unwrap();
+            if let Some((status, m)) = o.refuses { return Err(no(status, m)) }
+            o.ready = true;
             Ok(Value::Null)
         }
         fn allowed(&self) -> bool {
@@ -529,7 +553,7 @@ mod tests {
         let one = One { installed: "1".into(), phase: "idle".into(), ..One::default() };
         let mut w = World { nodes: ["a", "b", "me"].map(|n| (n.to_string(), one.clone())).into(), ..World::default() };
         change(&mut w);
-        let part = |n: &str| Part { node: (n != "me").then(|| n.into()), name: n.into(), stage: Stage::Waiting, ours: false, why: None };
+        let part = |n: &str| Part { node: (n != "me").then(|| n.into()), name: n.into(), stage: Stage::Waiting, ours: false, why: None, people: vec![] };
         let r = Rollout { version: "2".into(), user: "ana".into(), maintenance: true, state: How::Running, why: None, started: 0, ended: None, nodes: ["a", "b", "me"].map(part).into() };
         w.disk = Some(r.clone());
         (Fake(Mutex::new(w)), r)
@@ -542,6 +566,7 @@ mod tests {
         let w = f.0.into_inner().unwrap();
         assert!(r.state == How::Done && r.nodes.iter().all(|p| p.stage == Stage::Done && !p.ours), "{r:?}");
         assert!(w.nodes.values().all(|o| o.installed == "2" && o.maintenance.is_none()));
+        assert!(r.nodes.iter().all(|n| n.people == [format!("db (100): somebody would lose it, from {}", n.name)]), "{r:?}");
         let starts: Vec<&str> = w.log.iter().filter(|l| l.ends_with("/updates/start")).map(|l| l.split(' ').next().unwrap()).collect();
         assert_eq!(starts, ["a", "b", "me"]);
     }
@@ -558,6 +583,19 @@ mod tests {
         let (f, r) = world(|w| w.nodes.get_mut("a").unwrap().blockers = vec!["db cannot move"]);
         let r = run(&f, r).await.unwrap();
         assert!(r.nodes[0].why.as_ref().unwrap().contains("db cannot move") && f.0.into_inner().unwrap().nodes["a"].maintenance.is_none(), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn a_node_that_does_not_take_the_package_says_what_to_do() {
+        // As the first versions answer. Any other reason is told as it came.
+        for (refuses, told) in [((500, "Internal failure"), "update it once on its own page"), ((500, "there is no room"), "there is no room"), ((409, "it was signed with a key that this node does not trust"), "does not trust")] {
+            let (f, r) = world(|w| w.nodes.get_mut("a").unwrap().refuses = Some(refuses));
+            let r = run(&f, r).await.unwrap();
+            let why = r.nodes[0].why.as_deref().unwrap();
+            assert!(r.state == How::Stopped && why.contains(told) && !why.contains("Internal failure"), "{r:?}");
+            // It was not emptied for nothing, and the others were not touched.
+            assert!(f.0.into_inner().unwrap().log.is_empty());
+        }
     }
 
     #[tokio::test]

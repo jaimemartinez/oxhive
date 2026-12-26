@@ -280,10 +280,10 @@ impl Manager {
         let first = self.first.clone();
         let data = self.data.clone();
         let dirs = [Some(first.dir.clone()), first.previous(), self.second_place().filter(|s| !s.is_far()).map(|s| s.dir.clone())].into_iter().flatten().collect::<Vec<_>>();
-        let (state, free, previous, beside, drives) = blocking(move || {
+        let (state, free, previous, waits, beside, drives) = blocking(move || {
             let state = first.state();
             let beside = first.dir.starts_with(&data) || (state.0 != "absent" && same_drive(&first.dir, &data));
-            Ok((state, first.free(), first.previous(), beside, mounts::for_the_page(&dirs, &data)))
+            Ok((state, first.free(), first.previous(), first.waits(), beside, mounts::for_the_page(&dirs, &data)))
         }).await?;
         let copy = self.second_place().map(|s| {
             let mut v = self.copies.seen.lock().unwrap().clone();
@@ -293,7 +293,7 @@ impl Manager {
             v
         });
         Ok(json!({
-            "first": { "state": state.0, "message": state.1, "encrypted": self.first.encrypted(), "free": free, "beside_machines": beside, "previous": previous, "bringing": progress(&self.copies.bringing) },
+            "first": { "state": state.0, "message": state.1, "encrypted": self.first.encrypted(), "free": free, "beside_machines": beside, "previous": previous, "waits": waits.is_some(), "previous_seen": waits.is_none_or(|w| w.1), "bringing": progress(&self.copies.bringing) },
             "copy": copy,
             "drives": drives,
         }))
@@ -507,6 +507,65 @@ pub(super) mod tests {
         lab.same_disks(100, 101).await;
     }
 
+    /// Once it changed, nothing begins by itself until the ones of before are here or somebody says so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_place_waits_for_the_backups_of_before() {
+        let daily = || Policy { every_hours: Some(24), ..Default::default() };
+        let waits = async |m: &Arc<Manager>| { let r = m.repositories().await.unwrap(); (r["first"]["waits"] == true, r["first"]["previous_seen"] == true) };
+        let told = async |m: &Arc<Manager>| m.backup_notices().await.iter().any(|n| n["subject"] == "waits" && n["critical"] == true);
+        for what in ["brought", "left", "not connected", "empty"] {
+            let mut lab = Lab::new().await;
+            if what == "empty" {
+                lab.0.backups().await.unwrap();
+            } else {
+                lab.0.backup(100, false).await.unwrap();
+            }
+            if what == "not connected" {
+                unplug(&lab, "backups");
+            }
+            serve(&mut lab, Some("vault"), false);
+            let m = lab.0.clone();
+            m.set_backup_policy(daily()).unwrap();
+            create(&m, Place::First).await;
+            if what == "empty" {
+                assert!(!waits(&m).await.0 && !told(&m).await, "there was nothing to bring");
+                assert_eq!(m.due().await.unwrap(), [100]);
+                continue;
+            }
+            assert!(m.due().await.unwrap().is_empty() && told(&m).await, "{what}");
+            assert_eq!(waits(&m).await, (true, what != "not connected"));
+            // Another server does not forget it.
+            serve(&mut lab, Some("vault"), false);
+            let m = lab.0.clone();
+            assert!(m.due().await.unwrap().is_empty(), "{what}");
+            match what {
+                "brought" => {
+                    m.bring_backups().await.unwrap();
+                    assert!(m.due().await.unwrap().is_empty(), "it has one of a moment ago");
+                    assert_eq!(m.backups().await.unwrap()["items"].as_array().unwrap().len(), 1);
+                }
+                _ => {
+                    if what == "not connected" {
+                        assert!(error(m.bring_backups()).await.contains("gone for good"));
+                        assert!(m.due().await.unwrap().is_empty());
+                    }
+                    m.leave_previous().unwrap();
+                    assert_eq!(m.due().await.unwrap(), [100], "{what}");
+                }
+            }
+            assert!(!waits(&m).await.0 && !told(&m).await, "{what}");
+        }
+        // One of an earlier version, which never stopped them, goes on as it was.
+        let mut lab = Lab::new().await;
+        lab.0.backup(100, false).await.unwrap();
+        serve(&mut lab, Some("vault"), false);
+        lab.0.set_backup_policy(daily()).unwrap();
+        create(&lab.0, Place::First).await;
+        std::fs::remove_file(lab.1.join("backup-previous-waits")).unwrap();
+        assert!(lab.0.first.previous().is_some() && !waits(&lab.0).await.0);
+        assert_eq!(lab.0.due().await.unwrap(), [100]);
+    }
+
     /// Backups are ordered by the second in which they were made.
     async fn next_second() {
         tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -546,11 +605,17 @@ pub(super) mod tests {
         plug(&lab, "second");
 
         // Cancelled halfway, it goes on the next time.
-        let task = tokio::spawn({ let m = m.clone(); async move { m.copy_backups().await } });
-        while m.cancel_copies().is_err() {
-            assert!(!task.is_finished());
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        let task = {
+            // It waits here with nothing copied until it is cancelled: it may take less than the time to look at it.
+            let second = m.second_place().unwrap();
+            let _held = second.open.lock().unwrap();
+            let task = tokio::spawn({ let m = m.clone(); async move { m.copy_backups().await } });
+            while m.cancel_copies().is_err() {
+                assert!(!task.is_finished());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            task
+        };
         assert_eq!(task.await.unwrap().unwrap_err().message, CANCELLED);
         assert_eq!(states(m.backups().await.unwrap()), ["pending", "copied"]);
         m.copy_backups().await.unwrap();

@@ -1,12 +1,13 @@
 // Updates: the version of a node, a new one, and how it goes module by module. The server restarts in
 // the middle, so a silence is expected and is told as such.
 
-import { api, btn, bytes, date, h, head, openDialog, state } from "./lib.js";
+import { api, attempt, btn, bytes, date, h, head, openDialog, state } from "./lib.js";
 import { off, onLinux } from "./steps.js";
+import { lostWithoutKeeper } from "./setup.js";
 
 const UNDER_WAY = ["installing", "restarting", "undoing", "returning"];
 const STEP = { waiting: ["stopped", "Waiting"], running: ["busy", "Under way"], ok: ["running", "Done"], failed: ["failed", "Failed"] };
-const NAMES = { advice: "Capacity", files: "Files of the new version", check: "All of them, for a while", vm: "Machine manager", watch: "Alerts", cluster: "Cluster", ha: "Availability", far: "Backups of other servers", oxhive: "Supervisor", "oxhive-box": "Containers", "oxhive-net": "Networks", "oxhive-node": "Reader of the node", "oxhive-devices": "Devices for machines", "oxhive-shares": "Network drives", "oxhive-volumes": "Volumes", "oxhive-folders": "Folders of the node" };
+const NAMES = { advice: "Capacity", files: "Files of the new version", check: "All of them, for a while", vm: "Machine manager", watch: "Alerts", cluster: "Cluster", ha: "Availability", far: "Backups of other servers", oxhive: "Supervisor", "oxhive-box": "Containers", "oxhive-front": "Services of several machines", "oxhive-keeper": "How the node is set up", "oxhive-net": "Networks", "oxhive-node": "Reader of the node", "oxhive-devices": "Devices for machines", "oxhive-shares": "Network drives", "oxhive-volumes": "Volumes", "oxhive-folders": "Folders of the node" };
 
 /** The reasons begin with the name of a module, which a person knows by another one. */
 const said = (w) => (w ?? "").replace(/^[a-z-]+(?= )/, (m) => NAMES[m] ?? m);
@@ -65,10 +66,12 @@ export function updatesPage(N) {
     });
   }
   const begin = (path, body) => async () => { await api(`${N.base}/updates/${path}`, { method: "POST", body }); await again(); };
-  function install(d) {
+  async function install(d) {
+    const shared = await api(`${N.base}/networks/services`).then((v) => v.fronts.length > 0, () => false);
     const r = d.ready, stays = r.data === d.installed?.data, others = N.modules?.data?.modules?.some((m) => m.name === "ha");
     openDialog(`Update to ${r.version}`, [
       h("p", {}, "The machines go on running. The modules change one by one, and this page stops answering for some seconds."),
+      shared && h("p", {}, "The connections that are open with its services of several machines have 5 minutes to end. What is still open then is cut. New ones do not notice."),
       others && h("p", {}, "This node protects machines with high availability. Put it in maintenance first, so that none depends on it meanwhile."),
       h("p", {}, stays ? `If one of them does not work, ${d.installed.version} is put back by itself.` : `Version ${r.version} changes the format of the data, and ${d.installed?.version} could not read it: there is no way back, not even if something does not work. Make a backup of the node first.`)],
     stays ? "Update" : "Update without a way back", begin("start", { version: r.version, no_return: !stays }), { danger: !stays });
@@ -77,14 +80,19 @@ export function updatesPage(N) {
   const others = () => (N.base ? [] : (N.nodes?.nodes ?? []).filter((n) => n.address));
   function installAll(d) {
     const v = d.ready.version, pick = others().map((n) => h("label", { class: "check" }, h("input", { type: "checkbox", name: "node", value: n.fingerprint, checked: true }), h("span", {}, n.name)));
+    const losing = h("div", {}, h("p", { class: "muted" }, "Asking each node who would lose some machine…"));
     openDialog(`Update several nodes to ${v}`, [
       h("p", {}, "One after another, this one last. It stops at the first one that does not go well, and those after it are not touched. Before the first one, all of them are looked at."),
       h("fieldset", {}, h("legend", {}, "Nodes"), pick, h("label", { class: "check" }, h("input", { type: "checkbox", checked: true, disabled: true }), h("span", {}, "This node, the last one"))),
       h("label", { class: "check" }, h("input", { type: "checkbox", name: "maintenance", checked: true }), h("span", {}, "Empty each node first, where there is high availability. Its machines move to the others and do not come back by themselves.")),
+      losing,
     ], "Update the nodes", async (f) => {
       await api("/updates/nodes", { method: "POST", body: { version: v, nodes: f.getAll("node"), maintenance: f.has("maintenance") } });
       await again();
     }, { wide: true });
+    Promise.all([...others(), { name: "This node" }].map((n) => api(`${n.fingerprint ? `/at/${n.fingerprint}` : ""}/ha/plan`, { method: "POST" })
+      .then((p) => p.people ?? ["Its Oxhive is older and does not say who would lose a machine"], (e) => [`It is not known who would lose a machine. ${e.message}`]).then((l) => l.map((x) => h("li", {}, `${n.name}: ${x}.`)))))
+      .then((l) => losing.replaceChildren(...(l.flat().length ? [h("p", {}, "Who has a machine is written in each node. If they are emptied as they are now:"), h("ul", { class: "notes" }, l.flat())] : [h("p", { class: "muted" }, "As they are now, nobody would lose a machine by emptying them.")])));
   }
   const STAGE = { waiting: ["stopped", "Waiting"], sending: ["busy", "Receiving the package"], emptying: ["busy", "Moving its machines away"], updating: ["busy", "Updating"], ending: ["busy", "Ending its maintenance"], done: ["running", "Done"], failed: ["failed", "Did not go well"] };
   function several(r) {
@@ -93,20 +101,33 @@ export function updatesPage(N) {
     const title = { running: `Updating the nodes to ${r.version}`, stopping: "Stopping after the node that is being updated", stopped: `The update of the nodes to ${r.version} stopped`, done: `All the nodes have ${r.version}` }[r.state];
     return h("div", {}, h("h2", {}, title), h("p", { class: "muted" }, on ? `${r.user} began it. It goes on even if you close this page.` : `Ended ${date(r.ended)}`),
       r.why && h("ul", { class: "notes" }, h("li", { class: r.nodes.some((n) => n.stage === "failed") ? "bad" : "" }, `${r.why}.`)),
-      h("dl", { class: "facts" }, r.nodes.map((n) => h("div", {}, h("dt", {}, n.name), h("dd", {}, state(...(STAGE[n.stage] ?? STAGE.waiting)), n.why && h("p", {}, `${n.why}.`))))),
+      h("dl", { class: "facts" }, r.nodes.map((n) => h("div", {}, h("dt", {}, n.name), h("dd", {}, state(...(STAGE[n.stage] ?? STAGE.waiting)), n.why && h("p", {}, `${n.why}.`), n.people?.length > 0 && h("p", {}, `When it was emptied: ${n.people.join(". ")}.`))))),
       r.state === "running" && h("div", { class: "line" }, btn("Stop after this node", () => api("/updates/nodes", { method: "DELETE" }).then(again, (e) => openDialog("It could not be stopped", h("p", {}, e.message), "Close", () => {}, { only: true })))));
   }
   /** What the version before would not read, if it can be known. */
   function lost(version, u) {
     if (!u) return null;
-    return [asleep(version, u.suspended ?? []), unknown(version, u)].flat();
+    const names = (l) => h("ul", {}, l.map((m) => h("li", {}, `${m.name} (${m.id})`)));
+    return [asleep(version, u.suspended ?? []), leaving(version, u.exits), copied(version, u.copied ?? []), unread(version, u), u.plainer?.length > 0 && [h("p", {}, `Some limits or guarantees that ${version} does not know would not count there, and would have to be chosen again:`), names(u.plainer)],
+      u.held?.length > 0 && [h("p", {}, "These go on running, but could not move to another node until they are switched off and started again, because they give their free memory back:"), names(u.held)]].flat(2).filter(Boolean);
   }
+  // Nothing said is not the same as none.
+  const leaving = (version, l) => (l === null ? h("p", {}, `It is not known whether there are rules for what may leave the machines, because the network service does not answer. Version ${version} would not apply them.`)
+    : l?.length ? [h("p", {}, `Version ${version} does not know the rules for what may leave the machines. The networks would go on working, and the machines could begin anything. If the networks are changed there, these rules are lost:`), h("ul", {}, l.map((r) => h("li", {}, r)))] : []);
   const asleep = (version, l) => (l.length ? [h("p", {}, `${l.length === 1 ? "This machine is suspended, and" : "These machines are suspended, and"} version ${version} does not know what that is. It would start ${l.length === 1 ? "it from its disks, and its" : "them from their disks, and their"} memory could not be used any more. Resume ${l.length === 1 ? "it" : "them"} first:`), h("ul", {}, l.map((m) => h("li", {}, `${m.name} (${m.id})`)))] : []);
-  function unknown(version, u) {
+  const copied = (version, l) => (l.length ? [h("p", {}, `Version ${version} does not know what a copy of a machine that was running is. It would not start those that still share their disks, it would let the original be deleted, and it would connect those that still pass for it. Separate them, connect them or delete them first:`), h("ul", {}, l.map((m) => h("li", {}, `${m.name} (${m.id})`)))] : []);
+  function unread(version, u) {
     if (!u.known) return h("p", {}, `Version ${version} does not say which settings of a machine it understands, so it cannot be known here. If a machine has one that is newer than it, the page may not open there until a version that knows it is back. The machines would go on running.`);
     if (!u.machines.length) return h("p", {}, `Version ${version} can read all the machines of this node.`);
     return [h("p", {}, `Version ${version} would not read ${u.machines.length === 1 ? "this machine" : "these machines"}, because of settings that are newer than it. What runs goes on running, but it could not be changed, started or backed up there until a newer version is back:`),
       h("ul", {}, u.machines.map((m) => h("li", {}, `${m.name} (${m.id})`, m.suspended && h("small", {}, "It is also suspended, which that version does not know either. Its memory waits with it, and it goes on once a newer version is back"))))];
+  }
+  /** The services of several machines that it does not know of. They are kept, and only stop. */
+  function stopping(version, u) {
+    if (!u || u.services?.length === 0) return null;
+    if (!u.services) return h("p", {}, `If this node gives services of several machines, they may stop with version ${version}. Which ones cannot be known now, because the network module does not answer.`);
+    return [h("p", {}, `Version ${version} does not give services of several machines. ${u.services.length === 1 ? "This one stops" : "These stop"}, and ${u.services.length === 1 ? "comes" : "come"} back with a version that does. The networks and their rules go on as they are:`),
+      h("ul", {}, u.services.map((s) => h("li", {}, s)))];
   }
   /** What the roles would not give there. */
   function less(version, u) {
@@ -114,7 +135,7 @@ export function updatesPage(N) {
     return [h("p", {}, `Version ${version} does not know something that these roles give, so nobody would have it there. The rest of each role stays. It comes back with a newer version, if no group, role or tag that gives access is changed meanwhile:`),
       h("ul", {}, u.roles.map((r) => h("li", {}, `${r.role}: ${r.permissions.join("; ")}`)))];
   }
-  const back = (d) => openDialog(`Return to ${d.previous.version}`, [lost(d.previous.version, N.updates.unread_by_previous), less(d.previous.version, N.updates.unread_by_previous), h("p", {}, `It is changed in the same way, module by module. The machines go on running, and ${d.installed.version} has to be uploaded again to have it back.`)].flat(), "Return", begin("back", { version: d.previous.version }));
+  const back = async (d) => openDialog(`Return to ${d.previous.version}`, [lost(d.previous.version, N.updates.unread_by_previous), stopping(d.previous.version, N.updates.unread_by_previous), less(d.previous.version, N.updates.unread_by_previous), await lostWithoutKeeper(N, d.previous.version), h("p", {}, `It is changed in the same way, module by module. The machines go on running, and ${d.installed.version} has to be uploaded again to have it back.`)].flat().filter(Boolean), "Return", begin("back", { version: d.previous.version }));
 
   function result(j) {
     const to = j.to?.version, from = j.from?.version;
@@ -150,7 +171,7 @@ export function updatesPage(N) {
       !busy && d.keys === 0 && h("ul", { class: "notes" }, h("li", {}, "This node trusts no key yet, so it cannot know who made a package, and it takes none. The key comes with the package of whoever publishes Oxhive; a key of your own goes in /etc/oxhive/update-keys.")),
       !busy && d.ready && h("div", {}, h("h2", {}, `Version ${d.ready.version} is ready`), h("p", { class: "muted" }, "It is signed by a key that this node trusts, and this system has what it needs."),
         h("div", { class: "line" }, btn("Update this node…", () => install(d), "primary"), others().length > 0 && d.ready.data === d.installed?.data && btn("Update several nodes…", () => installAll(d)), btn("Discard", () => api(`${N.base}/updates/package`, { method: "DELETE" }).then(again, (e) => openDialog("It could not be discarded", h("p", {}, e.message), "Close", () => {}, { only: true }))))),
-      !busy && h("div", { class: "line" }, btn("Choose a new version…", choose, "", { disabled: d.keys === 0 }), d.previous && btn(`Return to ${d.previous.version}…`, () => back(d))),
+      !busy && h("div", { class: "line" }, btn("Choose a new version…", choose, "", { disabled: d.keys === 0 }), d.previous && btn(`Return to ${d.previous.version}…`, () => attempt(back(d)))),
       !busy && d.no_return && h("p", { class: "muted" }, `There is no way back to ${d.job.from?.version}: ${d.no_return}.`),
       several(all), ...(job(d, v.silent) ?? [])].filter(Boolean));
   }

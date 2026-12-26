@@ -1,3 +1,8 @@
+#[cfg(not(test))]
+#[macro_use]
+#[path = "shared/say.rs"]
+mod say;
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use oxhive_supervisor::{config::Config, http, supervisor::{State, Supervisor}};

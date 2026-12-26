@@ -1,6 +1,11 @@
+#[cfg(not(test))]
+#[macro_use]
+#[path = "../../oxhive-supervisor/src/shared/say.rs"]
+mod say;
+
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
-use oxhive_ha::{api, core::Core, driver::HttpDriver, model::Settings, runner::Ha, shared::HttpShared};
+use oxhive_ha::{api, core::Core, driver::HttpDriver, later, model::Settings, runner::Ha, shared::HttpShared};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -91,7 +96,7 @@ fn token(path: &Path) -> Result<String> {
     let mut b = [0u8; 32];
     getrandom::fill(&mut b).map_err(|_| anyhow::anyhow!("the system provides no random numbers"))?;
     let t: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    write_private(path, t.as_bytes())?;
+    later::write(path.into(), t.clone().into(), write_private);
     Ok(t)
 }
 
@@ -134,7 +139,7 @@ async fn main() -> Result<()> {
     // Before anything that waits for the disk: its machines may have only seconds left.
     let decisions = tokio::spawn(ha.clone().run());
     let file = dir.join("api.addr");
-    tokio::task::spawn_blocking(move || write_private(&file, addr.to_string().as_bytes())).await??;
+    tokio::task::spawn_blocking(move || later::write(file, addr.to_string().into(), write_private)).await?;
     println!("High availability at http://{addr}");
     let server = tokio::spawn(axum::serve(listener, api::router(ha, &token)).into_future());
     // Nothing to tidy up: the machines go on until their deadline, and the next process renews it.

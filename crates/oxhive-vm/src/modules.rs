@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-const MAX_REPLY: u64 = 1 << 20;
+const MAX_REPLY: u64 = 8 << 20;
 
 pub struct Modules {
     /// Data folder of `oxhive-cluster`, with its `api.addr` and `api.token`.
@@ -98,6 +98,28 @@ impl Modules {
             Some(Err(e)) => json!({ "state": "error", "message": format!("{e:#}") }),
             Some(Ok((addr, token))) => outcome(call(addr, "GET", "/v1/cluster", &token, "", Duration::from_secs(2)).await),
         }
+    }
+
+    /// The same, with the documents that its modules share.
+    pub async fn shared(&self) -> Value {
+        match self.cluster_access().await {
+            None => json!({ "state": "absent" }),
+            Some(Err(e)) => json!({ "state": "error", "message": format!("{e:#}") }),
+            Some(Ok((addr, token))) => outcome(call(addr, "GET", "/v1/state", &token, "", Duration::from_secs(3)).await),
+        }
+    }
+
+    /// Whether a majority answers this node now. What the status says is of some moment ago, so the cluster is asked
+    /// to delete something that does not exist: it is only answered once most of them wrote it down, and it leaves nothing.
+    pub async fn decides(&self, limit: Duration) -> bool {
+        let Some(Ok((addr, token))) = self.cluster_access().await else { return false };
+        call(addr, "PUT", "/v1/records/way-check", &token, r#"{"expect":0}"#, limit).await.is_ok_and(|(status, _)| status == 200)
+    }
+
+    /// Of all the nodes in it. `None` if there is none or it does not answer.
+    pub async fn cluster_names(&self) -> Option<Vec<String>> {
+        let v = self.cluster().await;
+        Some(v["data"]["nodes"].as_array()?.iter().filter_map(|n| n["name"].as_str().map(Into::into)).collect())
     }
 
     pub async fn supervisor(&self) -> Value {

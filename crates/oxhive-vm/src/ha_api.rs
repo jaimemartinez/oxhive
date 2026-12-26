@@ -7,6 +7,7 @@ use crate::audit::{Actor, Doing};
 use crate::error::{Error, Result};
 use crate::guard;
 use crate::modules::{call, outcome};
+use crate::users_api::me;
 use anyhow::Context;
 use axum::{
     Json, Router,
@@ -108,7 +109,10 @@ async fn obey(app: App, id: u32, what: String, o: HaOrder) -> std::result::Resul
             app.tasks.spawn("start by high availability", Some(id), "oxhive", async move {
                 let r = manager.ha_start(id, &o.identity, epoch, until).await;
                 let _ = tx.send(r.as_ref().map(|_| ()).map_err(|e| No(e.status, e.message.clone())));
-                r
+                match r {
+                    Ok(brought) => Ok(manager.tell_brought(id, brought).await),
+                    Err(e) => Err(e),
+                }
             });
             rx.await.map_err(|_| No(StatusCode::INTERNAL_SERVER_ERROR, "it failed halfway".into()))??;
         }
@@ -158,15 +162,30 @@ fn access(app: &App) -> Option<anyhow::Result<(SocketAddr, String)>> {
     })())
 }
 
+/// Whether this node is in maintenance, or being emptied for it. If neither the cluster nor high
+/// availability answers, nobody can have asked for it now.
+pub(crate) async fn emptying(app: &App) -> bool {
+    let cluster = app.modules.cluster().await;
+    let me = &cluster["data"]["id"];
+    if !me.is_null() && cluster["data"]["nodes"].as_array().is_some_and(|l| l.iter().any(|n| n["id"] == *me && n["maintenance"] == true)) {
+        return true;
+    }
+    let Some(Ok((addr, token))) = access(app) else { return false };
+    let ha = outcome(call(addr, "GET", "/v1/ha", &token, "", Duration::from_secs(2)).await);
+    let d = &ha["data"];
+    d["node"].as_u64().is_some_and(|id| !d["maintenance"][id.to_string()].is_null())
+}
+
+pub async fn state(app: &App) -> Value {
+    match access(app) {
+        None => json!({ "state": "absent" }),
+        Some(Err(e)) => json!({ "state": "error", "message": format!("{e:#}") }),
+        Some(Ok((addr, token))) => outcome(call(addr, "GET", "/v1/ha", &token, "", Duration::from_secs(2)).await),
+    }
+}
+
 async fn status(State(app): State<App>) -> Json<Value> {
-    let ha = async {
-        match access(&app) {
-            None => json!({ "state": "absent" }),
-            Some(Err(e)) => json!({ "state": "error", "message": format!("{e:#}") }),
-            Some(Ok((addr, token))) => outcome(call(addr, "GET", "/v1/ha", &token, "", Duration::from_secs(2)).await),
-        }
-    };
-    let (ha, here) = tokio::join!(ha, app.manager.sharing());
+    let (ha, here) = tokio::join!(state(&app), app.manager.sharing());
     let missing = if guard::available() { Value::Null } else { json!(guard::MISSING) };
     let containers: Vec<_> = app.manager.running_boxes().into_iter().map(|(id, name)| json!({ "id": id, "name": name })).collect();
     Json(json!({ "ha": ha, "here": here, "missing": missing, "containers": containers }))
@@ -192,7 +211,35 @@ async fn plan(State(app): State<App>) -> Result<Json<Value>> {
         }
         v["id"] = json!(format!("{}{}", v["id"].as_str().unwrap_or_default(), staying(&stay)));
     }
+    let (less, left) = what_is_lost(&app, &v).await;
+    // Apart too, for whoever updates several nodes.
+    v["people"] = json!(left);
+    if let Some(l) = v["warnings"].as_array_mut() {
+        l.extend(left.into_iter().chain(less).map(Value::from));
+    }
     Ok(Json(v))
+}
+
+/// Which machines of a plan would have fewer backups or snapshots where they go, and who would lose them. `oxhive-ha`
+/// does not know of that, and it prevents nothing.
+async fn what_is_lost(app: &App, plan: &Value) -> (Vec<String>, Vec<String>) {
+    let steps: Vec<(u32, u64)> = plan["steps"].as_array().into_iter().flatten().filter_map(|s| Some((u32::try_from(s["id"].as_u64()?).ok()?, s["to"].as_u64()?))).collect();
+    if steps.is_empty() {
+        return Default::default();
+    }
+    let Ok(ha) = ask(app, "GET", "/v1/ha", None).await else { return Default::default() };
+    let names = me().access.rules();
+    let name = |id: u64| ha["nodes"].as_array().into_iter().flatten().find(|n| n["id"] == id).and_then(|n| n["name"].as_str()).map(String::from);
+    let look = steps.into_iter().filter_map(|(id, to)| Some((id, name(to)?))).map(|(id, to)| async move {
+        let limit = Duration::from_secs(10);
+        let left = async {
+            let said = tokio::time::timeout(limit, app.manager.left_there(id, &to, names)).await;
+            said.unwrap_or_else(|_| Some(format!("Machine {id}: it is not known who would lose it on {to}, which does not answer in time")))
+        };
+        tokio::join!(tokio::time::timeout(limit, app.manager.rules_there(id, &to)), left)
+    });
+    let (less, left): (Vec<_>, Vec<_>) = futures_util::future::join_all(look).await.into_iter().map(|(l, p)| (l.unwrap_or_default(), p)).unzip();
+    (less.concat(), left.into_iter().flatten().collect())
 }
 
 /// Goes at the end of the identifier of a plan, which is only good while they are the same.

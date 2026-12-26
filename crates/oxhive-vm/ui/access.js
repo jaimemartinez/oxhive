@@ -1,7 +1,7 @@
 // Roles of one's own, groups of people, what is given to each one, and why somebody can do something.
 // Nothing is saved without showing first who gains and who loses what.
 
-import { api, ask, attempt, btn, field, h, icon, openDialog, select, state } from "./lib.js";
+import { api, ask, attempt, btn, date, field, h, icon, openDialog, select, state } from "./lib.js";
 import { menuButton, table } from "./widgets.js";
 import { projectsPanel } from "./projects.js";
 import { guests } from "./users.js";
@@ -37,8 +37,8 @@ async function choices(S) {
 let lists = 0;
 /** A list of roles, each over something. `value()` is what the API takes. */
 function grantsField(all, vms, there, initial) {
-  const rows = h("div", { class: "fields given" }), tags = [...new Set([...vms.flatMap((v) => v.settings.tags ?? []), ...Object.keys(all.projects ?? {})])].sort();
-  const kinds = [["all", "Everything"], ["machines", "Some machines"], ["tag", "Machines with a tag"], ["network", "A network"], ["location", "A storage location"]];
+  const rows = h("div", { class: "fields given" }), tags = [...new Set([...vms.flatMap((v) => v.tags ?? v.settings.tags ?? []), ...Object.keys(all.projects ?? {})])].sort();
+  const kinds = [["all", "Everything"], ["machines", "Some machines"], ["tag", "Machines and containers with a tag"], ["network", "A network"], ["location", "A storage location"]];
   const list = [];
   const add = (g) => {
     const role = select("Role", "", all.roles.map((r) => [r.name, roleName(r.name)]), g.role), kind = select("Over", "", kinds, g.on.kind), target = h("div");
@@ -113,7 +113,7 @@ export async function review(change, vms, save, danger) {
     p.rules === true && h("li", {}, "Becomes an administrator of everything, who also decides what others may do"),
     p.rules === false && h("li", {}, "Is no longer an administrator of everything"),
     sideText(p.gains, all.permissions, vms, "Gains"), sideText(p.loses, all.permissions, vms, "Loses"))));
-  const tags = seen.tags.map((t) => muted(`The tag ${t.tag} ${change.project ? "begins to have limits" : "begins to give access"}. It counts for ${t.machines.length ? several(t.machines.map((id) => machineName(vms, id))) : "no machine yet"}. Later ones count when an administrator puts the tag.`));
+  const tags = seen.tags.map((t) => muted(`The tag ${t.tag} ${change.project ? "begins to have limits" : "begins to give access"}. It counts for ${[...t.machines.map((id) => machineName(vms, id)), ...(t.volumes ?? []).map((v) => `volume ${v}`)].length ? several([...t.machines.map((id) => machineName(vms, id)), ...(t.volumes ?? []).map((v) => `volume ${v}`)]) : "nothing yet"}. Later ones count when an administrator puts the tag.`));
   await new Promise((done, back) => {
     let saved = false;
     const d = openDialog("What changes", [people.length ? people : h("p", {}, "Nobody gains or loses anything now."), tags], danger ?? "Save", async () => { await save(seen.seen); saved = true; },
@@ -235,24 +235,41 @@ export function rolesPage(S) {
     empty: () => h("p", {}, "No roles"),
   });
 
+  // Which machine is in for which tag, and who said so, also if it was on another node.
+  const accepted = table({
+    label: "Machines accepted by tag", id: (a) => `${a.tag} ${a.machine}`,
+    columns: [
+      { id: "tag", label: "Tag", value: (a) => a.tag },
+      { id: "machine", label: "Machine", value: (a) => machineName(guests(S), a.machine) },
+      { id: "by", label: "Accepted", value: (a) => `Accepted in ${a.node}${a.by ? ` by ${a.by}` : ""}` },
+      { id: "at", label: "When", hide: "medium", value: (a) => a.at, cell: (a) => date(a.at) },
+    ],
+    empty: () => h("p", {}, "No machine has been accepted for a tag that gives access"),
+  });
+
   function draw(damaged) {
-    const waiting = all.tags.filter((t) => t.waiting.length);
+    const names = (ids, volumes) => several([...ids.map((id) => machineName(guests(S), id)), ...(volumes ?? []).map((v) => `volume ${v}`)]);
+    const waiting = all.tags.filter((t) => t.waiting.length || t.volumes_waiting?.length), missing = all.tags.filter((t) => t.missing?.containers.length || t.missing?.volumes.length);
     notes.replaceChildren(...(damaged ? [h("li", { class: "bad" }, "The file with the groups and roles (access.json) cannot be read, so they give nothing now. Repair it or bring it back from a copy, and restart.")] : []),
       ...(all.lost ?? []).map((l) => h("li", { class: "bad" }, `The role ${l.role} no longer gives this: ${l.permissions.join("; ")}. An earlier version of Oxhive, or somebody by hand, changed the file with the groups and roles, so it is not known whether it is still the same role. Edit it and save it with what it has to give.`)),
       ...(all.lost_unread ? [h("li", { class: "bad" }, "The file with the newer permissions of the roles (access-later.json) could not be read, so no role gives them. Look at your roles and save them with what they have to give.")] : []),
-      ...waiting.map((t) => h("li", {}, `The tag ${t.tag} gives access, but nobody has accepted it yet for ${several(t.waiting.map((id) => machineName(guests(S), id)))}. `,
-        h("div", { class: "line" }, btn("Give access…", () => ask(`Give access by the tag ${t.tag}`, `Whoever has a role over that tag will have it over ${several(t.waiting.map((id) => machineName(guests(S), id)))}.`, "Give access", async () => { await api("/access/tags", { method: "POST", body: { tag: t.tag, machines: t.waiting } }); await load(); }), "plain")))));
+      ...waiting.map((t) => h("li", {}, `The tag ${t.tag} gives access, but nobody has accepted it yet for ${names(t.waiting, t.volumes_waiting)}. `,
+        h("div", { class: "line" }, btn("Give access…", () => ask(`Give access by the tag ${t.tag}`, `Whoever has a role over that tag will have it over ${names(t.waiting, [])}.${t.volumes_waiting?.length ? " The volumes give nothing to anybody: they count in the limits of a project." : ""}`, "Give access", async () => { await api("/access/tags", { method: "POST", body: { tag: t.tag, machines: t.waiting, volumes: t.volumes_waiting ?? [] } }); await load(); }), "plain")))),
+      ...missing.map((t) => h("li", {}, `The node no longer has ${several([...t.missing.containers.map((id) => `container ${id}`), ...t.missing.volumes.map((v) => `volume ${v}`)])}, which counted for the tag ${t.tag}. They may come back, so what that project has is not known and nothing of it grows. `,
+        h("div", { class: "line" }, btn("Forget them…", () => ask(`Forget what the tag ${t.tag} had`, "They stop counting. If one of them comes back with that tag, somebody has to accept it again.", "Forget them", async () => { await api("/access/tags/forget", { method: "POST", body: { tag: t.tag } }); await load(); }), "plain")))));
     const operator = all.roles.find((r) => r.name === "operator");
     hint.replaceChildren(...(all.roles.some((r) => !r.built_in) || !operator ? [] : ["A role of your own gives exactly what somebody needs, for example only the console and the power. ", btn("Make one from Operator…", () => role(operator, true), "plain")]));
     groups.set(Object.entries(all.groups).map(([name, g]) => ({ name, ...g })));
     roles.set(all.roles);
+    accepted.set(all.tags.flatMap((t) => (t.accepted ?? []).map((a) => ({ tag: t.tag, ...a }))));
   }
   let first = true;
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Roles and groups"), muted("What is given to several people, or over tags, networks and storage locations")),
       h("div", { class: "tools" }, btn([icon("search"), "Who can do what?"], () => attempt(why(S))), btn([icon("plus"), "New group"], () => attempt(group()), "primary"))), notes,
       h("div", { class: "bar" }, h("h2", {}, "Groups")), groups.el,
-      h("div", { class: "bar" }, h("h2", {}, "Roles"), h("span", { class: "grow" }), btn("New role", () => role())), hint, roles.el, ...projects.el],
+      h("div", { class: "bar" }, h("h2", {}, "Roles"), h("span", { class: "grow" }), btn("New role", () => role())), hint, roles.el,
+      h("div", { class: "bar" }, h("h2", {}, "Machines accepted by tag")), accepted.el, ...projects.el],
     async update() { if (first) { first = false; await load(); } },
   };
 }

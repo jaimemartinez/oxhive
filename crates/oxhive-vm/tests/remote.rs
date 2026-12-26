@@ -32,6 +32,9 @@ use tower::ServiceExt;
 
 mod common;
 use common::{Frame, Socket, served};
+#[cfg(unix)]
+#[path = "common/keeper.rs"]
+mod keeper;
 
 const PASSWORD: &str = "only for these tests";
 
@@ -62,7 +65,9 @@ impl Node {
         let manager = Manager::with_backups(data.clone(), places, Tools::find(None).expect("these tests need QEMU installed"), vec!["tcg".into()]).unwrap();
         let tasks = Arc::new(Tasks::load(data.join("tasks.jsonl")));
         let modules = Modules { cluster_dir: data.join("cluster"), supervisor: SocketAddr::from(([127, 0, 0, 1], 1)) };
-        let app = api::router(api::App { manager: manager.clone(), tasks: tasks.clone(), auth: Arc::new(auth), modules: Arc::new(modules) });
+        let all = api::App { manager: manager.clone(), tasks: tasks.clone(), auth: Arc::new(auth), modules: Arc::new(modules) };
+        let app = api::router(all.clone());
+        oxhive_vm::open_rollouts(&all, app.clone());
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = l.local_addr().unwrap().to_string();
         tokio::spawn(manager.clone().serve_nodes(l, tasks));
@@ -173,7 +178,7 @@ async fn two(role: Option<Role>) -> (Node, Node, String) {
 
 fn url(path: &str) -> String {
     // Nothing that exists, but with the shape of the route.
-    path.replace("{id}", if path.starts_with("/containers/") { "1000001" } else { "100" }).replace("{index}", "0").replace("{slot}", "9").replace("{volume}", "0").replace("{action}", "none").replace("{node}", "none").replace("{*path}", "vms").replace(['{', '}'], "")
+    path.replace("{id}", if path.starts_with("/containers/") { "1000001" } else { "100" }).replace("{index}", "0").replace("{slot}", "9").replace("{volume}", "0").replace("{action}", "none").replace("{rule}", "none").replace("{request}", "none").replace("{node}", "none").replace("{*path}", "vms").replace(['{', '}'], "")
 }
 
 /// What each role granted to a node lets through, over the whole table.
@@ -188,19 +193,28 @@ async fn a_node_reaches_only_what_its_role_allows() {
         ("POST", "/nodes") | (_, "/nodes/listen" | "/nodes/{fingerprint}" | "/nodes/{fingerprint}/manage") => "nnn",
         (_, "/updates/nodes") => "nnn",
         ("GET", "/vms/{id}/screen" | "/vms/{id}/console" | "/vms/{id}/serial" | "/backups/{backup}/trial/screen") => "nyy",
-        ("GET", "/containers/systems") | (_, "/containers/{id}/copy") => "nny",
+        ("GET", "/containers/systems") | (_, "/containers/{id}/copy" | "/containers/{id}/tags" | "/containers/{id}/groups/forget") => "nny",
         (_, p) if p.starts_with("/containers/{id}/") && p != "/containers/{id}/metrics" => "nyy",
+        (_, "/backups/{backup}/earlier") => "nny",
         ("GET", p) if p.starts_with("/backups/{backup}/files") => "nyy",
         (_, "/vms/{id}/looks") => "nyy",
         (_, "/vms/{id}/folders") => "nny",
         (_, "/vms/{id}/looks/accept" | "/vms/{id}/backups/claim" | "/vms/{id}/connect" | "/backups/{backup}/put-back" | "/vms/{id}/restored/keep" | "/vms/{id}/restored/back") => "nny",
         (_, p) if p.starts_with("/vms/{id}/export") => "nny",
-        ("GET", "/imports" | "/https" | "/audit" | "/audit/verify" | "/audit/export" | "/storage/pools" | "/logs" | "/logs/report" | "/updates" | "/downloads" | "/devices" | "/shares") => "nny",
-        ("GET", _) | (_, "/networks/explain" | "/advice/what-if") => "yyy",
+        (_, p) if p.starts_with("/networks/captures") || p.starts_with("/networks/seen") || p.starts_with("/networks/drafts") || p == "/networks/past" => "nny",
+        ("GET", "/imports" | "/https" | "/audit" | "/audit/verify" | "/audit/export" | "/storage/pools" | "/logs" | "/logs/report" | "/setup" | "/updates" | "/downloads" | "/devices" | "/shares") => "nny",
+        // Only a person of this node tries a rule.
+        ("POST", "/actions/{rule}/try") => "nnn",
+        (m, p) if m != "GET" && p.starts_with("/catalogue") => "nnn",
+        // Only people of that node ask and approve, whatever is granted to this one. The price is only read.
+        (m, p) if m != "GET" && p.starts_with("/requests") && p != "/requests/price" => "nnn",
+        (m, p) if m != "GET" && (p.starts_with("/actions") || p == "/requests/price") => "nyy",
+        ("GET", _) | (_, "/networks/explain" | "/networks/follow" | "/advice/what-if") => "yyy",
+        (_, "/alerts/destinations" | "/alerts/destinations/{name}" | "/alerts/destinations/{name}/everyone") => "nnn",
         (_, "/alerts/destinations/{name}/test") => "nny",
         (_, "/advice/settings") => "nny",
         (_, p) if p.starts_with("/alerts/") || p.starts_with("/advice/") => "nyy",
-        (_, "/vms/{id}/clone" | "/vms/{id}/clone/cancel" | "/vms/{id}/template" | "/vms/{id}/guest" | "/vms/{id}/security" | "/vms/{id}/devices" | "/vms/{id}/devices/{slot}" | "/vms/{id}/disks" | "/vms/{id}/disks/{index}/resize" | "/vms/{id}/disks/{index}/move" | "/vms/{id}/disks/{index}/bus" | "/vms/{id}/disks/{index}/detach" | "/vms/{id}/detached/{index}/attach" | "/vms/{id}/detached/{index}" | "/vms/{id}/changes/check" | "/vms/{id}/disc" | "/vms/{id}/move/cancel") => "nny",
+        (_, "/vms/{id}/clone" | "/vms/{id}/clone/cancel" | "/vms/{id}/copies" | "/vms/{id}/copies/separate" | "/vms/{id}/separate" | "/vms/{id}/template" | "/vms/{id}/guest" | "/vms/{id}/security" | "/vms/{id}/devices" | "/vms/{id}/devices/{slot}" | "/vms/{id}/disks" | "/vms/{id}/disks/{index}/resize" | "/vms/{id}/disks/{index}/move" | "/vms/{id}/disks/{index}/bus" | "/vms/{id}/disks/{index}/detach" | "/vms/{id}/detached/{index}/attach" | "/vms/{id}/detached/{index}" | "/vms/{id}/changes/check" | "/vms/{id}/disc" | "/vms/{id}/move/cancel") => "nny",
         (_, p) if p.starts_with("/vms/{id}/migrate") => "nny",
         (_, p) if p.starts_with("/vms/{id}/snapshot-rule") || p.starts_with("/vms/{id}/backups/policy") || p == "/vms/{id}/replica" || p == "/vms/{id}/start-anyway" => "nny",
         (_, p) if p.starts_with("/vms/{id}/") => "nyy",
@@ -220,7 +234,7 @@ async fn a_node_reaches_only_what_its_role_allows() {
             got.push(if status == 403 { 'n' } else { 'y' });
         }
         assert_eq!(got, expected(method, path), "{method} {path}");
-        if matches!(need, Need::Users | Need::Session | Need::Here(_)) {
+        if matches!(need, Need::Users | Need::Session | Need::Person(_) | Need::Here(_)) {
             assert_eq!(got, "nnn", "{method} {path}");
         }
     }
@@ -782,6 +796,94 @@ async fn uploads_go_through_without_being_kept() {
     assert!(taken.load(SeqCst) < 32, "{} MiB kept", taken.load(SeqCst));
 }
 
+/// The service that updates a node, for whoever asks it: it keeps what it is sent, and says that it installs it.
+#[cfg(unix)]
+struct Updater {
+    installed: String,
+    ready: Option<String>,
+    package: Vec<u8>,
+    log: Vec<String>,
+}
+
+#[cfg(unix)]
+fn updater(n: &Node) -> Arc<std::sync::Mutex<Updater>> {
+    use oxhive_update::proto::{Ask, Fault, Job, Phase, Release, Status};
+    use std::io::{BufRead, Read, Write};
+    let (socket, new) = (n.data.join("update.sock"), "2.0.0");
+    let release = |v: &str| Release { version: v.into(), data: 1, ..Default::default() };
+    let u = Arc::new(std::sync::Mutex::new(Updater { installed: "1.0.0".into(), ready: None, package: vec![], log: vec![] }));
+    let l = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    n.manager.use_update_service(socket);
+    let kept = u.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let mut read = std::io::BufReader::new(s.try_clone().unwrap());
+            let (mut line, mut package) = (String::new(), vec![]);
+            read.read_line(&mut line).unwrap();
+            read.read_to_end(&mut package).unwrap();
+            let mut u = kept.lock().unwrap();
+            let said = match serde_json::from_str(&line).unwrap() {
+                Ask::Status {} => {
+                    let job = Job { phase: if u.installed == new { Phase::Done } else { Phase::Idle }, ..Default::default() };
+                    json!(Ok::<_, Fault>(Status { installed: Some(release(&u.installed)), ready: u.ready.as_deref().map(release), previous: None, no_return: None, keys: 1, job }))
+                }
+                Ask::Put { size, signature } if size == package.len() as u64 => {
+                    u.log.push(format!("put {signature}"));
+                    (u.package, u.ready) = (package, Some(new.into()));
+                    json!(Ok::<_, Fault>(release(new)))
+                }
+                Ask::Put { .. } => json!(Err::<Release, _>(Fault::Refused("the package did not arrive whole".into()))),
+                Ask::Start { version, .. } => {
+                    u.log.push(format!("start {version}"));
+                    (u.installed, u.ready) = (version, None);
+                    json!(Ok::<_, Fault>(()))
+                }
+                other => panic!("{other:?}"),
+            };
+            let _ = s.write_all(said.to_string().as_bytes());
+        }
+    });
+    u
+}
+
+/// With the bytes on the way from one node to the other, and not with a node that says that it has them.
+#[cfg(unix)]
+#[tokio::test]
+async fn several_nodes_are_updated_with_the_package_of_one() {
+    let (a, b, at) = two(Some(Role::Administrator)).await;
+    let (ours, theirs) = (updater(&a), updater(&b));
+    let package: Vec<u8> = (0..5_000_003u32).map(|i| (i * 7 % 251) as u8).collect();
+    let path = format!("/updates/package?size={}&signature=a%20signature", package.len());
+    let (status, _, said) = a.send(&a.admin, "PUT", &path, Body::from(package.clone())).await;
+    assert_eq!(status, 200, "{said:?}");
+
+    let new = json!({ "version": "2.0.0", "nodes": [b.fingerprint()], "maintenance": false });
+    let (status, said) = a.call(&a.admin, "POST", "/updates/nodes", Some(new)).await;
+    assert_eq!(status, 204, "{said}");
+    let since = Instant::now();
+    let r = loop {
+        let r = a.get("/updates").await["nodes"].clone();
+        if r["state"] != "running" {
+            break r;
+        }
+        assert!(since.elapsed() < Duration::from_secs(60), "{r}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(r["state"], "done", "{r}");
+    for u in [&theirs, &ours] {
+        let u = u.lock().unwrap();
+        assert!(u.package == package, "{} bytes arrived", u.package.len());
+        assert_eq!(u.log, ["put a signature", "start 2.0.0"]);
+    }
+
+    // One that is refused says why too, and the way stays open for the next one.
+    let path = path.replace(&format!("size={}", package.len()), "size=10");
+    let (status, _, said) = a.send(&a.admin, "PUT", &format!("{at}{path}"), Body::from(package)).await;
+    assert!(status == 409 && String::from_utf8_lossy(&said).contains("did not arrive whole"), "{status} {said:?}");
+    b.get("/updates").await;
+}
+
 #[test]
 fn methods_of_the_table_are_the_ones_that_travel() {
     assert!(RULES.iter().all(|(m, ..)| [Method::GET, Method::POST, Method::PUT, Method::DELETE].iter().any(|x| x == m)));
@@ -830,4 +932,24 @@ async fn a_live_screen_goes_through() {
     assert!(entries.as_array().unwrap().iter().any(|e| e.to_string().contains("admin@")), "{entries:?}");
     b.manager.nodes.remote.grant(a.fingerprint(), None).unwrap();
     assert_eq!(Socket::open(front, &path, &a.admin, "").await.err(), Some(403));
+}
+
+/// The other node does not know the person: their second factor is asked for here, and stays here.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_second_factor_is_asked_for_where_the_person_is() {
+    use oxhive_vm::{tasks::now, users_totp as totp};
+    let (a, b, at) = two(Some(Role::Administrator)).await;
+    let k = keeper::Keeper::start(&b.data.join("k.sock"));
+    b.manager.use_keeper(b.data.join("k.sock"));
+    let bo = a.user("bo", "administrator", json!(null)).await;
+    let (_, started) = a.call(&bo, "POST", "/account/totp", Some(json!({ "password": PASSWORD }))).await;
+    let code = totp::code(started["secret"].as_str().unwrap(), totp::step(now())).unwrap();
+    let (_, on) = a.call(&bo, "PUT", "/account/totp", Some(json!({ "code": code }))).await;
+    let change = |proof: Value| Some(json!({ "thing": "ssh", "points": ["ssh.password"], "sum": "abc", "proof": proof }));
+    assert_eq!(a.call(&bo, "POST", &format!("{at}/setup/make"), change(json!({}))).await.0, 403);
+    assert!(k.did().is_empty());
+    let (status, body) = a.call(&bo, "POST", &format!("{at}/setup/make"), change(json!({ "code": on["recovery"][0] }))).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(k.did(), [("make".into(), "bo@a".to_string())]);
 }
