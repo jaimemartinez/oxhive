@@ -19,7 +19,8 @@ those of containers, in [CONTAINERS.md](CONTAINERS.md#limits-that-are-known).
   the browser then warns again, and the new fingerprint is in the log.
 - The TPM of a machine is a file in its folder, and it is also in its backups: whoever has them can
   open a disk encrypted with BitLocker. A copy gets an empty TPM and asks for the recovery key. It travels
-  with the machine when it [moves to another node](MIGRATION.md#machines-with-a-tpm), off or running. The
+  with the machine when it [moves to another node](MIGRATION.md#machines-with-a-tpm), off or running. But then the
+  disks are copied too, also when both nodes see them in a shared location: only a machine without a TPM leaves them where they are. The
   TPM has no manufacturer certificate, so remote attestation does not work. If AppArmor confines
   `swtpm`, a data folder outside your home needs a rule in `/etc/apparmor.d/local/usr.bin.swtpm`. The package
   adds the one for `/var/lib/oxhive` and takes it away when it is removed.
@@ -42,13 +43,15 @@ those of containers, in [CONTAINERS.md](CONTAINERS.md#limits-that-are-known).
   instant. The guest agent puts it right; without it, that is up to its own system.
 - A backup or snapshot of a running VM is taken with the file systems of the guest at rest if it has
   `qemu-guest-agent`. Without it, or if it does not answer, it is what a power cut would leave, and
-  it is marked as such: the guest recovers as it would after one. Databases may still need their own
-  copy. Tried with Ubuntu 24.04; not with Windows. A restored VM is always a new one and keeps the
-  network address it had, unless you ask for another. By default backups are not encrypted and are
+  it is marked as such, with the reason: the guest recovers as it would after one. Databases may still
+  need their own copy. [Windows needs a while for it](WINDOWS.md#at-rest-for-a-backup). By default backups are not encrypted and are
   stored next to the VMs: see above.
+- A backup is restored as a new VM, which keeps the network address it had unless you ask for
+  another, or [over the one it was made from](PROTECTION.md#over-the-same-machine), which has to be
+  off and without detached disks. A container is only restored as a new one.
 - Storage locations are folders, or on Linux also LVM thin pools and ZFS datasets, which need
-  [a separate process with root](STORAGE.md#lvm-and-zfs-volumes). A VM whose drive fills up or fails
-  is paused until you fix it and resume it. Moving a disk of a running VM is refused if it has
+  [a separate process with root](STORAGE.md#lvm-and-zfs-volumes). A VM whose drive fills up
+  is paused until you fix it and resume it. One whose drive fails has to be started again. Moving a disk of a running VM is refused if it has
   snapshots. Tested on Windows and Linux, and with real servers of NFS, SMB, iSCSI and NVMe over TCP that were cut
   off, all on one computer: not with two computers sharing a drive.
   See [storage locations](STORAGE.md).
@@ -66,7 +69,8 @@ those of containers, in [CONTAINERS.md](CONTAINERS.md#limits-that-are-known).
 - While a VM is being backed up, a write may wait for up to 10 seconds for the old contents to
   be set aside; beyond that, the backup fails, saying so, and the VM goes on without losing anything. That needs free space in the
   data folder, at most what the guest overwrites meanwhile.
-- Only a stopped VM can be copied, without its snapshots or published ports. A linked VM needs its
+- A copy has neither the snapshots nor the published ports. One of a running VM [shares its disks](COPIES.md)
+  with it until it is separated, and until then neither of them can be moved. A linked VM needs its
   template, which cannot change meanwhile; its backups are complete and restore without it.
 - Backing up a running linked VM reads the whole disk, even the empty parts.
 - The initial configuration needs cloud-init in the guest. Its password is stored only as a hash,
@@ -93,10 +97,12 @@ those of containers, in [CONTAINERS.md](CONTAINERS.md#limits-that-are-known).
   (`eth1` instead of `ens4`), so a file written by hand has to know them by their address (MAC).
 - Systems that use NetworkManager or `ifcfg` files, such as Rocky, do not know all of this: cloud-init tells
   some of them only the preference between two ways out, and others nothing. Look at `ip route` there if a machine has two cards with a way out.
-- An imported system keeps the drivers it had: if it does not start, try the other firmware. The
-  checksums of an OVA are not checked.
+- An imported system keeps the drivers it had: if it does not start, try the other firmware.
 - A machine with snapshots cannot be migrated, nor one that runs on WHPX (stopped, it can). With KVM
   both nodes need the same processor and version of QEMU. Backups stay on the node that made them.
+  The rules of its own that it has for backups and snapshots go with it, but how often there is a backup is
+  said by the general rule of each node, and going to or from an older Oxhive they stay behind. The move
+  says it. Where the backups are kept, and their second copy, are set on each node.
 - On a node that is itself a virtual machine, a reset in the first moments of a VM can leave its
   firmware stuck, or stopped by an internal error of KVM, and another reset did not help. It was seen
   in half of the tries (7 of 14) on one kind of processor, Intel Xeon 6975P-C, and in none of 42 on others.
@@ -111,3 +117,11 @@ those of containers, in [CONTAINERS.md](CONTAINERS.md#limits-that-are-known).
   what it is made for. See [docs/SCREEN.md](SCREEN.md).
 - Windows costs the node much less in a machine prepared for it, which is chosen in the settings of those
   that already existed. See [docs/WINDOWS.md](WINDOWS.md).
+- A Windows Server 2025 that nobody uses still takes about a third of a core of the node. It was measured on a node
+  that was itself a virtual machine: see [At rest](WINDOWS.md#at-rest).
+- A server of iSCSI, NVMe or SMB that confirms writes from its memory and loses its power loses the last ones, and the machines get no error.
+  ZFS in the node over such a server notices it and does not cure it: confirmed writes were missing in 3 of 20 cuts, and in none of 20 with a server
+  that confirms only what it has kept. The page warns about it (see [docs/STORAGE.md](STORAGE.md#does-the-server-keep-what-it-confirms)), and there are
+  [two ways out](STORAGE.md#write-safely). Oxhive does not stop the machines after such a cut as if the power had
+  gone, which would let their systems repair what they had half done: it would also stop them after each long cut of the network, which looks the same from here. Nor does it keep
+  the writes to send them again until the server has flushed them, as the client of NFS does.

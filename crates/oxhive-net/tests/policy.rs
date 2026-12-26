@@ -3,11 +3,14 @@
 mod common;
 
 use common::{Body, Frame, Nft, in_block};
-use oxhive_net::explain::{Query, Verdict};
+use oxhive_net::draft::try_out;
+use oxhive_net::explain::{Asked, Query, Verdict};
 use oxhive_net::model::*;
 use oxhive_net::plan::{LinkKind, NodeState};
+use oxhive_net::seen::{Told, Who};
 use oxhive_net::{compile, explain, plan};
 use proptest::prelude::*;
+use serde_json::{Value, json};
 use proptest::sample::{select, subsequence};
 use std::collections::BTreeMap;
 
@@ -38,6 +41,16 @@ fn source() -> impl Strategy<Value = Source> {
     ]
 }
 
+fn goal() -> impl Strategy<Value = Goal> {
+    let cidrs = vec!["10.0.0.0/24", "10.0.1.0/25", "10.0.0.10", "0.0.0.0/0", "203.0.113.0/24"];
+    prop_oneof![
+        4 => select(GROUPS.to_vec()).prop_map(|g| Goal::Group(g.into())),
+        2 => select(cidrs).prop_map(|c| Goal::Cidr(c.parse().unwrap())),
+        1 => Just(Goal::Anywhere),
+        1 => Just(Goal::Nowhere),
+    ]
+}
+
 /// Small valid declarations, so that matches are frequent.
 fn desired() -> impl Strategy<Value = Desired> {
     let nets = prop::collection::vec(0u8..4, 1..4);
@@ -45,14 +58,15 @@ fn desired() -> impl Strategy<Value = Desired> {
     let ports = prop::collection::vec((any::<bool>(), 0u8..3, 0u8..16), VMS.len() * 3);
     let rules = prop::collection::vec((source(), select(GROUPS.to_vec()), prop::collection::vec(service(), 1..3)), 0..5);
     let groups = prop::collection::vec(subsequence(VMS.to_vec(), 0..=VMS.len()), GROUPS.len());
-    (nets, ports, groups, rules).prop_map(|(kinds, picks, groups, rules)| {
+    let exits = prop::collection::vec((select(GROUPS.to_vec()), goal(), prop::collection::vec(service(), 1..3)), 0..4);
+    (nets, ports, groups, rules, exits).prop_map(|(kinds, picks, groups, rules, exits)| {
         let mut d = Desired::default();
         for (i, n) in NODES.iter().enumerate() {
             d.nodes.push(Node { name: n.to_string(), ip: [192, 168, 50, 1 + i as u8].into(), mtu: 1500 });
         }
         for (i, k) in kinds.iter().enumerate() {
             let cidrs = vec![format!("10.0.{i}.0/24").parse().unwrap()];
-            d.networks.push(Network { name: format!("net{i}"), kind: kind(i, *k), cidrs, mtu: None, gateway: None, ipv6: None, dhcp: None, door: None });
+            d.networks.push(Network { name: format!("net{i}"), kind: kind(i, *k), cidrs, mtu: None, gateway: None, ipv6: None, dhcp: None, door: None, fronts: vec![] });
         }
         for (j, vm) in VMS.iter().enumerate() {
             for i in 0..kinds.len() {
@@ -69,6 +83,8 @@ fn desired() -> impl Strategy<Value = Desired> {
                         dhcp_server: flags & 12 == 12,
                         plug: (flags & 1 == 1).then(|| Plug { node: NODES[j % 2].into(), owner: 990, cable: false }),
                         moved: None,
+                        // Without changing what gets through.
+                        limit: (flags & 5 == 5).then_some(100),
                     });
                 }
             }
@@ -79,6 +95,10 @@ fn desired() -> impl Strategy<Value = Desired> {
         }
         for (i, (from, to, services)) in rules.into_iter().enumerate() {
             d.rules.push(Rule { name: format!("r{i}"), from, to: to.into(), services });
+        }
+        for (i, (from, to, services)) in exits.into_iter().enumerate() {
+            let services = if to == Goal::Nowhere { vec![] } else { services };
+            d.exits.push(Exit { name: format!("x{i}"), from: from.into(), to, services });
         }
         d
     })
@@ -95,6 +115,7 @@ fn frame(d: &Desired, p: &Port, ip: &str, body: Body) -> Frame {
         oif: String::new(),
         mac: p.mac.to_string(),
         ip: ip.into(),
+        to: None,
         body,
         state: "new",
     }
@@ -105,6 +126,54 @@ fn ip_body(s: Service) -> Body {
         Service::Tcp(p, _) => Body::Ip("tcp", 40000, p),
         Service::Udp(p, _) => Body::Ip("udp", 40000, p),
         Service::Icmp => Body::Ip("icmp", 0, 0),
+    }
+}
+
+fn block6(i: usize) -> String {
+    format!("2001:db8:{i}::/64")
+}
+
+/// The same declarations with IPv6 in some of their networks, and with rules for its addresses.
+fn with_six() -> impl Strategy<Value = Desired> {
+    let mut blocks = vec![block6(0), "2001:db8:0::/65".into(), "2001:db8:1::/65".into(), "::/0".into(), "2001:db8:ffff::/48".into()];
+    // That of the first card of the first network, and of the second one.
+    blocks.extend([0, 1].map(|j| block6(0).parse::<Cidr6>().unwrap().of(Mac([0x52, 0x54, 0, 0, 0, j])).to_string()));
+    let one = (0usize..5, 0usize..4, select(blocks));
+    (desired(), prop::collection::vec(any::<bool>(), 3), prop::collection::vec(one, 0..4)).prop_map(|(mut d, which, changes)| {
+        for (i, n) in d.networks.iter_mut().enumerate().filter(|(i, _)| *i == 0 || which[*i]) {
+            n.ipv6 = Some(Six { cidr: block6(i).parse().unwrap(), router: None });
+        }
+        for (rule, exit, block) in changes {
+            if let Some(r) = d.rules.get_mut(rule) {
+                r.from = Source::Cidr6(block.parse().unwrap());
+            }
+            if let Some(x) = d.exits.get_mut(exit).filter(|x| x.to != Goal::Nowhere) {
+                let old = std::mem::replace(&mut x.to, Goal::Cidr6(block.parse().unwrap()));
+                // Those of a group without networks of IPv6 are not accepted.
+                if d.validate().is_err() {
+                    d.exits[exit].to = old;
+                }
+            }
+        }
+        d
+    })
+}
+
+/// Its own address, and two that it may have made for itself, on both sides of the blocks that the rules use.
+fn addresses6(d: &Desired, p: &Port) -> Vec<String> {
+    let Some(s) = &d.network(&p.network).unwrap().ipv6 else { return vec![] };
+    let i = p.mac.0[4];
+    let mut all = vec![s.cidr.of(p.mac).to_string(), format!("2001:db8:{i}::77"), format!("2001:db8:{i}:0:8000::77")];
+    // Those of cards that are not there are of whoever takes them, and some rules name them.
+    all.extend([0, 1].map(|j| Mac([0x52, 0x54, 0, 0, 0, j])).into_iter().filter(|m| d.ports.iter().all(|o| o.mac != *m)).map(|m| s.cidr.of(m).to_string()));
+    all
+}
+
+fn ip6_body(s: Service) -> Body {
+    match s {
+        Service::Tcp(p, _) => Body::Ip6("tcp", 40000, p),
+        Service::Udp(p, _) => Body::Ip6("udp", 40000, p),
+        Service::Icmp => Body::Ip6("icmpv6", 0, 0),
     }
 }
 
@@ -127,9 +196,25 @@ fn intended(d: &Desired, src_vm: Option<&str>, ip: &str, dst: &Port, s: Service)
         let from = match &r.from {
             Source::Group(g) => src_vm.is_some_and(|vm| member(g, vm)),
             Source::Cidr(c) => in_block(ip, &c.to_string()),
-            Source::Cidr6(_) => false,
+            Source::Cidr6(c) => in_block(ip, &c.to_string()),
         };
         from && member(&r.to, &dst.vm) && r.services.iter().any(|x| x.covers(s))
+    })
+}
+
+/// The same of what leaves. `dst` is nobody if it is outside.
+fn released(d: &Desired, src: &Port, dst: Option<&Port>, ip: &str, s: Service) -> bool {
+    let member = |g: &str, vm: &str| d.groups.iter().any(|x| x.name == g && x.vms.contains(vm));
+    let mut mine = d.exits.iter().filter(|r| member(&r.from, &src.vm)).peekable();
+    mine.peek().is_none() || mine.any(|r| {
+        let to = match &r.to {
+            Goal::Group(g) => dst.is_some_and(|p| member(g, &p.vm)),
+            Goal::Cidr(c) => in_block(ip, &c.to_string()),
+            Goal::Anywhere => true,
+            Goal::Cidr6(c) => in_block(ip, &c.to_string()),
+            Goal::Nowhere => false,
+        };
+        to && r.services.iter().any(|x| x.covers(s))
     })
 }
 
@@ -153,18 +238,20 @@ fn check_flows(d: &Desired, s: Service) -> Result<(), TestCaseError> {
             let net = d.network(&src.network).unwrap();
             let path = e.paths.iter().find(|p| p.network.as_ref() == Some(&net.name)).unwrap();
             let mut outcomes = Vec::new();
-            for ip in addresses(d, src) {
-                let want = intended(d, Some(&src.vm), &ip, dst, s);
-                let mut f = frame(d, src, &ip, ip_body(s));
+            for (ip, there) in addresses(d, src).into_iter().flat_map(|a| addresses(d, dst).into_iter().map(move |b| (a.clone(), b))) {
+                let out = released(d, src, Some(dst), &there, s);
+                let enters = intended(d, Some(&src.vm), &ip, dst, s);
+                let want = out && enters;
+                let mut f = Frame { to: Some((dst.mac.to_string(), there.clone())), ..frame(d, src, &ip, ip_body(s)) };
                 // Same node.
                 f.oif = dst.tap();
-                prop_assert_eq!(filters["n0"].accepts("forward", &f), want, "{} → {} {}", ip, dst.vm, s);
-                // Different nodes.
+                prop_assert_eq!(filters["n0"].accepts("forward", &f), want, "{} → {} {} {}", ip, dst.vm, there, s);
+                // Different nodes: each one decides about its own machine, and nothing arrives without both.
                 if let (Some(u0), Some(u1)) = (net.uplink("n0"), net.uplink("n1")) {
                     f.oif = u0;
-                    prop_assert!(filters["n0"].accepts("forward", &f));
+                    prop_assert_eq!(filters["n0"].accepts("forward", &f), out);
                     (f.iif, f.oif) = (u1, dst.tap());
-                    prop_assert_eq!(filters["n1"].accepts("forward", &f), want);
+                    prop_assert_eq!(filters["n1"].accepts("forward", &f), enters);
                 }
                 outcomes.push(want);
             }
@@ -189,6 +276,40 @@ proptest! {
         check_flows(&d, s.parse().unwrap())?;
     }
 
+    /// Whatever was seen, what is proposed closes and never opens, and what it stops is what it said that it left out.
+    #[test]
+    fn what_is_proposed_only_closes(d in desired(), pick in any::<prop::sample::Index>(), some in prop::collection::vec(any::<bool>(), 64)) {
+        prop_assume!(!d.rules.is_empty());
+        let wide = &d.rules[pick.index(d.rules.len())].name;
+        let services = ["tcp/443", "tcp/80", "tcp/22", "udp/53", "icmp"];
+        let pairs: Vec<_> = d.ports.iter().flat_map(|a| d.ports.iter().filter(move |b| b.vm != a.vm && b.network == a.network).map(move |b| (a, b))).collect();
+        let allows = |d: &Desired| {
+            let all = Asked::new(d).unwrap();
+            pairs.iter().flat_map(|(a, b)| services.map(|s| {
+                let e = all.explain(&Query { from: a.vm.clone(), to: b.vm.clone(), service: s.parse().unwrap() }).unwrap();
+                e.paths.iter().find(|p| p.network.as_ref() == Some(&a.network)).unwrap().verdict
+            })).collect::<Vec<_>>()
+        };
+        let before = allows(&d);
+        let who = |p: &Port| Who { card: Some(p.mac), ip: addresses(&d, p)[0].clone() };
+        let seen: Vec<_> = pairs.iter().flat_map(|p| services.map(|s| (p, s))).zip(&before).enumerate().filter(|(i, (_, v))| **v != Verdict::Blocked && some[i % 64]).map(|(i, (((a, b), s), _))| {
+            let times = if i % 7 == 0 { 1 } else { 9 };
+            (a.network.clone(), Told { from: who(a), to: who(b), from_vm: Some(a.vm.clone()), to_vm: Some(b.vm.clone()), service: s.into(), days: 1, times, first: 1, last: 2, before: false })
+        }).collect();
+        let (p, o) = try_out(&d, wide, &seen, None).unwrap();
+        let mut next = d.clone();
+        next.rules.retain(|r| r.name != *wide);
+        next.rules.extend(p.rules.iter().map(|p| p.rule.clone()));
+        for (i, (now, then)) in before.iter().zip(allows(&next)).enumerate() {
+            prop_assert!(then == Verdict::Blocked || *now == then || *now == Verdict::Allowed, "{:?} {}: {now:?} and then {then:?} with {:?}", pairs[i / 5].0.vm, i, p.rules);
+        }
+        if p.none.is_none() {
+            for s in &o.stopped {
+                prop_assert!(p.left.iter().any(|l| l.call == s.call), "{s:?} is stopped and was not said");
+            }
+        }
+    }
+
     #[test]
     fn outside_traffic_matches_the_intent(d in desired(), ip in select(vec!["203.0.113.9", "10.0.0.99", "8.8.8.8"])) {
         let s = Service::Tcp(443, 443);
@@ -208,7 +329,64 @@ proptest! {
             }
             let out = q(&p.vm, ip);
             let path = out.paths.iter().find(|x| x.network.as_ref() == Some(&net.name)).unwrap();
-            prop_assert_eq!(path.verdict == Verdict::Allowed, physical);
+            let leaves = physical && released(&d, p, None, ip, s);
+            prop_assert_eq!(path.verdict == Verdict::Allowed, leaves, "{:?}", path);
+            if physical {
+                let f = Frame { oif: net.uplink("n0").unwrap(), to: Some(("02:00:00:00:00:99".into(), ip.into())), ..frame(&d, p, &addresses(&d, p)[0], ip_body(s)) };
+                prop_assert_eq!(nft(&d, "n0").accepts("forward", &f), leaves);
+            }
+        }
+    }
+
+    #[test]
+    fn ipv6_is_explained_as_it_is_filtered(d in with_six(), s in select(vec!["tcp/443", "tcp/80", "udp/53", "icmp"]), outside in select(vec!["2001:db8:ffff::9", "2001:db8:0:0:8000::99"])) {
+        let s: Service = s.parse().unwrap();
+        check_flows(&d, s)?;
+        let all = Asked::new(&d).unwrap();
+        let ask = |from: &str, to: &str, net: &Network| {
+            let e = all.explain(&Query { from: from.into(), to: to.into(), service: s }).unwrap();
+            e.paths.into_iter().find(|p| p.network.as_ref() == Some(&net.name)).unwrap()
+        };
+        let filter = nft(&d, "n0");
+        for src in &d.ports {
+            let net = d.network(&src.network).unwrap();
+            for dst in d.ports.iter().filter(|p| p.vm != src.vm && p.network == src.network) {
+                let (mine, theirs) = (addresses6(&d, src), addresses6(&d, dst));
+                let goes = |ip: &String, there: &String| {
+                    let f = Frame { oif: dst.tap(), to: Some((dst.mac.to_string(), there.clone())), ..frame(&d, src, ip, ip6_body(s)) };
+                    let want = released(&d, src, Some(dst), there, s) && intended(&d, Some(&src.vm), ip, dst, s);
+                    prop_assert_eq!(filter.accepts("forward", &f), want, "{} → {}", ip, there);
+                    Ok(want)
+                };
+                if net.ipv6.is_none() {
+                    continue;
+                }
+                let outcomes = mine.iter().map(|ip| goes(ip, &theirs[0])).collect::<Result<Vec<_>, _>>()?;
+                let path = ask(&src.vm, &theirs[0], net);
+                prop_assert_eq!(path.verdict, expected(&outcomes), "{} to {}: {:?}", src.vm, theirs[0], path);
+                let outcomes = theirs.iter().map(|ip| goes(&mine[0], ip)).collect::<Result<Vec<_>, _>>()?;
+                let path = ask(&mine[0], &dst.vm, net);
+                prop_assert_eq!(path.verdict, expected(&outcomes), "{} to {}: {:?}", mine[0], dst.vm, path);
+            }
+            let physical = matches!(net.kind, Kind::Vlan { .. });
+            let (enters, leaves) = (ask(outside, &src.vm, net), ask(&src.vm, outside, net));
+            if net.ipv6.is_none() {
+                prop_assert!([&enters, &leaves].iter().all(|p| p.verdict == Verdict::Blocked && p.detail.contains("has no IPv6")), "{:?}", enters);
+                continue;
+            }
+            if !physical {
+                // One of that network that nobody was given is not the same as one of outside.
+                let want = if in_block(outside, &net.ipv6.as_ref().unwrap().cidr.to_string()) { Verdict::DependsOnIp } else { Verdict::Blocked };
+                prop_assert_eq!((enters.verdict, leaves.verdict), (want, want));
+                continue;
+            }
+            let up = net.uplink("n0").unwrap();
+            let own = addresses6(&d, src)[0].clone();
+            let mut f = Frame { oif: src.tap(), to: Some((src.mac.to_string(), own.clone())), ..frame(&d, src, outside, ip6_body(s)) };
+            (f.iif, f.mac) = (up.clone(), "02:00:00:00:00:99".into());
+            prop_assert_eq!(filter.accepts("forward", &f), enters.verdict == Verdict::Allowed, "{:?}", enters);
+            let f = Frame { oif: up, to: Some(("02:00:00:00:00:99".into(), outside.into())), ..frame(&d, src, &own, ip6_body(s)) };
+            prop_assert_eq!(filter.accepts("forward", &f), leaves.verdict == Verdict::Allowed, "{:?}", leaves);
         }
     }
 
@@ -291,6 +469,27 @@ proptest! {
         }
     }
 
+    /// Whoever is not named by any rule has the same filter as always, and nobody loses what it needs
+    /// to be on the network.
+    #[test]
+    fn rules_for_what_leaves_only_change_whoever_they_name(d in desired()) {
+        let none = Desired { exits: vec![], ..d.clone() };
+        let (with, without) = (compile(&d, "n0").unwrap().rules, compile(&none, "n0").unwrap().rules);
+        let filter = nft(&d, "n0");
+        for (a, b) in with.0.iter().zip(&without.0) {
+            let named = d.ports.iter().any(|p| a.name == format!("out_{}", p.tap()) && d.exits.iter().any(|r| d.group(&r.from).unwrap().vms.contains(&p.vm)));
+            prop_assert_eq!(a != b, named, "{}", a.name);
+        }
+        for p in &d.ports {
+            let Some(oif) = d.network(&p.network).unwrap().uplink("n0") else { continue };
+            let f = Frame { oif, to: Some(("ff:ff:ff:ff:ff:ff".into(), "255.255.255.255".into())), ..frame(&d, p, &addresses(&d, p)[0], Body::Announce) };
+            let sends = |body, state| filter.accepts("forward", &Frame { body, state, ..f.clone() });
+            prop_assert!(sends(Body::Announce, "untracked") && sends(Body::Arp { mac: p.mac.to_string() }, "untracked"), "to be found");
+            prop_assert!(sends(Body::Ip("udp", 68, 67), "new"), "to renew its address");
+            prop_assert!(sends(Body::Ip("tcp", 22, 40000), "established") && sends(Body::Ip("icmp", 0, 0), "related"));
+        }
+    }
+
     #[test]
     fn compile_is_deterministic_and_ignores_order(d in desired()) {
         let mut r = d.clone();
@@ -300,6 +499,7 @@ proptest! {
         r.ports.iter_mut().for_each(|p| p.ips.reverse());
         r.groups.reverse();
         r.rules.reverse();
+        r.exits.reverse();
         for n in NODES {
             let (a, b) = (compile(&d, n).unwrap(), compile(&r, n).unwrap());
             prop_assert_eq!(a.rules.render(), b.rules.render());
@@ -406,6 +606,68 @@ fn vxlan_accounts_for_overhead_and_warns_about_encryption() {
     assert!(text.contains("udp dport 14789 ip saddr != { 192.0.2.12 } counter drop"), "{text}");
 }
 
+fn exit(name: &str, from: &str, to: Value, services: &[&str]) -> Exit {
+    serde_json::from_value(json!({ "name": name, "from": from, "to": to, "services": services })).unwrap()
+}
+
+#[test]
+fn what_leaves_is_explained_in_plain_words() {
+    let mut d = example();
+    let ask = |d: &Desired, s: &str| explain(d, &Query { from: "web-1".into(), to: "db-1".into(), service: s.parse().unwrap() }).unwrap();
+    let from = d.groups.iter().find(|g| g.vms.contains("web-1")).unwrap().name.clone();
+    let to = d.groups.iter().find(|g| g.vms.contains("db-1")).unwrap().name.clone();
+    d.exits = vec![exit("out", &from, json!({ "group": to }), &["tcp/5432", "tcp/22"])];
+    d.validate().unwrap();
+    let e = ask(&d, "tcp/5432");
+    assert!(e.verdict == Verdict::Allowed && e.summary.contains("Rule 'out' lets it leave, and rule 'web-to-db' allows it"), "{}", e.summary);
+    let e = ask(&d, "tcp/22");
+    assert!(e.verdict == Verdict::Blocked && e.summary.contains("the entrance to db-1"), "{}", e.summary);
+    d.exits = vec![exit("none", &from, json!("nowhere"), &[])];
+    let e = ask(&d, "tcp/5432");
+    assert!(e.verdict == Verdict::Blocked && e.summary.contains("the exit from web-1") && e.summary.contains("none of them lets this out"), "{}", e.summary);
+}
+
+#[test]
+fn a_connection_of_ipv6_is_explained_in_plain_words() {
+    let mut d = example();
+    let ask = |d: &Desired, from: &str, to: &str| explain(d, &Query { from: from.into(), to: to.into(), service: "tcp/5432".parse().unwrap() });
+    let db = "2001:db8:1:0:5054:ff:fe00:2";
+    assert!(ask(&d, "web-1", db).unwrap().summary.contains("Network internal has no IPv6"));
+    d.networks[0].ipv6 = serde_json::from_value(json!({ "cidr": "2001:db8:1::/64" })).unwrap();
+    let e = ask(&d, "web-1", db).unwrap();
+    assert!(e.verdict == Verdict::Allowed && e.paths.len() == 1 && e.summary.contains("Rule 'web-to-db' allows it"), "{}", e.summary);
+    let e = ask(&d, "web-1", "fe80::5054:ff:fe00:2").unwrap();
+    assert!(e.verdict == Verdict::Allowed, "{}", e.summary);
+    let e = ask(&d, db, "web-1").unwrap();
+    assert!(e.verdict == Verdict::Blocked && e.summary.contains("No rule allows it"), "{}", e.summary);
+    let e = ask(&d, "web-1", "2001:db8:1::77").unwrap();
+    assert!(e.verdict == Verdict::DependsOnIp && e.summary.contains("ask by the name of the machine"), "{}", e.summary);
+    d.rules[0].from = Source::Cidr6("2001:db8:1:0:5054:ff:fe00:1".parse().unwrap());
+    let e = ask(&d, "web-1", db).unwrap();
+    assert!(e.verdict == Verdict::DependsOnIp && e.summary.contains("write it with a group"), "{}", e.summary);
+    assert!(ask(&d, "10.10.0.11", db).unwrap_err().to_string().contains("nothing goes from one to the other"));
+}
+
+#[test]
+fn a_router_of_a_group_is_not_a_way_to_everywhere() {
+    let mut d = example();
+    let (net, me) = (d.ports[0].network.clone(), d.ports[0].clone());
+    let friend = d.ports.iter().position(|p| p.network == net && p.vm != me.vm).unwrap();
+    d.ports[friend].any_address = true;
+    d.groups = vec![Group { name: "me".into(), vms: [me.vm.clone()].into() }, Group { name: "router".into(), vms: [d.ports[friend].vm.clone()].into() }];
+    d.rules = vec![];
+    d.exits = vec![exit("x", "me", json!({ "group": "router" }), &["tcp/443"])];
+    let to = d.ports[friend].clone();
+    // To see what leaves, whatever the other one lets in.
+    d.rules.push(Rule { name: "in".into(), from: Source::Group("me".into()), to: "router".into(), services: vec![Service::Tcp(1, 65535)] });
+    let filter = nft(&d, &d.nodes[0].name);
+    let sends = |mac: &str, ip: &str| filter.accepts("forward", &Frame { oif: to.tap(), to: Some((mac.into(), ip.into())), ..frame(&d, &me, &me.ips[0].to_string(), Body::Ip("tcp", 40000, 443)) });
+    let (mac, ip) = (to.mac.to_string(), to.ips[0].to_string());
+    assert!(sends(&mac, &ip));
+    assert!(!sends(&mac, "203.0.113.9"), "through it");
+    assert!(!sends("52:54:00:00:09:09", &ip), "whoever took its address");
+}
+
 type Mutation = Box<dyn Fn(&mut Desired)>;
 
 #[test]
@@ -416,6 +678,12 @@ fn validation_rejects_each_mistake() {
         ("Invalid machine name", Box::new(|d| d.ports[0].vm = "a\"b".into())),
         ("Invalid machine name", Box::new(|d| d.ports[0].vm = "10.0.0.1".into())),
         ("Invalid rule name", Box::new(|d| d.rules[0].name = "x\" accept".into())),
+        ("Invalid rule name", Box::new(|d| d.exits = vec![exit("x\" accept", &d.groups[0].name, json!("nowhere"), &[])])),
+        ("uses a group that does not exist", Box::new(|d| d.exits = vec![exit("x", "ghosts", json!("nowhere"), &[])])),
+        ("uses a group that does not exist", Box::new(|d| d.exits = vec![exit("x", &d.groups[0].name, json!({ "group": "ghosts" }), &["icmp"])])),
+        ("does not say over which services", Box::new(|d| d.exits = vec![exit("x", &d.groups[0].name, json!("anywhere"), &[])])),
+        ("so it has no services", Box::new(|d| d.exits = vec![exit("x", &d.groups[0].name, json!("nowhere"), &["icmp"])])),
+        ("Duplicate rule", Box::new(|d| d.exits = vec![exit(&d.rules[0].name, &d.groups[0].name, json!("nowhere"), &[])])),
         ("Invalid group name", Box::new(|d| d.groups[0].name = "\u{e9}".into())),
         ("between 1 and 4094", Box::new(|d| d.networks[1].kind = kind_vlan(4095, "eno1"))),
         ("between 1 and 4094", Box::new(|d| d.networks[1].kind = kind_vlan(0, "eno1"))),

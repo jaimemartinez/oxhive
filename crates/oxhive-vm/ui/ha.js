@@ -108,6 +108,8 @@ export function haPage(S) {
   const named = (id) => known().find((m) => m.id === id)?.name ?? `Machine ${id}`;
   const isKnown = (m) => known().some((k) => k.id === m.id && k.identity === m.identity);
   const why = (m) => stuck(d, m);
+  // Only the node where it is says it.
+  const risk = (m) => (d.here[m.id]?.identity === m.identity && d.here[m.id].risk) || "";
 
   const protect = (m) => openDialog(`Start ${m.name} elsewhere if this node fails`, [
     h("p", {}, m.alone ? "If it fails, it is started again on this node. It would not start on another one:" : "If this node fails, another one that sees its disks starts it. What the guest had not written to its disks is lost, as in a power cut."),
@@ -125,8 +127,8 @@ export function haPage(S) {
     label: "Machines that start elsewhere", id: (m) => m.id, sort: "elsewhere",
     columns: [
       { id: "name", label: "Machine", value: (m) => m.name, cell: (m) => (d.here[m.id]?.identity === m.identity ? h("a", { href: `${S.link}/vm/${m.id}` }, m.name) : m.name) },
-      { id: "elsewhere", label: "If its node failed now", value: (m) => (why(m) ? 0 : 1), sig: (m) => `${why(m)} ${m.could_start_on}`,
-        cell: (m) => h("div", { class: "alert-text" }, why(m) ? [state("failed", "It would stay off"), !m.undecided && h("small", {}, why(m))] : state("running", `It would start on ${and(m.could_start_on)}`), h("div", { class: "only-narrow" }, keep(m))) },
+      { id: "elsewhere", label: "If its node failed now", value: (m) => (why(m) ? 0 : 1), sig: (m) => `${why(m)} ${m.could_start_on} ${risk(m)}`,
+        cell: (m) => h("div", { class: "alert-text" }, why(m) ? [state("failed", "It would stay off"), !m.undecided && h("small", {}, why(m))] : state("running", `It would start on ${and(m.could_start_on)}`), risk(m) && h("small", {}, `${risk(m)}.`), h("div", { class: "only-narrow" }, keep(m))) },
       { id: "text", label: "Now", hide: "narrow", value: (m) => m.text, cell: (m) => h("div", { class: "alert-text" }, m.text) },
       { id: "order", label: "Order", num: true, hide: "medium", value: (m) => m.order },
       { id: "act", label: "", hide: "narrow", value: () => 0, cell: (m) => keep(m) },

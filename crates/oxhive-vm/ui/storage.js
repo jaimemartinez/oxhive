@@ -46,12 +46,36 @@ export function cure(v) {
   if (!disk || !/space/i.test(v.problem) || !limitTo(v.home.limit, () => everywhere("administrator", "storage-manage"))) return null;
   return v.home.storage.some((l) => l.ready && (l.name ?? "") !== where(disk) && l.free > disk.size_gib * 2 ** 30) ? { label: "Move the disk…", run: () => attempt(moveDisk(v, i)) } : { label: "Free space…", run: () => freeSpace(v.home, disk.place?.location ?? null) };
 }
-/** Resuming did not cure it. QEMU has to open the disk again, and that is a new start. */
+/** QEMU has to open the disk again, and that is a new start. A protected one does it by itself. */
 function startAnew(v) {
-  const { stop, start } = actions(v), power = (action) => run(`${v.url}/power/${action}`, { method: "POST" });
-  return { label: "Force stop and start…", why: stop?.why || start?.why, run: () => ask(`Force stop and start ${v.settings.name}`,
-    "What its system had not written yet is lost, as in a power cut. What is already on the drive stays. Check first that the drive works: if it does not, the machine does not start again.",
+  if (v.protected) return null;
+  const { stop } = actions(v), power = (action) => run(`${v.url}/power/${action}`, { method: "POST" });
+  return { label: "Force stop and start…", why: stop?.why, run: () => ask(`Force stop and start ${v.settings.name}`,
+    "What its system was saving in the last moments may be lost, as in a power cut. What is already on the drive stays. Check first that the drive works: if it does not, the machine does not start again.",
     "Force stop and start", async () => { await power("stop"); await power("start"); }) };
+}
+const theDisks = (l, one, more) => (l.length === 1 ? `Disk ${l[0]} ${one}` : `Disks ${l.join(", ")} ${more}`);
+/** Its drive gave an error, and its disks are damaged or could not be looked at. */
+export function failedNotes(v, why) {
+  const line = (text, ...buttons) => h("li", { class: "bad" }, text, h("div", { class: "line" }, buttons)), off = v.status === "stopped";
+  return [
+    v.damaged?.length && line(`${theDisks(v.damaged, "is", "are")} damaged since an error of the drive. The machine does not start until that is repaired.`, btn("Repair…", () => attempt(repairDisks(v)), "", { why })),
+    v.unchecked?.length && line(`${theDisks(v.unchecked, "was", "were")} not checked after an error of the drive: it takes too long, or it could not be done. The machine does not start until then.`,
+      btn("Check…", () => attempt(repairDisks(v)), "", { why }),
+      !v.damaged?.length && btn("Do not check…", () => ask(`Do not check the disks of ${v.settings.name}`, "If the error damaged a disk, using it without checking can damage more of what is in it without anybody noticing, so have a good backup first.", "Do not check", () => run(`${v.url}/repair`, { method: "POST", body: { location: null, unchecked: true } })), "plain", { why })),
+    v.doubtful?.length && h("li", {}, `${theDisks(v.doubtful, "was", "were")} not checked: the drive was failing about when the node of this machine ended, and there was no time before starting it. ${off ? "It is being done, or will be soon." : "It is done when the machine is off."}`,
+      off && h("div", { class: "line" }, btn("Check now…", () => attempt(repairDisks(v)), "", { why }))),
+  ].filter(Boolean);
+}
+async function repairDisks(v) {
+  await readyStorage(v.home);
+  const files = { storage: v.home.storage.filter((l) => !l.pool) };
+  openDialog(`${v.damaged?.length ? "Repair" : "Check"} the disks of ${v.settings.name}`, [
+    (v.unchecked?.length || v.doubtful?.length) && h("p", {}, "The disks that were not checked are checked now, for as long as it takes. A damaged one is repaired."),
+    h("p", {}, "Repairing puts the tables of a disk right. It does not bring back what the drive lost: check the files of the machine afterwards, or restore a backup instead."),
+    h("p", {}, "Before a disk is repaired, a copy is made of it as it is now. If it does not fit, nothing is repaired."),
+    locationField(files, "", { label: "Keep that copy in" }),
+  ].filter(Boolean), v.damaged?.length ? "Repair" : "Check", (f) => run(`${v.url}/repair`, { method: "POST", body: { location: readLocation(f) } }));
 }
 /** What can be done now to have more room in a place. Nothing here loses anything by itself. */
 export function freeSpace(N, name = null) {
@@ -72,6 +96,7 @@ export function freeSpace(N, name = null) {
     list.length ? h("ul", { class: "plan" }, list) : h("p", {}, "No machine has disks there."),
     h("ul", { class: "plan" }, (l?.unused ?? []).some((v) => v.ours) && row("Volumes without a machine", plural((l.unused ?? []).filter((v) => v.ours).length, "volume"), btn("Look…", (e) => close(e, () => unused(N, l)), "plain")),
       row("Old backups", N.backups.beside_machines ? "They are on the same drive as the machines" : "Only if they are on that same drive", look(`${N.link}/backups`)),
+      !name && N.containers?.state === "ok" && row("Images and volumes of containers", "Those that no container uses, if they are on that same drive", look(`${N.link}/containers/images`)),
       row("Installation discs and images", "Those that are no longer used", look(`${N.link}/isos`)))], "Done", () => {}, { wide: true, only: true });
 }
 
@@ -101,12 +126,16 @@ export async function moveDisk(vm, i) {
   const from = where(vm.disks[i]), n = vm.numbers?.[i] ?? i;
   const choice = locationField(N, N.storage.map((l) => l.name ?? "").find((n) => n !== from), { label: "Move to" });
   choice.querySelector(`option[value="${CSS.escape(from)}"]`)?.remove();
+  const flaw = vm.status !== "stopped" && vm.copy_flaw;
+  if (flaw && !flaw.unsure) return void openDialog(`Move disk ${n} of ${vm.settings.name}`, h("p", {}, `${flaw.text}.`), "Close", () => {}, { only: true });
   openDialog(`Move disk ${n} of ${vm.settings.name}`, [
     choice,
     h("p", { class: "muted" }, vm.status === "stopped" ? "The copy is read back and compared before the original is deleted. The machine cannot start meanwhile."
       : "The machine goes on running. The original is deleted once the machine uses the new disk. Disks with snapshots can only be moved with the machine stopped."),
+    flaw && h("p", {}, `${flaw.text}.`),
+    flaw && h("label", { class: "check" }, h("input", { type: "checkbox", name: "risk", value: "1", required: true }), h("span", {}, "Move it all the same")),
   // Without waiting for it: the progress is on the page.
-  ], "Move", (f) => { attempt(run(`${vm.url}/disks/${n}/move`, { method: "POST", body: { location: readLocation(f) } })); });
+  ].filter(Boolean), "Move", (f) => { attempt(run(`${vm.url}/disks/${n}/move`, { method: "POST", body: { location: readLocation(f), ...(f.get("risk") && { risk: true }) } })); });
 }
 
 const share = (p) => (p.total ? Math.min(99, (p.done / p.total) * 100) : 0);
@@ -131,26 +160,55 @@ const EXPORT = "/export/machines 192.0.2.0/24(rw,sync,no_subtree_check)";
 const keepsHelp = () => [
   h("p", { class: "muted" }, "On a Linux server, its line of /etc/exports has to say sync and not async, as here. exportfs -v shows it."), h("pre", {}, EXPORT),
   h("p", { class: "muted" }, "With async, a power cut of the server loses what the machines had already saved, and can damage their disks. This node cannot see which one it is.")];
+const KEEPS_CACHE = [["yes", "Yes, a battery protects its memory, or it uses none"], ["no", "No, it is an ordinary computer or a small NAS"], ["unknown", "I do not know"]];
+const cacheHelp = () => h("p", { class: "muted" }, "Many servers say that something is written when it is only in their memory. If their power goes then, the last thing that the machines saved can be missing, and nobody gets an error. This node cannot see which one it is.");
+const LIO = "targetcli /backstores/fileio create NAME FILE write_back=false";
+/** The two ways out, with what they cost. The figures are those of docs/STORAGE.md. */
+const waysOut = (kind) => [
+  h("h3", {}, "In the server"),
+  h("p", {}, kind === "nvme" ? "With NVMe on Linux there is nothing to set: what counts is its drive. One with protection against power cuts loses nothing. A volume of ZFS can be set with zfs set sync=always."
+    : "With iSCSI on Linux over a file, it is chosen when it is made. Stop the machines, disconnect it here, delete that backstore there, which leaves its file, and make it again with its target:"),
+  kind !== "nvme" && h("pre", {}, LIO),
+  h("p", { class: "muted" }, kind === "nvme" ? "In the trials, a drive that loses nothing in a power cut lost no confirmed write." : "In the trials it wrote 2,280 pieces of 4 KiB in a second. Before, they were 14,390 for a machine that never asks for them to be kept, and 560 for one that asks each time, as a database does."),
+];
+const PRICE = { iscsi: ["14,390", "5,900", "560", "1,810"], nvme: ["7,210", "6,230", "940", "1,270"] };
+const LEFT = (l) => l.safely?.left ?? [];
+function writeSafely(S, l) {
+  const on = !!l.safely.since, [free, freeSafe, asks, asksSafe] = PRICE[l.share.kind], url = `${S.base}/storage/${encodeURIComponent(l.name)}/write-safely`;
+  const go = (value) => { attempt(run(url, { method: "PUT", body: { on: value } })); };
+  const { ok } = openDialog(`Write safely in ${l.name}`, [
+    h("p", {}, on ? "Each write of the disks there is kept by the server before the machine is told that it is saved." : "The server is asked to keep each write before the machine is told that it is saved. Then a power cut of the server loses nothing that was saved."),
+    LEFT(l).length > 0 && h("p", {}, "These disks can still lose something:"),
+    LEFT(l).length > 0 && h("ul", { class: "plan" }, LEFT(l).map((d) => h("li", {}, h("div", { class: "grow" }, `Disk ${d.disk} of ${d.name}`, h("small", {}, d.why))))),
+    h("p", {}, `${l.disks ? "The disks that are there are written again, one by one, and their machines can go on running. " : ""}Each disk takes up its whole size from the beginning${l.free === null ? "" : `, and ${bytes(l.free)} are free`}. While a disk is written there are two of it.`),
+    h("p", {}, "A disk with snapshots, or linked to a template, cannot be written like that. It stays as it is, and this page says so."),
+    h("p", { class: "muted" }, `Pieces of 4 KiB in a second, in the trials: ${freeSafe} instead of ${free} for a machine that never asks for them to be kept, and ${asksSafe} instead of ${asks} for one that asks each time, as a database does.`),
+    ...(on ? [] : waysOut(l.share.kind)),
+    on && h("label", { class: "check" }, h("input", { type: "checkbox", name: "off" }), h("span", {}, "Stop writing safely here. A power cut of the server can lose what was saved again. Each machine changes when it starts again")),
+  ].filter(Boolean), on ? "Write those that are left" : "Write safely", (f) => go(!f.get("off")), { wide: true });
+  if (on) ok.closest("dialog").querySelector("[name=off]").addEventListener("change", (e) => { ok.textContent = e.target.checked ? "Stop writing safely" : "Write those that are left"; });
+}
+const asksKeeps = (choices) => { const el = select("Does the server keep what it confirms if its power goes?", "safe_writes", [["", "Choose"], ...choices], ""); el.querySelector("select").required = true; return el; };
 const isBlocks = (kind) => ["iscsi", "nvme"].includes(kind);
 /** What was found in a drive of blocks, and what somebody has to agree to. */
 function holds(a) {
   const yes = (name, text) => h("label", { class: "check" }, h("input", { type: "checkbox", name, required: true }), h("span", {}, text));
   const of = `The drive has ${bytes(a.bytes)}`;
+  // One that says that it confirms nothing before keeping it has nothing to ask.
+  const keeps = a.cache === false ? [] : [asksKeeps(KEEPS_CACHE), cacheHelp()];
   if (a.holds.state === "ours") return [h("p", {}, `${of} and was prepared by Oxhive. What is in it stays.`), a.holds.node && h("p", { class: "error" }, `${a.holds.node} has it connected, or did not leave it well. If both write to it, everything in it is lost.`),
     a.holds.node && h("p", { class: "muted" }, `Before using it, the kernel makes sure that nobody else writes there. It takes up to ${Math.ceil(a.holds.wait / 60)} min: ${a.holds.node} left that time in the drive, longer if its network was slow. It can be cancelled on the page meanwhile.`),
-    a.holds.node && yes("take", `I made sure that ${a.holds.node} is off or no longer uses it`)];
-  if (a.holds.state === "nothing") return [h("p", {}, `${of} and looks empty: there are only zeros in the places that were read. It is prepared with a file system.`), yes("erase", "Prepare it. If there was something in it, it is lost")];
-  return [h("p", { class: "error" }, `${of} and is not empty. It has ${a.holds.what}.`), yes("erase", "Erase everything in it. This cannot be undone")];
+    a.holds.node && yes("take", `I made sure that ${a.holds.node} is off or no longer uses it`), ...keeps];
+  if (a.holds.state === "nothing") return [h("p", {}, `${of} and looks empty: there are only zeros in the places that were read. It is prepared with a file system.`), yes("erase", "Prepare it. If there was something in it, it is lost"), ...keeps];
+  return [h("p", { class: "error" }, `${of} and is not empty. It has ${a.holds.what}.`), yes("erase", "Erase everything in it. This cannot be undone"), ...keeps];
 }
 /** What a network drive needs. The password is only sent, never shown again. */
 function networkFields(user) {
   const text = (label, name, props) => field(label, name, { maxlength: 1000, autocomplete: "off", spellcheck: "false", ...props });
   const server = text("Server", "server", { placeholder: "nas.example.com" }), folder = text("Folder", "folder");
-  const keeps = select("Does the server keep what it confirms?", "safe_writes", [["", "Choose"], ...KEEPS], "");
-  keeps.querySelector("select").required = true;
-  const nfs = h("div", { class: "fields inner" }, keeps, keepsHelp(), user !== undefined && h("p", { class: "muted" }, `On the server, the folder has to belong to user number ${user}, or let that user write.`));
+  const nfs = h("div", { class: "fields inner" }, asksKeeps(KEEPS), keepsHelp(), user !== undefined && h("p", { class: "muted" }, `On the server, the folder has to belong to user number ${user}, or let that user write.`));
   const smb = h("div", { class: "fields inner" }, text("User", "user"), text("Domain", "domain", { required: false, placeholder: "Only if there is one" }), text("Password", "password", { type: "password", autocomplete: "new-password" }),
-    h("p", { class: "muted" }, "The password is kept in this node, where only root can read it, to connect again after a restart. Use a user that is only for this."));
+    h("p", { class: "muted" }, "The password is kept in this node, where only root can read it, to connect again after a restart. Use a user that is only for this."), asksKeeps(KEEPS_CACHE), cacheHelp());
   const user2 = text("User", "user", { required: false, placeholder: "Only if it asks for one (CHAP)" }), pass2 = text("Password", "password", { required: false, type: "password", autocomplete: "new-password" });
   const number = text("Number of the drive", "number", { type: "number", min: 0, max: 16383, value: 0 });
   const blocks = h("div", { class: "fields inner" }, number, user2, pass2,
@@ -168,7 +226,7 @@ function networkFields(user) {
     read: (f) => Object.assign(f.has("number") ? { number: Number(f.get("number")) } : {}, Object.fromEntries(["server", "folder", "user", "domain", "password", "safe_writes"].filter((k) => f.get(k)).map((k) => [k, k === "password" ? f.get(k) : f.get(k).trim()]))),
   };
 }
-const askKeeps = (S, l) => openDialog(`Does the server of ${l.name} keep what it confirms?`, [select("Answer", "answer", KEEPS, l.safe_writes), keepsHelp()], "Save",
+const askKeeps = (S, l) => openDialog(`Does the server of ${l.name} keep what it confirms?`, [select("Answer", "answer", /^nfs/.test(l.kind) ? KEEPS : KEEPS_CACHE, l.safe_writes), /^nfs/.test(l.kind) ? keepsHelp() : cacheHelp()], "Save",
   async (f) => { await api(`${S.base}/storage/${encodeURIComponent(l.name)}/safe-writes`, { method: "PUT", body: { answer: f.get("answer") } }); await loadStorage(S); });
 const changePassword = (S, l) => openDialog(`User and password of ${l.name}`, [
   h("p", { class: "muted" }, "Stop the machines with disks there first. If the new ones do not work, those from before stay."),
@@ -217,6 +275,7 @@ export async function addLocation(S) {
     }
     if (seen) {
       const doing = run(`${S.base}/shares`, { method: "POST", body: { name, kind: kind.slice(4), ...net.read(f), ...(f.get("erase") ? { erase: seen.seal } : {}), take: !!f.get("take") } });
+      if (f.get("safe_writes") && f.get("safe_writes") !== "yes") attempt(doing.then(async () => { await loadStorage(S); const l = S.storage.find((x) => x.name === name); if (l?.safely) writeSafely(S, l); }, () => {}));
       // It may take minutes. The page says how it goes.
       return f.get("take") ? void attempt(doing.catch((e) => { if (e.message !== "It was cancelled") throw e; })) : doing;
     }
@@ -224,7 +283,7 @@ export async function addLocation(S) {
     return run(`${S.base}/storage`, { method: "POST", body: { name, ...(kind ? { pool: kind.slice(5) } : { path: f.get("path").trim() }) } });
   });
   // What was seen is only of that drive.
-  const again = (e) => { if (["name", "erase", "take"].includes(e.target.name)) return; seen = null; found.replaceChildren(); ok.className = "btn primary"; ok.textContent = isBlocks(choice.querySelector("select").value.slice(4)) ? "Look" : "Add"; };
+  const again = (e) => { if (["name", "erase", "take", "safe_writes"].includes(e.target.name)) return; seen = null; found.replaceChildren(); ok.className = "btn primary"; ok.textContent = isBlocks(choice.querySelector("select").value.slice(4)) ? "Look" : "Add"; };
   form.addEventListener("input", again);
   form.addEventListener("change", again);
 }
@@ -235,6 +294,7 @@ export function storagePage(S) {
   const menu = (l) => [{ label: "Free space…", icon: "disk", run: () => freeSpace(S, l.name) }, { label: "Copy the path", icon: "copy", run: () => copyText(l.path) },
     (l.unused ?? []).length > 0 && { label: "Volumes without a machine…", icon: "log", run: () => unused(S, l) },
     l.safe_writes && { label: "Confirmed writes…", icon: "disk", why: !admin() && "It needs an administrator", run: () => askKeeps(S, l) },
+    l.safely && { label: "Write safely…", icon: "disk", why: !admin() && "It needs an administrator", run: () => writeSafely(S, l) },
     l.share?.kind === "smb" && { label: "User and password…", icon: "user", why: !admin() && "It needs an administrator", run: () => changePassword(S, l) },
     { label: l.share ? "Disconnect…" : "Remove…", icon: "trash", danger: true, why: l.name === null ? "The data folder is always there" : l.disks ? `${plural(l.disks, "disk")} of machines are there. Move them first` : !everywhere("administrator", "storage-manage") && "It needs an administrator",
     run: () => l.share ? disconnect(S, l) : ask(`Remove ${l.name}`, "Oxhive stops using this location. What is in it stays as it is.", "Remove", () => run(`${S.base}/storage/${encodeURIComponent(l.name)}`, { method: "DELETE" })) }].filter(Boolean);
@@ -250,7 +310,7 @@ export function storagePage(S) {
       { id: "promised", label: "If disks fill up", num: true, hide: "medium", value: (l) => l.promised, sig: (l) => `${l.promised} ${l.missing_space >> 20}`,
         cell: (l) => [bytes(l.promised), l.missing_space > 0 && h("span", { class: "error" }, `, ${bytes(l.missing_space)} too much`)] },
       { id: "free", label: "Free", value: (l) => l.free ?? -1, cell: (l) => (l.free === null ? "" : h("span", { class: "use" }, h("span", {}, bytes(l.free), h("span", { class: "narrow" }, ` of ${bytes(l.total)}`)), meter(used(l)))) },
-      { id: "more", label: "", value: () => 0, sig: (l) => JSON.stringify([l.disks, l.unused ?? [], l.share ?? null, l.safe_writes ?? null, !!l.problem]), cell: (l) => menuButton(() => menu(S.storage.find((x) => x.name === l.name) ?? l), `Actions for ${title(l.name)}`) },
+      { id: "more", label: "", value: () => 0, sig: (l) => JSON.stringify([l.disks, l.unused ?? [], l.share ?? null, l.safe_writes ?? null, l.safely ?? null, !!l.problem]), cell: (l) => menuButton(() => menu(S.storage.find((x) => x.name === l.name) ?? l), `Actions for ${title(l.name)}`) },
     ],
     empty: () => h("p", {}, "Asking the drives"),
   });
@@ -266,11 +326,11 @@ export function storagePage(S) {
       const going = S.tasks.filter((t) => t.state === "running" && t.action.startsWith("disconnect network drive ")).map((t) => `${t.action.slice(25)} is being disconnected. If its server does not answer, it takes up to half a minute. Nothing else waits for it`);
       const coming = S.tasks.some((t) => t.state === "running" && t.action.startsWith("connect network drive ")) ? ((await api(`${S.base}/shares`).catch(() => ({}))).shares ?? []).filter((s) => s.state === "changing" && s.problem && !S.storage.some((l) => l.name === s.name)) : [];
       const waits = coming.map((s) => ({ text: `${s.name} is being connected: ${s.problem}`, name: s.name }));
-      const warnings = alike.concat(going, waits, S.storage.flatMap((l) => (l.problem ? [[l.problem]] : [...l.warnings.map((w) => `${title(l.name)}: ${w}`), ...left(l)])));
+      const warnings = alike.concat(going, waits, S.storage.flatMap((l) => (l.problem ? [[l.problem]] : [...l.warnings.map((w) => { const text = `${title(l.name)}: ${w}`; return l.safely && /power/.test(w) && admin() ? { text, act: btn("Write safely…", () => writeSafely(S, S.storage.find((x) => x.name === l.name) ?? l), "plain") } : text; }), ...left(l)])));
       const key = warnings.map((w) => w.text ?? w).join();
       if (notes.dataset.key !== key) {
         notes.dataset.key = key;
-        notes.replaceChildren(...warnings.map((w) => h("li", { class: Array.isArray(w) && "bad" }, w.text ?? w, w.name && everywhere("administrator", "storage-manage") && [" ", btn("Cancel", () => attempt(run(`${S.base}/shares/${encodeURIComponent(w.name)}`, { method: "DELETE" })), "plain")])));
+        notes.replaceChildren(...warnings.map((w) => h("li", { class: Array.isArray(w) && "bad" }, w.text ?? w, w.act && [" ", w.act], w.name && everywhere("administrator", "storage-manage") && [" ", btn("Cancel", () => attempt(run(`${S.base}/shares/${encodeURIComponent(w.name)}`, { method: "DELETE" })), "plain")])));
       }
       list.set(S.storage);
     },

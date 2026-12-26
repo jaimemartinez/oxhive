@@ -7,7 +7,9 @@
 //! also once it is no longer protected: a node that lost it finds out here that its own copy of the
 //! configuration is old, and gives it up without touching the disks.
 
+use super::failed::Failed;
 use super::ha::Record;
+use super::luggage::{Brought, Luggage};
 use super::storage::{Site, aside, made_from, sync_folder};
 use super::*;
 use sha2::{Digest, Sha256};
@@ -36,6 +38,13 @@ pub(super) struct Copy {
     uefi: Option<(u64, u64)>,
     /// Who the owner is for the server of each drive of NFS, by the identity of its location.
     drives: BTreeMap<String, String>,
+    /// What it has of its own for backups and snapshots (`luggage.rs`). A node of an earlier version does not say it.
+    rules: Option<Value>,
+    /// As in the record of its owner (`ha.rs`).
+    needs_locks: bool,
+    /// Its disks have to be looked at before it starts (`failed.rs`). A node of an earlier version neither says it nor does it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed: Option<Failed>,
 }
 
 /// How this node could start a machine.
@@ -146,6 +155,41 @@ impl Manager {
         self.storage.common().iter().filter(|s| crate::nfs::is_on_nfs(s.root())).map(|s| (s.mark().to_string(), who.clone())).collect()
     }
 
+    /// Whether it was protected with a disk in that location before locks were asked for there: then it goes on. `mark` is the identity of
+    /// the location.
+    async fn was_there_without_locks(&self, id: u32, identity: &str, mark: &str) -> bool {
+        let r = self.ha.of(id, Some(identity));
+        let mine = r.marked && r.shared.is_some();
+        match self.look_for(id, identity).await {
+            (Some((_, c)), _) => c.withdrawn.is_none() && c.locations.values().any(|l| l == mark) && (!c.needs_locks || mine && c.owner == self.storage.server()),
+            // Not to know is not a reason to leave it without its protection.
+            (None, trouble) => mine && trouble.is_some(),
+        }
+    }
+
+    /// The locations of its disks without locks, as they were seen the last time.
+    fn loose_places(&self, vm: &Vm) -> Vec<String> {
+        let seen = self.storage_seen();
+        let is_loose = |l: &str| seen.iter().any(|s| s["name"] == l && s["no_locks"] == true);
+        vm.disks.iter().filter_map(|d| Some(d.place.as_ref()?.location.clone())).filter(|l| is_loose(l)).collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+    }
+
+    /// For the alerts: the protected machines that only their deadline keeps from running twice.
+    pub(crate) fn lock_notices(&self) -> Vec<Value> {
+        let mut of: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for e in self.entries().iter().filter(|e| e.ha.is_marked()) {
+            let vm = e.vm();
+            for l in self.loose_places(&vm) {
+                of.entry(l).or_default().push(vm.settings.name.clone());
+            }
+        }
+        let one = |(l, names): (String, Vec<String>)| json!({
+            "subject": l, "title": format!("Protected machines are in storage location {l}, which has no locks"),
+            "detail": format!("The location {}. Protected with disks there: {}. {}.", storage::NO_LOCKS, names.join(", "), storage::ONLY_DEADLINE),
+        });
+        of.into_iter().map(one).collect()
+    }
+
     /// Why no other node could ever start it, whatever they see.
     pub(super) async fn unshareable(&self, vm: &Vm) -> Option<String> {
         if let Ok(e) = self.entry(vm.id) {
@@ -172,6 +216,15 @@ impl Manager {
             let Some(p) = &d.place else { return Some(format!("Disk {i} is in the data folder of this node, which no other node sees: move it to a storage location that other nodes also have, such as a network folder")) };
             if self.storage.site(Some(&p.location)).is_ok_and(|s| s.is_pool()) {
                 return Some(format!("Disk {i} is a volume of an LVM or ZFS pool, which only this node has: move it to a folder that other nodes also have"));
+            }
+            if let Ok(s) = self.storage.site(Some(&p.location)) && storage::on_nfs3(s.root()).await {
+                return Some(format!("Disk {i} is in location {}, which {}", p.location, storage::NFS3));
+            }
+            if let Ok(s) = self.storage.site(Some(&p.location))
+                && storage::has_no_locks(&s).await
+                && !self.was_there_without_locks(vm.id, vm.identity.as_deref().unwrap_or_default(), s.mark()).await
+            {
+                return Some(format!("Disk {i} is in location {}, which {}", p.location, storage::NO_LOCKS));
             }
             if p.base.is_some() {
                 return Some(format!("Disk {i} depends on the one of a template: make a full copy of the machine"));
@@ -283,7 +336,15 @@ impl Manager {
         }
         // Its mark, now: a drive that is not mounted leaves an empty folder.
         for l in vm.disks.iter().filter_map(|d| d.place.as_ref()).map(|p| p.location.clone()).collect::<std::collections::BTreeSet<_>>() {
-            self.free_in(&self.storage.site(Some(&l))?).await?;
+            let site = self.storage.site(Some(&l))?;
+            if storage::on_nfs3(site.root()).await {
+                return no(format!("Location {l} of this node {}", storage::NFS3));
+            }
+            self.free_in(&site).await?;
+            // After looking at it, which is when it is known.
+            if storage::has_no_locks(&site).await && !self.was_there_without_locks(vm.id, vm.identity.as_deref().unwrap_or_default(), site.mark()).await {
+                return no(format!("Location {l} of this node {}", storage::NO_LOCKS));
+            }
         }
         for (i, f) in self.disk_files(vm)?.into_iter().enumerate() {
             // It changes nothing, and tells whether this user could write in it.
@@ -311,7 +372,7 @@ impl Manager {
             }
         }
         for c in &s.networks {
-            if let Network::Bridge { bridge } = &c.network
+            if let Network::Bridge { bridge, .. } = &c.network
                 && !Path::new("/sys/class/net").join(bridge).join("bridge").exists()
             {
                 return Err(Error::conflict(format!("Bridge {bridge} does not exist on this node")));
@@ -332,24 +393,29 @@ impl Manager {
     /// Makes the machine of another node this one's. The order that it is to start here is already
     /// on disk, and its epoch is above any other. With `create` held, `op` too if the machine was here,
     /// and its number looked at since then.
-    pub(super) async fn claim(self: &Arc<Self>, r: Box<Reachable>, epoch: u64) -> Result<Arc<Entry>> {
+    pub(super) async fn claim(self: &Arc<Self>, r: Box<Reachable>, epoch: u64) -> Result<(Arc<Entry>, Brought)> {
         let Reachable { mut vm, vars, copy, site } = *r;
         // It starts wherever it is told, not with this node.
         vm.settings.autostart = None;
         let (id, identity) = (vm.id, vm.identity.clone().unwrap_or_default());
-        let record = Record { shared: Some(site.mark().into()), ..self.ha.of(id, Some(&identity)) };
+        let record = Record { shared: Some(site.mark().into()), needs_locks: copy.needs_locks, ..self.ha.of(id, Some(&identity)) };
         self.ha.save(id, record.clone())?;
-        self.write_ours(&site, &vm, Copy { epoch, vars: copy.vars, uefi: copy.uefi, ..Default::default() }, vars.clone()).await?;
+        // They never keep it off. If they are not known, what this node had of it stays.
+        let lost = copy.rules.as_ref().and_then(Luggage::read).and_then(|l| self.unpack(&vm, &l.own).err()).map(|e| e.message);
+        let brought = Brought { from: copy.owner_name, rules: copy.rules, lost };
+        self.write_ours(&site, &vm, Copy { epoch, vars: copy.vars, uefi: copy.uefi, rules: self.packed(&vm), failed: copy.failed.clone(), needs_locks: copy.needs_locks, ..Default::default() }, vars.clone()).await?;
         let dir = self.vm_dir(id);
         let put = |e: &Arc<Entry>| -> Result<()> {
             if let Some(v) = &vars {
                 write_atomic(&qemu::vars_path(&dir), v)?;
             }
+            // Before it can start here. What this node knew of them is from before the other one had it.
+            self.keep_failed(e, copy.failed.clone())?;
             self.save(e, vm.clone())
         };
         if let Ok(e) = self.entry(id) {
             put(&e)?;
-            return Ok(e);
+            return Ok((e, brought));
         }
         std::fs::create_dir(&dir)?;
         let e = Entry::new(vm.clone(), None);
@@ -361,7 +427,11 @@ impl Manager {
             return Err(err);
         }
         self.vms.write().unwrap().insert(id, e.clone());
-        Ok(e)
+        Ok((e, brought))
+    }
+
+    fn packed(&self, vm: &Vm) -> Option<Value> {
+        self.luggage(vm).ok().map(|l| json!(l))
     }
 
     async fn write_ours(&self, site: &Arc<Site>, vm: &Vm, mut copy: Copy, vars: Option<Vec<u8>>) -> Result<()> {
@@ -401,18 +471,38 @@ impl Manager {
         let vars = if uefi { steady_vars(&qemu::vars_path(&self.vm_dir(vm.id)))? } else { None };
         let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
         let sizes = if uefi { self.firmware(&vm.settings).ok().map(|(c, v)| (size(c), qemu::template_len(v))) } else { None };
+        // Where it came from, it may have been protected before locks were asked for.
+        let needs_locks = match &r.shared {
+            Some(_) => r.needs_locks,
+            None => !matches!(self.look_for(vm.id, &r.identity).await.0, Some((_, c)) if c.withdrawn.is_none() && !c.needs_locks),
+        };
         if r.shared.as_deref() != Some(site.mark()) {
-            self.ha.save(vm.id, Record { shared: Some(site.mark().into()), ..r })?;
+            self.ha.save(vm.id, Record { shared: Some(site.mark().into()), needs_locks, ..r })?;
         }
-        self.write_ours(&site, &vm, Copy { epoch, vars: vars.as_deref().map(name_of), uefi: sizes, ..Default::default() }, vars).await?;
-        *last = Some(self.stamp(&vm, epoch));
+        // If this node does not have them either, the others are not asked for more.
+        let needs_locks = needs_locks && !self.any_without_locks(&vm).await;
+        // From before writing: what changes meanwhile is told the next time.
+        let (stamp, rules, failed) = (self.stamp(e, &vm, epoch), self.packed(&vm), e.failed.lock().unwrap().clone());
+        self.write_ours(&site, &vm, Copy { epoch, vars: vars.as_deref().map(name_of), uefi: sizes, rules, failed, needs_locks, ..Default::default() }, vars).await?;
+        *last = Some(stamp);
         Ok(())
     }
 
+    async fn any_without_locks(&self, vm: &Vm) -> bool {
+        for d in vm.disks.iter().filter_map(|d| d.place.as_ref()) {
+            if let Ok(s) = self.storage.site(Some(&d.location))
+                && storage::has_no_locks(&s).await
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Changes when the shared copy is old.
-    fn stamp(&self, vm: &Vm, epoch: u64) -> String {
+    fn stamp(&self, e: &Entry, vm: &Vm, epoch: u64) -> String {
         let vars = std::fs::metadata(qemu::vars_path(&self.vm_dir(vm.id))).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
-        format!("{epoch} {vars:?} {}", serde_json::to_string(vm).unwrap_or_default())
+        format!("{epoch} {vars:?} {} {} {} {:?}", serde_json::to_string(vm).unwrap_or_default(), json!(self.packed(vm)), json!(*e.failed.lock().unwrap()), self.loose_places(vm))
     }
 
     /// Brings the shared copy up to date without anybody waiting. Only while its deadline holds.
@@ -421,7 +511,7 @@ impl Manager {
         tokio::spawn(async move {
             let r = this.record_of(&e);
             let old = match e.ha.copied.try_lock() {
-                Ok(last) => last.as_ref() != Some(&this.stamp(&e.vm(), r.epoch)),
+                Ok(last) => last.as_ref() != Some(&this.stamp(&e, &e.vm(), r.epoch)),
                 Err(_) => false,
             };
             if old && r.marked && e.require_read().is_ok() && e.runtime().is_some() && this.unshareable(&e.vm()).await.is_none()
@@ -451,7 +541,7 @@ impl Manager {
             (_, Some(trouble)) => return Err(Error::conflict(storage::capital(&trouble))),
             _ => {
                 let why = "it is not protected there now, or its disks are not shared".to_string();
-                self.write_ours(&site, &vm, Copy { epoch, withdrawn: Some(why), ..Default::default() }, None).await?;
+                self.write_ours(&site, &vm, Copy { epoch, withdrawn: Some(why), rules: self.packed(&vm), ..Default::default() }, None).await?;
             }
         }
         let r = self.record_of(e);
@@ -500,6 +590,9 @@ impl Manager {
         self.disown(&vm)?;
         self.cancel_autostart(vm.id);
         self.release_id(vm.id).await?;
+        if c.rules.is_some() {
+            self.leave_rules(&vm);
+        }
         self.tell(crate::audit::actions::TAKEN, vm.id, Some(&c.owner_name));
         let trash = self.data.join("vms").join(format!("{}{}", template::HIDDEN, crate::auth::random_hex(6)?));
         std::fs::rename(self.vm_dir(vm.id), &trash)?;
@@ -536,7 +629,9 @@ impl Manager {
                 Some(u) => Some(u.to_string()),
                 None => tokio::time::timeout(Duration::from_secs(3), self.unshareable(&vm)).await.unwrap_or_else(|_| Some("Its storage location does not answer".into())),
             };
-            out.insert(vm.id, json!({ "name": vm.settings.name, "running": e.runtime().is_some(), "marked": e.ha.is_marked(), "alone": why, "identity": vm.identity }));
+            let loose = if e.ha.is_marked() && why.is_none() { self.loose_places(&vm) } else { vec![] };
+            let risk = (!loose.is_empty()).then(|| format!("Only its deadline keeps two copies apart: {} {}", loose.join(", "), storage::NO_LOCKS));
+            out.insert(vm.id, json!({ "name": vm.settings.name, "running": e.runtime().is_some(), "marked": e.ha.is_marked(), "alone": why, "risk": risk, "identity": vm.identity }));
         }
         json!(out)
     }

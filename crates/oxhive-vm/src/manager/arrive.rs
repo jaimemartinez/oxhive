@@ -8,8 +8,17 @@
 //! as zeros. So until it is whole its header names a disk that does not exist, `MARK`, and nobody
 //! can open it unless told what is behind. It is whole when the file itself, read from outside
 //! QEMU and synced, has everything; only then is it written down and the mark taken away.
+//!
+//! The copies of a running machine are the same thing with something else behind: what they share of
+//! its disks (`copy_base.rs`). They stay so until somebody asks for them to be separated.
+//!
+//! After an error of the drive the system forgets what it could not write out, goes on showing it, and
+//! says yes the next time it is asked. So one error is enough for a disk never to be called whole:
+//! what it comes from stays held until it is made again. The system tells it once to each one who had
+//! the file open: QEMU, which remembers it while it runs, and us, who have it open all along.
 
 use super::backup::{Helper, blocking, is_disk, own_state};
+use super::copy_base::Shared;
 use super::feed::{Feed, Source, State};
 use super::*;
 use crate::tasks::now;
@@ -26,6 +35,10 @@ const SOCKET: &str = "arrive.sock";
 const PID: &str = "arrive.pid";
 /// While nobody attends, QEMU waits this long before it gives the machine an error and pauses it.
 const AWAY: u32 = 30;
+/// So long without anybody attending, an error that says nothing can be of that. With some margin over `AWAY`: when it left is not known exactly.
+const LONG: Duration = Duration::from_secs(AWAY as u64 - 5);
+/// Once somebody attends again, QEMU may take up to 16 s to look for it, and gives errors until then.
+const BACK: Duration = Duration::from_secs(20);
 /// Whoever starts a machine is not kept waiting longer than this.
 const READY: Duration = Duration::from_secs(10);
 /// Something that is there but says nothing for this long is not there. Shorter than `AWAY`, so that
@@ -47,6 +60,12 @@ pub(super) struct Note {
     left: Vec<usize>,
     /// Of those, the ones that were checked to have everything.
     whole: Vec<usize>,
+    /// The ones whose drive gave an error meanwhile. They may lack something, and nobody can know what.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    spoiled: Vec<usize>,
+    /// The machine is paused because what it is read from could not be read. The next server did not hear why.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    waiting: bool,
     /// The name of the disks to share has it, so that nobody else on this node reads them.
     tag: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -54,20 +73,58 @@ pub(super) struct Note {
     /// The site whose backup it is, if it is not one of this server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) site: Option<String>,
+    /// It is a copy of a machine that was running, and not of a backup, which is then empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) shared: Option<Shared>,
+}
+
+/// When nobody attended. QEMU gives then the same error as a drive that fails.
+#[derive(Default)]
+struct Gone {
+    since: Option<Instant>,
+    /// Until when that error may still come.
+    until: Option<Instant>,
+    /// It was already so for the server before this one.
+    before: bool,
+}
+
+impl Gone {
+    fn left(&mut self) {
+        self.since.get_or_insert_with(Instant::now);
+    }
+
+    fn is_back(&mut self) {
+        if self.since.take().is_some_and(|s| s.elapsed() >= LONG) {
+            self.until = Some(Instant::now() + BACK);
+        }
+    }
+
+    fn resumed(&mut self) {
+        if std::mem::take(&mut self.before) {
+            self.until = Some(Instant::now() + BACK);
+        }
+    }
+
+    fn explains(&self) -> bool {
+        self.since.is_some_and(|s| s.elapsed() >= LONG) || self.until.is_some_and(|u| Instant::now() < u)
+    }
 }
 
 #[derive(Default)]
 struct Live {
     done: AtomicU64,
     trouble: Mutex<Option<String>>,
-    /// The machine may be paused because of us.
-    owed: AtomicBool,
-    /// Errors that our process has given, as of the last time.
-    failures: AtomicU64,
+    gone: Mutex<Gone>,
+    /// The error that paused it was explained by that. What is known later does not change it.
+    explained: AtomicBool,
     /// Looks in a row in which it had to be started again.
     ends: AtomicU64,
     /// Copies the disks while the machine is off.
     helper: tokio::sync::Mutex<Option<Helper>>,
+    /// The disks, open since the first look. The errors of the drive are told here too.
+    watched: Mutex<BTreeMap<usize, Arc<std::fs::File>>>,
+    /// That one is spoiled could not be written down yet.
+    unsaid: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -78,8 +135,12 @@ pub(super) struct Arriving {
 
 pub(super) fn read(dir: &Path) -> Option<Arriving> {
     let bytes = std::fs::read(dir.join(JOURNAL)).ok()?;
-    match serde_json::from_slice(&bytes) {
-        Ok(note) => Some(Arriving { note, live: Default::default() }),
+    match serde_json::from_slice::<Note>(&bytes) {
+        Ok(note) => {
+            let a = Arriving { note, live: Default::default() };
+            a.live.gone.lock().unwrap().before = a.note.waiting;
+            Some(a)
+        }
         Err(e) => {
             // Its disks still have the mark, so nobody can take them for whole ones.
             eprintln!("Warning: {} is damaged: {e}", dir.join(JOURNAL).display());
@@ -92,6 +153,10 @@ pub(super) fn marked(disk: &Path) -> std::io::Result<bool> {
     Ok(template::backing(disk)?.is_some_and(|b| b.ends_with(MARK)))
 }
 
+fn spoiled(disk: usize) -> String {
+    format!("the drive gave an error while disk {disk} was arriving, so it may lack something and is never taken for whole. What it comes from stays held. Check the drive, and make the machine again on a good one")
+}
+
 fn node(i: usize) -> String {
     format!("from{i}")
 }
@@ -101,12 +166,22 @@ fn job(i: usize) -> String {
 }
 
 impl Note {
+    /// Of a copy with these disks, all empty.
+    pub(super) fn of_copy(shared: Shared, created: u64) -> Self {
+        let left = (0..shared.disks.len()).collect();
+        Self { backup: String::new(), created, since: now(), left, whole: vec![], spoiled: vec![], waiting: false, tag: String::new(), port: None, site: None, shared: Some(shared) }
+    }
+
     fn export(&self, i: usize) -> String {
         format!("disk{i}-{}", self.tag)
     }
 
     /// Options of QEMU for what is behind a disk.
     fn behind(&self, dir: &Path, i: usize) -> Value {
+        if let Some(s) = &self.shared {
+            let (server, export) = s.server(dir, i);
+            return json!({ "driver": "nbd", "node-name": node(i), "read-only": true, "server": server, "export": export, "reconnect-delay": AWAY });
+        }
         let server = match self.port {
             Some(p) => json!({ "type": "inet", "host": "127.0.0.1", "port": p.to_string() }),
             None => json!({ "type": "unix", "path": dir.join(SOCKET).to_string_lossy() }),
@@ -137,28 +212,92 @@ impl Entry {
         self.arriving.read().unwrap().clone()
     }
 
+    /// What it shares with the machine that it was copied from, if it does.
+    pub(super) fn shared_with(&self) -> Option<Shared> {
+        self.arriving.read().unwrap().as_ref()?.note.shared.clone()
+    }
+
     /// Its disks are its own already.
     pub(super) fn require_arrived(&self) -> Result<()> {
-        match *self.arriving.read().unwrap() {
+        match &*self.arriving.read().unwrap() {
+            Some(a) if a.note.shared.is_some() => Err(Error::conflict("This copy still shares its disks with the machine that it was made from: separate it first")),
             Some(_) => Err(Error::conflict("The disks of this machine are still arriving from its backup: wait until they are here")),
             None => Ok(()),
         }
     }
 
     pub(super) fn arriving_view(&self) -> Option<Value> {
+        self.progress_view(self.arriving().filter(|a| a.note.shared.is_none())?)
+    }
+
+    /// The same of a copy: `separate` says whether it is being made one that needs nobody.
+    pub(super) fn sharing_view(&self) -> Option<Value> {
         let a = self.arriving()?;
+        let separate = a.note.shared.as_ref()?.separate;
+        let mut v = self.progress_view(a)?;
+        v["separate"] = json!(separate);
+        Some(v)
+    }
+
+    fn progress_view(&self, a: Arriving) -> Option<Value> {
         let vm = self.vm();
         let size = |i: usize| vm.disks.get(i).map_or(0, |d| d.size_gib << 30);
         let total: u64 = (0..vm.disks.len()).map(size).sum();
         let here: u64 = (0..vm.disks.len()).filter(|i| !a.note.left.contains(i)).map(size).sum();
         let done = (here + a.live.done.load(Ordering::Relaxed)).min(total);
-        Some(json!({ "backup": a.note.backup, "created": a.note.created, "since": a.note.since, "done": done, "total": total, "trouble": *a.live.trouble.lock().unwrap() }))
+        Some(json!({ "backup": a.note.backup, "created": a.note.created, "since": a.note.since, "done": done, "total": total, "trouble": *a.live.trouble.lock().unwrap(), "spoiled": !a.note.spoiled.is_empty() }))
     }
 
-    /// Why it is paused, if it is because of us.
+    /// Whether what paused it is what its disks are read from, and not their drive. It is resumed from here then. Our process answers with a
+    /// number of its own. When nobody attends, QEMU gives the same error as a drive, so that is only believed of a time when nobody
+    /// did. In doubt it is the drive.
+    pub(super) fn waits_for_its_reader(&self, blocks: &Value, errors: &crate::qmp::Errors) -> bool {
+        let Some(a) = self.arriving() else { return false };
+        let vm = self.vm();
+        let gone = a.live.explained.load(Ordering::Relaxed) || a.live.gone.lock().unwrap().explains();
+        let mut ours = false;
+        for i in 0..vm.disks.len() {
+            let name = qemu::disk_name(&vm, i);
+            let seen = errors.get(&name).copied().unwrap_or_default();
+            let failed = blocks.as_array().is_some_and(|l| l.iter().any(|b| b["device"] == name && b["io-status"] == "failed"));
+            if !failed && !seen.reader && !seen.other {
+                continue;
+            }
+            let good = !a.note.spoiled.contains(&i);
+            let known = match seen {
+                s if s.other => gone && good,
+                s if s.reader => true,
+                s if s.full => false,
+                // Nobody heard why.
+                _ => (gone || a.note.waiting) && good,
+            };
+            if !known || !a.note.left.contains(&i) {
+                return false;
+            }
+            if seen.other {
+                a.live.explained.store(true, Ordering::Relaxed);
+            }
+            ours = true;
+        }
+        ours
+    }
+
+    /// What is said while it waits for what its disks are read from.
     pub(super) fn arriving_problem(&self) -> Option<String> {
-        let why = self.arriving()?.live.trouble.lock().unwrap().clone()?;
-        Some(format!("Paused: it is still running from its backup, which cannot be read now ({why}). Nothing was lost, and it goes on by itself as soon as the backup can be read"))
+        let a = self.arriving()?;
+        let why = a.live.trouble.lock().unwrap().clone();
+        if !a.note.spoiled.is_empty() {
+            return why.map(|w| format!("Paused: {w}"));
+        }
+        if a.note.shared.is_some() {
+            let why = match why {
+                Some(w) => format!(" ({w})"),
+                None => String::new(),
+            };
+            return Some(format!("Waiting for the disk that it was copied from, which cannot be read now{why}. Nothing was lost, and it goes on by itself as soon as it can be read"));
+        }
+        let why = why.map(|w| format!(" ({w})")).unwrap_or_default();
+        Some(format!("Paused: it is still running from its backup, which cannot be read now{why}. Nothing was lost, and it goes on by itself as soon as the backup can be read"))
     }
 }
 
@@ -207,31 +346,37 @@ impl Manager {
         for i in &images {
             self.set_mark(i, true).await?;
         }
-        let note = Note { backup, created, since: now(), left: which, whole: vec![], tag: crate::auth::random_hex(16)?, port: None, site: None };
+        let note = Note { backup, created, since: now(), left: which, whole: vec![], spoiled: vec![], waiting: false, tag: crate::auth::random_hex(16)?, port: None, site: None, shared: None };
         write_atomic(&dir.join(JOURNAL), &serde_json::to_vec(&note)?)?;
         // Until here they kept what they read from being cleaned.
         drop(readers);
         Ok(())
     }
 
-    async fn set_mark(&self, disk: &Path, on: bool) -> anyhow::Result<()> {
+    pub(super) async fn set_mark(&self, disk: &Path, on: bool) -> anyhow::Result<()> {
         let mut args: Vec<std::ffi::OsString> = ["rebase", "-u", "-f", "qcow2", "-b", if on { MARK } else { "" }].map(Into::into).into();
         if on {
             args.extend(["-F", "raw"].map(Into::into));
         }
         args.push(disk.into());
-        qemu::img(&self.tools, args).await?;
-        let disk = disk.to_path_buf();
-        blocking(move || Ok(std::fs::OpenOptions::new().write(true).open(disk)?.sync_all()?)).await
+        self.img_kept(disk, args).await.map_err(|e| anyhow::anyhow!(e.message))
     }
 
     /// Creates a machine that runs from a backup, and starts it unless told otherwise. If it is to be
     /// isolated, without network until somebody connects it.
     pub async fn run_backup(self: &Arc<Self>, backup: String, id: Option<u32>, new_address: bool, locations: Vec<Option<String>>, start: bool, isolated: bool) -> Result<u32> {
+        Ok(self.run_as(backup, id, new_address, locations, start, isolated, false).await?.0)
+    }
+
+    /// `modest`: see `clone_as`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_as(self: &Arc<Self>, backup: String, id: Option<u32>, new_address: bool, locations: Vec<Option<String>>, start: bool, isolated: bool, modest: bool) -> Result<(u32, bool)> {
         if let Some(id) = id {
             self.pick_id(Some(id))?;
         }
+        let mut dropped = false;
         let id = self.arrive_from(None, backup, id, new_address, locations, |vm, _| {
+            dropped = modest && vm.settings.drop_favours();
             if isolated {
                 Self::isolate(vm);
             }
@@ -242,7 +387,7 @@ impl Manager {
         if start {
             self.start(id).await.map_err(|e| Error { message: format!("The machine was created with number {id}, but it did not start: {}", e.message), ..e })?;
         }
-        Ok(id)
+        Ok((id, dropped))
     }
 
     /// Without starting it. `change` prepares the machine and may leave something in its folder
@@ -281,7 +426,7 @@ impl Manager {
 
     /// Before the machine has its disks in place: from then on nobody deletes the backup.
     pub(super) async fn enter_backup(self: &Arc<Self>, id: u32, dir: &Path) -> anyhow::Result<()> {
-        let Some(a) = read(dir) else { return Ok(()) };
+        let Some(a) = read(dir).filter(|a| a.note.shared.is_none()) else { return Ok(()) };
         let user = self.user_of(id);
         let v = self.vault_of(a.note.site.as_deref()).map_err(|e| anyhow::anyhow!(e.message))?;
         blocking(move || v.get()?.enter(&a.note.backup, &user)).await
@@ -295,10 +440,105 @@ impl Manager {
         Ok(())
     }
 
+    // ---- What the drive says ----
+
+    /// From now on for ever, also if it cannot be written down yet.
+    fn spoil(&self, e: &Entry, note: &mut Note, i: usize, why: &anyhow::Error) {
+        eprintln!("The drive of disk {i} of machine {} gave an error while the disk was arriving: {why:#}", e.vm().id);
+        if !note.spoiled.contains(&i) {
+            note.spoiled.push(i);
+        }
+        let Some(a) = e.arriving.write().unwrap().as_mut().map(|a| { a.note = note.clone(); a.clone() }) else { return };
+        a.live.unsaid.store(self.save_note(e, note.clone()).is_err(), Ordering::Relaxed);
+    }
+
+    /// The drive of a disk that is being filled gave an error: what had already arrived may be missing, although its tables say that it is there.
+    pub(super) fn spoil_failed(&self, e: &Entry, errors: &crate::qmp::Errors) {
+        // One that shares and is not being separated has only what its machine wrote.
+        let Some(mut note) = e.arriving().map(|a| a.note).filter(|n| n.shared.as_ref().is_none_or(|s| s.separate)) else { return };
+        let vm = e.vm();
+        for i in note.left.clone() {
+            if !note.spoiled.contains(&i) && errors.get(&qemu::disk_name(&vm, i)).is_some_and(|r| r.other) {
+                self.spoil(e, &mut note, i, &anyhow::anyhow!("the machine was paused by it"));
+            }
+        }
+    }
+
+    /// Whether it is paused, and if so whether what it is read from is why. That is written down for the next server.
+    async fn still_waits(&self, e: &Entry) -> anyhow::Result<Option<bool>> {
+        let plain = |e: Error| anyhow::anyhow!(e.message);
+        if e.qmp("query-status", None).await.map_err(plain)?["status"] != "io-error" {
+            return Ok(None);
+        }
+        let ours = e.stopped_by().await.map_err(plain)?.0;
+        self.save_waiting(e, ours)?;
+        Ok(Some(ours))
+    }
+
+    fn save_waiting(&self, e: &Entry, waiting: bool) -> anyhow::Result<()> {
+        match e.arriving() {
+            Some(a) if a.note.waiting != waiting => self.save_note(e, Note { waiting, ..a.note }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Opens the ones that are not open yet.
+    async fn watch(&self, e: &Entry, a: &Arriving) -> anyhow::Result<()> {
+        for i in &a.note.left {
+            if !a.live.watched.lock().unwrap().contains_key(i) {
+                let path = self.disk_file(&e.vm(), *i).map_err(|e| anyhow::anyhow!(e.message))?;
+                let file = blocking(move || Ok(std::fs::File::open(path)?)).await?;
+                a.live.watched.lock().unwrap().insert(*i, Arc::new(file));
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits for the drive with what we have open, and notes the ones that had an error since then.
+    async fn ask_drives(&self, e: &Entry, a: &Arriving, note: &mut Note, only: Option<usize>) {
+        let files: Vec<_> = a.live.watched.lock().unwrap().iter().filter(|(i, _)| only.is_none_or(|o| o == **i) && !note.whole.contains(i)).map(|(i, f)| (*i, f.clone())).collect();
+        for (i, file) in files {
+            if let Err(err) = blocking(move || Ok(file.sync_all()?)).await {
+                self.spoil(e, note, i, &err);
+            }
+        }
+    }
+
+    /// Makes QEMU write out what it has of a disk. Asked through NBD because its own order for that says nothing when it fails.
+    async fn flush(&self, q: &mut Asked<'_>, dir: &Path, node: &str) -> anyhow::Result<std::result::Result<(), anyhow::Error>> {
+        #[cfg(test)]
+        if tests::fails(dir) {
+            return Ok(Err(anyhow::anyhow!("error of the test")));
+        }
+        // One that was left halfway.
+        q.unshare().await?;
+        let address = backup::share_address(dir)?;
+        let done = async {
+            for (cmd, args) in backup::share_commands(&address, &[node.to_string()], false) {
+                q.ask(cmd, Some(args)).await?;
+            }
+            blocking(move || {
+                let mut c = nbd::Client::connect(&address, "disk0")?;
+                Ok(match c.flush() {
+                    // The answer did not arrive: it is asked again.
+                    Err(e) if e.is::<std::io::Error>() => return Err(e),
+                    said => said,
+                })
+            })
+            .await
+        }
+        .await;
+        q.unshare().await?;
+        done
+    }
+
     // ---- The process that reads the backup ----
 
     /// Whether it is there and answers. Its trouble is another matter.
     async fn attended(&self, dir: &Path, note: &Note) -> bool {
+        if let Some(s) = &note.shared {
+            return s.all_answer(dir, &note.left).await;
+        }
         let (at, export) = (note.address(dir), note.left.first().map(|i| note.export(*i)));
         // The system accepts connections for a process that hangs: only an answer counts.
         let ask = blocking(move || export.map_or_else(|| at.reach(), |e| nbd::Client::connect(&at, &e).map(drop)));
@@ -324,6 +564,9 @@ impl Manager {
         let id = e.vm().id;
         let dir = self.vm_dir(id);
         let mut note = e.arriving().context("nothing is arriving")?.note;
+        if let Some(s) = &note.shared {
+            return self.give_base(&dir, s, &note.left).await;
+        }
         if self.attended(&dir, &note).await {
             return Ok(());
         }
@@ -384,7 +627,9 @@ impl Manager {
         let mut behind = vec![None; vm.disks.len()];
         let Some(a) = e.arriving() else { return Ok(behind) };
         self.close_helper(&a).await;
-        let mut note = a.note;
+        let mut note = a.note.clone();
+        // The QEMU before this one took what it was told with it.
+        self.ask_drives(e, &a, &mut note, None).await;
         for i in note.left.clone() {
             let path = self.disk_file(&vm, i)?;
             let has = marked(&path)?;
@@ -400,10 +645,10 @@ impl Manager {
         }
         self.save_note(e, note)?;
         if !self.settle_arrival(e).await? {
-            self.attend_arrival(e).await.map_err(|err| Error::conflict(format!("The machine is still running from its backup, which cannot be read now: {err:#}")))?;
+            let from = if e.shared_with().is_some() { "This copy shares its disks with the machine that it was made from, and they" } else { "The machine is still running from its backup, which" };
+            self.attend_arrival(e).await.map_err(|err| Error::conflict(format!("{from} cannot be read now: {err:#}")))?;
         }
         if let Some(a) = e.arriving() {
-            a.live.owed.store(true, Ordering::Relaxed);
             for i in &a.note.left {
                 behind[*i] = Some(a.note.behind(&self.vm_dir(vm.id), *i));
             }
@@ -435,7 +680,10 @@ impl Manager {
         let id = e.vm().id;
         let dir = self.vm_dir(id);
         self.close_helper(&a).await;
-        { let (dir, note) = (dir.clone(), a.note.clone()); blocking(move || { Self::end_feed(&dir, &note); Ok(()) }).await?; }
+        if a.note.shared.is_none() {
+            let (dir, note) = (dir.clone(), a.note.clone());
+            blocking(move || { Self::end_feed(&dir, &note); Ok(()) }).await?;
+        }
         if let Err(err) = std::fs::remove_file(dir.join(JOURNAL))
             && err.kind() != std::io::ErrorKind::NotFound
         {
@@ -443,6 +691,16 @@ impl Manager {
         }
         storage::sync_folder(&dir.join(JOURNAL))?;
         *e.arriving.write().unwrap() = None;
+        if let Some(s) = a.note.shared {
+            let this = self.clone();
+            // It waits for the turn of the original, and whoever is here has the one of the copy.
+            tokio::spawn(async move {
+                if let Err(err) = this.let_go_base(s.original, &s.snapshot).await {
+                    eprintln!("Warning: what the copies shared of machine {} is not deleted yet: {}", s.original, err.message);
+                }
+            });
+            return Ok(true);
+        }
         let user = self.user_of(id);
         // Without the repository, `sweep_arrivals` does it later.
         let left = match self.vault_of(a.note.site.as_deref()) {
@@ -488,7 +746,20 @@ impl Manager {
         let Some(a) = e.arriving() else { return Ok(()) };
         let (vm, live) = (e.vm(), a.live.clone());
         let dir = self.vm_dir(vm.id);
+        if live.unsaid.load(Ordering::Relaxed) {
+            self.save_note(e, a.note.clone())?;
+            live.unsaid.store(false, Ordering::Relaxed);
+        }
+        self.watch(e, &a).await?;
         let running = e.runtime().is_some();
+        let sharing = a.note.shared.as_ref().is_some_and(|s| !s.separate);
+        if sharing && !running {
+            return Ok(());
+        }
+        // Nobody writes to it until it has been looked at.
+        if !running && e.failed.lock().unwrap().is_some() {
+            return Ok(());
+        }
         if !running && live.helper.lock().await.is_none() {
             // It is also what finishes what a cut left halfway.
             let behind = self.ready_arrival(e).await.map_err(|e| anyhow::anyhow!(e.message))?;
@@ -496,41 +767,84 @@ impl Manager {
             let helper = self.open_arriving(&dir, &vm, &a.note, &behind).await?;
             *live.helper.lock().await = Some(helper);
         } else if !self.attended(&dir, &a.note).await {
-            live.owed.store(true, Ordering::Relaxed);
+            live.gone.lock().unwrap().left();
             live.ends.fetch_add(1, Ordering::Relaxed);
-            self.attend_arrival(e).await?;
+            if let Err(err) = self.attend_arrival(e).await {
+                if running {
+                    self.still_waits(e).await?;
+                }
+                return Err(err);
+            }
+            live.gone.lock().unwrap().is_back();
         } else {
+            live.gone.lock().unwrap().is_back();
             live.ends.store(0, Ordering::Relaxed);
         }
         let Some(a) = e.arriving() else { return Ok(()) };
-        let state = Self::feed_state(&dir).context("what reads the backup does not say how it is")?;
-        if state.failures != live.failures.swap(state.failures, Ordering::Relaxed) {
-            live.owed.store(true, Ordering::Relaxed);
-        }
+        let state = match &a.note.shared {
+            Some(_) => State::default(),
+            None => Self::feed_state(&dir).context("what reads the backup does not say how it is")?,
+        };
         let well = state.trouble.is_none();
         let ends = live.ends.load(Ordering::Relaxed);
         *live.trouble.lock().unwrap() = state.trouble.or_else(|| (ends >= TOO_MANY).then(|| format!("what reads it has stopped or hung {ends} times in a row, and is started again each time")));
+        if running {
+            match self.still_waits(e).await? {
+                None => {
+                    live.explained.store(false, Ordering::Relaxed);
+                    self.save_waiting(e, false)?;
+                }
+                Some(true) if well => {
+                    // The drive may have failed too, while nobody could tell.
+                    if live.explained.load(Ordering::Relaxed) {
+                        let mut note = e.arriving().map_or_else(|| a.note.clone(), |a| a.note);
+                        self.ask_drives(e, &a, &mut note, None).await;
+                        if e.stopped_by().await.map_err(|e| anyhow::anyhow!(e.message))?.1.is_some() {
+                            return Ok(());
+                        }
+                    }
+                    // Before it goes on: from then on it would be of another error.
+                    self.save_waiting(e, false)?;
+                    live.explained.store(false, Ordering::Relaxed);
+                    live.gone.lock().unwrap().resumed();
+                    // It may ask again before the new one is within its reach, and pause again.
+                    e.qmp("cont", None).await.map_err(|e| anyhow::anyhow!(e.message))?;
+                }
+                Some(true) => {}
+                // It does not go on, and nothing more is written to that drive. One that is full does not lose anything.
+                Some(false) if e.failed_drive().await.map_err(|e| anyhow::anyhow!(e.message))?.is_some() => return Ok(()),
+                Some(false) => {}
+            }
+        }
+        let Some(a) = e.arriving() else { return Ok(()) };
         let mut helper = live.helper.lock().await;
         let mut q = Asked { e, helper: if running { None } else { helper.as_mut() } };
-        if running && well && live.owed.load(Ordering::Relaxed) {
-            // It may ask again before the new one is within its reach, and pause again.
-            if q.ask("query-status", None).await?["status"] == "io-error" {
-                q.ask("cont", None).await?;
-            } else {
-                live.owed.store(false, Ordering::Relaxed);
+        if sharing {
+            if let Some(i) = a.note.spoiled.first() {
+                *live.trouble.lock().unwrap() = Some(spoiled(vm.number(*i)));
             }
+            return Ok(());
         }
         let jobs = q.ask("query-block-jobs", None).await?;
         let mut note = a.note.clone();
         let mut done = 0;
         for i in a.note.left.clone() {
+            if note.spoiled.contains(&i) {
+                continue;
+            }
             let device = if running { qemu::disk_name(&vm, i) } else { format!("image{i}") };
             match progress(&jobs, i) {
                 Some(p) => {
                     done += p.done;
                     if p.pending {
-                        let said = q.ask("human-monitor-command", Some(json!({ "command-line": format!("qemu-io {device} flush") }))).await?;
-                        ensure!(said.as_str().is_none_or(str::is_empty), "QEMU did not write what it had: {said}");
+                        let from = if running { e.block_devices(vm.disks.len()).await.map_err(|e| anyhow::anyhow!(e.message))?.swap_remove(i).node } else { device.clone() };
+                        if let Err(err) = self.flush(&mut q, &dir, &from).await? {
+                            self.spoil(e, &mut note, i, &err);
+                        }
+                        self.ask_drives(e, &a, &mut note, Some(i)).await;
+                        if note.spoiled.contains(&i) {
+                            continue;
+                        }
                         if !note.whole.contains(&i) && self.has_everything(&self.disk_file(&vm, i).map_err(|e| anyhow::anyhow!(e.message))?).await? {
                             note.whole.push(i);
                             self.save_note(e, note.clone())?;
@@ -549,7 +863,17 @@ impl Manager {
                 // The node behind can only be removed once nobody uses it.
                 None if note.whole.contains(&i) => {
                     q.ask("blockdev-del", Some(json!({ "node-name": node(i) }))).await?;
+                    // QEMU does not say whether the drive refused it when the mark was taken away. Once this note goes nobody would try again.
+                    let file = live.watched.lock().unwrap().get(&i).cloned();
+                    if let Some(file) = file
+                        && let Err(err) = blocking(move || Ok(file.sync_all()?)).await
+                    {
+                        note.whole.retain(|w| *w != i);
+                        self.spoil(e, &mut note, i, &err);
+                        continue;
+                    }
                     note.left.retain(|l| *l != i);
+                    live.watched.lock().unwrap().remove(&i);
                     self.save_note(e, note.clone())?;
                 }
                 None => {
@@ -559,6 +883,9 @@ impl Manager {
         }
         live.done.store(done, Ordering::Relaxed);
         drop(helper);
+        if let Some(i) = note.spoiled.first() {
+            *live.trouble.lock().unwrap() = Some(spoiled(vm.number(*i)));
+        }
         self.settle_arrival(e).await.map_err(|e| anyhow::anyhow!(e.message))?;
         Ok(())
     }
@@ -582,13 +909,49 @@ impl Manager {
         for e in self.entries() {
             if let Some(a) = e.arriving() {
                 self.close_helper(&a).await;
+                // The next server does not have them open yet.
+                self.ask_drives(&e, &a, &mut a.note.clone(), None).await;
             }
         }
     }
 
+    /// The disks of a copy are filled with what they share, and then it needs nobody.
+    pub async fn separate(self: &Arc<Self>, id: u32) -> Result<()> {
+        let e = self.entry(id)?;
+        let _op = self.turn_of(&e).await?;
+        e.require_unused()?;
+        let a = e.arriving().filter(|a| a.note.shared.is_some()).ok_or_else(|| Error::conflict("This machine does not share its disks with another"))?;
+        let (mut note, dir) = (a.note, self.vm_dir(id));
+        let s = note.shared.as_mut().context("nothing is shared")?;
+        if s.separate {
+            return Ok(());
+        }
+        let vm = e.vm();
+        if let Some(i) = note.spoiled.first() {
+            return Err(Error::conflict(format!("It cannot have disks of its own: {}", spoiled(vm.number(*i)))));
+        }
+        let files = note.left.iter().map(|i| Ok((*i, self.disk_file(&vm, *i)?))).collect::<Result<Vec<_>>>()?;
+        self.require_room_to_separate(s, &files).await?;
+        s.separate = true;
+        self.save_note(&e, note)?;
+        storage::sync_folder(&dir.join(JOURNAL))?;
+        Ok(())
+    }
+
     pub async fn follow_arrivals(self: Arc<Self>) {
         let mut swept = false;
+        let mut n = 0u32;
         loop {
+            // They wait for turns that others may keep for long, and nobody waits for them.
+            if n.is_multiple_of(30) && self.weighing.clone().try_lock_owned().is_ok() {
+                let this = self.clone();
+                tokio::spawn(async move {
+                    let Ok(_one) = this.weighing.clone().try_lock_owned() else { return };
+                    this.sweep_bases().await;
+                    this.weigh_bases().await;
+                });
+            }
+            self.follow_apart();
             if !swept {
                 swept = self.sweep_arrivals().await.is_ok();
             }
@@ -605,6 +968,7 @@ impl Manager {
                 }
             }))
             .await;
+            n = n.wrapping_add(1);
             tokio::time::sleep(EACH).await;
         }
     }
@@ -656,10 +1020,22 @@ impl Asked<'_> {
             None => self.e.qmp(cmd, args).await.map_err(|e| anyhow::anyhow!(e.message)),
         }
     }
+
+    /// Until nothing is shared: the next one uses the same names.
+    async fn unshare(&mut self) -> anyhow::Result<()> {
+        let _ = self.ask("nbd-server-stop", None).await;
+        for _ in 0..500 {
+            if self.ask("query-block-exports", None).await?.as_array().is_none_or(Vec::is_empty) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        anyhow::bail!("QEMU does not stop sharing a disk")
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::backup::tests::Lab;
     use super::*;
 
@@ -754,11 +1130,168 @@ mod tests {
         lab.end().await;
     }
 
+    static FAILS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+    /// Whether the drive of this machine gives an error now, once.
+    pub(super) fn fails(dir: &Path) -> bool {
+        FAILS.lock().unwrap().remove(dir)
+    }
+
+    /// The next flush of one of its disks fails, and the ones after it do not.
+    pub fn fail_once(dir: &Path) {
+        assert!(FAILS.lock().unwrap().insert(dir.into()));
+    }
+
+    /// QEMU says the same of a drive that fails and of a reader that is not there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_error_of_its_drive_is_told_from_one_of_its_reader() {
+        use crate::qmp::{Errors, Reasons};
+        let (lab, b) = made(8).await;
+        let m = lab.0.clone();
+        let id = m.run_backup(b, None, false, vec![], false, false).await.unwrap();
+        let e = m.entry(id).unwrap();
+        let (vm, live) = (e.vm(), e.arriving().unwrap().live);
+        let blocks = json!([{ "device": qemu::disk_name(&vm, 0), "io-status": "failed" }, { "device": qemu::disk_name(&vm, 1), "io-status": "ok" }]);
+        let (none, reader, other) = (Reasons::default(), Reasons { reader: true, ..Default::default() }, Reasons { other: true, ..Default::default() });
+        let ours = |r: Reasons| e.waits_for_its_reader(&blocks, &Errors::from([(qemu::disk_name(&vm, 0), r)]));
+        let fresh = || {
+            *live.gone.lock().unwrap() = Gone::default();
+            live.explained.store(false, Ordering::Relaxed);
+        };
+        assert!(ours(reader) && !ours(other) && !ours(none), "in doubt it is the drive");
+        assert!(!ours(Reasons { reader: true, other: true, full: false }) && !ours(Reasons { full: true, ..none }));
+        // Not there for a moment is not enough for QEMU to give up, so it is the drive.
+        live.gone.lock().unwrap().left();
+        assert!(!ours(other));
+        let long_ago = Instant::now().checked_sub(LONG).expect("the computer has just started");
+        live.gone.lock().unwrap().since = Some(long_ago);
+        assert!(ours(none) && ours(other));
+        // It is back, and a while later the machine is still paused by the same.
+        *live.gone.lock().unwrap() = Gone::default();
+        assert!(ours(other));
+        fresh();
+        assert!(!ours(other));
+        live.gone.lock().unwrap().since = Some(long_ago);
+        live.gone.lock().unwrap().is_back();
+        assert!(ours(other), "QEMU has not found it again yet");
+        fresh();
+        // The next server did not hear why, but it was written down.
+        m.save_waiting(&e, true).unwrap();
+        let a = read(&m.vm_dir(id)).unwrap();
+        assert!(a.note.waiting && a.live.gone.lock().unwrap().before);
+        assert!(ours(none) && !ours(other));
+        m.save_waiting(&e, false).unwrap();
+
+        // The drive: what had arrived may be missing, so it is never whole. Before it is used again it is looked at.
+        m.note_failed(&e, &storage::Fault { text: String::new(), failed: true, disks: vec![vm.number(0)], moved: vec![] });
+        m.spoil_failed(&e, &Errors::from([(qemu::disk_name(&vm, 0), other)]));
+        assert_eq!(read(&m.vm_dir(id)).unwrap().note.spoiled, [0]);
+        live.gone.lock().unwrap().since = Some(long_ago);
+        assert!(!ours(none) && !ours(other), "a drive that already failed has no excuse");
+        tend(&m, id).await;
+        assert!(live.helper.lock().await.is_none(), "nobody writes to it before");
+        m.start(id).await.unwrap();
+        assert_eq!(super::super::failed::read(&m.vm_dir(id)), None, "its tables are well, although it is not whole");
+        m.stop(id).await.unwrap();
+        m.delete(id).await.unwrap();
+        lab.end().await;
+    }
+
+    /// The machine reads what is still in the backup while its own drive fails: it is not resumed, although it is arriving.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drive_that_fails_while_it_arrives_is_not_taken_for_the_backup() {
+        let (mut lab, b) = made_with(200, Some(&READS_ALWAYS)).await;
+        lab.0.disconnect().await;
+        lab.0 = Lab::open_as(&lab.1, "tcg".into(), |_| {});
+        let m = lab.0.clone();
+        let id = m.run_backup(b, None, false, vec![], true, false).await.unwrap();
+        let e = m.entry(id).unwrap();
+        guest_goes_on_reading(&m, id, 3).await;
+        e.qmp("stop", None).await.unwrap();
+        let device = e.block_devices(1).await.unwrap().remove(0);
+        e.qmp("blockdev-add", Some(json!({ "driver": "blkdebug", "node-name": "bad", "image": device.node, "inject-error": [{ "event": "none", "iotype": "read", "errno": 5 }] }))).await.unwrap();
+        e.qmp("qom-set", Some(json!({ "path": device.qdev, "property": "drive", "value": "bad" }))).await.unwrap();
+        e.qmp("cont", None).await.unwrap();
+        let until = Instant::now() + Duration::from_secs(60);
+        while status(&m, id).await != "io-error" {
+            assert!(Instant::now() < until, "it does not fail");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        for _ in 0..5 {
+            m.refresh(&e).await;
+            tend(&m, id).await;
+        }
+        assert_eq!(status(&m, id).await, "io-error", "it is not resumed");
+        let said = e.problem.lock().unwrap().as_ref().unwrap().text.clone();
+        assert!(said.contains("returned an error") && said.contains("by force"), "{said}");
+        assert!(read(&m.vm_dir(id)).unwrap().note.spoiled == [0] && super::super::failed::read(&m.vm_dir(id)).is_some());
+        // As it says. It goes on from its backup.
+        m.stop(id).await.unwrap();
+        m.start(id).await.unwrap();
+        guest_goes_on_reading(&m, id, 3).await;
+        m.stop(id).await.unwrap();
+        m.delete(id).await.unwrap();
+        lab.end().await;
+    }
+
+    /// The drive says yes from the second time on, although it did not keep what it was given.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn after_one_error_of_the_drive_it_is_never_whole() {
+        for start in [true, false] {
+            let (mut lab, b) = made(8).await;
+            let mut m = lab.0.clone();
+            let id = m.run_backup(b.clone(), None, false, vec![], start, false).await.unwrap();
+            let dir = m.vm_dir(id);
+            fail_once(&dir);
+            let until = Instant::now() + Duration::from_secs(60);
+            while read(&dir).unwrap().note.spoiled.is_empty() {
+                assert!(Instant::now() < until);
+                tend(&m, id).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let which = read(&dir).unwrap().note.spoiled[0];
+            while read(&dir).unwrap().note.left != [which] {
+                assert!(Instant::now() < until, "the other one does not arrive");
+                tend(&m, id).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            // Whatever is started again, and however many times it is looked at.
+            for again in 0..3 {
+                for _ in 0..5 {
+                    tend(&m, id).await;
+                }
+                let e = m.entry(id).unwrap();
+                let (note, view) = (e.arriving().expect("it stays").note, e.arriving_view().unwrap());
+                assert!(note.left == [which] && !note.whole.contains(&which) && note.spoiled == [which], "{again}: {view} {}", serde_json::to_string(&note).unwrap());
+                assert!(view["spoiled"] == true && view["trouble"].as_str().unwrap().contains("make the machine again"), "{view}");
+                assert!(marked(&m.disk_file(&e.vm(), which).unwrap()).unwrap());
+                assert!(m.delete_backup(Place::First, b.clone()).await.map(|_| ()).unwrap_err().message.contains("in use by"));
+                if again == 0 {
+                    m.disconnect().await;
+                    m = Lab::open(&lab.1);
+                    m.adopt().await;
+                } else if e.runtime().is_some() {
+                    m.stop(id).await.unwrap();
+                } else {
+                    m.start(id).await.unwrap();
+                }
+            }
+            if m.entry(id).unwrap().runtime().is_some() {
+                m.stop(id).await.unwrap();
+            }
+            m.delete(id).await.unwrap();
+            m.delete_backup(Place::First, b).await.unwrap();
+            lab.0 = m;
+            lab.end().await;
+        }
+    }
+
     fn feed_pid(m: &Manager, id: u32) -> Option<u32> {
         std::fs::read_to_string(m.vm_dir(id).join(PID)).ok()?.trim().parse().ok()
     }
 
-    fn kill(pid: u32) {
+    pub fn kill(pid: u32) {
         let mut sys = System::new();
         sys.refresh_processes(ProcessesToUpdate::Some(&[Pid::from_u32(pid)]), true);
         let p = sys.process(Pid::from_u32(pid)).expect("it is running");
@@ -863,7 +1396,7 @@ mod tests {
     /// could not, it stops for good.
     #[cfg(target_os = "linux")]
     #[rustfmt::skip]
-    const READS_ALWAYS: [u8; 41] = [
+    pub const READS_ALWAYS: [u8; 41] = [
         0x31, 0xc0,             //       xor ax, ax
         0x8e, 0xd8,             //       mov ds, ax
         0xfb,                   //       sti
@@ -883,7 +1416,7 @@ mod tests {
 
     /// How many times the guest has read its first disk, and how many it was told that it could not.
     #[cfg(target_os = "linux")]
-    async fn guest_reads(m: &Arc<Manager>, id: u32) -> (u64, u64) {
+    pub async fn guest_reads(m: &Arc<Manager>, id: u32) -> (u64, u64) {
         let all = m.entry(id).unwrap().qmp("query-blockstats", None).await.unwrap();
         let s = &all.as_array().unwrap().iter().find(|d| d["device"] == "disk0").unwrap()["stats"];
         (s["rd_operations"].as_u64().unwrap(), s["failed_rd_operations"].as_u64().unwrap())
@@ -891,7 +1424,7 @@ mod tests {
 
     /// Until the guest itself has read `more` times from now on.
     #[cfg(target_os = "linux")]
-    async fn guest_goes_on_reading(m: &Arc<Manager>, id: u32, more: u64) {
+    pub async fn guest_goes_on_reading(m: &Arc<Manager>, id: u32, more: u64) {
         let (from, start) = (guest_reads(m, id).await.0, Instant::now());
         loop {
             let now = guest_reads(m, id).await;
@@ -1229,7 +1762,7 @@ mod tests {
         let disk = m.disk_file(&vm, 0).unwrap();
         m.resize_disk(100, 0, gib as u64 + 1).await.unwrap();
         qemu::img(&m.tools, ["convert".as_ref(), "-f".as_ref(), "raw".as_ref(), "-O".as_ref(), "qcow2".as_ref(), raw.as_os_str(), disk.as_os_str()]).await.unwrap();
-        qemu::img(&m.tools, ["resize".as_ref(), disk.as_os_str(), format!("{}G", gib + 1).as_ref()]).await.unwrap();
+        qemu::img(&m.tools, ["resize".as_ref(), "-f".as_ref(), "qcow2".as_ref(), disk.as_os_str(), format!("{}G", gib + 1).as_ref()]).await.unwrap();
         std::fs::remove_file(&raw).unwrap();
         // It may have to be built, and that is not what is measured.
         files::own_program().unwrap();

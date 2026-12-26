@@ -24,13 +24,18 @@ oxhive-far = { path = "../oxhive-far" }
 oxhive-files = { path = "../oxhive-files" }
 oxhive-devices = { path = "../oxhive-devices" }
 oxhive-folders = { path = "../oxhive-folders" }
+oxhive-keeper = { path = "../oxhive-keeper" }
 oxhive-node = { path = "../oxhive-node" }
+oxhive-placement = { path = "../oxhive-placement" }
 oxhive-store = { path = "../oxhive-store" }
+oxhive-trace = { path = "../oxhive-trace" }
 oxhive-update = { path = "../oxhive-update" }
 oxhive-shares = { path = "../oxhive-shares" }
 oxhive-volumes = { path = "../oxhive-volumes" }
 getrandom = "0.3"
 hmac = "0.13"
+# The hours of each place and when they change. The names come from the system (tzdata).
+jiff = { version = "1", default-features = false, features = ["std", "tzdb-zoneinfo"] }
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
@@ -59,12 +64,15 @@ libc = "0.2"
 rustix = { version = "1", features = ["net", "process", "stdio", "thread"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process", "termios"] }
 
 [target.'cfg(windows)'.dependencies]
+# There the system has no names of places.
+jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-platform"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_SystemInformation"] }
 
 [dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
 oxhive-advice = { path = "../oxhive-advice" }
 oxhive-net = { path = "../oxhive-net" }
 oxhive-watch = { path = "../oxhive-watch" }
@@ -73,4 +81,4 @@ reqwest = { version = "0.12", default-features = false }
 tower = { version = "0.5", features = ["util"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-rustix = { version = "1", features = ["net"] }
+rustix = { version = "1", features = ["net", "pty"] }

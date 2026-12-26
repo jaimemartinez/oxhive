@@ -9,7 +9,7 @@
 
 use super::backup::{Busy, Job, Occupied};
 use super::brake::Brake;
-use super::storage::{aside, capital};
+use super::storage::capital;
 use super::template::RESERVE;
 use super::*;
 use crate::model::Place;
@@ -125,6 +125,11 @@ impl Manager {
 
     /// `location` is none for the data folder.
     pub async fn move_disk(self: &Arc<Self>, id: u32, number: usize, location: Option<String>) -> Result<()> {
+        self.move_disk_knowing(id, number, location, false).await
+    }
+
+    /// `risk`: also if it is not known whether its QEMU can lose a write. See `flaws`.
+    pub async fn move_disk_knowing(self: &Arc<Self>, id: u32, number: usize, location: Option<String>, risk: bool) -> Result<()> {
         // One full copy at a time, so as not to saturate the disks of the node.
         let _turn = self.copy_turn.lock().await;
         let e = self.entry(id)?;
@@ -132,13 +137,18 @@ impl Manager {
         e.require_idle()?;
         e.require_awake()?;
         self.require_unlinked(id)?;
+        self.require_no_copies(&e.vm())?;
         self.require_unshared(&e)?;
         self.release(&e).await?;
         let vm = e.vm();
         let index = vm.position(number)?;
         let source = self.disk_file(&vm, index)?;
-        if vm.disks[index].place.as_ref().map(|p| &p.location) == location.as_ref() {
+        let whole = self.goes_whole(&source, &*self.storage.site(location.as_deref())?).await?;
+        if vm.disks[index].place.as_ref().map(|p| &p.location) == location.as_ref() && !whole {
             return Err(Error::bad("The disk is already there"));
+        }
+        if e.runtime().is_some() {
+            self.require_sound(&e, risk).await?;
         }
         self.drive(number, source.clone()).await?;
         let base = match &vm.disks[index].place {
@@ -155,14 +165,34 @@ impl Manager {
         }
         // Whichever of the two is not the disk at the end is deleted.
         let _old = self.hold(vec![Self::spot(id, number, &vm.disks[index].place)])?;
-        let size = self.stored(&source).await?;
+        let size = if whole { self.inside(&source).await? } else { self.stored(&source).await? };
         if self.free_beside(&new.path).await? < size.saturating_add(RESERVE) {
             return Err(Error::conflict(format!("Not enough free space there: {} MiB are needed", (size + RESERVE) >> 20)));
         }
         if e.runtime().is_some() {
-            return self.move_running(&e, op, index, &source, &new, &busy).await;
+            let mut op = op;
+            if whole {
+                // It may take long, and meanwhile the machine can be stopped as always.
+                drop(op);
+                busy.total.store(0, Ordering::Relaxed);
+                self.create_whole(&new.path, size, None, &self.vm_dir(id), &busy).await?;
+                op = e.op.lock().await;
+                if e.runtime().is_none() {
+                    return Err(Error::conflict("The machine was switched off during the move. The disk stays where it was"));
+                }
+            }
+            return self.move_running(&e, op, index, &source, &new, whole, &busy).await;
         }
         drop(op);
+        if whole {
+            // It refuses if another QEMU is writing to it.
+            self.create_whole(&new.path, size, Some(&source), &self.vm_dir(id), &busy).await?;
+            let _op = e.op.lock().await;
+            self.require_unshared(&e)?;
+            let mut vm = e.vm();
+            vm.disks[index].place = new.place.clone();
+            return self.save(&e, vm);
+        }
         let len = self.length(&source).await?;
         if let Some(p) = &mut new.place {
             p.widest = self.make_room(&vm, index, &new.path, len).await?;
@@ -177,7 +207,7 @@ impl Manager {
 
     async fn copy_stopped(&self, source: &Path, target: &Path, len: u64, busy: &Arc<Busy>) -> Result<()> {
         // It refuses if another QEMU, maybe in another computer, is writing to it.
-        qemu::img(&self.tools, ["info".as_ref(), source.as_os_str()]).await?;
+        qemu::img(&self.tools, ["info".as_ref(), "-f".as_ref(), "qcow2".as_ref(), source.as_os_str()]).await?;
         let (from, to, b) = (source.to_path_buf(), target.to_path_buf(), busy.clone());
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || drop(tx.send(copy_file(&from, &to, len, &b))));
@@ -203,21 +233,20 @@ impl Manager {
         // The path to the disk it is made from may be another one from here.
         let Some(base) = storage::made_from(source).await? else { return Ok(()) };
         let name = self.base_name(&base, target);
+        let held = storage::hear(target, false).await?;
         let args = ["rebase", "-u", "-f", "qcow2", "-F", "qcow2", "-b", &name].map(AsRef::<std::ffi::OsStr>::as_ref);
         qemu::img(&self.tools, args.into_iter().chain([target.as_os_str()])).await?;
         if storage::made_from(target).await? != Some(base) {
             return Err(anyhow::anyhow!("the copy does not find the disk of its template").into());
         }
-        let file = target.to_path_buf();
-        aside(Duration::from_secs(30), move || storage::sync_folder(&file)).await.context("the storage location does not answer")??;
-        Ok(())
+        storage::kept(held, target).await
     }
 
     // ---- Running machines ----
 
-    async fn move_running(&self, e: &Arc<Entry>, op: tokio::sync::MutexGuard<'_, ()>, index: usize, source: &Path, new: &storage::NewFile, busy: &Arc<Busy>) -> Result<()> {
+    async fn move_running(&self, e: &Arc<Entry>, op: tokio::sync::MutexGuard<'_, ()>, index: usize, source: &Path, new: &storage::NewFile, whole: bool, busy: &Arc<Busy>) -> Result<()> {
         let pid = e.runtime().map_or(0, |r| r.pid);
-        let begun = self.begin_mirror(e, index, source, new).await;
+        let begun = self.begin_mirror(e, index, source, new, whole).await;
         // From here on the machine can be shut down or stopped as usual.
         drop(op);
         let mirrored = match begun {
@@ -257,7 +286,7 @@ impl Manager {
         self.refresh(e).await;
     }
 
-    async fn begin_mirror(&self, e: &Entry, index: usize, source: &Path, new: &storage::NewFile) -> Result<Moving> {
+    async fn begin_mirror(&self, e: &Entry, index: usize, source: &Path, new: &storage::NewFile, whole: bool) -> Result<Moving> {
         let (id, number) = (e.vm().id, e.vm().number(index));
         let disk = e.block_devices(e.vm().disks.len()).await?.remove(index);
         if !disk.snapshots.is_empty() {
@@ -265,7 +294,9 @@ impl Manager {
         }
         let base = storage::made_from(source).await?;
         let name = base.as_ref().map(|b| self.base_name(b, &new.path));
-        self.create_image(&new.path, Some(disk.size), name.as_deref()).await?;
+        if !whole {
+            self.create_image(&new.path, Some(disk.size), name.as_deref()).await?;
+        }
         let drive = self.drive(number, new.path.clone()).await?;
         let m = Moving {
             disk: number,
@@ -287,7 +318,7 @@ impl Manager {
             }
         }
         disk["node-name"] = json!(m.new_node);
-        disk["discard"] = json!("unmap");
+        disk["discard"] = json!(if drive.keeps { "ignore" } else { "unmap" });
         disk["cache"] = json!({ "direct": drive.direct, "no-flush": false });
         e.qmp("blockdev-add", Some(disk)).await?;
         e.qmp("blockdev-mirror", Some(json!({
@@ -442,7 +473,7 @@ mod tests {
         async fn holds(&self, disk: usize, wanted: &[(usize, u8)]) {
             let raw = self.root.0.join("contents.raw");
             let file = self.file(&self.lab.0, disk);
-            qemu::img(&self.lab.0.tools, ["convert".as_ref(), "-O".as_ref(), "raw".as_ref(), file.as_os_str(), raw.as_os_str()]).await.unwrap();
+            qemu::img(&self.lab.0.tools, ["convert".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-O".as_ref(), "raw".as_ref(), file.as_os_str(), raw.as_os_str()]).await.unwrap();
             let mut f = File::open(&raw).unwrap();
             let mut buf = vec![0; 1 << 20];
             for (at, value) in wanted {
@@ -508,7 +539,7 @@ mod tests {
             assert_eq!(m.links(100).await.unwrap()["machines"], json!([linked]));
             let file = m.disk_file(&m.entry(linked).unwrap().vm(), 0).unwrap();
             assert!(std::fs::metadata(&file).unwrap().len() < 1 << 20, "it only stores differences");
-            qemu::img(&m.tools, ["compare".as_ref(), d.file(&m, 0).as_os_str(), file.as_os_str()]).await.unwrap();
+            qemu::img(&m.tools, ["compare".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-F".as_ref(), "qcow2".as_ref(), d.file(&m, 0).as_os_str(), file.as_os_str()]).await.unwrap();
         }
     }
 
@@ -631,7 +662,7 @@ mod tests {
         m.stop(id).await.unwrap();
         let file = |id: u32| m.disk_file(&m.entry(id).unwrap().vm(), 0).unwrap();
         assert!(std::fs::metadata(file(id)).unwrap().len() < 1 << 20, "it only stores differences");
-        qemu::img(&m.tools, ["compare".as_ref(), file(id).as_os_str(), file(full).as_os_str()]).await.unwrap();
+        qemu::img(&m.tools, ["compare".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-F".as_ref(), "qcow2".as_ref(), file(id).as_os_str(), file(full).as_os_str()]).await.unwrap();
         assert_eq!((d.count("a").await, d.count("b").await), (1, 0));
     }
 
@@ -796,9 +827,14 @@ mod tests {
 
     /// Waits until the guest has written this much.
     async fn until_written(m: &Manager, sectors: u32) {
-        let deadline = Instant::now() + Duration::from_secs(180);
-        while writes(m).await < sectors.into() {
-            assert!(Instant::now() < deadline, "it does not go on: {}", writes(m).await);
+        // However slow it is, as long as it goes on.
+        let (mut had, mut since) = (writes(m).await, Instant::now());
+        while had < sectors.into() {
+            let now = writes(m).await;
+            if now != had {
+                (had, since) = (now, Instant::now());
+            }
+            assert!(since.elapsed() < Duration::from_secs(60), "it does not go on: {had}");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -806,7 +842,7 @@ mod tests {
     /// With the machine stopped: nothing the guest wrote is missing.
     async fn check_guest(d: &Drives) {
         let raw = d.root.0.join("boot.raw");
-        qemu::img(&d.lab.0.tools, ["convert".as_ref(), "-O".as_ref(), "raw".as_ref(), d.file(&d.lab.0, 0).as_os_str(), raw.as_os_str()]).await.unwrap();
+        qemu::img(&d.lab.0.tools, ["convert".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-O".as_ref(), "raw".as_ref(), d.file(&d.lab.0, 0).as_os_str(), raw.as_os_str()]).await.unwrap();
         let mut start = vec![0; (SECTORS as usize + 1) * 512];
         File::open(&raw).unwrap().read_exact(&mut start).unwrap();
         std::fs::remove_file(raw).unwrap();
@@ -877,7 +913,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_drive_that_fails_again_after_resuming_asks_for_a_new_start() {
+    async fn a_machine_whose_drive_failed_is_not_resumed_and_starts_again() {
         let d = Drives::new().await;
         let m = d.lab.0.clone();
         install_guest(&d).await;
@@ -902,19 +938,85 @@ mod tests {
             m.refresh(&e).await;
             (view()["problem"].as_str().unwrap().to_string(), view()["problem_stays"].as_bool().unwrap())
         };
-        let (first, stays) = paused().await;
-        assert!(!stays && first.contains("disk 0, in the data folder, returned an error. ") && first.contains("it tries again"), "{first}");
-        for _ in 0..2 {
-            m.command(100, "cont").await.unwrap();
-            let (again, stays) = paused().await;
-            assert!(stays && again.contains("again after resuming") && again.contains("stopped by force and started"), "{again}");
+        let (text, stays) = paused().await;
+        assert!(stays && text.contains("disk 0, in the data folder, returned an error") && text.contains("stop the machine by force and start it"), "{text}");
+        let note = m.vm_dir(100).join("drive-failed.json");
+        assert!(note.exists(), "its next start has to look at its disks");
+        // Restarting its system would only hide it: QEMU would go on with the same tables.
+        for cmd in ["cont", "system_reset"] {
+            let why = m.command(100, cmd).await.unwrap_err().message;
+            assert!(why.contains("It is not resumed"), "{cmd}: {why}");
+            assert_eq!(e.qmp("query-status", None).await.unwrap()["status"], "io-error");
         }
+        // Nor by those who resume what they paused, nor by carrying its memory elsewhere.
+        assert!(e.go_on().await.is_err());
+        assert!(m.suspend(100).await.is_err() && m.snapshot_with_memory(100, "a").await.is_err());
+        assert_eq!(e.qmp("query-status", None).await.unwrap()["status"], "io-error");
         // As the message says. What was written before is there, and the guest goes on to the end.
         m.stop(100).await.unwrap();
         m.start(100).await.unwrap();
         until_written(&m, SECTORS).await;
         m.refresh(&e).await;
         assert_eq!((view()["status"].as_str(), &view()["problem"], view()["problem_stays"].as_bool()), (Some("running"), &Value::Null, Some(false)));
+        assert!(!note.exists());
+        m.stop(100).await.unwrap();
+        check_guest(&d).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_disk_that_cannot_be_checked_leaves_a_way_out() {
+        let d = Drives::new().await;
+        let m = d.lab.0.clone();
+        install_guest(&d).await;
+        let e = m.entry(100).unwrap();
+        let failed = || m.note_failed(&e, &storage::Fault { text: String::new(), failed: true, disks: vec![0], moved: vec![] });
+        let seen = || serde_json::to_value(m.view(100).unwrap()).unwrap()["unchecked"].clone();
+        failed();
+        // No time at all to look at it, as a very big one on a slow drive.
+        let why = m.look_at_failed(&e, &e.vm(), &m.drives(&e.vm()).await.unwrap(), Some(0)).await.unwrap_err().message;
+        assert!(why.contains("it takes more than 0 s") && why.contains("start without checking"), "{why}");
+        assert_eq!(seen(), json!([0]));
+        // Without that limit.
+        assert!(m.repair_disks(100, None, false).await.unwrap().unwrap().contains("no faults"));
+        assert_eq!((seen(), super::super::failed::read(&m.vm_dir(100))), (Value::Null, None));
+        failed();
+        m.look_at_failed(&e, &e.vm(), &m.drives(&e.vm()).await.unwrap(), Some(0)).await.unwrap_err();
+        m.repair_disks(100, None, true).await.unwrap();
+        assert_eq!(seen(), Value::Null);
+        m.start(100).await.unwrap();
+        m.stop(100).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_disk_damaged_by_its_drive_does_not_start_until_it_is_repaired() {
+        use std::os::unix::fs::FileExt;
+        let d = Drives::new().await;
+        let m = d.lab.0.clone();
+        install_guest(&d).await;
+        let (e, file) = (m.entry(100).unwrap(), m.disk_file(&m.entry(100).unwrap().vm(), 0).unwrap());
+        assert!(m.repair_disks(100, None, false).await.is_err(), "nothing is known to be damaged");
+        m.note_failed(&e, &storage::Fault { text: String::new(), failed: true, disks: vec![0], moved: vec![] });
+        // The table that says which places are in use never reached the drive.
+        let disk = std::fs::File::options().read(true).write(true).open(&file).unwrap();
+        let word = |at: u64| { let mut b = [0; 8]; disk.read_exact_at(&mut b, at).unwrap(); u64::from_be_bytes(b) };
+        let block = word(word(48));
+        disk.write_all_at(&[0; 512], block).unwrap();
+        disk.sync_all().unwrap();
+        for _ in 0..2 {
+            let why = m.start(100).await.unwrap_err().message;
+            assert!(why.contains("Disk 0 is damaged since its drive gave an error"), "{why}");
+            assert_eq!(serde_json::to_value(m.view(100).unwrap()).unwrap()["damaged"], json!([0]));
+        }
+        assert!(super::super::failed::read(&m.vm_dir(100)).is_some_and(|f| f.damaged.contains(&0)), "and another server knows it");
+        assert!(m.repair_disks(100, None, true).await.is_err(), "a damaged one is never used like that");
+        let before = std::fs::read(&file).unwrap();
+        assert!(m.repair_disks(100, Some("nowhere".into()), false).await.is_err() && std::fs::read(&file).unwrap() == before, "never without its copy");
+        let said = m.repair_disks(100, None, false).await.unwrap().unwrap();
+        let copy = Path::new(said.strip_prefix("What was there before is in ").unwrap());
+        assert!(copy.starts_with(m.vm_dir(100)) && std::fs::read(copy).unwrap()[..before.len()] == before[..], "{said}");
+        assert_eq!(serde_json::to_value(m.view(100).unwrap()).unwrap()["damaged"], Value::Null);
+        m.start(100).await.unwrap();
+        until_written(&m, SECTORS).await;
         m.stop(100).await.unwrap();
         check_guest(&d).await;
     }

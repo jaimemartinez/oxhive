@@ -57,6 +57,13 @@ pub struct Settings {
 #[derive(Clone, Debug, Deserialize)]
 pub struct Disk {
     pub size_gib: u64,
+    #[serde(default)]
+    place: Option<serde_json::Value>,
+}
+
+/// In MiB, as each node counts it.
+pub fn maps(disks: &[Disk]) -> u64 {
+    disks.iter().map(|d| oxhive_placement::promise::map(d.size_gib) * if d.place.as_ref().is_some_and(|p| !p["base"].is_null()) { 2 } else { 1 }).sum()
 }
 
 #[derive(Clone, Debug, Deserialize)]

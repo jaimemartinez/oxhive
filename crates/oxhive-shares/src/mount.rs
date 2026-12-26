@@ -6,7 +6,8 @@
 
 use crate::block;
 use crate::proto::{Fault, Found, Result, Secret, What, Why};
-use rustix::fd::{AsFd, BorrowedFd};
+use crate::wires::Wires;
+use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 use rustix::mount::{FsMountFlags, FsOpenFlags, MountAttrFlags, MoveMountFlags, OpenTreeFlags, UnmountFlags, fsconfig_create, fsconfig_set_flag, fsconfig_set_string, fsmount, fsopen, move_mount, open_tree, unmount};
@@ -23,7 +24,14 @@ const CONNECT: Duration = Duration::from_secs(5);
 #[serde(tag = "job", rename_all = "lowercase")]
 pub enum Job {
     Mount { what: What, password: Option<Secret>, folder: PathBuf, uid: u32, gid: u32, node: String, erase: Option<String>, take: bool },
-    Unmount { what: Option<What>, folder: PathBuf, force: bool },
+    Unmount {
+        what: Option<What>,
+        folder: PathBuf,
+        force: bool,
+        /// Those that it had when it began. If none is left at the end, what was written last may not be there: `Why::Unsure`.
+        #[serde(default)]
+        wires: Option<Wires>,
+    },
     /// Removes the empty folder. Not in the service: if the drive is still there in the view of the files of another service,
     /// the kernel unmounts it in this call, and that waits for the server.
     Remove { folder: PathBuf },
@@ -34,12 +42,17 @@ pub enum Job {
 pub fn work() -> anyhow::Result<()> {
     let mut text = vec![];
     std::io::stdin().take(64 << 10).read_to_end(&mut text)?;
-    let done: Result<Option<Found>> = match serde_json::from_slice(&text)? {
+    let job: Job = serde_json::from_slice(&text)?;
+    // Only one of them ever needs it, and gives it up once it has.
+    if !matches!(job, Job::Unmount { force: false, .. }) {
+        give_up_users()?;
+    }
+    let done: Result<Option<Found>> = match job {
         Job::Mount { what, password, folder, uid, gid, node: _, erase, take } if what.is_blocks() => mount_blocks(&what, password.as_ref(), &folder, (uid, gid), erase, take).map(|()| None),
         Job::Mount { what, password, folder, uid, gid, node, .. } => mount(&what, password.as_ref(), &folder, uid, gid, &node).map(|()| None),
-        Job::Unmount { what, folder, force } => match what.filter(What::is_blocks) {
-            Some(w) => leave_blocks(&w, &folder, force),
-            None => leave(&folder, force),
+        Job::Unmount { what, folder, force, wires } => match what.filter(What::is_blocks) {
+            Some(w) => leave_blocks(&w, &folder, force, wires.as_ref()),
+            None => leave(&folder, force, wires.as_ref()),
         }
         .map(|()| None),
         Job::Remove { folder } => std::fs::remove_dir(&folder).map(|()| None).map_err(|e| failed(format!("{} could not be removed: {e}", folder.display()))),
@@ -233,22 +246,26 @@ fn in_words(what: &What, e: Errno, said: &str) -> Fault {
     failed(text)
 }
 
-fn leave_blocks(what: &What, folder: &Path, force: bool) -> Result<()> {
+fn leave_blocks(what: &What, folder: &Path, force: bool, wires: Option<&Wires>) -> Result<()> {
     if force {
         block::give_up(what)?;
-        leave(folder, true)?;
+        leave(folder, true, None)?;
         // While its server does not answer the session cannot be closed. It has no drives, and ends with the node.
         let _ = block::detach(what);
         return Ok(());
     }
-    leave(folder, false)?;
+    let left = leave(folder, false, wires);
+    if left.as_ref().is_err_and(|e| e.why != Why::Unsure) {
+        return left;
+    }
     block::released(what, Duration::from_secs(3))?;
-    block::detach(what)
+    block::detach(what)?;
+    left
 }
 
-fn leave(folder: &Path, force: bool) -> Result<()> {
+fn leave(folder: &Path, force: bool, wires: Option<&Wires>) -> Result<()> {
     if !force {
-        return leave_whole(folder);
+        return leave_whole(folder, wires);
     }
     match unmount(folder, UnmountFlags::FORCE | UnmountFlags::DETACH | UnmountFlags::NOFOLLOW) {
         // It was not mounted.
@@ -257,9 +274,40 @@ fn leave(folder: &Path, force: bool) -> Result<()> {
     }
 }
 
+/// The service does not use the permission to be another user. It only has it to hand it over: what it starts cannot have more than it.
+pub fn lower() -> std::io::Result<()> {
+    without_users(false)
+}
+
+/// Nothing gives it back to this process. Nor to the programs that it runs, since its unit has NoNewPrivileges.
+fn give_up_users() -> std::io::Result<()> {
+    without_users(true)
+}
+
+fn without_users(for_ever: bool) -> std::io::Result<()> {
+    use rustix::thread::{CapabilitySet, capabilities, set_capabilities};
+    let mut now = capabilities(None)?;
+    now.effective -= CapabilitySet::SETUID;
+    now.inheritable -= CapabilitySet::SETUID;
+    if for_ever {
+        now.permitted -= CapabilitySet::SETUID;
+    }
+    Ok(set_capabilities(None, now)?)
+}
+
+/// Does something as the user whose folder it is, and is root again.
+fn as_owner<T>(folder: &OwnedFd, f: impl FnOnce() -> rustix::io::Result<T>) -> rustix::io::Result<T> {
+    use rustix::{process::Uid, thread::set_thread_res_uid};
+    let owner = Uid::from_raw(rustix::fs::fstat(folder)?.st_uid);
+    set_thread_res_uid(None, owner, None)?;
+    let r = f();
+    set_thread_res_uid(None, Uid::ROOT, None)?;
+    r
+}
+
 /// Everything is written first, and it leaves its folder only if nobody touched it since. The other way round, as the kernel does
 /// it, what was written last would wait for the server when the drive is no longer in its folder.
-fn leave_whole(folder: &Path) -> Result<()> {
+fn leave_whole(folder: &Path, wires: Option<&Wires>) -> Result<()> {
     // Asked of the list of the kernel and not of the server.
     if !crate::serve::is_mounted(folder) {
         return Ok(());
@@ -267,7 +315,14 @@ fn leave_whole(folder: &Path) -> Result<()> {
     let wrong = |e: Errno| failed(format!("not everything could be written: {e}"));
     // Another way in, that is in no folder: to use the one of the folder would count as touching it.
     let aside = open_tree(rustix::fs::CWD, folder, OpenTreeFlags::OPEN_TREE_CLONE | OpenTreeFlags::OPEN_TREE_CLOEXEC | OpenTreeFlags::AT_SYMLINK_NOFOLLOW).map_err(wrong)?;
-    let all = rustix::fs::openat(&aside, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).map_err(wrong)?;
+    let open = || rustix::fs::openat(&aside, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty());
+    let all = match open() {
+        // Its folder is only for the VM manager, and the root of this service may not pass over that. Nor may any root, for many servers.
+        Err(Errno::ACCESS) => as_owner(&aside, open),
+        r => r,
+    };
+    give_up_users().map_err(|e| failed(e.to_string()))?;
+    let all = all.map_err(wrong)?;
     // The first call only marks it, and says so with this error. Whoever opens something takes the mark away.
     let mut left = unmount(folder, UnmountFlags::EXPIRE | UnmountFlags::NOFOLLOW);
     for _ in 0..10 {
@@ -283,5 +338,7 @@ fn leave_whole(folder: &Path) -> Result<()> {
         Err(e) => return Err(failed(format!("it could not be disconnected: {e}"))),
     }
     // What came by the view of the files of another service, which has no mark.
-    rustix::fs::syncfs(&all).map_err(wrong)
+    rustix::fs::syncfs(&all).map_err(wrong)?;
+    // While `aside` is open the connection stays.
+    if wires.is_some_and(Wires::cut) { Err(Fault::new(Why::Unsure, "its server went away and came back")) } else { Ok(()) }
 }

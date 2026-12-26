@@ -79,7 +79,8 @@ pub async fn image_tool(templates: &Templates, args: &[impl AsRef<OsStr>]) -> an
 
 fn named(templates: &Templates, args: &[&OsStr]) -> Reach {
     let creates = args.first().is_some_and(|a| *a == "create" || *a == "convert");
-    let only_read = args.first().is_some_and(|a| ["info", "measure", "map", "compare", "check"].iter().any(|r| a == r));
+    let only_read = args.first().is_some_and(|a| ["info", "measure", "map", "compare", "check"].iter().any(|r| a == r)) && !args.iter().any(|a| *a == "-r");
+    let compares = args.first().is_some_and(|a| *a == "compare");
     let mut r = Reach::default();
     let mut add = |read: bool, path: PathBuf| {
         let more = within(templates, &[path], !read);
@@ -89,10 +90,11 @@ fn named(templates: &Templates, args: &[&OsStr]) -> Reach {
     let target = args.iter().rev().map(Path::new).find(|p| p.is_absolute());
     let (mut before, mut new) = (OsStr::new(""), vec![]);
     for a in args {
-        if before == "--image-opts" {
+        // Whoever compares names two that way, and only the first one follows the option.
+        if before == "--image-opts" || (compares && a.to_string_lossy().starts_with("driver=")) {
             for o in a.to_string_lossy().replace(",,", "\0").split(',') {
                 if let Some(path) = o.strip_prefix("file.filename=").or(o.strip_prefix("filename=")).or(o.strip_prefix("file.file.filename=")) {
-                    add(true, path.replace('\0', ",").into());
+                    add(args[0] != "snapshot", path.replace('\0', ",").into());
                 }
             }
         } else if let Some(o) = a.to_str().and_then(|a| a.strip_prefix("json:")) {
@@ -202,7 +204,7 @@ mod tests {
         let vm: Vm = serde_json::from_value(serde_json::json!({ "id": 100, "disks": [{ "size_gib": 1 }], "settings": {
             "name": "a", "cores": 1, "memory_mib": 64, "iso": "x.iso", "networks": [{ "slot": 0, "mode": "user", "forwards": [{ "host": 2222, "guest": 22 }] }] } })).unwrap();
         // Of a location only its file, never the folder.
-        let drive = Drive { path: "/far/oxhive-disks/me/a.qcow2".into(), direct: true, bases: vec!["/other/oxhive-disks/me/base.qcow2".into()], behind: None };
+        let drive = Drive { path: "/far/oxhive-disks/me/a.qcow2".into(), direct: true, keeps: false, bases: vec!["/other/oxhive-disks/me/base.qcow2".into()], behind: None };
         let r = machine(&vm, &dir, std::slice::from_ref(&drive), Path::new("/iso"), Some(Path::new("/code.fd")), &["kvm".into()]).unwrap();
         assert_eq!(r.read, [&drive.bases[0], Path::new("/code.fd"), &Path::new("/iso").join("x.iso")]);
         assert_eq!((r.write, r.new), (vec![drive.path.clone(), aside(&dir), vars_path(&dir)], vec![screen(&dir)]));
@@ -216,10 +218,14 @@ mod tests {
         let image_tool = |args: &[&str]| named(&Templates::new(|f| f == Path::new("/v/100/disk-0.qcow2")), &args.iter().map(OsStr::new).collect::<Vec<_>>());
         let r = image_tool(&["info", "--output=json", "/a/disk-0.qcow2"]);
         assert_eq!((r.read, r.write), (vec!["/a/disk-0.qcow2".into()], vec![]));
+        let r = image_tool(&["snapshot", "-c", "a", "--image-opts", "driver=qcow2,file.driver=file,file.filename=/a/disk-0.qcow2"]);
+        assert!(r.read.is_empty() && r.write == [PathBuf::from("/a/disk-0.qcow2")]);
         let r = image_tool(&["create", "-q", "-f", "qcow2", "-b", "../100/disk-0.qcow2", "-F", "qcow2", "/v/x/disk-0.qcow2"]);
         assert_eq!((r.read, r.write, r.new), (vec!["/v/x/../100/disk-0.qcow2".into()], vec![], vec!["/v/x/disk-0.qcow2".into()]));
         let r = image_tool(&["convert", "-O", "qcow2", "--image-opts", "driver=raw,file.driver=file,file.filename=/i/a,,b.img", "/v/x/disk-0.qcow2"]);
         assert_eq!((r.read, r.write, r.new), (vec!["/i/a,b.img".into()], vec![], vec!["/v/x/disk-0.qcow2".into()]));
+        let r = image_tool(&["compare", "-p", "--image-opts", "driver=raw,file.driver=file,file.filename=/i/a.img", "driver=qcow2,file.driver=file,file.filename=/v/x/disk-0.qcow2"]);
+        assert_eq!((r.read, r.write, r.new), (vec!["/i/a.img".into(), "/v/x/disk-0.qcow2".into()], vec![], vec![]));
         let r = image_tool(&["resize", "-q", "-f", "qcow2", "/v/x/disk-0.qcow2", "9G"]);
         assert_eq!((r.read, r.write, r.new), (vec![], vec!["/v/x/disk-0.qcow2".into()], vec![]), "one that is gone is not made up");
         let r = image_tool(&["map", "-U", "--output=json", r#"json:{"driver":"qcow2","backing":null,"file":{"driver":"file","filename":"/a/disk-0.qcow2"}}"#]);

@@ -1,0 +1,466 @@
+//! A machine whose drive gave an error does not go on where it was: its QEMU opens the disk again, with a new start.
+//!
+//! When a write or a flush fails, what was written before it may be gone: a server that restarted without what it had
+//! only in memory, or a kernel that gives the error once and forgets. If the machine were resumed, QEMU would only
+//! repeat what failed. That goes well, and from then on its system believes that everything before it is on the drive.
+//! QEMU itself is one of those that believe it: the tables of a qcow2 disk that it wrote before a failed flush are
+//! not written again. See docs/STORAGE.md.
+
+use super::ha::last_line;
+use super::*;
+use crate::confine::Program;
+use crate::guard;
+use crate::qemu::Drive;
+use crate::reach;
+use std::ffi::OsStr;
+use std::sync::atomic::AtomicU64;
+
+pub(super) const FILE: &str = "drive-failed.json";
+/// For the tables of a disk, on a drive that has just had trouble.
+const LOOK: Duration = Duration::from_secs(600);
+/// When a person asks for it and waits: there is a disk for which that is not enough.
+const LOOK_LONG: Duration = Duration::from_secs(12 * 3600);
+/// The copies of damaged disks, as they were before they were repaired.
+pub(super) const COPY: &str = "before-repair-";
+/// Left free by the copy of a damaged disk.
+const MARGIN: u64 = 1 << 30;
+/// What a protected machine needs of its deadline once its disks have been looked at.
+const REST: Duration = Duration::from_secs(5);
+
+/// Of the time that a protected machine has to start, what is left for its QEMU when its disks are only looked at in case.
+const START: Duration = Duration::from_secs(8);
+/// The same check for somebody who waits for the machine.
+const IN_CASE: Duration = Duration::from_secs(120);
+/// What its drive did before that has nothing to do with how it ended now, in seconds.
+const OLD: u64 = 24 * 3600;
+/// Between two tries of one that is off.
+const AGAIN: Duration = Duration::from_secs(3600);
+
+/// Kept with the machine until its disks have been looked at. Numbers of disks.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Failed {
+    disks: BTreeSet<usize>,
+    /// Those that were looked at and are damaged.
+    pub(super) damaged: BTreeSet<usize>,
+    /// Those that could not be looked at: it took too long, or it could not be done.
+    pub(super) unchecked: BTreeSet<usize>,
+    /// Nobody could say whether their drive gave them an error, because their node ended when that drive was failing, and there was
+    /// no time to look at them. The machine starts, and they are looked at when it is off.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) doubtful: BTreeSet<usize>,
+}
+
+/// What this node knows of a machine that may have ended without saying that its drive failed.
+#[derive(Default)]
+pub(super) struct Ends {
+    /// It ran when the server before this one was here, and nobody has seen it since.
+    pub(super) alone: AtomicBool,
+    /// Until when what its drives did has been answered for, in seconds since 1970.
+    answered: AtomicU64,
+    /// When to look again at those in doubt.
+    again: Mutex<Option<Instant>>,
+}
+
+impl Failed {
+    pub(super) fn of_doubt(disks: BTreeSet<usize>) -> Self {
+        Self { doubtful: disks, ..Default::default() }
+    }
+
+    fn only_doubt(&self) -> bool {
+        !self.doubtful.is_empty() && self.disks.is_empty() && self.damaged.is_empty()
+    }
+
+    fn is_sound(&mut self, n: usize) {
+        for l in [&mut self.disks, &mut self.damaged, &mut self.unchecked, &mut self.doubtful] {
+            l.remove(&n);
+        }
+    }
+
+    /// Nothing when none of them has to be looked at.
+    fn rest(&self) -> Option<Self> {
+        Some(self.clone()).filter(|f| !f.disks.is_empty() || !f.damaged.is_empty() || !f.doubtful.is_empty())
+    }
+}
+
+pub(super) fn read(dir: &Path) -> Option<Failed> {
+    match std::fs::read(dir.join(FILE)) {
+        Ok(text) => Some(serde_json::from_slice(&text).unwrap_or_else(|e| {
+            eprintln!("Warning: {}: {e}", dir.join(FILE).display());
+            Failed::default()
+        })),
+        Err(_) => None,
+    }
+}
+
+impl Entry {
+    /// Why its QEMU may not go on, as it says itself: that does not depend on who was here when it failed.
+    pub(super) async fn failed_drive(&self) -> Result<Option<storage::Fault>> {
+        Ok(self.stopped_by().await?.1)
+    }
+
+    /// Whether what failed is where its disk is being read from, where nothing was written, and the fault of its drive if it is that.
+    pub(super) async fn stopped_by(&self) -> Result<(bool, Option<storage::Fault>)> {
+        let Some(rt) = self.runtime() else { return Ok((false, None)) };
+        let mut q = self.qmp.lock().await;
+        let blocks = q.execute(&rt.qmp, "query-block", None).await?;
+        if self.waits_for_its_reader(&blocks, q.errors()) {
+            return Ok((true, None));
+        }
+        let moved = self.problem.lock().unwrap().as_ref().map(|p| p.moved.clone()).unwrap_or_default();
+        Ok((false, storage::fault(&self.vm(), &blocks, q.errors(), moved, self.ha.is_marked()).filter(|f| f.failed)))
+    }
+
+    pub(super) async fn require_good_drives(&self) -> Result<()> {
+        match self.failed_drive().await? {
+            Some(f) => Err(Error::conflict(f.text)),
+            None => Ok(()),
+        }
+    }
+
+    /// Its disks that are damaged, those that could not be looked at, and those in doubt.
+    pub(super) fn failed_disks(&self) -> [BTreeSet<usize>; 3] {
+        self.failed.lock().unwrap().as_ref().map(|f| [&f.damaged, &f.unchecked, &f.doubtful].map(Clone::clone)).unwrap_or_default()
+    }
+
+    /// It is known that a drive gave an error. A doubt does not stop anything.
+    pub(super) fn must_look(&self) -> bool {
+        self.failed.lock().unwrap().as_ref().is_some_and(|f| !f.only_doubt())
+    }
+}
+
+impl Manager {
+    pub(super) fn keep_failed(&self, e: &Entry, now: Option<Failed>) -> Result<()> {
+        let file = self.vm_dir(e.vm().id).join(FILE);
+        match &now {
+            Some(f) => write_atomic(&file, &serde_json::to_vec(f)?)?,
+            None => match std::fs::remove_file(&file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            },
+        }
+        *e.failed.lock().unwrap() = now;
+        Ok(())
+    }
+
+    /// So that its next start looks at them, whoever makes it and whenever.
+    pub(super) fn note_failed(&self, e: &Entry, f: &storage::Fault) {
+        let mut now = e.failed.lock().unwrap().clone().unwrap_or_default();
+        let before = now.disks.len();
+        now.disks.extend(&f.disks);
+        // Its backup would be of something that the drive may not have.
+        if let Some(b) = e.busy.lock().unwrap().as_ref().filter(|b| b.job == backup::Job::Backup) {
+            b.cancel();
+        }
+        if now.disks.len() > before && let Err(why) = self.keep_failed(e, Some(now)) {
+            eprintln!("Warning: machine {}: it could not be noted that its drive failed: {}", e.vm().id, why.message);
+        }
+    }
+
+    /// All our disks are qcow2, also those on a volume of LVM or ZFS (`storage/volumes.rs`).
+    async fn check_disk(&self, file: &Path, repair: bool) -> anyhow::Result<(Option<i32>, String)> {
+        self.check_as(file, if repair { &["check", "-r", "all"] } else { &["check"] }).await
+    }
+
+    async fn check_as(&self, file: &Path, how: &[&str]) -> anyhow::Result<(Option<i32>, String)> {
+        // Without what is behind it: only its own tables are looked at, and the one that is still arriving names something that is not there.
+        let image = format!("json:{}", json!({ "driver": "qcow2", "backing": null, "file": { "driver": storage::driver_of(file), "filename": file.to_string_lossy() } }));
+        let args = how.iter().map(OsStr::new).chain([OsStr::new(&image)]).collect::<Vec<_>>();
+        let mut cmd = Program::new(&self.tools.img, self.tools.confine, reach::image_tool(&self.tools.templates, &args).await?.0);
+        cmd.args(args).kill_on_drop(true);
+        let out = cmd.output().await.context("could not run qemu-img")?;
+        Ok((out.status.code(), last_line(&out.stderr)))
+    }
+
+    /// Before a start: a disk whose drive failed may have lost some of its tables. One that says that a place is free
+    /// when it is not would be written over.
+    /// Returns those that were looked at.
+    pub(super) async fn look_at_failed(&self, e: &Entry, vm: &Vm, drives: &[Drive], until: Option<u64>) -> Result<BTreeSet<usize>> {
+        let Some(mut note) = e.failed.lock().unwrap().clone() else { return Ok(Default::default()) };
+        let all = note.disks.clone();
+        let limit = until.map_or(LOOK, |u| Duration::from_millis(u.saturating_sub(guard::now())).saturating_sub(REST));
+        let end = Instant::now() + limit;
+        for n in note.disks.clone() {
+            let Some(i) = (0..vm.disks.len()).find(|i| vm.number(*i) == n) else {
+                // It was detached or deleted: whoever attaches it finds it as it is.
+                note.is_sound(n);
+                continue;
+            };
+            let look = tokio::time::timeout(end.saturating_duration_since(Instant::now()), self.check_disk(&drives[i].path, false)).await;
+            let why = match look {
+                // 3 is space that nobody uses.
+                Ok(Ok((Some(0 | 3), _))) => {
+                    note.is_sound(n);
+                    continue;
+                }
+                Ok(Ok((Some(2), _))) => {
+                    note.unchecked.remove(&n);
+                    note.damaged.insert(n);
+                    continue;
+                }
+                Ok(Ok((_, said))) => said,
+                Ok(Err(e)) => format!("{e:#}"),
+                Err(_) => format!("it takes more than {} s", limit.as_secs()),
+            };
+            note.unchecked.insert(n);
+            self.keep_failed(e, Some(note))?;
+            return Err(Error::conflict(format!("Disk {n} could not be checked after the error of its drive, so the machine was not started: {why}. In its page you can check it without that limit of time, or have it start without checking")));
+        }
+        let which = note.damaged.iter().map(usize::to_string).collect::<Vec<_>>();
+        self.keep_failed(e, note.rest())?;
+        if which.is_empty() {
+            return Ok(all);
+        }
+        Err(Error::conflict(format!("{} damaged since its drive gave an error, and using it like that would damage it more. Repair it first, or restore a backup", if let [one] = &which[..] { format!("Disk {one} is") } else { format!("Disks {} are", which.join(", ")) })))
+    }
+
+    /// Its node may have ended after a drive failed and before it could be written down. Only then, and for no longer than there is, its
+    /// disks are looked at, but for those that were just `seen`. If that does not end, it starts all the same.
+    pub(super) async fn look_in_case(&self, e: &Entry, vm: &Vm, drives: &[Drive], until: Option<u64>, seen: &BTreeSet<usize>) -> Result<()> {
+        let alone = e.ends.alone.swap(false, Ordering::Relaxed);
+        if until.is_none() && !alone {
+            return Ok(());
+        }
+        let limit = until.map_or(IN_CASE, |u| Duration::from_millis(u.saturating_sub(guard::now())).saturating_sub(START));
+        let end = Instant::now() + limit;
+        let answered = e.ends.answered.swap(now(), Ordering::Relaxed);
+        let mut suspects = vec![];
+        let mut sites: Vec<(Arc<storage::Site>, Option<u64>)> = vec![];
+        for (i, d) in drives.iter().enumerate().filter(|(i, _)| !seen.contains(&vm.number(*i))) {
+            let site = self.storage.site_of(&d.path);
+            let last = match sites.iter().find(|(s, _)| Arc::ptr_eq(s, &site)) {
+                Some((_, last)) => *last,
+                None => {
+                    let broke = tokio::time::timeout(Duration::from_secs(1), self.when_it_broke(&site)).await;
+                    let last = broke.ok().and_then(Result::ok).flatten().max(site.trouble());
+                    sites.push((site, last));
+                    last
+                }
+            };
+            if last.is_some_and(|at| at >= answered && at + OLD > now()) {
+                suspects.push((vm.number(i), &d.path));
+            }
+        }
+        if suspects.is_empty() {
+            return Ok(());
+        }
+        // Written first: this node may end too.
+        let mut note = e.failed.lock().unwrap().clone().unwrap_or_default();
+        note.doubtful.extend(suspects.iter().map(|(n, _)| n));
+        self.keep_failed(e, Some(note.clone()))?;
+        let mut damaged = vec![];
+        for (n, file) in suspects {
+            match tokio::time::timeout(end.saturating_duration_since(Instant::now()), self.check_disk(file, false)).await {
+                Ok(Ok((Some(0 | 3), _))) => note.is_sound(n),
+                Ok(Ok((Some(2), _))) => {
+                    note.is_sound(n);
+                    note.damaged.insert(n);
+                    damaged.push(n.to_string());
+                }
+                Ok(_) => {}
+                // It was told to end, and QEMU cannot open the disk until it has let go of it.
+                Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+            }
+        }
+        let left = note.doubtful.iter().map(usize::to_string).collect::<Vec<_>>();
+        if !left.is_empty() {
+            eprintln!("Warning: machine {}: its drive failed about when it ended, and there was no time to look at its disks ({}). It starts, and they are looked at when it is off", vm.id, left.join(", "));
+        }
+        self.keep_failed(e, note.rest())?;
+        if damaged.is_empty() {
+            return Ok(());
+        }
+        Err(Error::conflict(format!("Its drive failed about when it ended, and its tables are damaged in disk {}. Using it like that would damage it more. Repair it first, or restore a backup", damaged.join(", "))))
+    }
+
+    /// Those in doubt, while their machine is off: one at a time, without holding them from anybody.
+    pub(super) fn look_at_doubtful(self: &Arc<Self>) {
+        if self.doubting.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let due = |e: &Arc<Entry>| {
+            e.runtime().is_none() && !e.failed_disks()[2].is_empty() && !e.is_leaving() && e.require_unused().is_ok() && e.ends.again.lock().unwrap().is_none_or(|t| Instant::now() >= t)
+        };
+        let Some(e) = self.entries().into_iter().find(due) else { return self.doubting.store(false, Ordering::SeqCst) };
+        *e.ends.again.lock().unwrap() = Some(Instant::now() + AGAIN);
+        let this = self.clone();
+        tokio::spawn(async move {
+            if let Err(why) = this.look_when_off(&e).await {
+                eprintln!("Warning: machine {}: its disks in doubt were not looked at: {}", e.vm().id, why.message);
+            }
+            this.doubting.store(false, Ordering::SeqCst);
+        });
+    }
+
+    async fn look_when_off(&self, e: &Arc<Entry>) -> Result<()> {
+        let vm = e.vm();
+        for n in e.failed_disks()[2].clone() {
+            let Some(i) = (0..vm.disks.len()).find(|i| vm.number(*i) == n) else {
+                let Ok(_op) = e.op.try_lock() else { return Ok(()) };
+                self.no_doubt(e, n, false)?;
+                continue;
+            };
+            let mut file = self.disk_file(&vm, i)?;
+            if storage::is_volume(&file) {
+                file = self.drive(n, file).await?.path;
+            }
+            let before = written(&file).await?;
+            // It locks nothing: whoever starts the machine, here or in another node, does not wait for this.
+            let check = tokio::time::timeout(LOOK_LONG, self.check_as(&file, &["check", "-U"]));
+            let mut check = std::pin::pin!(check);
+            let (code, said) = loop {
+                tokio::select! {
+                    done = &mut check => break done.map_err(|_| Error::conflict(format!("disk {n} takes too long")))??,
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => if e.runtime().is_some() || e.op.try_lock().is_err() {
+                        // As soon as it is off again.
+                        *e.ends.again.lock().unwrap() = None;
+                        return Ok(());
+                    },
+                }
+            };
+            let Ok(_op) = e.op.try_lock() else { return Ok(()) };
+            if e.runtime().is_some() || !self.is_current(e) || written(&file).await? != before {
+                return Ok(());
+            }
+            match code {
+                Some(0 | 3) => self.no_doubt(e, n, false)?,
+                // Somebody may be using it in another node. With the lock, it is known that nobody is.
+                Some(2) if matches!(self.check_disk(&file, false).await?, (Some(2), _)) => self.no_doubt(e, n, true)?,
+                _ => return Err(Error::conflict(format!("disk {n}: {said}"))),
+            }
+        }
+        Ok(())
+    }
+
+    fn no_doubt(&self, e: &Entry, n: usize, damaged: bool) -> Result<()> {
+        let mut note = e.failed.lock().unwrap().clone().unwrap_or_default();
+        note.is_sound(n);
+        if damaged {
+            note.damaged.insert(n);
+        }
+        self.keep_failed(e, note.rest())
+    }
+
+    /// Looks at the disks that have to be looked at, without hurry, and repairs the damaged ones, never without a copy of what they are now:
+    /// in the folder of the machine, or in a location. With `unchecked` it does nothing of that, and forgets that they had to be looked at.
+    pub async fn repair_disks(self: &Arc<Self>, id: u32, location: Option<String>, unchecked: bool) -> Result<Option<String>> {
+        let e = self.entry(id)?;
+        let _op = self.turn_of(&e).await?;
+        e.require_off()?;
+        e.require_settled()?;
+        let (vm, Some(mut note)) = (e.vm(), e.failed.lock().unwrap().clone()) else { return Err(Error::conflict("No disk of this machine has to be checked or repaired")) };
+        if unchecked {
+            // Of those it is known that using them would damage them more.
+            if !note.damaged.is_empty() {
+                return Err(Error::conflict("A disk of this machine is damaged: repair it, or restore a backup"));
+            }
+            self.keep_failed(&e, None)?;
+            return Ok(Some("The machine starts without checking its disks".into()));
+        }
+        let site = self.ready(location.as_deref()).await?;
+        if site.is_pool() {
+            return Err(Error::bad("The copy is a file, and that location has no files: choose another one"));
+        }
+        let mut kept = vec![];
+        for n in note.disks.iter().chain(&note.damaged).chain(&note.doubtful).copied().collect::<BTreeSet<_>>() {
+            let Some(i) = (0..vm.disks.len()).find(|i| vm.number(*i) == n) else { continue };
+            let file = self.drive(n, self.disk_file(&vm, i)?).await?.path;
+            if !note.damaged.contains(&n) {
+                match tokio::time::timeout(LOOK_LONG, self.check_disk(&file, false)).await.map_err(|_| Error::conflict(format!("Disk {n} takes too long to check")))?? {
+                    (Some(0 | 3), _) => {
+                        note.is_sound(n);
+                        self.keep_failed(&e, note.rest())?;
+                        continue;
+                    }
+                    (Some(2), _) => {
+                        note.is_sound(n);
+                        note.damaged.insert(n);
+                        self.keep_failed(&e, Some(note.clone()))?;
+                    }
+                    (_, said) => return Err(Error::conflict(format!("Disk {n} could not be checked: {said}"))),
+                }
+            }
+            // One name each: the first copy is the one that has everything, and other nodes may have a machine with this number.
+            let name = format!("{COPY}{id}-{n}-{}.qcow2", crate::auth::random_hex(4)?);
+            let to = if location.is_none() { self.vm_dir(id).join(name) } else { site.disks().join(name) };
+            let (need, free) = (self.stored(&file).await?, self.free_in(&site).await?);
+            if free < need + MARGIN {
+                return Err(Error::conflict(format!("The copy of disk {n} that is kept before repairing it does not fit in {}: it needs {} and there are {} free. Free some space there or choose another location. Nothing was changed in the disk", site.words(), storage::size(need), storage::size(free))));
+            }
+            // As it is, byte by byte: what is damaged is how it is read.
+            let mut copied = qemu::img(&self.tools, ["convert".as_ref(), "-f".as_ref(), "raw".as_ref(), "-O".as_ref(), "raw".as_ref(), file.as_os_str(), to.as_os_str()]).await.map(|_| ());
+            if copied.is_ok() {
+                let done = to.clone();
+                copied = backup::blocking(move || Ok(std::fs::File::open(done)?.sync_all()?)).await;
+            }
+            if let Err(why) = copied {
+                let part = to.clone();
+                storage::aside(storage::PATIENCE, move || drop(std::fs::remove_file(part))).await;
+                return Err(Error::conflict(format!("Disk {n} could not be copied, so it was not repaired: {why:#}")));
+            }
+            kept.push(to.display().to_string());
+            // Its code also says what it found before repairing it.
+            let (_, said) = self.check_disk(&file, true).await?;
+            match self.check_disk(&file, false).await? {
+                (Some(0 | 3), _) => {
+                    note.is_sound(n);
+                    self.keep_failed(&e, note.rest())?;
+                }
+                _ => return Err(Error::conflict(format!("Disk {n} could not be repaired: restore a backup. {said}"))),
+            }
+        }
+        Ok(Some(if kept.is_empty() { "Its disks have no faults".into() } else { format!("What was there before is in {}", kept.join(", ")) }))
+    }
+
+    /// A protected machine does by itself what a person would: it is ended, and high availability starts it again.
+    /// Only once its drives answer: if they do not, it would not start anywhere, and nobody would know that they failed.
+    pub(super) fn renew_failed(self: &Arc<Self>) {
+        for e in self.entries() {
+            if !e.ha.is_marked() || !e.problem.lock().unwrap().as_ref().is_some_and(|p| p.failed) {
+                continue;
+            }
+            let this = self.clone();
+            tokio::spawn(async move {
+                // One at a time, and not while anything else is done with it.
+                let Ok(_op) = e.op.try_lock() else { return };
+                let (Some(rt), vm) = (e.runtime(), e.vm()) else { return };
+                // A move that is under way finds it out by itself, and leaves it here.
+                if e.is_leaving() || e.require_idle().is_err() {
+                    return;
+                }
+                let Ok(files) = this.disk_files(&vm) else { return };
+                for (i, f) in files.into_iter().enumerate() {
+                    if this.drive(i, f).await.is_err() {
+                        return;
+                    }
+                }
+                if !matches!(e.failed_drive().await, Ok(Some(_))) || !this.is_current(&e) || !e.ha.is_marked() {
+                    return;
+                }
+                // Whoever starts it may be another node, which only knows what is beside the disks.
+                let r = this.record_of(&e);
+                if r.shared.is_some() && let Err(why) = this.publish(&e, r.epoch).await {
+                    eprintln!("Warning: machine {}: it waits, because it could not be written that its disks have to be looked at: {}", vm.id, why.message);
+                    return;
+                }
+                println!("Machine {}: a drive gave an error, and it answers again: it is stopped by force and started", vm.id);
+                e.ha.expect(None);
+                e.ha.expect(Some(ha::Off::Crashed));
+                if let Err(why) = this.end_now(&e, rt.pid).await {
+                    eprintln!("Warning: machine {}: {}", vm.id, why.message);
+                }
+            });
+        }
+    }
+}
+
+/// Changes when somebody writes to it. A volume cannot say it, and only one node has it.
+async fn written(file: &Path) -> Result<Option<(u64, std::time::SystemTime)>> {
+    if storage::is_volume(file) {
+        return Ok(None);
+    }
+    let f = file.to_path_buf();
+    // Opened again: a network drive asks its server then.
+    let look = move || std::fs::File::open(f)?.metadata().and_then(|m| Ok(Some((m.len(), m.modified()?))));
+    Ok(storage::aside(storage::PATIENCE, look).await.ok_or_else(|| Error::conflict("the storage location does not answer"))??)
+}

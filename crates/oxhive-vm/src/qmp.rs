@@ -33,6 +33,18 @@ pub enum Endpoint {
     Unix(String),
 }
 
+/// QEMU answered with an error. Any other failure is not knowing what it did.
+#[derive(Debug)]
+pub struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 const CLOSED: &str = "QEMU closed the connection";
 
 fn gone(e: std::io::Error) -> anyhow::Error {
@@ -51,6 +63,8 @@ struct Client {
     off: bool,
     /// It said that a device is no longer there, or that its guest took or gave back memory.
     unplugged: bool,
+    /// Disks on which it paused its guest, and why.
+    errors: Vec<(String, String)>,
     /// Of what was asked last. QEMU gives whoever connects next the answer that somebody who left
     /// was waiting for, and from then on each one would be taken for that of the next question.
     asked: String,
@@ -66,7 +80,7 @@ fn number() -> String {
 impl Client {
     async fn new(stream: Box<dyn Stream>) -> Result<Self> {
         let (rx, tx) = tokio::io::split(stream);
-        let mut c = Self { lines: BufReader::new(rx).lines(), tx, #[cfg(target_os = "linux")] sockets: None, off: false, unplugged: false, asked: String::new() };
+        let mut c = Self { lines: BufReader::new(rx).lines(), tx, #[cfg(target_os = "linux")] sockets: None, off: false, unplugged: false, errors: vec![], asked: String::new() };
         loop {
             let m = c.read().await?;
             if m.get("QMP").is_some() {
@@ -85,6 +99,10 @@ impl Client {
         let msg: Value = serde_json::from_str(&line)?;
         self.off |= msg["event"] == "SHUTDOWN" && msg["data"]["reason"] != "guest-panic" && msg["data"]["reason"] != "host-error";
         self.unplugged |= msg["event"] == "DEVICE_DELETED" && msg["data"]["device"].is_string() || msg["event"] == "MEMORY_DEVICE_SIZE_CHANGE";
+        if msg["event"] == "BLOCK_IO_ERROR" && msg["data"]["action"] == "stop" {
+            let word = |k: &str| msg["data"][k].as_str().unwrap_or_default().to_string();
+            self.errors.push((word("device"), word("reason")));
+        }
         Ok(msg)
     }
 
@@ -156,7 +174,29 @@ async fn connect(ep: &Endpoint) -> Result<Client> {
 
 /// Reusable connection. After a transport failure it is dropped and the next command reconnects.
 #[derive(Default)]
-pub struct Connection(Option<Client>, bool, bool);
+pub struct Connection(Option<Client>, bool, bool, Errors);
+
+/// Why each disk stopped its machine, since it was last resumed. Only what was said while somebody listened:
+/// `query-block` says less, but always.
+pub type Errors = std::collections::BTreeMap<String, Reasons>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Reasons {
+    /// There was no room, or a quota ran out.
+    pub full: bool,
+    /// What the disk is read from while it arrives could not be read (`oxhive_backup::serve`).
+    pub reader: bool,
+    pub other: bool,
+}
+
+impl Reasons {
+    fn add(&mut self, reason: &str) {
+        // As the system says them (`strerror`): QEMU has a field only for the first one.
+        let full = matches!(reason, "No space left on device" | "Disk quota exceeded");
+        let reader = reason == "Cannot send after transport endpoint shutdown";
+        (self.full, self.reader, self.other) = (self.full | full, self.reader | reader, self.other | !(full || reader));
+    }
+}
 
 impl Connection {
     pub async fn execute(&mut self, ep: &Endpoint, cmd: &str, args: Option<Value>) -> Result<Value> {
@@ -187,14 +227,25 @@ impl Connection {
         }
         self.1 |= client.as_ref().is_some_and(|c| c.off);
         self.2 |= client.as_mut().is_some_and(|c| std::mem::take(&mut c.unplugged));
+        for (disk, reason) in client.as_mut().map(|c| std::mem::take(&mut c.errors)).unwrap_or_default() {
+            self.3.entry(disk).or_default().add(&reason);
+        }
         let reply = reply.map_err(|_| anyhow::anyhow!("QEMU did not answer {cmd} in time"))??;
         self.0 = client;
-        reply.map_err(|e| anyhow::anyhow!("{cmd}: {e}"))
+        // What it says from here on is of what it repeats. If it already failed again, that was said after its answer.
+        if cmd == "cont" && reply.is_ok() {
+            self.3.clear();
+        }
+        reply.map_err(|e| Refused(format!("{cmd}: {e}")).into())
     }
 
     /// Whether a device has gone, or its memory has changed, since the last time this was asked.
     pub fn unplugged(&mut self) -> bool {
         std::mem::take(&mut self.2)
+    }
+
+    pub fn errors(&self) -> &Errors {
+        &self.3
     }
 
     /// Of a QEMU that has ended: whether it said that it was being switched off.

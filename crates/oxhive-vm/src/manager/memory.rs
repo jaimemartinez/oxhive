@@ -406,7 +406,10 @@ impl Entry {
             Ok(s) if ran && is_halted(&s["status"]) && matches!(self.lost_disk().await, Ok(Some(_))) => {
                 "the machine is paused, although it was running, and QEMU has lost one of its disks. The only way out is to switch it off and start it, which loses what is only in its memory, as a power cut does".into()
             }
-            Ok(s) if ran && is_halted(&s["status"]) => "the machine is paused, although it was running: resume it".into(),
+            Ok(s) if ran && is_halted(&s["status"]) => match self.failed_drive().await {
+                Ok(Some(f)) => format!("the machine did not go on. {}", f.text),
+                _ => "the machine is paused, although it was running: resume it".into(),
+            },
             Ok(_) => "the machine is as it was".into(),
             Err(why) => format!("it is not known how the machine is ({})", why.message),
         }
@@ -810,18 +813,26 @@ mod tests {
     /// Where to interrupt the server of each data folder, and whether it is already there.
     pub(super) static CUTS: Mutex<Option<HashMap<PathBuf, (String, bool)>>> = Mutex::new(None);
 
-    type Refusals = HashMap<usize, (Duration, Option<Instant>)>;
-    /// Those of which QEMU says that it has not finished, for how long, and since when: the first time that it is told.
+    type Refusals = HashMap<usize, (Duration, Option<Instant>, u32)>;
+    /// Those of which QEMU says that it has not finished, for how long, since when, which is the first time that it is told, and how many times it has said so.
     static UNFINISHED: Mutex<Option<Refusals>> = Mutex::new(None);
 
     pub(super) fn unfinished(e: &Entry, time: Duration) {
-        UNFINISHED.lock().unwrap().get_or_insert_default().insert(std::ptr::from_ref(e).addr(), (time, None));
+        UNFINISHED.lock().unwrap().get_or_insert_default().insert(std::ptr::from_ref(e).addr(), (time, None, 0));
     }
 
-    pub(in crate::manager) fn refuse(e: &Entry, cmd: &str) -> Result<()> {
+    fn refusals(e: &Entry) -> u32 {
+        UNFINISHED.lock().unwrap().as_ref().map_or(0, |a| a[&std::ptr::from_ref(e).addr()].2)
+    }
+
+    pub(in crate::manager) fn refuse(e: &Entry) -> Result<()> {
         let mut all = UNFINISHED.lock().unwrap();
-        let Some((time, since)) = all.as_mut().filter(|_| cmd == "cont").and_then(|a| a.get_mut(&std::ptr::from_ref(e).addr())) else { return Ok(()) };
-        if since.get_or_insert_with(Instant::now).elapsed() < *time { Err(Error::conflict("cont: Migration is not finalized yet")) } else { Ok(()) }
+        let Some((time, since, times)) = all.as_mut().and_then(|a| a.get_mut(&std::ptr::from_ref(e).addr())) else { return Ok(()) };
+        if since.get_or_insert_with(Instant::now).elapsed() >= *time {
+            return Ok(());
+        }
+        *times += 1;
+        Err(Error::conflict("cont: Migration is not finalized yet"))
     }
 
     pub(super) async fn cut(data: &Path, point: &str) {
@@ -915,7 +926,7 @@ mod tests {
 
     pub(super) async fn on_disk(m: &Manager) -> u32 {
         let (disk, raw) = (disk_path(&m.vm_dir(100), 0), m.data.join("look.raw"));
-        qemu::img(&m.tools, ["convert".as_ref(), "-O".as_ref(), "raw".as_ref(), disk.as_os_str(), raw.as_os_str()]).await.unwrap();
+        qemu::img(&m.tools, ["convert".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-O".as_ref(), "raw".as_ref(), disk.as_os_str(), raw.as_os_str()]).await.unwrap();
         second_sector(&raw)
     }
 
@@ -1045,6 +1056,71 @@ mod tests {
         if m.entry(100).unwrap().runtime().is_some() {
             m.stop(100).await.unwrap();
         }
+    }
+
+    /// Gets to a point and stays there until the whole computer is without power: see `tests/real/suspended_cut.py`. Killing
+    /// a QEMU loses nothing of what was not kept yet, and a power cut does.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "only run by the trial that cuts the power"]
+    async fn held_until_the_power_goes() {
+        let point = std::env::var("OXHIVE_CUT").expect("where to stay");
+        let lab = counting().await;
+        let m = lab.0.clone();
+        m.start(100).await.unwrap();
+        // So many that one that begins again from zero is not taken for it.
+        counts(&m, 90).await;
+        let coming = point != "suspended";
+        // Only what comes now is looked at.
+        assert!(std::process::Command::new("sync").status().unwrap().success());
+        if coming {
+            m.suspend(100).await.unwrap();
+        }
+        let before = if coming { on_disk(&m).await } else { 0 };
+        CUTS.lock().unwrap().get_or_insert_default().insert(lab.1.clone(), (point.clone(), false));
+        let first = m.clone();
+        let work = tokio::spawn(async move { if coming { first.start(100).await } else { first.suspend(100).await.map(drop) } });
+        let begun = Instant::now();
+        while !CUTS.lock().unwrap().as_ref().unwrap()[&lab.1].1 {
+            assert!(begun.elapsed() < Duration::from_secs(120) && !work.is_finished(), "it does not get to {point}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let written = if coming { before } else { on_disk(&m).await };
+        if point == "awake" {
+            counts(&m, written + 20).await;
+        }
+        println!("HELD {point} {written} {}", lab.1.display());
+        std::future::pending::<()>().await;
+    }
+
+    /// With what the one before said, once the power is back.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "only run by the trial that cuts the power"]
+    async fn after_the_power_is_back() {
+        let said = std::env::var("OXHIVE_CUT").expect("what was said before the cut");
+        let mut words = said.splitn(3, ' ');
+        let mut next = || words.next().expect("the point, the number and the folder");
+        let (point, written, data) = (next(), next().parse::<u32>().unwrap(), PathBuf::from(next()));
+        let m = Lab::open(&data);
+        m.adopt().await;
+        let e = m.entry(100).unwrap();
+        assert!(e.runtime().is_none(), "nothing runs after a power cut");
+        let there = on_disk(&m).await;
+        println!("suspended: {}, on its disk: {there}, before the cut: {written}", e.is_suspended());
+        // Its guest had not run since, so its disk is that of its memory. If it had, that memory must never be back.
+        assert!(if point == "awake" { there >= written } else { there == written }, "its disk has {there}, and it had {written}");
+        let asleep = ["suspended", "started", "poured"].contains(&point);
+        assert_eq!(e.is_suspended(), asleep);
+        assert_eq!(m.memory_dir(100).exists(), asleep);
+        m.start(100).await.unwrap();
+        if asleep {
+            goes_on(&m, written).await;
+        } else {
+            let c = count(&m).await;
+            assert!(c < written, "it goes on from {c} with a memory that was spent at {written}");
+            counts(&m, 5).await;
+        }
+        m.stop(100).await.unwrap();
+        std::fs::remove_dir_all(&data).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1181,6 +1257,7 @@ mod tests {
         unfinished(&e, SETTLED / 5);
         m.snapshot_with_memory(100, "one").await.unwrap();
         assert_eq!(status().await, "running");
+        assert!(refusals(&e) > 0, "nobody told it to wait, so this proves nothing");
         // The snapshot gives up, and the machine is given back anyway.
         unfinished(&e, SETTLED + SETTLED / 4);
         let why = m.snapshot_with_memory(100, "two").await.unwrap_err().message;

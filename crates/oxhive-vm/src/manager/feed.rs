@@ -40,7 +40,7 @@ pub struct Feed {
 pub(super) struct State {
     pub port: Option<u16>,
     pub trouble: Option<String>,
-    /// Requests that ended with an error.
+    /// Requests that ended with an error. Only the versions before this one read it.
     pub failures: u64,
 }
 
