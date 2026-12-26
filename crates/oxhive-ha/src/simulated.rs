@@ -27,6 +27,8 @@ pub struct Host {
     pub leaving: BTreeSet<u32>,
     /// The next starts fail.
     pub broken: bool,
+    /// Until when its server keeps the disks of each one locked.
+    pub locked: BTreeMap<u32, Ms>,
     /// What runs cannot be moved away.
     pub stays: bool,
     /// Without deadlines there is nothing to hold on to when the other modules die.
@@ -37,7 +39,7 @@ pub struct Host {
 
 pub fn machine(id: u32, memory_mib: u64) -> Local {
     let (identity, name) = (format!("uuid-{id}"), format!("m{id}"));
-    Local { id, identity, name, cpu: 1, memory_mib, marked: false, epoch: 0, note: String::new(), drives: BTreeSet::new(), state: State::Off { why: Off::Idle } }
+    Local { id, identity, name, cpu: 1, memory_mib, cpu_guaranteed: 0, memory_guaranteed: 0, disks_memory: 0, marked: false, epoch: 0, note: String::new(), drives: BTreeSet::new(), state: State::Off { why: Off::Idle } }
 }
 
 impl Host {
@@ -102,6 +104,12 @@ impl Host {
                     l.state = State::Off { why: Off::Crashed };
                     self.machines.insert(*id, l);
                     return no("QEMU did not start");
+                }
+                if self.locked.get(id).is_some_and(|t| now < *t) {
+                    l.note = "its disk is locked".into();
+                    l.state = State::Off { why: Off::Crashed };
+                    self.machines.insert(*id, l);
+                    return Ok(Got::Locked("its disk is locked".into()));
                 }
                 l.note.clear();
                 l.state = State::Running { until: Some(*until) };
@@ -333,6 +341,7 @@ fn reply(r: Result<Got, Failure>) -> Response {
         Ok(Got::Machines(machines, drives)) => Json(Machines { now: crate::clock::now(), machines, drives }).into_response(),
         Ok(Got::Answer(a)) => Json(a).into_response(),
         Ok(Got::Done) => Json(json!({})).into_response(),
+        Ok(Got::Locked(m)) => (StatusCode::LOCKED, Json(json!({ "message": m }))).into_response(),
         Err(Failure::Refused(m)) => (StatusCode::CONFLICT, Json(json!({ "message": m }))).into_response(),
         Err(Failure::Unknown(m)) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "message": m }))).into_response(),
     }

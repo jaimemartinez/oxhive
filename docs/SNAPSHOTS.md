@@ -57,7 +57,7 @@ one per hour.
 |---|---|
 | Moving to another node | Without copying the disks they go along. If the disks are copied it is refused while there are snapshots, as before, so the dialog says so before turning the rule on |
 | High availability | The node that runs the machine makes them, with its own general rule |
-| Rule of one machine | Stays in its node, as the one of its backups does. Where it moves to, the general one counts |
+| Rule of one machine | Goes with it, as the one of its backups does: see [PROTECTION.md](PROTECTION.md#a-machine-that-changes-node) |
 | Backup, restore, copy, clone | They are of the current disks: snapshots are not in them. Restoring over a machine keeps its identity, so its rule goes on |
 | Template | It does not run, so it gets none |
 | Disk added later | The earlier snapshots are not of all the disks. They do not count for the rule and are not deleted by it |
@@ -97,6 +97,11 @@ The second line lasts as long as QEMU takes to answer, and at most 20 seconds if
 `state.json` only once the guest runs would close it and open a worse one: a power cut after the guest wrote to
 its disks would leave a memory of before them that looks good. Files say when they changed, but that may not have
 got to the drive, and volumes say nothing. A memory that is lost is a power cut; one used twice damages the disks.
+
+The third column was tried by cutting the power of a server, itself a virtual machine with Debian 13 and QEMU 10.0.13, at five moments:
+suspended, its QEMU started, its memory read, `state.json` deleted, and its guest running. Four times each, twice with a drive that lost
+about half of what it had not been told to keep and twice with one that lost all of it. In the first three it was still suspended; in the
+last two it started from its disks. What the guest had saved was there every time. A cut while a machine returns to a snapshot was not tried.
 
 **When its memory is of no use.** If the version of QEMU, the processor or the way of running it are not the
 same. Then it can only start from its disks, as after a power cut, or wait until what changed is put back.
@@ -139,11 +144,11 @@ that is faster than the drive takes it in.
 QEMU has another way, which stops the machine at the beginning and writes each page before it is
 changed. It needs `userfaultfd` for faults of the kernel, and with the usual settings of Ubuntu 24.04 only
 root has it. Giving it to every QEMU makes attacks on the kernel easier, so it is not used. This way
-was tried with 8.2.2 and 11.1.4, and not yet with 10.0.
+was tried with 8.2.2, 10.0.13 and 11.1.4.
 
 Returning turns the machine into a suspended one, with the disks and the memory of the snapshot, and
 starts it. The file of the memory is read whole first, with the machine still running, and if it is damaged
-nothing is changed. Then it is read again to load it, and only that and its disks have the machine off:
+nothing is changed. Nor if a disk is missing, its own or the one of the template to which it is linked. Then it is read again to load it, and only that and its disks have the machine off:
 the task says both times. Reading it once would end the machine before knowing whether it can return. What is
 to be done is noted before touching anything, so after a cut it is finished, and the
 machine stays suspended at that instant until somebody starts it. Restoring only the disks is noted in the

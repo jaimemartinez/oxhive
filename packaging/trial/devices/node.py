@@ -92,7 +92,9 @@ files = [os.readlink(f) for f in glob.glob(f"/proc/{pid}/fd/*")]
 check(len({f for f in files if "/dev/bus/usb" in f}) == 1, "QEMU has one device open")
 e = api.task("POST", "/vms/101/devices", {"device": a["serial"]})
 check(e and "machine 100" in e, "another machine cannot have it:", e)
-check(wrote("bios", "one") and driver("OX1234") is None, "it started from the drive, and wrote in it")
+w, d = wrote("bios", "one"), driver("OX1234")
+# usbfs is QEMU, once what started uses the drive.
+check(w and d in (None, "usbfs"), "it started from the drive, and wrote in it:", w, d)
 
 print("--- unplugged and plugged in")
 outside("device_del one")
@@ -154,7 +156,9 @@ def with_firmware(id, firmware):
 def with_settings(id, **new):
     return api.task("PUT", f"/vms/{id}", view(id)["settings"] | new)
 check(with_firmware(100, "uefi") is None and api.task("POST", "/vms/100/power/start") is None and state() == "attached", "it starts")
-check(wrote("uefi", "one") and driver("OX1234") is None, "it started from the drive, and wrote in it")
+w, d = wrote("uefi", "one"), driver("OX1234")
+# usbfs is QEMU, once what started uses the drive.
+check(w and d in (None, "usbfs"), "it started from the drive, and wrote in it:", w, d)
 check(api.task("POST", "/vms/100/power/stop") is None and with_firmware(100, "bios") is None, "off")
 
 print("--- with a system in its disk")
@@ -207,7 +211,10 @@ for firmware in ("bios", "uefi"):
     check(e is None and view(102)["settings"]["boot"] == "device", firmware, "the drive first:", e or "")
     with open(f"{W}/data/vms/102/config.json") as f:
         kept = json.load(f)
-    check(kept["settings"]["boot"] == "disk" and kept["later"] == {"now": {"given_first": True}}, "what an older version reads is the disk first", kept["settings"]["boot"], kept.get("later"))
+    # It refuses settings with something that it does not know, and passes over what is beside them: other things that came later may be there too.
+    beside = kept.get("later", {}).get("now", {})
+    check(kept["settings"]["boot"] == "disk" and beside.get("given_first") is True and not beside.keys() & kept["settings"].keys(),
+          "what an older version reads is the disk first, and nothing that it does not know", kept["settings"], kept.get("later"))
     e = api.task("POST", "/vms/102/power/start")
     check(e is None and wrote(firmware, "one") == "one", firmware, "it started from the drive", e or "")
     check(api.task("POST", "/vms/102/power/stop") is None and own() == before, firmware, "and not from its disk", own())
@@ -299,6 +306,15 @@ check(wait(lambda: not os.path.exists(f"/sys/bus/pci/devices/{where['net'][0]}")
 e = api.task("POST", "/vms/101/power/start")
 check(e and "not in the node" in e and wait(lambda: pci(where["nvme"][0]) == "nvme", 10), "it does not start without it, and the other one is of the node:", e)
 manager.terminate(); manager.wait(); helper.kill()
+# Its launcher is beside it, as when it is built.
+if os.path.exists(f"{BIN}/tried/test"):
+    print("--- one device to a QEMU that cannot reach it by its name, from the tests of the crate")
+    stick = usb("OX5678")
+    file = "/dev/bus/usb/%03d/%03d" % tuple(int(open(f"{stick}/{f}").read()) for f in ("busnum", "devnum"))
+    os.chown(file, who.pw_uid, who.pw_gid)
+    r = subprocess.run([f"{BIN}/tried/test", "--exact", "--ignored", "--nocapture", "confine::tests::a_device_of_usb_is_handed_over"], user=who.pw_uid, group=who.pw_gid, extra_groups=[], cwd=W,
+        env={"PATH": os.environ["PATH"], "HOME": W, "OXHIVE_TEST_USB": file}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+    check(r.returncode == 0 and "1 passed" in r.stdout, "handed over:", r.stdout[-3000:])
 for f in ("vm.log", "helper.log"):
     print(f"--- {f}", open(f"{W}/{f}").read()[-3000:], sep="\n")
 end()

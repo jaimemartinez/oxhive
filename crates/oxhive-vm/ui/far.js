@@ -15,12 +15,16 @@ function decode(text) {
 const area = (label, name, props = {}) => h("label", {}, h("span", {}, label), h("textarea", { name, rows: 3, spellcheck: "false", autocomplete: "off", ...props }));
 
 /** What was seen that the key can do there, and what that means. */
-export const powers = (p) => (p.deletes || p.replaces
+export const powers = (p) => (p.deletes
   ? "This key can delete what is there. Whoever took over this server could delete the copies too, unless the storage locks its objects"
+  // In most storages the right to write is also that of writing over what there is.
+  : p.replaces ? "This key cannot delete, but it can write over what is there. Whoever took over this server could spoil the copies, unless the storage keeps the versions of its objects"
   : "This key can only add. Whoever took over this server could not delete or change the copies that are already there");
 
 /** The least that the server accepts, in MiB/s: 128 KiB/s. */
 const LEAST = 0.125;
+
+const kib = (f, name) => (f.get(name) ? Math.round(Number(f.get(name)) * 1024) : null);
 
 /** Chooses or changes the place. `done` gets whether there is a repository there already. */
 export function choosePlace(S, now, done) {
@@ -47,8 +51,12 @@ export function choosePlace(S, now, done) {
   forever.addEventListener("change", (e) => { rule.hidden = !e.target.value; });
   const low = h("p", { class: "muted", role: "status", hidden: true }, `The least is ${LEAST} MiB/s, which is 128 KiB/s. A copy needs about 30 KiB/s to go on (a calculation, not a measure), and the rest is margin.`);
   const slow = (e) => { low.hidden = !e.target.value || Number(e.target.value) >= LEAST; };
+  const speed = (label, name, now) => field(label, name, { type: "number", oninput: slow, min: LEAST, max: 100000, step: "any", required: false, placeholder: "No limit", value: now ? now / 1024 : "" }, "MiB/s");
   openDialog("Copy the backups far away", [kind, code, s3,
-    field("Use at most", "limit", { type: "number", oninput: slow, min: LEAST, max: 100000, step: "any", required: false, placeholder: "No limit", value: far?.limit ? far.limit / 1024 : "" }, "MiB/s"), low,
+    speed("Send at most", "limit", far?.limit),
+    h("p", { class: "muted" }, "Only of the copies that go there. What comes back, as when a machine is restored, goes as fast as it can."),
+    h("details", { open: Boolean(far?.limit_back) }, h("summary", {}, "Slow down what comes back too"), speed("Read at most", "limit_back", far?.limit_back),
+      h("p", { class: "muted" }, "For a line that others need more than you need the machine back soon.")), low,
     forever, rule,
     h("details", {}, h("summary", {}, "There are already copies of this server there"),
       field("Their passphrase or recovery key", "opens", { required: false, type: "password", autocomplete: "off" })),
@@ -59,7 +67,7 @@ export function choosePlace(S, now, done) {
       at = decode(f.get("code"));
       if (!at) throw new Error(f.get("code").trim() ? "That is not a whole code: copy it again" : "Paste the code first");
     } else at = Object.fromEntries(["url", "bucket", "folder", "region", "key", "secret", "ca"].map((k) => [k, f.get(k) || null]));
-    const r = await api("/backups/copy/place", { method: "PUT", body: { ...at, folder: at.folder ?? "", limit: f.get("limit") ? Math.round(Number(f.get("limit")) * 1024) : null, opens: f.get("opens") || null, keep: f.get("stay") ? readKeep(f) : null } });
+    const r = await api("/backups/copy/place", { method: "PUT", body: { ...at, folder: at.folder ?? "", limit: kib(f, "limit"), limit_back: kib(f, "limit_back"), opens: f.get("opens") || null, keep: f.get("stay") ? readKeep(f) : null } });
     setTimeout(() => done(r));
   }, { wide: true });
 }
@@ -75,7 +83,7 @@ export const leavePlace = (copy) => ask("Stop copying there", `No more backups a
   () => run("/backups/copy/place", { method: "DELETE" }));
 
 /** One line about a place far away. */
-export const placeText = (far) => [powers(far), far.limit ? `at most ${bytes(far.limit * 1024)}/s` : "", far.keep ? `keeping ${keepText(far.keep)} of what is deleted here` : ""].filter(Boolean).join(". ");
+export const placeText = (far) => [powers(far), far.limit ? `Sending at most ${bytes(far.limit * 1024)}/s` : "", far.limit_back ? `Reading back at most ${bytes(far.limit_back * 1024)}/s` : "", far.keep ? `Keeping ${keepText(far.keep)} of what is deleted here` : ""].filter(Boolean).join(". ");
 
 // ---- The other side ----
 

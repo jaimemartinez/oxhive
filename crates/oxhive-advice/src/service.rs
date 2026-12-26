@@ -71,7 +71,7 @@ fn gather(look: &Look, read: &BTreeMap<Option<u32>, Read>) -> Facts {
         Machine {
             id: v.id, name: v.settings.name.clone(), cores: v.settings.cores, memory_mib: v.settings.memory_mib, status: v.status.clone(), template: v.template,
             resizing: v.next.as_ref().map(|n| (n.cores, n.memory_mib)).filter(|n| *n != (v.settings.cores, v.settings.memory_mib)),
-            autostart: v.settings.autostart.as_ref().is_some_and(|a| !a.is_null() && *a != Value::Bool(false)), cards: v.settings.networks.len(), disk_gib: v.disks.iter().map(|d| d.size_gib).sum(),
+            autostart: v.settings.autostart.as_ref().is_some_and(|a| !a.is_null() && *a != Value::Bool(false)), cards: v.settings.networks.len(), disk_gib: v.disks.iter().map(|d| d.size_gib).sum(), maps: source::maps(&v.disks),
             digest: r.and_then(|r| r.digest.clone()), snapshots: r.and_then(|r| r.snapshots.clone()), last_backup: backup(v.id),
         }
     }).collect();
@@ -94,7 +94,7 @@ fn world(f: &Facts, look: &Look) -> World {
     w.nodes.push(whatif::Node { name: f.node.clone(), cores: f.cores.into(), memory_mib: f.memory >> 20, disk_free: free(look.storage.as_ref()), away: None });
     w.machines = f.machines.iter().filter(|m| !m.template).map(|m| whatif::Machine {
         id: m.id, name: m.name.clone(), node: f.node.clone(), on: m.status != "stopped", cores: m.cores.into(), memory_mib: m.memory_mib,
-        disk: m.digest.as_ref().and_then(Digest::space).map_or(m.disk_gib << 30, |s| s as u64),
+        disk: m.digest.as_ref().and_then(Digest::space).map_or(m.disk_gib << 30, |s| s as u64), maps: m.maps,
     }).collect();
     for o in look.fleet.iter().flat_map(|f| &f.nodes).filter(|o| o.managed) {
         // Of one that was never read there is nothing to count.
@@ -103,7 +103,7 @@ fn world(f: &Facts, look: &Look) -> World {
         w.nodes.push(whatif::Node { name: o.name.clone(), cores: node.cores.into(), memory_mib: node.memory_total >> 20, disk_free: free(o.storage.as_ref()), away });
         w.machines.extend(o.vms.iter().flatten().filter(|v| !v.template).map(|v| whatif::Machine {
             id: v.id, name: v.settings.name.clone(), node: o.name.clone(), on: v.status != "stopped", cores: v.settings.cores.into(), memory_mib: v.settings.memory_mib,
-            disk: v.disks.iter().map(|d| d.size_gib).sum::<u64>() << 30,
+            disk: v.disks.iter().map(|d| d.size_gib).sum::<u64>() << 30, maps: source::maps(&v.disks),
         }));
     }
     w
@@ -298,6 +298,12 @@ impl Service {
     pub fn costs(&self) -> Value {
         let i = self.inner();
         json!({ "settings": i.settings, "costs": i.costs, "alerts": self.watch.join("api.addr").exists() })
+    }
+
+    /// Nothing without a single price.
+    pub fn price(&self, sizes: &[crate::cost::Size]) -> Option<crate::cost::Prices> {
+        let i = self.inner();
+        Some(crate::cost::price(i.costs.as_ref()?, &i.facts, &i.settings, sizes))
     }
 
     pub fn set(&self, s: Settings) -> Result<(), String> {
