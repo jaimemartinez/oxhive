@@ -1,10 +1,11 @@
-# The network cards of a real Ubuntu on its first starts, with the package installed (packaging/trial/cards.py).
+# The first starts of a real Ubuntu, with the package installed: its network cards (packaging/trial/cards.py) and its guest
+# agent when they go wrong (packaging/trial/agent.py).
 # It downloads the cloud image, so it is started by hand or by a branch of its own, and never with the usual checks.
 name: cards
 on:
   workflow_dispatch:
   push:
-    branches: ['trial/cards**']
+    branches: ['trial/cards**', 'test/agent**']
 permissions:
   contents: read
 concurrency:
@@ -38,4 +39,7 @@ jobs:
           [ ! -e /proc/sys/net/bridge/bridge-nf-call-iptables ] || sudo sysctl -w net.bridge.bridge-nf-call-iptables=0
           sudo systemctl enable --now oxhive-net
           df -h /
-      - run: sudo python3 packaging/trial/cards.py --throwaway --image "image/$IMAGE" --work /var/tmp/trial
+      - if: ${{ !startsWith(github.ref_name, 'test/agent') }}
+        run: sudo python3 packaging/trial/cards.py --throwaway --image "image/$IMAGE" --work /var/tmp/trial
+      - if: ${{ !startsWith(github.ref_name, 'trial/cards') }}
+        run: sudo python3 packaging/trial/agent.py --throwaway --image "image/$IMAGE" --work /var/tmp/trial-agent
