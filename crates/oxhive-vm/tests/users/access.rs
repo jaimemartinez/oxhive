@@ -191,38 +191,56 @@ fn a_new_one() -> Value {
     json!({ "id": 101, "settings": { "name": "next", "cores": 1, "memory_mib": 64, "network": { "mode": "none" }, "tags": ["web"] } })
 }
 
+/// One test for each way, so that each one is seen to fail by itself.
+async fn begins_with_nobody(how: &str) {
+    let mut s = Server::new().await;
+    let tokens = with_all_ways(&s).await;
+    by_each_way(&s.app, &tokens, &[100, 101], how).await;
+    s.done(&s.admin, "POST", "/vms/101/backups", None).await;
+    let backup = s.get(&s.admin, "/backups").await["items"][0]["id"].as_str().unwrap().to_string();
+    std::fs::remove_dir_all(s.data.join("vms/101")).unwrap();
+    s.again().await;
+    let (path, body) = match how {
+        "create" => ("/vms".into(), a_new_one()),
+        "clone" => ("/vms/100/clone".into(), json!({ "name": "next", "id": 101 })),
+        "import" => {
+            std::fs::write(s.data.join("import/small.raw"), vec![1; 1 << 20]).unwrap();
+            ("/imports/small.raw".into(), json!({ "name": "next", "id": 101 }))
+        }
+        _ => (format!("/backups/{backup}/restore"), json!({ "id": 101 })),
+    };
+    s.done(&s.admin, "POST", &path, Some(body)).await;
+    assert_eq!(s.status(&s.admin, "GET", "/vms/101", None).await, 200);
+    by_each_way(&s.app, &tokens, &[100], how).await;
+    s.again().await;
+    by_each_way(&s.app, &tokens, &[100], &format!("{how}, after a restart")).await;
+    // It is written down, with who had it.
+    let log = s.get(&s.admin, "/audit?vm=101").await.to_string();
+    assert!(["marta", "eva"].iter().all(|n| log.contains(n)), "{how}: {log}");
+    // Whoever is given it now has it.
+    assert_eq!(s.status(&s.admin, "PUT", "/users/marta", change("operator", json!([101]), false)).await, 204);
+    let marta = s.login("marta", PASSWORD).await;
+    assert_eq!(s.sees(&marta).await, [101]);
+}
+
 #[tokio::test]
-async fn a_new_machine_starts_with_nobody_however_it_is_made() {
-    for how in ["create", "clone", "import", "restore"] {
-        let mut s = Server::new().await;
-        let tokens = with_all_ways(&s).await;
-        by_each_way(&s.app, &tokens, &[100, 101], how).await;
-        s.done(&s.admin, "POST", "/vms/101/backups", None).await;
-        let backup = s.get(&s.admin, "/backups").await["items"][0]["id"].as_str().unwrap().to_string();
-        std::fs::remove_dir_all(s.data.join("vms/101")).unwrap();
-        s.again().await;
-        let (path, body) = match how {
-            "create" => ("/vms".into(), a_new_one()),
-            "clone" => ("/vms/100/clone".into(), json!({ "name": "next", "id": 101 })),
-            "import" => {
-                std::fs::write(s.data.join("import/small.raw"), vec![1; 1 << 20]).unwrap();
-                ("/imports/small.raw".into(), json!({ "name": "next", "id": 101 }))
-            }
-            _ => (format!("/backups/{backup}/restore"), json!({ "id": 101 })),
-        };
-        s.done(&s.admin, "POST", &path, Some(body)).await;
-        assert_eq!(s.status(&s.admin, "GET", "/vms/101", None).await, 200);
-        by_each_way(&s.app, &tokens, &[100], how).await;
-        s.again().await;
-        by_each_way(&s.app, &tokens, &[100], &format!("{how}, after a restart")).await;
-        // It is written down, with who had it.
-        let log = s.get(&s.admin, "/audit?vm=101").await.to_string();
-        assert!(["marta", "eva"].iter().all(|n| log.contains(n)), "{how}: {log}");
-        // Whoever is given it now has it.
-        assert_eq!(s.status(&s.admin, "PUT", "/users/marta", change("operator", json!([101]), false)).await, 204);
-        let marta = s.login("marta", PASSWORD).await;
-        assert_eq!(s.sees(&marta).await, [101]);
-    }
+async fn a_new_machine_starts_with_nobody_if_it_is_created() {
+    begins_with_nobody("create").await;
+}
+
+#[tokio::test]
+async fn a_new_machine_starts_with_nobody_if_it_is_a_clone() {
+    begins_with_nobody("clone").await;
+}
+
+#[tokio::test]
+async fn a_new_machine_starts_with_nobody_if_it_is_imported() {
+    begins_with_nobody("import").await;
+}
+
+#[tokio::test]
+async fn a_new_machine_starts_with_nobody_if_it_is_restored() {
+    begins_with_nobody("restore").await;
 }
 
 #[tokio::test]
