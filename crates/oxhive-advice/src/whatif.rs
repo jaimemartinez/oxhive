@@ -1,9 +1,10 @@
 //! "What if?", answered by the engine that places the machines (`oxhive-placement`), with the same
-//! rules that high availability uses: what counts is what each machine has assigned, and four
+//! rules that high availability uses: what counts is what each machine has assigned with what its QEMU takes besides, and four
 //! virtual cores go on each real one.
 
 use crate::{bytes, plural};
 use oxhive_placement as engine;
+use oxhive_placement::promise::{map, taken};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -33,6 +34,15 @@ pub struct Machine {
     pub memory_mib: u64,
     /// What its disks take, or their whole size if that is all that is known.
     pub disk: u64,
+    /// In MiB, what its QEMU takes for the maps of its disks.
+    pub maps: u64,
+}
+
+impl Machine {
+    /// With what its QEMU takes besides.
+    fn whole(&self) -> u64 {
+        taken(self.memory_mib, self.maps)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -100,7 +110,7 @@ fn place(nodes: &[Node], machines: &[Machine], new: &Machine, refuse: &dyn Fn(&N
     let mut taken: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
     for m in machines.iter().filter(|m| m.on) {
         let t = taken.entry(&m.node).or_default();
-        *t = (t.0 + m.cores, t.1 + m.memory_mib);
+        *t = (t.0 + m.cores, t.1 + m.whole());
     }
     let cluster = engine::model::Cluster {
         nodes: nodes.iter().zip(&closed).map(|(n, closed)| engine::model::Node {
@@ -109,7 +119,7 @@ fn place(nodes: &[Node], machines: &[Machine], new: &Machine, refuse: &dyn Fn(&N
         }).collect(),
         // What is taken on each node, as if it was one machine: only the sums count, and a thousand of
         // them for each question would take a minute. The engine wants a number for each.
-        vms: taken.iter().map(|(n, (c, r))| (Some(n.to_string()), *c, *r)).chain([(None, new.cores, new.memory_mib)]).enumerate().map(|(i, (node, cores, memory))| engine::model::Vm {
+        vms: taken.iter().map(|(n, (c, r))| (Some(n.to_string()), *c, *r)).chain([(None, new.cores, new.whole())]).enumerate().map(|(i, (node, cores, memory))| engine::model::Vm {
             id: i as u32, cpu: clamp(cores), memory_mib: clamp(memory), disk_gib: 0, priority: 0, node, replicas_on: vec![], intent: Default::default(),
         }).collect(),
     };
@@ -128,7 +138,14 @@ fn place(nodes: &[Node], machines: &[Machine], new: &Machine, refuse: &dyn Fn(&N
         }).collect::<Vec<_>>().join(" and "));
         format!("{}: {text}", n.name)
     }).collect();
-    Err(if why.is_empty() { "there is no other node".into() } else { why.join("; ") })
+    let mib = |n: u64| bytes((n << 20) as f64);
+    // Or what is missing would not add up with what they gave it.
+    let needs = if d.discarded.iter().flat_map(|x| &x.reasons).any(|r| matches!(r.what, engine::reason::Reason::Memory { .. })) {
+        format!(". It needs {}: {} of its own and {} for the program that runs it", mib(new.whole()), mib(new.memory_mib), mib(new.whole() - new.memory_mib))
+    } else {
+        String::new()
+    };
+    Err(if why.is_empty() { "there is no other node".into() } else { why.join("; ") + &needs })
 }
 
 impl World {
@@ -137,12 +154,13 @@ impl World {
     }
 
     fn assigned(&self, node: &str) -> (u64, u64) {
-        self.machines.iter().filter(|m| m.on && m.node == node).fold((0, 0), |(c, r), m| (c + m.cores, r + m.memory_mib))
+        self.machines.iter().filter(|m| m.on && m.node == node).fold((0, 0), |(c, r), m| (c + m.cores, r + m.whole()))
     }
 
     pub fn ask(&self, q: &Question) -> Result<Answer, String> {
         let mut after = self.clone();
         let (mut placed, mut left, mut but) = (vec![], vec![], vec![]);
+        but.push("Each machine counts with all its memory and what its QEMU takes besides.".into());
         let mut settle = |after: &mut World, m: Machine, refuse: &dyn Fn(&World, &Node) -> Option<String>| {
             match place(&after.nodes, &after.machines, &m, &|n| refuse(after, n)) {
                 Ok(node) => {
@@ -175,7 +193,7 @@ impl World {
                 }
                 let disk = disk_gib << 30;
                 for i in 1..=*count {
-                    let m = Machine { id: 0, name: format!("New machine {i}"), node: String::new(), on: true, cores: *cores, memory_mib: *memory_mib, disk };
+                    let m = Machine { id: 0, name: format!("New machine {i}"), node: String::new(), on: true, cores: *cores, memory_mib: *memory_mib, disk, maps: map(*disk_gib) };
                     settle(&mut after, m, &|w, n| {
                         // Those that were put there just now have not taken it yet.
                         let taken: u64 = w.machines.iter().filter(|m| m.id == 0 && m.node == n.name).map(|m| m.disk).sum();
@@ -199,9 +217,9 @@ impl World {
                 // Whatever fits stays, and only the rest looks for another place.
                 let (mut c, mut r) = (cores * OVERCOMMIT, *memory_mib);
                 mine.retain(|m| {
-                    let fits = m.cores <= c && m.memory_mib <= r;
+                    let fits = m.cores <= c && m.whole() <= r;
                     if fits {
-                        (c, r) = (c - m.cores, r - m.memory_mib);
+                        (c, r) = (c - m.cores, r - m.whole());
                         after.machines.push(m.clone());
                     }
                     !fits
@@ -262,7 +280,7 @@ mod tests {
 
     fn world() -> World {
         let node = |name: &str| Node { name: name.into(), cores: 4, memory_mib: 32768, disk_free: Some(100 << 30), away: None };
-        let vm = |id, node: &str, memory_mib| Machine { id, name: format!("m{id}"), node: node.into(), on: true, cores: 2, memory_mib, disk: 30 << 30 };
+        let vm = |id, node: &str, memory_mib| Machine { id, name: format!("m{id}"), node: node.into(), on: true, cores: 2, memory_mib, disk: 30 << 30, maps: 0 };
         World { nodes: vec![node("a"), node("b")], machines: vec![vm(100, "a", 8192), vm(101, "a", 20480), vm(100, "b", 16384), Machine { on: false, ..vm(102, "b", 32768) }] }
     }
 
@@ -270,9 +288,9 @@ mod tests {
     fn a_node_fails() {
         let a = world().ask(&Question::Fail { node: "a".into() }).unwrap();
         assert_eq!((a.fits, a.placed.len(), a.left.len()), (false, 1, 1));
-        assert!(a.left[0].name == "m101" && a.left[0].why.contains("b: 4 GiB of memory short"), "{:?}", a.left);
-        assert_eq!((a.nodes[1].memory_before, a.nodes[1].memory_after, a.nodes[0].memory_after), (16384, 24576, 0));
-        assert!(world().ask(&Question::Fail { node: "b".into() }).unwrap().left[0].why.contains("a: 12 GiB of memory short"));
+        assert!(a.left[0].name == "m101" && a.left[0].why.contains("b: 4.4 GiB of memory short. It needs 20.2 GiB: 20 GiB of its own and 208 MiB for the program"), "{:?}", a.left);
+        assert_eq!((a.nodes[1].memory_before, a.nodes[1].memory_after, a.nodes[0].memory_after), (taken(16384, 0), taken(16384, 0) + taken(8192, 0), 0));
+        assert!(world().ask(&Question::Fail { node: "b".into() }).unwrap().left[0].why.contains("a: 12.5 GiB of memory short"));
         assert!(world().ask(&Question::Fail { node: "x".into() }).is_err());
     }
 
@@ -282,7 +300,7 @@ mod tests {
         let a = add(3, 4096, 10);
         assert!(a.fits && a.placed.len() == 3, "{a:?}");
         let a = add(10, 4096, 0);
-        assert_eq!((a.fits, a.text.as_str()), (false, "No: there is room for 5 of 10"));
+        assert_eq!((a.fits, a.text.as_str()), (false, "No: there is room for 3 of 10"));
         // The space ends before the memory.
         let a = add(5, 1024, 60);
         assert!(a.placed.len() == 2 && a.left[0].why.contains("20 GiB of space short"), "{a:?}");
@@ -294,12 +312,12 @@ mod tests {
         let replace = |memory_mib| world().ask(&Question::Replace { node: "a".into(), cores: 4, memory_mib }).unwrap();
         let a = replace(65536);
         assert!(a.fits && a.placed.is_empty() && a.nodes[0].memory_mib == 65536);
-        let a = replace(20480);
+        let a = replace(20992);
         assert_eq!((a.fits, a.placed.as_slice()), (true, &[Place { name: "m100".into(), node: "b".into() }][..]));
         let go = |vm, node: &str, to: &str| world().ask(&Question::Move { vm, node: node.into(), to: to.into() });
         assert!(go(100, "a", "b").unwrap().fits);
         let a = go(101, "a", "b").unwrap();
-        assert_eq!((a.fits, a.left[0].why.as_str()), (false, "b: 4 GiB of memory short"));
+        assert_eq!((a.fits, a.left[0].why.as_str()), (false, "b: 4.4 GiB of memory short. It needs 20.2 GiB: 20 GiB of its own and 208 MiB for the program that runs it"));
         assert!(go(101, "a", "a").is_err() && go(101, "b", "a").is_err());
         let mut w = world();
         w.nodes[1].disk_free = Some(1 << 30);

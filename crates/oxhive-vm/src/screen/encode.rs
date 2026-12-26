@@ -691,7 +691,7 @@ pub mod tests {
 
     /// With `cargo test --release -- --ignored --nocapture how_fast`.
     #[test]
-    #[ignore]
+    #[ignore = "only measures"]
     fn how_fast() {
         let mut n = Noise(5);
         let mut now = Picture::new(1920, 1080);

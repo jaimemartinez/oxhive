@@ -162,7 +162,8 @@ impl Cards {
     }
 
     /// Each one behind a port of its own, as in a real computer: Windows does not start the drivers of some
-    /// cards otherwise. The ports share the place of the chipset, so that nothing else of the machine moves.
+    /// cards otherwise, and SeaBIOS may not start from an NVMe drive (`packaging/trial/first-nvme.py`).
+    /// The ports share the place of the chipset, so that nothing else of the machine moves.
     pub(super) fn args(&self) -> Vec<String> {
         let mut out = vec![];
         let mut device = |t: String| out.extend(["-device".to_string(), t]);
@@ -183,6 +184,11 @@ impl Entry {
         for (slot, g) in &cards.list {
             self.devices.set(*slot, |n| *n = Now { has: Some(g.number.clone()), here: true, ..Default::default() });
         }
+    }
+
+    /// Its memory stays where it is while it has one, so the node would get nothing of what its system gave back.
+    pub(super) fn has_card(&self) -> bool {
+        self.vm().devices.iter().any(|d| CARDS.contains(&d.slot))
     }
 
     /// Bytes done and total of the memory that it is setting aside for its cards.
@@ -711,7 +717,7 @@ mod tests {
         what("Drive");
         m.update(100, first(m), false).await.unwrap();
         let file: Value = serde_json::from_str(&kept()).unwrap();
-        assert_eq!((&file["settings"]["boot"], &file["later"]), (&json!("disk"), &json!({ "now": { "given_first": true } })));
+        assert_eq!((&file["settings"]["boot"], &file["later"]["now"]["given_first"]), (&json!("disk"), &json!(true)));
         assert_eq!((m.entry(100).unwrap().vm().settings.boot, json!(m.view(100).unwrap())["settings"]["boot"].clone()), (Boot::Device, json!("device")));
         let copy = m.clone_vm(100, serde_json::from_value(json!({ "name": "copy" })).unwrap()).await.unwrap();
         assert!(m.entry(copy).unwrap().vm().devices.is_empty());

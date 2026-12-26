@@ -173,7 +173,7 @@ fn nobody_answers_in_the_place_of_the_node() {
     let (mac, ip) = (mac.to_string(), ip.to_string());
     let tap = |i: usize| d.ports[i].tap();
     let goes = |iif: &str, oif: &str, mac: &str, ip: &str, body: Body, state: &'static str| {
-        nft.crosses(&Frame { bridge: "oxb-lan".into(), iif: iif.into(), oif: oif.into(), mac: mac.into(), ip: ip.into(), body, state })
+        nft.crosses(&Frame { bridge: "oxb-lan".into(), iif: iif.into(), oif: oif.into(), mac: mac.into(), ip: ip.into(), to: None, body, state })
     };
     let (web, db, node) = ("52:54:00:00:00:01", "52:54:00:00:00:02", "oxd-lan");
     let dns = || Body::Ip("udp", 40000, 53);

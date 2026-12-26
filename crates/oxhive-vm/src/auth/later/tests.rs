@@ -75,6 +75,26 @@ fn the_version_before_reads_all_but_what_it_does_not_know() {
 }
 
 #[test]
+fn containers_go_beside_and_wait_if_something_else_was_written() {
+    let f = Folder::new();
+    let volume: VolumeId = ("facts".into(), 7);
+    let mut t = Table::default();
+    t.tags.insert("web".into(), [100, 1_000_001].into());
+    t.volumes.insert("web".into(), [volume].into());
+    t.projects.insert("web".into(), serde_json::from_value(json!({ "machines": 1, "cores": null, "memory_mib": null, "disk_gib": null })).unwrap());
+    t.set_snapshots("web", 3).unwrap();
+    save(&f.file(), &t).unwrap();
+    assert_eq!(f.open(), t);
+    let old: Table = serde_json::from_slice(&std::fs::read(f.file()).unwrap()).unwrap();
+    assert_eq!(old.tags["web"], [100].into(), "the version before does not know what a container is");
+    // It writes something, whatever it is: machines stay, and the rest is for a person to accept.
+    f.before(|t| drop(t.roles.insert("x".into(), Default::default())));
+    let now = f.open();
+    assert_eq!(now.tags["web"], [100].into());
+    assert!(now.volumes.is_empty() && now.snapshots.is_empty() && now.projects == t.projects);
+}
+
+#[test]
 fn a_role_made_again_does_not_inherit() {
     let f = Folder::new();
     save(&f.file(), &table()).unwrap();

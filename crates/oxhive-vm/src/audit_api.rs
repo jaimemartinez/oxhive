@@ -16,7 +16,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::net::{IpAddr, SocketAddr};
@@ -168,6 +168,7 @@ impl Asked<'_> {
             Ok(r) => r,
             Err(res) => return res,
         };
+        crate::traffic::only_known(&self.app.manager, action, far, &mut draft.fields);
         if let Some(to) = draft.fields.get("node").and_then(Value::as_str).filter(|_| far) {
             let to = self.app.manager.nodes.name(to);
             draft = draft.field("to", to);
@@ -202,8 +203,11 @@ impl Asked<'_> {
     }
 }
 
+/// What is told of a panic. The versions of before say it with these words too: see `rollout::taken`.
+pub(crate) const BROKEN: &str = "Internal failure";
+
 fn broken() -> Response {
-    Error { status: StatusCode::INTERNAL_SERVER_ERROR, message: "Internal failure".into() }.into_response()
+    Error { status: StatusCode::INTERNAL_SERVER_ERROR, message: BROKEN.into() }.into_response()
 }
 
 pub fn outcome(status: StatusCode) -> Outcome {
@@ -396,6 +400,19 @@ pub fn forget_vm(audit: &Arc<Audit>, auth: &Auth, id: u32) -> Result<()> {
     done
 }
 
+/// The network service took it out of its groups, so that the next one with its number is not let in.
+pub fn left_groups(audit: &Arc<Audit>, id: u32, name: Option<String>, groups: Vec<String>) {
+    let machine = Machine { id, name: name.map(|n| clean(&n)) };
+    let draft = Draft { vm: Some(machine), ..Draft::new(actions::LEFT, Actor::System) };
+    audit.begin_now(draft.field("groups", groups), true).finish_now(Outcome::Ok, None, None, Map::new());
+}
+
+/// The same in a network between nodes, where the groups have cards.
+pub fn cards_left_groups(audit: &Arc<Audit>, network: String, groups: Vec<String>, cards: Vec<String>) {
+    let draft = Draft::new(actions::TIDIED, Actor::System).field("name", network).field("cards", cards).field("groups", groups);
+    audit.begin_now(draft, true).finish_now(Outcome::Ok, None, None, Map::new());
+}
+
 // ---- Routes ----
 
 #[derive(Clone, Default, Deserialize)]
@@ -422,7 +439,7 @@ impl Filter {
         let is = |f: &Option<String>, t: &dyn Fn(&str) -> bool| f.as_deref().is_none_or(t);
         let of_vm = |v: &str| {
             let own = e.vm.as_ref().is_some_and(|m| m.id.to_string() == v || m.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(v)));
-            own || e.fields.get("new").is_some_and(|n| n.as_u64().is_some_and(|n| v.parse() == Ok(n)))
+            own || e.fields.get("new").is_some_and(|n| crate::tasks::numbers(n).iter().any(|n| v.parse() == Ok(*n)))
         };
         let has = |q: &str| {
             let q = q.to_lowercase();
@@ -553,7 +570,7 @@ pub async fn export(State(app): State<App>, Query(f): Query<Filter>) -> Result<R
         });
         let _ = tx.blocking_send(done.map(|()| part).map_err(std::io::Error::other));
     });
-    let body = Body::from_stream(stream::unfold(rx, async |mut rx| rx.recv().await.map(|part| (part, rx))));
+    let body = Body::from_stream(stream::unfold(rx, async |mut rx| rx.recv().await.map(|part| (part, rx))).fuse());
     Ok(([(header::CONTENT_TYPE, mime), (header::CONTENT_DISPOSITION, name)], body).into_response())
 }
 

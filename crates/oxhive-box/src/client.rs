@@ -6,7 +6,11 @@ use std::fs::File;
 use std::path::Path;
 use std::time::Duration;
 
-pub const NOT_RUNNING: &str = if cfg!(target_os = "linux") { "The containers module (oxhive-box) is not running on this node" } else { "Containers are only available on Linux" };
+pub const NOT_RUNNING: &str = if cfg!(target_os = "linux") {
+    "The containers module (oxhive-box) is not running on this node. To turn it on, run \"sudo apt install runc xz-utils dmsetup nftables && sudo systemctl enable --now oxhive-box\" in a terminal of the node"
+} else {
+    "Containers are only available on Linux"
+};
 
 /// The answer, and the disk that comes with that of a backup or a restore.
 #[cfg(target_os = "linux")]
