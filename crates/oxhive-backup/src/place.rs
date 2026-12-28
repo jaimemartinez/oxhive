@@ -2,16 +2,16 @@
 //! what is here. Names always go with `/` and start at the repository: `backups/ID.json`.
 
 use crate::far::{self, Far, Post};
-use crate::s3::Object;
+use crate::s3::{Bucket, Object};
 use crate::key::{hex, random};
 use anyhow::{Context, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const CHUNKS: &str = "chunks";
 /// Written before chunks are deleted, so that whoever remembers what there was asks again.
@@ -38,6 +38,8 @@ pub(crate) trait Held: Send + Sync {
 pub(crate) trait Place: Send + Sync {
     fn read(&self, name: &str) -> io::Result<Vec<u8>>;
     fn exists(&self, name: &str) -> io::Result<bool>;
+    /// What is read next of it is what the drive has. Far away it is up to whoever answers.
+    fn refresh(&self, _name: &str) {}
     /// Durable and atomic: afterwards there is either the old file or the whole new one.
     fn write(&self, name: &str, data: &[u8]) -> Result<()>;
     /// The same, but false if there is already one with that name, which stays.
@@ -46,6 +48,12 @@ pub(crate) trait Place: Send + Sync {
     fn store(&self, batch: u64, name: &str, data: Vec<u8>) -> Result<()>;
     /// All that was stored is durable, `names` too. Says how many had to be sent more than once.
     fn settle(&self, batch: u64, names: &[String]) -> Result<usize>;
+    /// Stored by this batch, and not under its name yet.
+    fn waits(&self, _batch: u64, _name: &str) -> bool {
+        false
+    }
+    /// Whoever stored it is gone, and needs none of what still waits.
+    fn forget(&self, _batch: u64) {}
     /// The last part of each name, and its size. All the chunks at once.
     fn list(&self, folder: &str) -> Result<Vec<(String, u64)>>;
     fn remove(&self, name: &str) -> io::Result<()>;
@@ -66,10 +74,9 @@ pub(crate) trait Place: Send + Sync {
 /// A file that says how to reach a bucket, or a folder.
 pub(crate) fn place(at: &Path) -> Result<Box<dyn Place>> {
     if !at.is_file() {
-        return Ok(Box::new(Folder(at.into())));
+        return Ok(Box::new(Folder::new(at)));
     }
-    let b = serde_json::from_slice(&fs::read(at)?).with_context(|| format!("{} does not say where a repository is", at.display()))?;
-    Ok(Box::new(Far::new(b)?))
+    Ok(Box::new(Far::new(Bucket::read(at)?)?))
 }
 
 /// Why something of the repository in `dir` cannot be used. If it is for lack of permission, whose it is and what to do: the
@@ -93,6 +100,28 @@ pub fn refused(dir: &Path, at: &Path, e: io::Error) -> anyhow::Error {
     anyhow::Error::new(e).context(format!("cannot use {}", at.display()))
 }
 
+/// This system forgets what it remembers of a file, which can be good when what the drive has is not. What is not synced yet
+/// stays, and in a network drive the other computer may remember it as well.
+pub fn refresh(at: &Path) {
+    #[cfg(target_os = "linux")]
+    let _ = File::open(at).map(|f| rustix::fs::fadvise(&f, 0, None, rustix::fs::Advice::DontNeed));
+    #[cfg(not(target_os = "linux"))]
+    let _ = at;
+}
+
+/// An SMB server forgets the locks when it starts again, and Linux only asks for them again when somebody uses the file.
+fn forgets_locks(dir: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        rustix::fs::statfs(dir).is_ok_and(|s| [0xff53_4d42, 0xfe53_4d42].contains(&(s.f_type as u32)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
 /// So that a rename survives a power cut. Windows offers nothing equivalent.
 pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     if cfg!(unix) {
@@ -101,12 +130,49 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) struct Folder(pub PathBuf);
+/// How many chunks wait to be synced together. On a drive that takes 10 ms more for each thing, a copy of 1500 MiB took 67 s
+/// one by one, 17 with 16, 16 with 64 and with 256, and 12 when all were synced at the end.
+const TOGETHER: usize = 64;
+
+/// How long a lock is asked for again after a server that started again let go of it, counted from the first time.
+const LET_GO: Duration = Duration::from_secs(10 * 60);
+
+/// It stays open until it is synced: if the system cannot write it out, it says so only to those who have it open, and forgets
+/// it with the file when it lacks memory.
+struct Waiting {
+    file: File,
+    tmp: PathBuf,
+    name: String,
+}
+
+pub(crate) struct Folder(PathBuf, Mutex<HashMap<u64, Vec<Waiting>>>);
 
 impl Folder {
-    /// Other servers use it through `oxhive-far`, which does not see the locks of this system.
+    pub fn new(at: &Path) -> Self {
+        Self(at.into(), Mutex::default())
+    }
+
+    /// Each one gets its name once the drive has it, so that a bad one never takes the place of a good one.
+    fn land(&self, all: &[Waiting]) -> Result<()> {
+        let part = |part: &[Waiting]| {
+            part.iter().try_for_each(|w| {
+                w.file.sync_all()?;
+                let path = self.at(&w.name);
+                Self::folder_of(&path)?;
+                fs::rename(&w.tmp, path)
+            })
+        };
+        std::thread::scope(|s| {
+            let jobs: Vec<_> = all.chunks(all.len().div_ceil(8).max(1)).map(|p| s.spawn(move || part(p))).collect();
+            jobs.into_iter().map(|j| j.join().expect("only does I/O")).collect::<Vec<_>>().into_iter().collect::<io::Result<()>>()
+        })
+        .inspect_err(|_| all.iter().for_each(|w| drop(fs::remove_file(&w.tmp))))
+        .context("cannot save the backup to disk")
+    }
+
+    /// Other servers use it through `oxhive-far`, which does not see the locks of this system, or those of this system are not enough.
     fn door(&self) -> Option<Door> {
-        self.0.join("locks").is_dir().then(|| Door(Folder(self.0.clone())))
+        self.0.join("locks").is_dir().then(|| Door(Folder::new(&self.0)))
     }
 
     fn at(&self, name: &str) -> PathBuf {
@@ -139,12 +205,12 @@ impl Folder {
     }
 }
 
-/// A lock of this system and, if other servers come in through `oxhive-far`, one that they see.
-struct Both(#[allow(dead_code)] File, Option<Box<dyn Held>>);
+/// A lock of this system and, if that is not enough, a file that says it. The file goes first: whoever gets the lock looks for it.
+struct Both(Option<Box<dyn Held>>, #[allow(dead_code)] File);
 
 impl Held for Both {
     fn check(&self) -> Result<()> {
-        self.1.as_ref().map_or(Ok(()), |h| h.check())
+        self.0.as_ref().map_or(Ok(()), |h| h.check())
     }
 }
 
@@ -173,7 +239,14 @@ impl Post for Door {
                 Err(e) => return Err(e),
             }
         }
-        Ok((all, secs(SystemTime::now())))
+        // The drive may be of a server with another clock, and whoever locks has just written there. Of the two the earlier one, which
+        // takes nobody for dead too soon.
+        let now = all.iter().map(|o| o.modified).max().unwrap_or(u64::MAX).min(secs(SystemTime::now()));
+        Ok((all, now))
+    }
+
+    fn near(&self) -> bool {
+        true
     }
 }
 
@@ -184,6 +257,10 @@ fn parent(path: &Path) -> &Path {
 impl Place for Folder {
     fn read(&self, name: &str) -> io::Result<Vec<u8>> {
         fs::read(self.at(name))
+    }
+
+    fn refresh(&self, name: &str) {
+        refresh(&self.at(name));
     }
 
     fn exists(&self, name: &str) -> io::Result<bool> {
@@ -222,21 +299,34 @@ impl Place for Folder {
         Ok(new)
     }
 
-    fn store(&self, _: u64, name: &str, data: Vec<u8>) -> Result<()> {
-        let (path, tmp) = (self.at(name), self.tmp());
-        fs::write(&tmp, &data)?;
-        Self::folder_of(&path)?;
-        Ok(fs::rename(&tmp, &path)?)
+    fn store(&self, batch: u64, name: &str, data: Vec<u8>) -> Result<()> {
+        let tmp = self.tmp();
+        let mut file = File::create(&tmp)?;
+        if let Err(e) = file.write_all(&data) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        let full = {
+            let mut all = self.1.lock().unwrap();
+            let mine = all.entry(batch).or_default();
+            mine.push(Waiting { file, tmp, name: name.into() });
+            if mine.len() < TOGETHER { vec![] } else { std::mem::take(mine) }
+        };
+        self.land(&full)
     }
 
-    /// All together, which is much faster than one by one.
-    fn settle(&self, _: u64, names: &[String]) -> Result<usize> {
-        std::thread::scope(|s| {
-            let sync = |part: &[String]| part.iter().try_for_each(|n| OpenOptions::new().write(true).open(self.at(n))?.sync_all());
-            let jobs: Vec<_> = names.chunks(names.len().div_ceil(8).max(1)).map(|part| s.spawn(move || sync(part))).collect();
-            jobs.into_iter().try_for_each(|j| j.join().expect("only does I/O"))
-        })
-        .context("cannot save the backup to disk")?;
+    fn waits(&self, batch: u64, name: &str) -> bool {
+        self.1.lock().unwrap().get(&batch).is_some_and(|all| all.iter().any(|w| w.name == name))
+    }
+
+    fn forget(&self, batch: u64) {
+        let left = self.1.lock().unwrap().remove(&batch);
+        left.iter().flatten().for_each(|w| drop(fs::remove_file(&w.tmp)));
+    }
+
+    fn settle(&self, batch: u64, names: &[String]) -> Result<usize> {
+        let left = self.1.lock().unwrap().remove(&batch).unwrap_or_default();
+        self.land(&left)?;
         let paths: Vec<PathBuf> = names.iter().map(|n| self.at(n)).collect();
         let dirs: HashSet<&Path> = paths.iter().map(|p| parent(p)).collect();
         dirs.into_iter().try_for_each(sync_dir)?;
@@ -295,21 +385,41 @@ impl Place for Folder {
         };
         // NFS 4 gives a shared lock only to who can read the file, and one of its own only to who can write it.
         let path = self.at(name);
-        let f = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path).map_err(|e| refused(&self.0, &path, e))?;
+        let open = || OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path).map_err(|e| refused(&self.0, &path, e));
+        let mut f = open()?;
+        // An SMB server that starts again lets go of whoever waited for it, and what was open before (9, EBADF) locks nothing any more.
+        let let_go = |e: &io::Error| (e.kind() == ErrorKind::WouldBlock || e.raw_os_error() == Some(9)) && forgets_locks(&self.0);
+        let begun = Instant::now();
+        let mut wait = |ask: fn(&File) -> io::Result<()>| -> Result<()> {
+            loop {
+                match ask(&f) {
+                    Err(e) if begun.elapsed() < LET_GO && let_go(&e) => {
+                        std::thread::sleep(Duration::from_millis(200));
+                        f = open()?;
+                    }
+                    done => return Ok(done?),
+                }
+            }
+        };
         match what {
-            Lock::Use => f.lock_shared().context("cannot lock the repository")?,
-            Lock::Guards => f.lock().context("cannot lock the protection of the backups")?,
-            Lock::Keys => f.lock().context("cannot lock the keys")?,
+            Lock::Use => wait(File::lock_shared).context("cannot lock the repository")?,
+            Lock::Guards => wait(File::lock).context("cannot lock the protection of the backups")?,
+            Lock::Keys => wait(File::lock).context("cannot lock the keys")?,
             Lock::Clean => match f.try_lock() {
                 Ok(()) => {}
                 Err(TryLockError::WouldBlock) => return Ok(None),
+                // How SMB says that somebody has it. The file is open to write already.
+                Err(TryLockError::Error(e)) if e.kind() == ErrorKind::PermissionDenied || let_go(&e) => return Ok(None),
                 Err(TryLockError::Error(e)) => return Err(e).context("cannot lock the repository"),
             },
         }
-        let Some(door) = self.door() else { return Ok(Some(Box::new(Both(f, None)))) };
+        if forgets_locks(&self.0) {
+            fs::create_dir_all(self.0.join("locks"))?;
+        }
+        let Some(door) = self.door() else { return Ok(Some(Box::new(Both(None, f)))) };
         fs::create_dir_all(self.0.join("tmp"))?;
         let at: Arc<dyn Post> = Arc::new(door);
-        Ok(far::lock(&at, what)?.map(|l| Box::new(Both(f, Some(l))) as Box<dyn Held>))
+        Ok(far::lock(&at, what)?.map(|l| Box::new(Both(Some(l), f)) as Box<dyn Held>))
     }
 
     fn cleaning(&self) -> Result<()> {
@@ -321,7 +431,10 @@ impl Place for Folder {
             far::sweep(&d)?;
         }
         for f in fs::read_dir(self.0.join("tmp"))? {
-            fs::remove_file(f?.path())?;
+            match fs::remove_file(f?.path()) {
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -334,6 +447,28 @@ impl Place for Folder {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    /// As when a server of SMB starts again.
+    #[test]
+    fn who_uses_it_is_seen_when_the_system_lost_the_lock() {
+        let dir = std::env::temp_dir().join(format!("oxhive-lost-{}", hex(&random::<6>().unwrap())));
+        fs::create_dir_all(dir.join("locks")).unwrap();
+        fs::create_dir_all(dir.join("tmp")).unwrap();
+        let f = Folder::new(&dir);
+        let door: Arc<dyn Post> = Arc::new(f.door().unwrap());
+        let one = far::lock(&door, Lock::Use).unwrap().unwrap();
+        assert!(f.lock(Lock::Clean).unwrap().is_none());
+        assert!(f.lock(Lock::Use).unwrap().is_some());
+        // The clock of the drive is two hours behind.
+        let mark = fs::read_dir(dir.join("locks")).unwrap().next().unwrap().unwrap().path();
+        let behind = SystemTime::now() - std::time::Duration::from_secs(7200);
+        File::options().write(true).open(mark).unwrap().set_modified(behind).unwrap();
+        assert_eq!(door.list("locks/").unwrap().1, behind.duration_since(UNIX_EPOCH).unwrap().as_secs());
+        drop(one);
+        assert!(f.lock(Lock::Clean).unwrap().is_some());
+        assert_eq!(fs::read_dir(dir.join("locks")).unwrap().count(), 0, "nothing is left of whoever ended");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn without_permission_it_says_whose_it_is() {

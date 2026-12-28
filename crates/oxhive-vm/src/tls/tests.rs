@@ -321,3 +321,23 @@ async fn finishes_what_it_is_answering_before_closing() {
     tokio::time::timeout(Duration::from_secs(5), r.task).await.expect("an idle connection does not hold it up").unwrap();
     assert!(TcpStream::connect(r.addr).await.is_err());
 }
+
+#[test]
+fn a_certificate_that_cannot_be_written_is_used_and_stays_the_same() {
+    let f = Folder::new();
+    // Where the key is written before it has its name there is a folder.
+    let taken = f.0.join("tls/key.tmp");
+    std::fs::create_dir_all(&taken).unwrap();
+    let certs = f.certs(false, &[]);
+    assert!(certs.refresh(NOW).unwrap());
+    let first = good(&certs);
+    assert!(!certs.refresh(NOW + DAY).unwrap());
+    assert_eq!(good(&certs), first);
+    assert!(!f.0.join("tls/key.pem").exists() && !f.0.join("tls/cert.pem").exists());
+    std::fs::remove_dir(taken).unwrap();
+    assert!(!certs.refresh(NOW + DAY).unwrap());
+    // Written now, so another start has the same one.
+    let next = f.certs(false, &[]);
+    next.refresh(NOW + DAY).unwrap();
+    assert_eq!(good(&next), first);
+}

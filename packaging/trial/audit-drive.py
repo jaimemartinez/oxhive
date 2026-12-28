@@ -43,13 +43,13 @@ def sudo(*cmd, **more):
     return run("sudo", "-n", *cmd, **more)
 
 
-def until(what, f, limit=60):
+def until(what, f, limit=60, last=lambda: ""):
     began = time.time()
     while time.time() - began < limit:
         if f():
             return time.time() - began
         time.sleep(0.1)
-    raise SystemExit(f"never: {what}")
+    raise SystemExit(f"never: {what} {last()}".strip())
 
 
 class Drive:
@@ -166,21 +166,40 @@ class Oxhive:
             raise SystemExit(f"the machine was not changed: {status} {body}")
         return None if "x-oxhive-not-recorded" in headers else name
 
-    def running(self):
-        return subprocess.run(["pgrep", "-f", f"qemu-system.*{self.data}"], stdout=subprocess.DEVNULL).returncode == 0
+    def state(self):
+        """As the server sees it: a confined QEMU gets its files and sockets by number, and its options may not name the folder."""
+        status, vm, _ = self.call("GET", "/vms/101")
+        if status != 200:
+            raise SystemExit(f"nobody says whether the machine runs: {status} {vm}")
+        return vm["status"]
+
+    def machine(self, said):
+        """All that is known of it, for when it does not do what was asked."""
+        task = self.call("GET", f"/tasks/{said['task']}")[:2] if isinstance(said, dict) and "task" in said else None
+        try:
+            with open(f"{self.data}/vms/101/qemu.log", errors="replace") as f:
+                log = f.read()[-2000:]
+        except OSError as e:
+            log = repr(e)
+        return f"\n  asked: {said}\n  task: {task}\n  machine: {self.call('GET', '/vms/101')[:2]}\n  its log: {log}"
 
     def starts(self):
-        self.call("POST", "/vms/101/power/start")
-        until("the machine runs", self.running)
+        if self.state() == "running":
+            return
+        status, said, _ = self.call("POST", "/vms/101/power/start")
+        if not 200 <= status < 300:
+            raise SystemExit(f"the machine was not started: {status} {said}")
+        until("the machine runs", lambda: self.state() == "running", last=lambda: self.machine(said))
 
     def stops(self, where):
         """With the log closed a machine can still be stopped, and the answer says that it was not recorded."""
         status, body, headers = self.call("POST", "/vms/101/power/stop")
         try:
-            until("the machine stops", lambda: not self.running(), 30)
+            until("the machine stops", lambda: self.state() == "stopped", 30, lambda: self.machine(body))
             gone = True
-        except SystemExit:
+        except SystemExit as e:
             gone = False
+            say("      ", e)
         check(f"{where}: a machine can still be stopped, and it says that it was not recorded", 200 <= status < 300 and gone and "x-oxhive-not-recorded" in headers, f"{status} {body} {headers}")
 
     def refuses(self, where):
@@ -264,12 +283,28 @@ def system(drive):
         os.fsync(f.fileno())
     with open(path, "rb") as f:
         shows = f.read()[BLOCK:] == lines
-    copy = drive.cut()
-    with open(f"{copy}/audit/plain", "rb") as f:
-        there = f.read()[BLOCK:] == lines
-    sudo("umount", f"{copy}/audit")
-    shutil.rmtree(copy)
+
+    def on_the_drive():
+        copy = drive.cut()
+        with open(f"{copy}/audit/plain", "rb") as f:
+            there = f.read()[BLOCK:] == lines
+        sudo("umount", f"{copy}/audit")
+        shutil.rmtree(copy)
+        return there
+
+    there, after = on_the_drive(), []
+    # Written again with the drive well: in the same blocks, and once those that failed were given back.
+    for give_back in (False, True):
+        with open(path, "r+b", buffering=0) as f:
+            if give_back:
+                f.truncate(BLOCK)
+            f.seek(BLOCK)
+            f.write(lines)
+            os.fsync(f.fileno())
+        after.append(on_the_drive())
     os.remove(path)
+    say("       the system: written again in the same blocks, and the wait said good. The drive has it:", after[0])
+    check("the system: written again once the blocks were given back, the drive has it", after[1])
     check("the system: after an error the next wait says good, the file still shows it, and the drive does not have it", said[0] != "good" and said[1] == "good" and shows and not there, (said, shows, there))
 
 
@@ -348,12 +383,16 @@ def dead():
     o.starts()
     confirmed = {o.strict()[0] for _ in range(20)}
     drive.turn("dead")
+    # The file system cannot write its own notes either, and the system closes it.
+    open(f"{drive.at}/other", "w").close()
+    said = subprocess.run(["sync", "-f", drive.at], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout.strip()
+    say("       the drive:", said)
     names = {o.loose() for _ in range(5)} - {None}
     o.refuses("dead")
     o.stops("dead")
     drive.turn("good")
     time.sleep(3)
-    say("       with the drive well again, before mounting it once more:", o.strict()[1:])
+    check("dead: with the drive well again but the file system closed, it is still refused", o.strict()[1] == 503)
     # The system closed it, and a person has to mount it again.
     until("it is let go", lambda: subprocess.run(["sudo", "-n", "umount", drive.at], stderr=subprocess.DEVNULL).returncode == 0, 20)
     time.sleep(3)

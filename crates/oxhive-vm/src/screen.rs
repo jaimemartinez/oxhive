@@ -9,9 +9,11 @@ mod flow;
 mod rfb;
 pub mod session;
 mod sound;
+mod port;
 mod tools;
 
 pub use session::{PING, SILENT, Visit, Watch, same_site, watch};
+pub use port::{Port, place};
 pub use tools::CHARDEV as TOOLS;
 
 use encode::Marks;
@@ -350,8 +352,6 @@ impl Hub {
         tokio::select! { _ = hears => {} _ = says => {} _ = over => {} }
         self.filed(|f| f.now = Some(FileNow::Refused("The machine stopped listening")));
         self.tell(|s| (s.tools, s.copied, s.held, s.fetching) = (s.tools.map(|_| None), 0, None, None));
-        // Even if half of a message was on the way, it is the most that can be done.
-        let _ = tokio::time::timeout(Duration::from_secs(1), w.write_all(&tools::goodbye())).await;
     }
 
     fn heard(&self, h: Heard) {

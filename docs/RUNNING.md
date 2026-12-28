@@ -31,7 +31,7 @@ is written on a disk is lost on the way.
 | More processors, up to 4 times those it started with | On Linux nodes | It has to turn them on |
 | More memory, up to 4 times what it started with (or 8 GiB more), and back down to that | On Linux nodes | Yes |
 | Fewer processors, less memory than it started with | At its next start | |
-| Priority and limits ([how](RESOURCES.md)) | Yes | No |
+| Priority, guarantees and limits ([how](RESOURCES.md)) | Yes | No |
 | Firmware, order of start | At its next start | |
 
 The settings dialog asks the node (`POST /vms/{id}/changes/check`) and shows two lists, "Now" and
@@ -39,6 +39,38 @@ The settings dialog asks the node (`POST /vms/{id}/changes/check`) and shows two
 makes the change, so they cannot disagree. `PUT /vms/{id}?at=now` first writes everything down as
 waiting for the next start, and then moves each thing to the present as it succeeds. What fails, or
 what is interrupted, is still waiting.
+
+## Two people at once
+
+The page sends the settings with those that it showed (`seen`), and the node compares three things: what
+you were shown, what there is now, and what you want.
+
+- What only you changed is saved. What only somebody else changed stays, and the page says what it was,
+  who changed it and when.
+- What both of you changed, each in another way, is asked about: "Keep theirs" or "Put mine". Until you
+  answer nothing is saved, not even the rest, so a change is never left half made. What you wrote stays
+  in the form.
+- Network cards, tags and folders of the node are compared one by one. Two people can change two cards
+  of the same machine. If both change the network or the address of one card, it is asked about.
+- It is the same for a machine that is off and for what waits for its next start, for a container, and
+  for a scheduled rule or a reaction. The value of a secret variable is never shown, so if two people
+  write it, the last one stays and nobody is told.
+
+Who and when come from the audit log, so they are only said to whoever may read it, and to you about your
+own changes. If the log does not say it for sure, for example after going back to a snapshot, the page
+says "somebody else".
+
+A script gets a `409` with the same things: `clashes`, `theirs`, `now` and `joined`. To go on, send
+`joined` with your choices put in it, and `now` as `seen`. A program that has decided from what it saw and
+does not want anything joined sends `?revision=` instead, which refuses at any change. One that sends
+neither replaces everything, as before.
+
+Other settings are saved whole and are not joined: the rules of backups, snapshots and copies to another
+site, the first configuration of a machine, its firmware security, the plans, the catalogue, the access of
+a user, the company account, the directory, remote access and the prices of the costs. If somebody changed
+them since you opened the window, nothing is saved and the page says "Somebody changed it in the
+meantime". What you wrote stays in the window. Saving again puts it in the place of theirs; closing it and
+opening it again shows what there is now.
 
 ## Confined machines
 
@@ -58,7 +90,10 @@ changes while it runs if it started with one.
 
 ## Places that do not move
 
-Each machine starts with 16 empty PCIe ports, and a CD drive even without a disc. The port of each
+Each machine starts with PCIe ports, some of them empty, and a CD drive even without a disc. A new one has 4. If less
+than two would be free when it starts, or it is given devices of the node, it has 16 from then on: when it says that
+it has no place left for another device, shutting it down and starting it gives it more. The machines of the versions
+that gave 16 to all keep them. The port of each
 disk and card is written in its configuration (`seats`), and so is the number of each disk, which
 names its file, its device and the disk that people see. When one goes, the others keep theirs, also
 after shutting down, in a copy, in a restored backup and on another node.
@@ -66,6 +101,9 @@ after shutting down, in a copy, in a restored backup and on another node.
 Machines made before this keep every device where it was: their places are computed as QEMU used to
 do it, and written down at their first start. New disks and cards go to ports. Because of that, the
 cards that such a machine already had can only be changed for others at its next start.
+
+Why not 16 always: Linux says some ten lines on its serial console of each port, also of the empty ones, and QEMU takes them
+letter by letter. In a server that is itself virtual that is seconds at each start. On a real server it has not been measured.
 
 A node with an older version would build the machine in another way, so it is asked first, and the
 move is refused with that reason.
@@ -76,8 +114,9 @@ with VirtIO drivers as old as that, does not see them: SATA is there for its dis
 ## Processors and memory
 
 A machine starts with room to grow: free places for processors, and a `virtio-mem` device that holds
-nothing until it is asked for. Neither goes over what the node has. Memory given later can be taken
-back; what it started with cannot.
+nothing until it is asked for. Neither goes over what the node has. It is only a place: a machine
+moves with it to a node with less memory than that, and there it can be given what is free. Memory
+given later can be taken back; what it started with cannot.
 
 On a node set to never promise more memory than it has (`vm.overcommit_memory=2`), that room would be
 taken from the other machines before anybody used it. There machines start without it, and more memory
@@ -155,7 +194,11 @@ is one file for each disk, whole, and one machine that has it.
 What those tests do not show is a power cut. In them the server stops at a step and another one starts
 on the same data, so everything written before is there. After a power cut the drive may have lost what
 it had not finished writing. The configuration, the journal and the folders are written through to the
-drive in order for that reason, but it has not been tried by cutting the power.
+drive in order for that reason.
+
+It was tried by cutting the power of a server, itself a virtual machine with Debian 13 and QEMU 10.0.13, at ten steps of adding a
+disk, plugging and unplugging it, detaching it and giving it to another machine. Eight times each: with the disk in the data folder or in
+another storage location, and with a drive that lost about half of what it had not been told to keep, or all of it. Each time every disk was in one machine, and only one.
 
 ## Backups
 

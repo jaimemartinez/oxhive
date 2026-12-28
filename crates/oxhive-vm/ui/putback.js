@@ -40,7 +40,7 @@ function arriving(vm) {
   if (!a) return [];
   const p = a.total ? Math.min(99, (a.done / a.total) * 100) : 0;
   return [h("li", {}, h("div", { class: "line" }, h("span", { class: "grow" }, `Its disks are arriving from the backup of ${date(a.created)}, ${pct(p)}. Until they are here it cannot be backed up, copied nor moved.`), meter(p)),
-    a.trouble && h("p", { class: "error" }, `They do not arrive now: ${a.trouble}. It goes on by itself when the backup can be read. Until then the machine may be paused.`))];
+    a.trouble && h("p", { class: "error" }, a.spoiled ? `They will not be whole: ${a.trouble}.` : `They do not arrive now: ${a.trouble}. It goes on by itself when the backup can be read. Until then the machine may be paused.`))];
 }
 
 function decide(vm) {

@@ -1,8 +1,8 @@
-use crate::guard;
+use crate::guard::{self, Reach};
 use crate::rules::Rule;
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::Url;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -54,6 +54,9 @@ pub struct Webhook {
     pub ca_file: Option<PathBuf>,
     #[serde(skip)]
     pub secret: Secret,
+    /// Added from the page and not by root in the file.
+    #[serde(skip)]
+    pub page: bool,
 }
 
 /// Without the address: many services put a password in it.
@@ -63,7 +66,7 @@ impl fmt::Debug for Webhook {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Tls {
     /// From the first byte, usually on port 465.
@@ -88,11 +91,20 @@ pub struct Email {
     pub ca_file: Option<PathBuf>,
     #[serde(skip)]
     pub password: Secret,
+    /// These two are only of those added from the page: the server that root writes is not questioned.
+    #[serde(skip)]
+    pub allow_private: bool,
+    #[serde(skip)]
+    pub page: bool,
 }
 
 impl Webhook {
     pub fn host(&self) -> String {
         Url::parse(&self.url).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default()
+    }
+
+    pub fn reach(&self) -> Reach {
+        if self.page { Reach::Page { inside: self.allow_private, plain: self.url.starts_with("http:") } } else { Reach::File { private: self.allow_private } }
     }
 
     fn check(&self) -> Result<()> {
@@ -129,7 +141,7 @@ fn read_secret(base: &Path, file: &Path) -> Result<Secret> {
     Ok(Secret(text.into()))
 }
 
-fn check_name(name: &str) -> Result<()> {
+pub fn check_name(name: &str) -> Result<()> {
     let ok = (1..=32).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
     ensure!(ok, "invalid destination name {name:?} (lowercase, digits and '-'; at most 32)");
     Ok(())

@@ -1,6 +1,6 @@
 // Menus, tables, charts and the command palette.
 
-import { btn, h, icon, save, saved } from "./lib.js";
+import { btn, h, icon, redraw, save, saved } from "./lib.js";
 
 // ---- Menu ----
 
@@ -50,11 +50,10 @@ addEventListener("pointerdown", (e) => { if (openMenu && !openMenu.el.contains(e
 addEventListener("resize", closeMenu);
 
 export function menuButton(items, label = "More actions") {
-  const b = btn(icon("more"), () => {
+  return btn(icon("more"), ({ currentTarget: b }) => {
     const r = b.getBoundingClientRect();
     showMenu(r.right - 200, r.bottom + 4, items(), b);
   }, "square", { "aria-label": label, title: label, "aria-haspopup": "menu" });
-  return b;
 }
 
 // ---- Table ----
@@ -78,7 +77,7 @@ export function table({ columns, id, label, empty, menu, open, selected, onselec
     ? h("button", { type: "button", onclick: () => { up = by === c.id ? !up : true; by = c.id; paint(); } }, c.label) : c.label));
   const body = h("tbody");
   const none = h("div", { class: "none" });
-  const el = h("div", { class: "scroll" }, h("table", { "aria-label": label },
+  const el = h("div", { class: "scroll", "data-key": label }, h("table", { "aria-label": label },
     h("thead", {}, h("tr", {}, all && h("th", { class: "pick" }, all), heads)), body), none);
 
   function create(key) {
@@ -113,7 +112,7 @@ export function table({ columns, id, label, empty, menu, open, selected, onselec
         const sig = String(c.sig ? c.sig(r) : c.value(r));
         if (sig === row.cells[n].sig) return;
         row.cells[n].sig = sig;
-        row.cells[n].td.replaceChildren(...[c.cell ? c.cell(r) : String(c.value(r))].flat().filter((x) => x || x === 0));
+        redraw(row.cells[n].td, [c.cell ? c.cell(r) : String(c.value(r))]);
       });
       if (row.check) {
         row.check.checked = selected.has(key);
@@ -141,7 +140,7 @@ export function table({ columns, id, label, empty, menu, open, selected, onselec
       data = list;
       if (!list.length && (first || none.dataset.kind !== String(emptyContent))) {
         none.dataset.kind = String(emptyContent);
-        none.replaceChildren(...[emptyContent()].flat());
+        redraw(none, [emptyContent()].flat());
       }
       paint();
     },

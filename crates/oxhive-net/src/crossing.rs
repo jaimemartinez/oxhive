@@ -1,23 +1,35 @@
-//! What crosses the node and another firewall may stop. A packet that goes through the node is asked
-//! about by every firewall there is, and one that says no is enough: that ours say yes does not help.
+//! What crosses the node, or ends in a service of it, and another firewall may stop. Each firewall
+//! is asked about every packet, and one that says no is enough: that ours say yes does not help.
 //!
 //! It only reads. Its rules are followed as the kernel would with a new connection of ours and with
 //! its answer. What a rule asks and is not known here is neither yes nor no, and that is what is said.
 
+use crate::front::Served;
+use crate::model::Cidr;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 
 /// Of the containers behind NAT, by `oxhive-box`.
 const BOXES: &str = "oxc-";
 const OURS: &str = "oxhive_";
 
-/// Something of ours that goes from some cards to others through the node.
+/// Something of ours that goes from some cards to others through the node. The node itself has no name.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Way {
     pub kind: Kind,
     pub from: String,
     pub to: String,
+    pub talk: Talk,
+}
+
+/// Who calls whom, and at which port. What is not known is empty: a rule that asks for it may be about this or not.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Talk {
+    pub who: Vec<Cidr>,
+    pub whom: Vec<Cidr>,
+    pub port: Option<u16>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -29,6 +41,8 @@ pub enum Kind {
     Door,
     /// Inside a switch, only while `br_netfilter` shows that traffic to the firewall of addresses.
     Switch,
+    /// The services of several machines: they end in the node, which calls the machines.
+    Front,
 }
 
 /// What is looked at each time. If it is the same, nobody has to look at the firewalls again.
@@ -47,19 +61,31 @@ pub struct Crossing {
     pub look: String,
 }
 
-/// The names of the cards that are there, the one that leads out, and the rest as it is.
-pub fn paths(links: &[String], out: Option<&str>, published: bool, bridged: bool) -> Paths {
+/// The names of the cards that are there, the one that leads out, the rest as it is, and the services of this node.
+pub fn paths(links: &[String], out: Option<&str>, published: bool, bridged: bool, services: &[Served]) -> Paths {
     let first = |p: &str| links.iter().find(|l| l.starts_with(p)).cloned();
     let mut all = Vec::new();
     if let (Some(card), Some(out)) = (first(BOXES), out) {
-        all.push(Way { kind: Kind::Boxes, from: card.clone(), to: out.into() });
-        all.extend(published.then(|| Way { kind: Kind::Published, from: out.into(), to: card }));
+        all.push(Way { kind: Kind::Boxes, from: card.clone(), to: out.into(), talk: Talk::default() });
+        all.extend(published.then(|| Way { kind: Kind::Published, from: out.into(), to: card, talk: Talk::default() }));
     }
     if let (Some(door), Some(far)) = (first(crate::door::LINK), first(crate::model::DOOR_FAR)) {
-        all.push(Way { kind: Kind::Door, from: door, to: far });
+        all.push(Way { kind: Kind::Door, from: door, to: far, talk: Talk::default() });
     }
-    if let Some(b) = first(crate::model::BRIDGE).filter(|_| bridged) {
-        all.push(Way { kind: Kind::Switch, from: b.clone(), to: b });
+    let switch = first(crate::model::BRIDGE).filter(|_| bridged);
+    if let Some(b) = switch.clone() {
+        all.push(Way { kind: Kind::Switch, from: b.clone(), to: b, talk: Talk::default() });
+    }
+    for s in services.iter().filter(|s| links.contains(&s.link)) {
+        let own = vec![Cidr::from(s.address)];
+        let asked = Talk { who: s.cidrs.clone(), whom: own.clone(), port: Some(s.port) };
+        let asks = Talk { who: own, whom: s.cidrs.clone(), port: Some(s.to_port) };
+        // Between a machine and that card there is the switch.
+        for talk in [&asked, &asks] {
+            all.extend(switch.clone().map(|b| Way { kind: Kind::Front, from: b.clone(), to: b, talk: talk.clone() }));
+        }
+        all.push(Way { kind: Kind::Front, from: s.link.clone(), to: String::new(), talk: asked });
+        all.push(Way { kind: Kind::Front, from: String::new(), to: s.link.clone(), talk: asks });
     }
     Paths(all)
 }
@@ -105,6 +131,37 @@ struct Packet<'a> {
     first: bool,
     /// Sent here by a rule that changed its destination.
     published: bool,
+    source: Side<'a>,
+    destination: Side<'a>,
+}
+
+/// One end of a connection: its addresses, or none if they are not known, and between which ports its own is.
+#[derive(Clone, Copy)]
+struct Side<'a> {
+    at: &'a [Cidr],
+    port: Option<(u16, u16)>,
+}
+
+/// Where Linux and Windows take the one of whoever calls.
+const CALLER: (u16, u16) = (32768, u16::MAX);
+
+/// When the kernel asks.
+#[derive(Clone, Copy, PartialEq)]
+enum Hook {
+    Forward,
+    Input,
+    Output,
+}
+
+impl Hook {
+    fn of(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "forward" => Some(Self::Forward),
+            "input" => Some(Self::Input),
+            "output" => Some(Self::Output),
+            _ => None,
+        }
+    }
 }
 
 enum Then {
@@ -124,15 +181,37 @@ enum Test {
     From(Vec<String>, bool),
     To(Vec<String>, bool),
     State(Vec<String>, bool),
+    /// From one to another, of the end that calls or of the other one.
+    Port(End, Vec<(u16, u16)>, bool),
+    At(End, Vec<(u32, u32)>, bool),
+    /// Of the node or of another one, as `addrtype` calls them.
+    Address(Vec<String>, bool),
     /// That it is TCP, of IPv4.
     Known(bool),
     Unknown,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    Source,
+    Destination,
+}
+
+/// Whether what may be anything from `a` to `b` is one of those.
+fn among<T: Ord>(all: &[(T, T)], a: &T, b: &T) -> Fits {
+    if all.iter().any(|(x, y)| x <= a && b <= y) { Yes } else { Fits::of(all.iter().any(|(x, y)| x <= b && a <= y)).and(Unknown) }
 }
 
 fn same(pattern: &str, name: &str) -> bool {
     match pattern.strip_suffix(['+', '*']) {
         Some(p) => name.starts_with(p),
         None => pattern == name,
+    }
+}
+
+impl Packet<'_> {
+    fn end(&self, e: End) -> Side<'_> {
+        if e == End::Source { self.source } else { self.destination }
     }
 }
 
@@ -151,6 +230,14 @@ impl Test {
                 };
                 turn(Fits::of(all.iter().any(is)), not)
             }
+            Self::Port(end, all, not) => p.end(*end).port.map_or(Unknown, |(a, b)| turn(among(all, &a, &b), not)),
+            Self::At(end, all, not) => {
+                let one = |c: &Cidr| among(all, &u32::from(c.base()), &u32::from(c.last()));
+                let each: Vec<_> = p.end(*end).at.iter().map(one).collect();
+                let f = if each.is_empty() { Unknown } else if each.iter().all(|f| *f == Yes) { Yes } else if each.iter().all(|f| *f == No) { No } else { Unknown };
+                turn(f, not)
+            }
+            Self::Address(all, not) => turn(Fits::of(all.iter().any(|x| x == if p.to.is_empty() { "LOCAL" } else { "UNICAST" })), not),
             Self::Known(yes) => Fits::of(*yes),
             Self::Unknown => Unknown,
         }
@@ -159,8 +246,8 @@ impl Test {
 
 struct Chain {
     rules: Vec<Rule>,
-    /// Only of those that the kernel calls: what it does at its end.
-    end: Option<Then>,
+    /// Only of those that the kernel calls: when, and what it does at its end.
+    end: Option<(Hook, Then)>,
 }
 
 /// One table of a firewall.
@@ -200,7 +287,7 @@ impl Table {
 
     fn ended(&self, c: &Chain, out: u8) -> u8 {
         match &c.end {
-            Some(end) if out & BACK != 0 => (out & !BACK) | if matches!(end, Then::Stop) { STOP } else { PASS },
+            Some((_, end)) if out & BACK != 0 => (out & !BACK) | if matches!(end, Then::Stop) { STOP } else { PASS },
             _ => out,
         }
     }
@@ -208,9 +295,12 @@ impl Table {
     /// The new one and its answer have to get through.
     fn says(&self, w: &Way) -> u8 {
         let published = w.kind == Kind::Published;
-        let there = Packet { from: &w.from, to: &w.to, first: true, published };
-        let back = Packet { from: &w.to, to: &w.from, first: false, published };
-        let of = |p: &Packet| self.chains.iter().filter(|(_, c)| c.end.is_some()).map(|(n, _)| self.walk(n, p, 0)).collect::<Vec<_>>();
+        let who = Side { at: &w.talk.who, port: w.talk.port.map(|_| CALLER) };
+        let whom = Side { at: &w.talk.whom, port: w.talk.port.map(|p| (p, p)) };
+        let there = Packet { from: &w.from, to: &w.to, first: true, published, source: who, destination: whom };
+        let back = Packet { from: &w.to, to: &w.from, first: false, published, source: whom, destination: who };
+        let hook = |p: &Packet| if p.to.is_empty() { Hook::Input } else if p.from.is_empty() { Hook::Output } else { Hook::Forward };
+        let of = |p: &Packet| self.chains.iter().filter(|(_, c)| c.end.as_ref().is_some_and(|(h, _)| *h == hook(p))).map(|(n, _)| self.walk(n, p, 0)).collect::<Vec<_>>();
         let all = [of(&there), of(&back)].concat();
         // One that surely says no is enough. If not, one that may.
         if all.contains(&STOP) { STOP } else { all.iter().fold(PASS, |a, x| a | x & STOP) }
@@ -248,7 +338,7 @@ fn saved(text: &str) -> Vec<(String, Table)> {
         }
         let Some((_, t)) = out.last_mut() else { continue };
         if let Some((name, rest)) = line.strip_prefix(':').and_then(|l| l.split_once(' ')) {
-            let end = (name == "FORWARD").then(|| if rest.starts_with("DROP") { Then::Stop } else { Then::Pass });
+            let end = Hook::of(name).filter(|_| name == name.to_ascii_uppercase()).map(|h| (h, if rest.starts_with("DROP") { Then::Stop } else { Then::Pass }));
             t.chains.insert(name.into(), Chain { rules: vec![], end });
         }
         let w = words(line);
@@ -260,8 +350,23 @@ fn saved(text: &str) -> Vec<(String, Table)> {
             }
         }
     }
-    out.retain(|(n, t)| n != "nat" && t.chains.contains_key("FORWARD"));
+    out.retain(|(n, t)| n != "nat" && t.chains.values().any(|c| c.end.is_some()));
     out
+}
+
+/// `22`, `6000:6007` or several of them.
+fn saved_ports(s: &str) -> Option<Vec<(u16, u16)>> {
+    s.split(',').map(|x| { let (a, b) = x.split_once(':').unwrap_or((x, x)); Some((a.parse().ok()?, b.parse().ok()?)) }).collect()
+}
+
+/// `192.0.2.0/24`, or a mask that is written whole.
+fn block(s: &str) -> Option<Vec<(u32, u32)>> {
+    let c: Cidr = s.parse().ok()?;
+    Some(vec![(c.base().into(), c.last().into())])
+}
+
+fn number(s: &str) -> Option<u32> {
+    s.parse::<Ipv4Addr>().ok().map(u32::from)
 }
 
 fn saved_rule(w: &[String], chain: impl Fn(&str) -> bool) -> Rule {
@@ -280,8 +385,14 @@ fn saved_rule(w: &[String], chain: impl Fn(&str) -> bool) -> Rule {
             "-o" => tests.push(Test::To(vec![value], not)),
             "-p" => tests.push(Test::Known(["tcp", "all"].contains(&value.as_str()) != not)),
             "--ctstate" | "--state" => tests.push(Test::State(list(&value), not)),
+            x @ ("--dport" | "--dports" | "--sport" | "--sports") => {
+                let end = if x.starts_with("--d") { End::Destination } else { End::Source };
+                tests.push(saved_ports(&value).map_or(Test::Unknown, |all| Test::Port(end, all, not)));
+            }
+            "--dst-type" => tests.push(Test::Address(list(&value), not)),
             "-m" | "--comment" => {}
             "-s" | "-d" if value == "0.0.0.0/0" => {}
+            x @ ("-s" | "-d") => tests.push(block(&value).map_or(Test::Unknown, |all| Test::At(if x == "-d" { End::Destination } else { End::Source }, all, not))),
             "-j" | "-g" => {
                 then = match value.as_str() {
                     "ACCEPT" => Then::Pass,
@@ -306,14 +417,13 @@ fn saved_rule(w: &[String], chain: impl Fn(&str) -> bool) -> Rule {
     (tests, then)
 }
 
-/// The tables of `nft -j list ruleset` that are of others and look at what crosses.
+/// The tables of `nft -j list ruleset` that are of others and look at what crosses the node, enters it or leaves it.
 fn native(v: &Value, skip: impl Fn(&str, &str) -> bool) -> Vec<((String, String), Table)> {
     let mut all: BTreeMap<(String, String), Table> = BTreeMap::new();
     let key = |x: &Value| Some((x["family"].as_str()?.to_string(), x["table"].as_str()?.to_string()));
     for o in v["nftables"].as_array().into_iter().flatten() {
         if let Some((k, name)) = key(&o["chain"]).zip(o["chain"]["name"].as_str()) {
-            let forward = o["chain"]["hook"] == "forward";
-            let end = forward.then(|| if o["chain"]["policy"] == "drop" { Then::Stop } else { Then::Pass });
+            let end = o["chain"]["hook"].as_str().and_then(Hook::of).map(|h| (h, if o["chain"]["policy"] == "drop" { Then::Stop } else { Then::Pass }));
             all.entry(k).or_insert_with(|| Table { chains: BTreeMap::new() }).chains.insert(name.into(), Chain { rules: vec![], end });
         } else if let Some((k, name)) = key(&o["rule"]).zip(o["rule"]["chain"].as_str())
             && let Some(c) = all.get_mut(&k).and_then(|t| t.chains.get_mut(name))
@@ -335,8 +445,46 @@ fn names(v: &Value) -> Option<Vec<String>> {
     }
 }
 
+fn native_ports(v: &Value) -> Option<Vec<(u16, u16)>> {
+    let port = |v: &Value| u16::try_from(v.as_u64()?).ok();
+    match v {
+        Value::Number(_) => port(v).map(|p| vec![(p, p)]),
+        Value::Array(a) => a.iter().map(native_ports).collect::<Option<Vec<_>>>().map(|x| x.concat()),
+        Value::Object(o) => match o.get("range") {
+            Some(r) => Some(vec![(port(&r[0])?, port(&r[1])?)]),
+            None => native_ports(o.get("set")?),
+        },
+        _ => None,
+    }
+}
+
+/// Addresses as they are, a block, from one to another, or several of those.
+fn native_addresses(v: &Value) -> Option<Vec<(u32, u32)>> {
+    match v {
+        Value::String(s) => block(s),
+        Value::Array(a) => a.iter().map(native_addresses).collect::<Option<Vec<_>>>().map(|x| x.concat()),
+        Value::Object(o) => match (o.get("prefix"), o.get("range")) {
+            (Some(p), _) => block(&format!("{}/{}", p["addr"].as_str()?, p["len"].as_u64()?)),
+            (_, Some(r)) => Some(vec![(number(r[0].as_str()?)?, number(r[1].as_str()?)?)]),
+            _ => native_addresses(o.get("set")?),
+        },
+        _ => None,
+    }
+}
+
 /// What a comparison looks at, if it is something that is known of the packet.
 fn looks(left: &Value, right: &Value, not: bool) -> Test {
+    if let (Some(of), Some(field)) = (left["payload"]["protocol"].as_str(), left["payload"]["field"].as_str()) {
+        let end = if field.starts_with('d') { End::Destination } else { End::Source };
+        return match (of, field) {
+            ("tcp", "dport" | "sport") => native_ports(right).map_or(Test::Unknown, |all| Test::Port(end, all, not)),
+            ("ip", "daddr" | "saddr") => native_addresses(right).map_or(Test::Unknown, |all| Test::At(end, all, not)),
+            ("ip", "protocol") => names(right).map_or(Test::Unknown, |all| Test::Known(all.iter().any(|x| x == "tcp") != not)),
+            // To look inside another protocol is to ask for it.
+            ("ip6" | "udp" | "icmp" | "icmpv6" | "igmp" | "sctp", _) => Test::Known(false),
+            _ => Test::Unknown,
+        };
+    }
     let Some(all) = names(right) else { return Test::Unknown };
     match (left["meta"]["key"].as_str(), left["ct"]["key"].as_str()) {
         (Some("iifname" | "iif"), _) => Test::From(all, not),
@@ -366,8 +514,9 @@ fn verdict(e: &Value) -> Option<Then> {
 fn native_rules(exprs: &[Value]) -> Vec<Rule> {
     let one = |e: &Value| -> Option<Test> {
         if let Some(m) = e.get("match") {
-            let six = m["left"]["payload"]["protocol"] == "ip6";
-            return Some(if six { Test::Known(false) } else { looks(&m["left"], &m["right"], m["op"] == "!=") });
+            // Greater, less, or a part of the bits.
+            let plain = ["==", "!=", "in"].iter().any(|o| m["op"] == *o);
+            return Some(if plain { looks(&m["left"], &m["right"], m["op"] == "!=") } else { Test::Unknown });
         }
         // These let every packet go on.
         let silent = ["counter", "log", "mangle"].iter().any(|k| e.get(k).is_some());
@@ -414,25 +563,24 @@ pub fn judge(ways: &Paths, read: &Read) -> Option<Crossing> {
         tables.push((name.clone(), format!("sudo nft list table {family} {name}"), t));
     }
 
-    let mut stopped: Vec<(Kind, bool)> = vec![];
-    let mut who: Vec<(&'static str, &str)> = vec![];
+    // Which way, whether it is sure, who, and how it is seen.
+    let mut stopped: Vec<(Kind, bool, &'static str, String)> = vec![];
     for (name, look, t) in &tables {
         for w in &ways.0 {
             let said = t.says(w);
             if said & STOP == 0 {
                 continue;
             }
-            stopped.push((w.kind, said == STOP));
+            // What Docker lets its users write is only asked about what crosses.
+            let ends = w.from.is_empty() || w.to.is_empty();
             let has = |p: &str| t.chains.keys().any(|c| c.starts_with(p));
             let one = match name.as_str() {
                 "firewalld" => "firewalld",
-                _ if has("DOCKER-USER") => "Docker",
+                _ if has("DOCKER-USER") && !ends => "Docker",
                 _ if has("ufw-") => "ufw",
                 _ => "another firewall",
             };
-            if !who.iter().any(|(_, l)| *l == look.as_str()) {
-                who.push((one, look.as_str()));
-            }
+            stopped.push((w.kind, said == STOP, one, if ends { look.trim_end_matches(" FORWARD").into() } else { look.clone() }));
         }
     }
     // One that is there and says nothing that can be read may say no.
@@ -440,8 +588,10 @@ pub fn judge(ways: &Paths, read: &Read) -> Option<Crossing> {
     if stopped.is_empty() && !hidden {
         return None;
     }
-    let sure = stopped.iter().any(|(_, sure)| *sure);
-    let mut kinds: Vec<Kind> = stopped.iter().filter(|(_, s)| *s == sure).map(|(k, _)| *k).collect();
+    let sure = stopped.iter().any(|(_, sure, ..)| *sure);
+    // Whoever only may is not mixed with those that do: it is told when these are solved.
+    stopped.retain(|(_, s, ..)| *s == sure);
+    let mut kinds: Vec<Kind> = stopped.iter().map(|(k, ..)| *k).collect();
     if stopped.is_empty() {
         kinds = ways.0.iter().map(|w| w.kind).collect();
     }
@@ -452,17 +602,24 @@ pub fn judge(ways: &Paths, read: &Read) -> Option<Crossing> {
         Kind::Published => "their published ports",
         Kind::Door => "remote access",
         Kind::Switch => "the traffic between the machines of a network",
+        Kind::Front => "the services of several machines",
     }).collect();
-    let mut by: Vec<&str> = who.iter().map(|(w, _)| *w).collect();
-    by.dedup();
+    let mut by: Vec<&str> = vec![];
+    for (_, _, w, _) in &stopped {
+        if !by.contains(w) {
+            by.push(w);
+        }
+    }
     let named = by.iter().any(|w| *w != "another firewall");
-    let by = if who.is_empty() { "The iptables of before (iptables-legacy)".into() } else if named { by.join(" and ") } else { "Another firewall of this node".to_string() };
-    let mut text = format!("{by} {} {}. Oxhive does not change it", if sure { "stops" } else { "may stop" }, list(&what));
-    if hidden && !who.is_empty() {
+    let does = if by.len() > 1 { "stop" } else { "stops" };
+    let by = if by.is_empty() { "The iptables of before (iptables-legacy)".into() } else if named { by.join(" and ") } else { "Another firewall of this node".to_string() };
+    let mut text = format!("{by} {} {}. Oxhive does not change it", if sure { does } else { "may stop" }, list(&what));
+    if hidden && !stopped.is_empty() {
         text += ". There are also rules in iptables-legacy, which cannot be read from here";
     }
-    let lines = who.iter().map(|(w, _)| *w).collect::<std::collections::BTreeSet<_>>().into_iter().flat_map(|w| lines(w, &kinds)).collect();
-    let look = who.first().map_or("sudo iptables-legacy -vnL FORWARD".to_string(), |(_, l)| l.to_string());
+    let of = |who: &str| stopped.iter().filter(|(_, _, w, _)| *w == who).map(|(k, ..)| *k).collect::<Vec<_>>();
+    let lines = stopped.iter().map(|(_, _, w, _)| *w).collect::<std::collections::BTreeSet<_>>().into_iter().flat_map(|w| lines(w, &of(w))).collect();
+    let look = stopped.first().map_or("sudo iptables-legacy -vnL FORWARD".to_string(), |(.., l)| l.clone());
     Some(Crossing { sure, text, lines, look })
 }
 
@@ -470,6 +627,7 @@ pub fn judge(ways: &Paths, read: &Read) -> Option<Crossing> {
 #[derive(Debug)]
 pub struct Known {
     of: (Vec<String>, Option<String>, bool, Option<u32>, String),
+    services: Vec<Served>,
     at: std::time::Instant,
     found: Option<Crossing>,
 }
@@ -480,7 +638,7 @@ const AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// It only starts programs when the cards or the rules are no longer those of the last time.
 #[cfg(target_os = "linux")]
-pub(crate) fn now(last: &std::sync::Mutex<Option<Known>>) -> Option<Crossing> {
+pub(crate) fn now(last: &std::sync::Mutex<Option<Known>>, services: &[Served]) -> Option<Crossing> {
     use crate::host::linux::exec;
     use std::fs::read_to_string;
     let mut links: Vec<String> = std::fs::read_dir("/sys/class/net").ok()?.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.starts_with("ox")).collect();
@@ -490,24 +648,24 @@ pub(crate) fn now(last: &std::sync::Mutex<Option<Known>>) -> Option<Crossing> {
     let before = read_to_string("/proc/net/ip_tables_names").unwrap_or_default();
     let of = (links, out, bridged, generation(), before);
     let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(k) = last.as_ref().filter(|k| k.of == of && of.3.is_some() && (of.4.is_empty() || k.at.elapsed() < AGAIN)) {
+    if let Some(k) = last.as_ref().filter(|k| k.of == of && k.services == services && of.3.is_some() && (of.4.is_empty() || k.at.elapsed() < AGAIN)) {
         return k.found.clone();
     }
     let (links, out, bridged, _, before) = &of;
     let mut found = None;
-    if !paths(links, out.as_deref(), true, *bridged).0.is_empty() {
+    if !paths(links, out.as_deref(), true, *bridged, services).0.is_empty() {
         // One that cannot be read is not one that lets everything through.
         let ruleset = exec("nft", &["-j", "list", "ruleset"], "").ok()?;
-        let published = ruleset.contains("dnat") && serde_json::from_str(&ruleset).is_ok_and(|v| opens(&v));
+        let v = serde_json::from_str(&ruleset).unwrap_or(Value::Null);
         let old = before.lines().any(|l| ["filter", "mangle", "security"].contains(&l.trim()));
         let read = Read {
             iptables: exec("iptables-nft-save", &[], "").ok(),
             legacy: old.then(|| exec("iptables-legacy-save", &[], "").ok()),
             ruleset,
         };
-        found = judge(&paths(links, out.as_deref(), published, *bridged), &read);
+        found = judge(&paths(links, out.as_deref(), opens(&v), *bridged, services), &read);
     }
-    *last = Some(Known { of, at: std::time::Instant::now(), found: found.clone() });
+    *last = Some(Known { of, services: services.to_vec(), at: std::time::Instant::now(), found: found.clone() });
     found
 }
 
@@ -564,6 +722,10 @@ fn lines(who: &str, kinds: &[Kind]) -> Vec<String> {
             }
         }
         "ufw" => {
+            // Who gets to them, and to nothing else of the node, is of our own filter.
+            if has(Kind::Front) {
+                out.push("sudo ufw allow in on oxg-+".into());
+            }
             let mut one = |x: &str| out.push(format!("sudo ufw route allow {x}"));
             if boxes {
                 one("in on oxc-+");
@@ -581,11 +743,19 @@ fn lines(who: &str, kinds: &[Kind]) -> Vec<String> {
         "firewalld" => {
             // A zone of their own only opens the way through. The trusted one would open the node to them.
             let mut one = |x: String| out.push(format!("sudo firewall-cmd --permanent {x}"));
-            one("--new-zone=oxhive".into());
             let cards = [(boxes || published, "oxc-+"), (has(Kind::Door), "oxw-door"), (has(Kind::Switch), "oxb-+")];
-            cards.iter().filter(|(yes, _)| *yes).for_each(|(_, card)| one(format!("--zone=oxhive --add-interface={card}")));
-            for x in ["--new-policy=oxhive-through", "--policy=oxhive-through --add-ingress-zone=oxhive", "--policy=oxhive-through --add-egress-zone=ANY", "--policy=oxhive-through --set-target=ACCEPT"] {
-                one(x.into());
+            if cards.iter().any(|(yes, _)| *yes) {
+                one("--new-zone=oxhive".into());
+                cards.iter().filter(|(yes, _)| *yes).for_each(|(_, card)| one(format!("--zone=oxhive --add-interface={card}")));
+                for x in ["--new-policy=oxhive-through", "--policy=oxhive-through --add-ingress-zone=oxhive", "--policy=oxhive-through --add-egress-zone=ANY", "--policy=oxhive-through --set-target=ACCEPT"] {
+                    one(x.into());
+                }
+            }
+            // From those cards our own filter only lets in what is for a service.
+            if has(Kind::Front) {
+                for x in ["--new-zone=oxhive-services", "--zone=oxhive-services --add-interface=oxg-+", "--zone=oxhive-services --set-target=ACCEPT"] {
+                    one(x.into());
+                }
             }
             out.push("sudo firewall-cmd --reload".into());
         }
@@ -608,7 +778,16 @@ mod tests {
 
     fn all() -> Paths {
         let links = ["oxb-lan", "oxc-7", "oxs-home", "oxw-door"].map(String::from);
-        paths(&links, Some("eth0"), true, true)
+        paths(&links, Some("eth0"), true, true, &[])
+    }
+
+    fn served(port: u16) -> Served {
+        Served { link: "oxg-lan".into(), cidrs: vec!["10.20.0.0/24".parse().unwrap()], address: [10, 20, 0, 50].into(), port, to_port: 8000 }
+    }
+
+    /// A service at the port 80, with or without `br_netfilter`.
+    fn service(bridged: bool) -> Paths {
+        paths(&["oxb-lan", "oxg-lan"].map(String::from), Some("eth0"), false, bridged, &[served(80)])
     }
 
     fn with(iptables: &str) -> Read {
@@ -623,8 +802,8 @@ mod tests {
 
     #[test]
     fn it_is_only_told_if_something_of_ours_crosses() {
-        assert_eq!(judge(&paths(&["oxb-lan".into()], Some("eth0"), false, false), &with(UFW)), None);
-        assert_eq!(judge(&paths(&["oxw-door".into()], Some("eth0"), false, false), &with(UFW)), None, "without the other end there is no way");
+        assert_eq!(judge(&paths(&["oxb-lan".into()], Some("eth0"), false, false, &[]), &with(UFW)), None);
+        assert_eq!(judge(&paths(&["oxw-door".into()], Some("eth0"), false, false, &[]), &with(UFW)), None, "without the other end there is no way");
         assert_eq!(judge(&all(), &with("*filter\n:FORWARD ACCEPT [0:0]\nCOMMIT\n")), None);
         assert_eq!(judge(&all(), &Read::default()), None);
     }
@@ -641,6 +820,88 @@ mod tests {
         open.remove(2);
         let c = judge(&all(), &with(&typed(UFW, "ufw-user-forward", &open))).unwrap();
         assert_eq!((c.sure, c.lines), (true, vec!["sudo ufw route allow in on oxw-door".to_string()]));
+    }
+
+    #[test]
+    fn ufw_stops_the_services_until_its_line_is_typed() {
+        let c = judge(&service(false), &with(UFW)).unwrap();
+        assert_eq!((c.sure, c.text.as_str()), (true, "ufw stops the services of several machines. Oxhive does not change it"));
+        assert_eq!((c.lines, c.look.as_str()), (vec!["sudo ufw allow in on oxg-+".to_string()], "sudo iptables -t filter -vnL"));
+        assert_eq!(judge(&service(false), &with(&typed(UFW, "ufw-user-input", &["-i oxg-+"]))), None);
+        // Another port that is open changes nothing. That one for everybody is enough.
+        let open = |port: &str| judge(&service(false), &with(&typed(UFW, "ufw-user-input", &[port])));
+        assert!(open("-p tcp -m tcp --dport 22").unwrap().sure);
+        assert!(open("-p tcp -m multiport --dports 22,8000:8100").unwrap().sure);
+        assert!(open("-p tcp -m tcp ! --dport 80").unwrap().sure);
+        assert_eq!(open("-p tcp -m tcp --dport 80"), None);
+        assert_eq!(open("-p tcp -m multiport --dports 22,79:81"), None);
+        // One of two is not all of them.
+        let two = paths(&["oxg-lan".into()], None, false, false, &[served(80), served(5432)]);
+        assert!(judge(&two, &with(&typed(UFW, "ufw-user-input", &["-p tcp -m tcp --dport 80"]))).unwrap().sure);
+        // The node also calls the machines.
+        assert!(judge(&service(false), &with("*filter\n:INPUT ACCEPT [0:0]\n:OUTPUT DROP [0:0]\n-A OUTPUT -m conntrack --ctstate ESTABLISHED -j ACCEPT\nCOMMIT\n")).unwrap().sure);
+    }
+
+    /// What a cloud leaves in the nodes that run in it: its own address is only for the system. And what an administrator closes.
+    #[test]
+    fn a_rule_for_another_address_or_port_says_nothing_of_a_service() {
+        let cloud = "*security\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n-A OUTPUT -d 192.0.2.16/32 -p tcp -m tcp --dport 53 -j ACCEPT\n\
+            -A OUTPUT -d 192.0.2.16/32 -p tcp -m owner --uid-owner 0 -j ACCEPT\n-A OUTPUT -d 192.0.2.16/32 -p tcp -m conntrack --ctstate INVALID,NEW -j DROP\nCOMMIT\n";
+        assert_eq!(judge(&service(false), &with(cloud)), None);
+        assert_eq!(judge(&service(true), &with(cloud)), None);
+        let rule = |chain: &str, rule: &str| judge(&service(false), &with(&format!("*filter\n:INPUT ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n-A {chain} {rule} -j DROP\nCOMMIT\n"))).map(|c| c.sure);
+        for (chain, other) in [("OUTPUT", "-d 192.0.2.0/24"), ("OUTPUT", "-p tcp -m tcp --dport 25"), ("OUTPUT", "-p tcp -m tcp --sport 22"), ("INPUT", "-s 192.0.2.0/24 -m set --match-set bad src"),
+            ("INPUT", "-d 10.20.0.51/32"), ("INPUT", "-p tcp -m multiport --dports 22,8443"), ("INPUT", "! -s 10.20.0.0/16 -d 10.20.0.50/32"), ("INPUT", "-d 10.20.0.50/32 -p tcp -m tcp --dport 81")] {
+            assert_eq!(rule(chain, other), None, "{chain} {other}");
+        }
+        // One that is about it, whole.
+        for (chain, own) in [("INPUT", "-d 10.20.0.50/32 -p tcp -m tcp --dport 80"), ("INPUT", "-s 10.0.0.0/8"), ("INPUT", "! -d 192.0.2.16/32"), ("OUTPUT", "-d 10.20.0.0/24"), ("OUTPUT", "-p tcp -m tcp --dport 8000 -s 10.20.0.50/32"), ("OUTPUT", "-p tcp -m tcp --sport 80")] {
+            assert_eq!(rule(chain, own), Some(true), "{chain} {own}");
+        }
+        // And one that is about some of its machines, or that is not understood.
+        for (chain, some) in [("INPUT", "-s 10.20.0.7/32"), ("OUTPUT", "-d 10.20.0.0/28"), ("INPUT", "-d 10.20.0.50/32 -m set --match-set bad src"), ("INPUT", "-d 10.20.0.0/255.255.0.255")] {
+            assert_eq!(rule(chain, some), Some(false), "{chain} {some}");
+        }
+    }
+
+    /// The same, written for nft.
+    #[test]
+    fn a_table_of_nft_for_another_address_says_nothing_of_a_service() {
+        let rule = |hook: &str, op: &str, protocol: &str, field: &str, right: Value| {
+            let all = json!([{ "chain": { "family": "inet", "table": "own", "name": "c", "hook": hook, "policy": "accept" } }, { "rule": { "family": "inet", "table": "own", "chain": "c",
+                "expr": [{ "match": { "op": op, "left": { "payload": { "protocol": protocol, "field": field } }, "right": right } }, { "drop": null }] } }]);
+            judge(&service(false), &Read { ruleset: json!({ "nftables": all }).to_string(), ..Read::default() }).map(|c| c.sure)
+        };
+        let block = |a: &str, len: u8| json!({ "prefix": { "addr": a, "len": len } });
+        assert_eq!(rule("output", "==", "ip", "daddr", json!("192.0.2.16")), None);
+        assert_eq!(rule("output", "==", "ip", "daddr", json!({ "set": ["192.0.2.16", block("198.51.100.0", 24)] })), None);
+        assert_eq!(rule("input", "!=", "ip", "saddr", block("10.0.0.0", 8)), None);
+        assert_eq!(rule("input", "==", "ip", "protocol", json!("udp")), None);
+        assert_eq!(rule("input", "==", "tcp", "dport", json!(22)), None);
+        assert_eq!(rule("input", "==", "ip", "daddr", json!("10.20.0.50")), Some(true));
+        assert_eq!(rule("output", "==", "ip", "daddr", json!({ "range": ["10.20.0.0", "10.20.0.255"] })), Some(true));
+        assert_eq!(rule("input", "==", "ip", "saddr", json!({ "range": ["10.20.0.4", "10.20.0.9"] })), Some(false));
+        assert_eq!(rule("input", "==", "ip", "saddr", json!("@bad")), Some(false));
+        assert_eq!(rule("input", "<", "tcp", "dport", json!(22)), Some(false));
+    }
+
+    /// To a service one goes through the switch, and there it is Docker who may say no.
+    #[test]
+    fn each_one_is_told_what_it_stops() {
+        assert_eq!(judge(&service(false), &with(DOCKER)), None);
+        let c = judge(&service(true), &with(DOCKER)).unwrap();
+        assert_eq!(c.text, "Docker stops the traffic between the machines of a network and the services of several machines. Oxhive does not change it");
+        assert_eq!(c.lines, ["sudo iptables -I DOCKER-USER -i oxb-+ -o oxb-+ -j ACCEPT"]);
+        assert_eq!(judge(&service(true), &with(&typed(DOCKER, "DOCKER-USER", &["-i oxb-+ -o oxb-+"]))), None);
+        // Both write in the same table.
+        let both = DOCKER.replace(":INPUT ACCEPT", ":ufw-user-input - [0:0]\n:INPUT DROP");
+        let both = typed(&both, "INPUT", &["-m conntrack --ctstate ESTABLISHED"]);
+        let c = judge(&service(true), &with(&both)).unwrap();
+        assert!(c.sure && c.text.contains("Docker") && c.text.contains("ufw") && c.text.contains(" stop the traffic"), "{c:?}");
+        assert_eq!(c.lines, ["sudo iptables -I DOCKER-USER -i oxb-+ -o oxb-+ -j ACCEPT", "sudo ufw allow in on oxg-+"]);
+        let half = typed(&both, "DOCKER-USER", &["-i oxb-+ -o oxb-+"]);
+        let c = judge(&service(true), &with(&half)).unwrap();
+        assert_eq!((c.text.as_str(), c.lines.len()), ("ufw stops the services of several machines. Oxhive does not change it", 1));
     }
 
     #[test]
@@ -704,6 +965,42 @@ mod tests {
         // Ours never are another firewall.
         let ours = set(None).ruleset.replace("firewalld", "oxhive_door");
         assert_eq!(judge(&all(), &Read { ruleset: ours, ..Read::default() }), None);
+    }
+
+    /// What enters the node, as firewalld has it: what is of no zone goes to the one by default, where SSH is open.
+    #[test]
+    fn a_zone_for_the_services_lets_them_in() {
+        let chain = |name: &str, hook: Option<&str>| {
+            let mut c = json!({ "family": "inet", "table": "firewalld", "name": name });
+            if let Some(h) = hook {
+                c["hook"] = h.into();
+                c["policy"] = "accept".into();
+            }
+            json!({ "chain": c })
+        };
+        let rule = |chain: &str, expr: Value| json!({ "rule": { "family": "inet", "table": "firewalld", "chain": chain, "expr": expr } });
+        let is = |left: Value, right: Value| json!({ "match": { "op": "==", "left": left, "right": right } });
+        let to = |protocol: &str| json!({ "payload": { "protocol": protocol, "field": "dport" } });
+        let set = |zone: bool, port: Value| {
+            let mut all = vec![chain("filter_INPUT", Some("input")), chain("filter_OUTPUT", Some("output")), chain("zones", None), chain("public", None), chain("services", None),
+                rule("filter_INPUT", json!([is(json!({ "ct": { "key": "state" } }), json!({ "set": ["established", "related"] })), { "accept": null }])),
+                rule("filter_INPUT", json!([is(json!({ "meta": { "key": "iifname" } }), json!("lo")), { "accept": null }])),
+                rule("filter_INPUT", json!([{ "jump": { "target": "zones" } }])),
+                rule("filter_INPUT", json!([{ "reject": { "type": "icmpx", "expr": "admin-prohibited" } }])),
+                rule("public", json!([is(to("tcp"), port), { "accept": null }])),
+                rule("public", json!([is(to("udp"), json!(5353)), { "accept": null }])),
+                rule("services", json!([{ "accept": null }]))];
+            all.extend(zone.then(|| rule("zones", json!([is(json!({ "meta": { "key": "iifname" } }), json!("oxg-*")), { "goto": { "target": "services" } }]))));
+            all.push(rule("zones", json!([{ "goto": { "target": "public" } }])));
+            judge(&service(false), &Read { ruleset: json!({ "nftables": all }).to_string(), ..Read::default() })
+        };
+        let c = set(false, json!(22)).unwrap();
+        assert_eq!((c.sure, c.text.as_str()), (true, "firewalld stops the services of several machines. Oxhive does not change it"));
+        let typed = ["--permanent --new-zone=oxhive-services", "--permanent --zone=oxhive-services --add-interface=oxg-+", "--permanent --zone=oxhive-services --set-target=ACCEPT", "--reload"];
+        assert_eq!(c.lines, typed.map(|x| format!("sudo firewall-cmd {x}")));
+        assert_eq!(set(true, json!(22)), None);
+        assert!(set(false, json!({ "set": [22, { "range": [8000, 8100] }] })).unwrap().sure);
+        assert_eq!(set(false, json!({ "set": [22, { "range": [79, 81] }] })), None);
     }
 
     #[test]

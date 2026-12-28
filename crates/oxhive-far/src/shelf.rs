@@ -127,8 +127,13 @@ impl Shelf {
     }
 
     pub fn read(&self, name: &str) -> Result<Vec<u8>, Refusal> {
-        kind(name).ok_or(Refusal::Name)?;
-        Ok(fs::read(self.dir.join(name))?)
+        let (kind, _) = kind(name).ok_or(Refusal::Name)?;
+        let path = self.dir.join(name);
+        // Whoever asks for it may be looking for what this drive damaged.
+        if kind == Kind::Chunk {
+            oxhive_backup::refresh(&path);
+        }
+        Ok(fs::read(path)?)
     }
 
     pub fn write(&self, name: &str, data: &[u8], new: bool) -> Result<(), Refusal> {

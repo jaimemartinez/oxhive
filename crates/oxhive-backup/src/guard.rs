@@ -15,8 +15,10 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 const DAY: u64 = 86400;
-/// Ten years. A stolen account must not be able to fill the drive for ever.
-pub const LONGEST: u64 = 3653 * DAY;
+/// Ten years, the longest with three leap days. A stolen account must not be able to fill the drive
+/// for ever. The server, its page and the command take it from here.
+pub const LONGEST_DAYS: u32 = 3653;
+pub const LONGEST: u64 = LONGEST_DAYS as u64 * DAY;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Guard {

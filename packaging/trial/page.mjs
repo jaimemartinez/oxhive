@@ -120,13 +120,15 @@ export async function open({ url, size = [1280, 800], phone = false, anyCertific
   const place = (what, finder, seconds) => until(what, `const e = ${finder};
     if (!e) throw new Error("it is not there");
     if (e.disabled || e.getAttribute("aria-disabled") === "true" || e.querySelector(":scope > input:disabled")) throw new Error("it is off" + (e.title ? ": " + e.title : ""));
-    const still = () => { const r = e.getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; }, wait = () => new Promise((r) => setTimeout(r, 60));
-    let a = still();
-    if (a[1] < 0 || a[1] + a[3] > innerHeight || a[0] < 0) e.scrollIntoView({ block: "center" });
-    await wait(); a = still(); await wait(); const b = still();
-    if (a.join() !== b.join()) throw new Error("it moves");
-    const x = b[0] + b[2] / 2, y = b[1] + b[3] / 2, top = document.elementFromPoint(x, y);
-    if (!top || !(e.contains(top) || top.contains(e) || top.closest("label")?.contains(e))) throw new Error("something covers it: " + (top?.cloneNode().outerHTML ?? "nothing is seen").slice(0, 120));
+    // A link that goes on in the next line has a piece in each one, and the middle of both together may be of neither.
+    const still = () => { const r = [...e.getClientRects()].sort((a, b) => b.width * b.height - a.width * a.height)[0] ?? e.getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; }, wait = () => new Promise((r) => setTimeout(r, 60));
+    let a = still(), x, y, top;
+    const free = () => { x = a[0] + a[2] / 2; y = a[1] + a[3] / 2; top = document.elementFromPoint(x, y); return top && (e.contains(top) || top.contains(e) || top.closest("label")?.contains(e)); };
+    // Outside the window, or under the bar of a long dialog: a person moves the page until it is seen.
+    if (a[1] < 0 || a[1] + a[3] > innerHeight || a[0] < 0 || !free()) e.scrollIntoView({ block: "center" });
+    await wait(); a = still(); await wait();
+    if (a.join() !== still().join()) throw new Error("it moves");
+    if (!free()) throw new Error("something covers it: " + (top?.cloneNode().outerHTML ?? "nothing is seen").slice(0, 120));
     return [x, y];`, seconds);
   const named = (name, q) => `button(${JSON.stringify(name)}, ${JSON.stringify(q ?? null)})`, called = (name, q) => `control(${JSON.stringify(name)}, ${JSON.stringify(q ?? null)})`;
   /** Its value goes to the browser apart from the code, so that no error can repeat it. */
@@ -232,6 +234,7 @@ export async function open({ url, size = [1280, 800], phone = false, anyCertific
 
 /** Runs one trial, says what is good and what failed, and closes the browser. The program ends with 1 if something failed. */
 export async function trial(name, options, body) {
+  if (process.env.ONLY ? process.env.ONLY !== name : options.asked) return true;
   const failed = [];
   let p;
   say(`== ${name}`);

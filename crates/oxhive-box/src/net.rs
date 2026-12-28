@@ -7,10 +7,15 @@
 use crate::config::Config;
 use crate::proto::{BoxNetwork, Port, Protocol, Result, Wire, busy, failed, refused};
 use crate::run::{SHORT, output, tool};
+use rustix::io::Errno;
+use rustix::process::{Pid, PidfdFlags, pidfd_open};
+use rustix::thread::{ThreadNameSpaceType, move_into_thread_name_spaces};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, UdpSocket};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::Path;
+use std::time::Duration;
 
 /// Ports published by each container that runs behind NAT.
 pub type Published = BTreeMap<u32, Vec<Port>>;
@@ -101,13 +106,13 @@ fn inside(c: &Config, pid: u32, lines: &str) -> Result<()> {
     if d.code == Some(0) { Ok(()) } else { Err(failed(format!("the network of the container could not be prepared: {}", d.err.trim().chars().take(400).collect::<String>()))) }
 }
 
-/// Gives the cards to a container that is made and has not started yet.
-pub fn attach(c: &Config, id: u32, pid: u32, networks: &[BoxNetwork], wires: &[Wire]) -> Result<()> {
+/// Gives the cards to a container that is made and has not started yet. Without `wires`, only that of NAT.
+pub fn attach(c: &Config, id: u32, pid: u32, networks: &[BoxNetwork], wires: Option<&[Wire]>) -> Result<()> {
     let run = |lines: &str| {
         let d = output(c, "ip", &["-batch", "-"], lines, SHORT)?;
         if d.code == Some(0) { Ok(()) } else { Err(failed(format!("the network of the container could not be prepared: {}", d.err.trim().chars().take(400).collect::<String>()))) }
     };
-    let (mut lines, mut late, mut routed) = (String::from("link set lo up\n"), String::new(), false);
+    let (mut lines, mut late, mut routed, mut cards) = (String::from("link set lo up\n"), String::new(), false, vec![]);
     for (n, net) in networks.iter().enumerate() {
         match net {
             BoxNetwork::Nat { .. } => {
@@ -124,9 +129,11 @@ pub fn attach(c: &Config, id: u32, pid: u32, networks: &[BoxNetwork], wires: &[W
                 }
             }
             BoxNetwork::Named { network, .. } => {
+                let Some(wires) = wires else { continue };
                 let w = wires.iter().find(|w| w.network == *network).ok_or_else(|| refused(format!("There is no card for the network {network}")))?;
                 run(&format!("link set {} netns {pid} name eth{n}\n", w.inner))?;
                 let _ = write!(lines, "link set eth{n} address {} mtu {}\naddr add {}/{} dev eth{n}\nlink set eth{n} up\n", w.mac, w.mtu, w.address, w.prefix);
+                cards.push((n, w.mac.clone()));
                 if let Some(a) = w.address6 {
                     six(c, pid, n)?;
                     // The one of its cable comes from its MAC, and is the only one that the network lets through.
@@ -139,7 +146,52 @@ pub fn attach(c: &Config, id: u32, pid: u32, networks: &[BoxNetwork], wires: &[W
             }
         }
     }
-    inside(c, pid, &(lines + &late))
+    inside(c, pid, &(lines + &late))?;
+    announce(c, pid, &cards);
+    Ok(())
+}
+
+/// Tells the others of its networks which card has its addresses now. Whoever talked to another container with the same address,
+/// as with one that was restored, would go on calling the card of that one for half a minute.
+///
+/// The kernel says it when a card is given its MAC, also the same one. More than once and a little later, because the bridge
+/// takes up to a second to see that there is somebody at the other end of the cable, and any message can be lost.
+fn announce(c: &Config, pid: u32, cards: &[(usize, String)]) {
+    if cards.is_empty() {
+        return;
+    }
+    // It is of that process and of no other one with its number: whatever ends meanwhile, nobody speaks from another place.
+    let Some(Ok(process)) = Pid::from_raw(pid as i32).map(|p| pidfd_open(p, PidfdFlags::empty())) else { return };
+    let (c, cards) = (c.clone(), cards.to_vec());
+    std::thread::spawn(move || {
+        for wait in [200, 1000, 2000] {
+            // Outside: whoever waits inside keeps the cards of one that has ended, and its address with them, so it could not start again.
+            std::thread::sleep(Duration::from_millis(wait));
+            // Each time in a thread of its own, because it does not come back from there.
+            let said = std::thread::scope(|s| s.spawn(|| say_where(&c, process.as_fd(), &cards)).join());
+            match said {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) | Err(_) => return,
+                Ok(Err(e)) => eprintln!("A container could not say where it is to its networks: {e}"),
+            }
+        }
+    });
+}
+
+/// From inside of the network of that process, where this thread stays. `false` if it has ended.
+fn say_where(c: &Config, process: BorrowedFd<'_>, cards: &[(usize, String)]) -> Result<bool> {
+    match move_into_thread_name_spaces(process, ThreadNameSpaceType::NETWORK) {
+        Err(Errno::SRCH) => return Ok(false),
+        done => done.map_err(std::io::Error::from)?,
+    }
+    let mut lines = String::new();
+    for (n, mac) in cards {
+        let _ = std::fs::write(format!("/proc/sys/net/ipv4/conf/eth{n}/arp_notify"), "1");
+        let _ = std::fs::write(format!("/proc/sys/net/ipv6/conf/eth{n}/ndisc_notify"), "1");
+        let _ = writeln!(lines, "link set eth{n} address {mac}");
+    }
+    output(c, "ip", &["-batch", "-"], &lines, SHORT)?;
+    Ok(true)
 }
 
 /// IPv6 in one card, which is off in all of them. It has what it is given and does not listen to

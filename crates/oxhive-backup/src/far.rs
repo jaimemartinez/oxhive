@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, ErrorKind};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 /// Whole chunks at the same time, in each direction.
@@ -53,6 +54,10 @@ pub(crate) trait Post: Send + Sync {
     fn put(&self, name: &str, data: &[u8]) -> io::Result<()>;
     fn delete(&self, name: &str) -> io::Result<()>;
     fn list(&self, prefix: &str) -> io::Result<(Vec<Object>, u64)>;
+    /// A folder. A lock is over there when whoever had it goes on, also if the program ends then.
+    fn near(&self) -> bool {
+        false
+    }
 }
 
 impl Post for S3 {
@@ -334,19 +339,21 @@ impl Place for Far {
 pub(crate) struct Lease {
     renewed: Arc<Mutex<(Instant, SystemTime)>>,
     over: Arc<(Mutex<bool>, Condvar)>,
+    /// To wait until it is over.
+    last: Option<JoinHandle<()>>,
     /// The key cannot write, so nobody knows that we are here.
     reading: bool,
 }
 
 impl Lease {
     fn only_to_read() -> Self {
-        Self { renewed: Arc::new(Mutex::new((Instant::now(), SystemTime::now()))), over: Default::default(), reading: true }
+        Self { renewed: Arc::new(Mutex::new((Instant::now(), SystemTime::now()))), over: Default::default(), last: None, reading: true }
     }
 
     fn start(post: Arc<dyn Post>, name: String, at: (Instant, SystemTime)) -> Self {
-        let l = Self { renewed: Arc::new(Mutex::new(at)), over: Default::default(), reading: false };
-        let (renewed, over) = (l.renewed.clone(), l.over.clone());
-        std::thread::spawn(move || {
+        let mut l = Self { renewed: Arc::new(Mutex::new(at)), over: Default::default(), last: None, reading: false };
+        let (renewed, over, near) = (l.renewed.clone(), l.over.clone(), post.near());
+        let last = std::thread::spawn(move || {
             let mut wait = RENEW;
             loop {
                 let (end, _) = over.1.wait_timeout_while(over.0.lock().unwrap(), wait, |end| !*end).unwrap();
@@ -365,6 +372,7 @@ impl Lease {
                 let _ = post.put(&name, b"");
             }
         });
+        l.last = near.then_some(last);
         l
     }
 }
@@ -384,6 +392,9 @@ impl Drop for Lease {
     fn drop(&mut self) {
         *self.over.0.lock().unwrap() = true;
         self.over.1.notify_all();
+        if let Some(last) = self.last.take() {
+            let _ = last.join();
+        }
     }
 }
 

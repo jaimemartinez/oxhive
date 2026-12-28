@@ -101,7 +101,7 @@ fn serve(disks: Vec<Reader>, child: &Mutex<Child>, steps: &AtomicU64, parts: &mp
         (c.stdin.take().context("no input")?, c.stdout.take().context("no output")?)
     };
     let mut from = BufReader::with_capacity(1 << 20, from);
-    let mut buf = vec![];
+    let (mut buf, mut noted) = (vec![], false);
     loop {
         let mut head = [0; 5];
         from.read_exact(&mut head).context("the reader of files stopped before the end")?;
@@ -124,7 +124,11 @@ fn serve(disks: Vec<Reader>, child: &Mutex<Child>, steps: &AtomicU64, parts: &mp
                         to.write_all(&buf)?;
                     }
                     Err(e) => {
-                        let why = format!("{e:#}");
+                        // Which disk and where. What is under it may name a folder of the node, and this goes to whoever looks at the files.
+                        if !std::mem::replace(&mut noted, true) {
+                            eprintln!("Warning: the files of a backup: {e:#}");
+                        }
+                        let why = e.to_string();
                         to.write_all(&[1])?;
                         to.write_all(&(why.len() as u32).to_le_bytes())?;
                         to.write_all(why.as_bytes())?;
@@ -289,7 +293,7 @@ mod tests {
         std::fs::write(&raw, floppy(b"hello", &a)).unwrap();
         let disk = m.disk_file(&m.entry(100).unwrap().vm(), 0).unwrap();
         qemu::img(&m.tools, ["convert".as_ref(), "-f".as_ref(), "raw".as_ref(), "-O".as_ref(), "qcow2".as_ref(), raw.as_os_str(), disk.as_os_str()]).await.unwrap();
-        qemu::img(&m.tools, ["resize".as_ref(), disk.as_os_str(), "1G".as_ref()]).await.unwrap();
+        qemu::img(&m.tools, ["resize".as_ref(), "-f".as_ref(), "qcow2".as_ref(), disk.as_os_str(), "1G".as_ref()]).await.unwrap();
         m.backup(100, false).await.unwrap();
         let b = lab.newest().await["id"].as_str().unwrap().to_string();
 
@@ -318,11 +322,16 @@ mod tests {
                 std::fs::write(&f, data).unwrap();
             }
         }
-        let got = match m.backup_download(b, What::File { volume, node: file }).await {
+        let got = match m.backup_download(b.clone(), What::File { volume, node: file }).await {
             Ok(d) => whole(d).await.map_err(|e| e.to_string()),
             Err(e) => Err(e.message),
         };
         println!("{}", got.expect_err("it is damaged"));
+        // Nor an empty disk, and what is said does not name the folders of this node.
+        std::fs::remove_dir_all(lab.1.join("backups/chunks")).unwrap();
+        std::fs::create_dir(lab.1.join("backups/chunks")).unwrap();
+        let said = m.backup_volumes(b).await.map_or_else(|e| e.message, |v| v.to_string());
+        assert!((said.contains("cannot be read") || said.contains("is damaged")) && !said.contains(lab.1.file_name().unwrap().to_str().unwrap()) && !said.contains("chunks"), "{said}");
         assert_eq!(m.readers.available_permits(), MOST_READERS, "none is left behind");
     }
 }

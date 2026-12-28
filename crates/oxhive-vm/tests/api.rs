@@ -144,9 +144,37 @@ async fn iso_upload_and_protection() {
     for bad in ["..%2Fevil.iso", "..%5Cevil.iso", "x.exe"] {
         assert_eq!(s.app.clone().oneshot(put(bad)).await.unwrap().status(), StatusCode::BAD_REQUEST, "{bad}");
     }
+    // A browser asks before it sends.
+    assert_eq!(s.call("GET", "/api/isos/a.iso/upload?size=4096", None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(s.call("GET", "/api/isos/x.exe/upload?size=4096", None).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(s.call("GET", &format!("/api/isos/a.iso/upload?size={}", u64::MAX), None).await.0, StatusCode::CONFLICT);
     assert_eq!(s.app.clone().oneshot(put("a.iso")).await.unwrap().status(), StatusCode::CREATED);
+    assert_eq!(s.call("GET", "/api/isos/a.iso/upload?size=4096", None).await.0, StatusCode::CONFLICT);
     assert_eq!(s.app.clone().oneshot(put("a.iso")).await.unwrap().status(), StatusCode::CONFLICT);
     assert_eq!(s.json("/api/isos").await, json!([{ "name": "a.iso", "size": 4096 }]));
+
+    // One that is shorter than its own header says.
+    let mut disc = vec![0u8; 200 * 2048];
+    disc[0x8000..0x8006].copy_from_slice(b"\x01CD001");
+    disc[0x8000 + 80..0x8000 + 84].copy_from_slice(&200u32.to_le_bytes());
+    disc[0x8000 + 84..0x8000 + 88].copy_from_slice(&200u32.to_be_bytes());
+    disc[0x8000 + 128..0x8000 + 130].copy_from_slice(&2048u16.to_le_bytes());
+    let send = async |name: &str, body: &[u8]| {
+        let r = Request::put(format!("/api/isos/{name}")).header(api::CSRF_HEADER, "1").header("cookie", &s.cookie).body(Body::from(body.to_vec())).unwrap();
+        let r = s.app.clone().oneshot(r).await.unwrap();
+        (r.status().as_u16(), String::from_utf8(axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap().to_vec()).unwrap())
+    };
+    assert_eq!(send("whole.iso", &disc).await.0, 201);
+    for cut in [1, 2048, 180 * 2048] {
+        let (status, said) = send("cut.iso", &disc[..disc.len() - cut]).await;
+        assert!(status == 400 && said.contains("not kept") && said.contains("probably cut"), "{cut}: {status} {said}");
+    }
+    assert_eq!(send("cut.iso?as_it_is=true", &disc[..disc.len() - 2048]).await.0, 201);
+    let all = s.json("/api/isos").await;
+    assert_eq!((&all[1]["missing"], all[2].get("missing")), (&json!(2048), None), "{all}");
+    for name in ["whole.iso", "cut.iso"] {
+        assert_eq!(s.call("DELETE", &format!("/api/isos/{name}"), None).await.0, StatusCode::NO_CONTENT);
+    }
 
     let mut v = vm(100);
     v["settings"]["iso"] = json!("a.iso");
@@ -463,6 +491,182 @@ async fn several_network_cards() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&body));
 }
 
+/// What is saved whole: only if it is still what was shown, also when it is a task that writes it.
+#[tokio::test]
+async fn what_is_replaced_whole_is_not_put_over_somebody_elses() {
+    let s = Server::new().await;
+    s.task("POST", "/api/vms", Some(vm(100))).await.unwrap();
+    let keep = json!({ "last": 3 });
+    let backups = async |at: &str| s.json("/api/backups").await.pointer(at).cloned().unwrap_or_default();
+    let none = backups("/revisions/none").await;
+    let rule = json!({ "every_hours": 12, "keep": keep });
+    // Of each one: where it is, two things to put, and its revision now.
+    let look = async |path: &str| match path {
+        "/api/backups/policy" => backups("/revisions/policy").await,
+        "/api/backups/trials" => backups("/revisions/trials").await,
+        "/api/vms/100/backups/policy" => match backups("/revisions/own_rules/100").await { Value::Null => none.clone(), v => v },
+        "/api/vms/100/snapshot-rule" | "/api/snapshot-rule" => s.json(path).await["revision"].clone(),
+        _ => unreachable!(),
+    };
+    for (path, one, two) in [
+        ("/api/backups/policy", json!({ "every_hours": 5, "keep": keep, "protect_days": null }), json!({ "every_hours": 6, "keep": keep, "protect_days": null })),
+        // Only the hour at which they begin.
+        ("/api/backups/policy", json!({ "every_hours": 24, "keep": keep, "protect_days": null, "hours": { "from": "22:00" } }), json!({ "every_hours": 24, "keep": keep, "protect_days": null, "hours": { "from": "23:00" } })),
+        ("/api/backups/trials", json!({ "every_days": 5 }), json!({ "every_days": 6 })),
+        ("/api/vms/100/backups/policy", json!({ "rule": { "keep": keep, "protect_days": null } }), json!({ "rule": { "keep": { "last": 4 }, "protect_days": null } })),
+        ("/api/snapshot-rule", rule.clone(), json!({ "every_hours": 24, "keep": keep })),
+        ("/api/vms/100/snapshot-rule", json!({ "rule": rule }), json!({ "rule": null })),
+    ] {
+        let shown = look(path).await.as_str().unwrap_or_else(|| panic!("{path} has no revision")).to_string();
+        let at = format!("{path}?revision={shown}");
+        s.task("PUT", &at, Some(one.clone())).await.unwrap_or_else(|e| panic!("{path}: {e:?}"));
+        let after = look(path).await;
+        assert_ne!(after, json!(shown), "{path}");
+        let why = format!("{:?}", s.task("PUT", &at, Some(two.clone())).await.unwrap_err());
+        assert!(why.contains("Somebody changed this"), "{path}: {why}");
+        assert_eq!(look(path).await, after, "{path}: nothing is done");
+        // Once it was seen, and also without saying anything, as before.
+        s.task("PUT", &format!("{path}?revision={}", after.as_str().unwrap()), Some(two)).await.unwrap_or_else(|e| panic!("{path}: {e:?}"));
+        s.task("PUT", path, Some(one)).await.unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    }
+
+    // How a node should be is written at once, without a task.
+    let shown = async || s.json("/api/setup").await["definition"]["revision"].as_str().unwrap().to_string();
+    let put = async |revision: &str, name: &str| s.call("PUT", &format!("/api/setup/definition?revision={revision}"), Some(json!({ "ntp": [name], "dns": [], "ksm": null }))).await.0;
+    let first = shown().await;
+    assert_eq!(put(&first, "192.0.2.1").await, StatusCode::NO_CONTENT);
+    assert_eq!(put(&first, "192.0.2.2").await, StatusCode::CONFLICT);
+    assert_eq!(s.json("/api/setup").await["definition"]["ntp"], json!(["192.0.2.1"]));
+    assert_eq!(put(&shown().await, "192.0.2.2").await, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn two_people_change_the_same_machine() {
+    let s = Server::new().await;
+    s.task("POST", "/api/vms", Some(vm(100))).await.unwrap();
+    let now = async || s.json("/api/vms/100").await["settings"].clone();
+    let shown = now().await;
+    let with = |of: &Value, change: Value| { let mut b = of.clone(); b.as_object_mut().unwrap().extend(change.as_object().unwrap().clone()); b };
+    let ask = async |seen: &Value, want: Value| {
+        let (status, body) = s.call("PUT", "/api/vms/100", Some(with(&want, json!({ "seen": seen })))).await;
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        // The task has to be done before the next one looks.
+        while status == StatusCode::ACCEPTED && s.json(&format!("/api/tasks/{}", v["task"])).await["state"] == "running" { tokio::time::sleep(Duration::from_millis(20)).await }
+        (status, v)
+    };
+
+    // One changes the memory and a tag; the other, who was shown it as it was, a note and another tag.
+    assert_eq!(ask(&shown, with(&shown, json!({ "memory_mib": 128, "tags": ["a"] }))).await.0, StatusCode::ACCEPTED);
+    let (status, v) = ask(&shown, with(&shown, json!({ "note": "ask Ana", "tags": ["b"] }))).await;
+    assert_eq!((status, v["theirs"].as_array().unwrap().len()), (StatusCode::ACCEPTED, 2), "{v}");
+    let mem = &v["theirs"][0];
+    assert_eq!((&mem["field"], &mem["now"], &mem["by"], &mem["yours"]), (&json!("memory_mib"), &json!(128), &json!("admin"), &json!(true)), "{v}");
+    assert!(mem["at"].as_u64().is_some());
+    let both = now().await;
+    assert_eq!((&both["memory_mib"], &both["note"], &both["tags"]), (&json!(128), &json!("ask Ana"), &json!(["a", "b"])));
+
+    // Both the memory: nothing is saved, not even the rest, and all that is needed to decide comes back.
+    let (status, v) = ask(&shown, with(&shown, json!({ "memory_mib": 256, "cores": 2 }))).await;
+    assert_eq!((status, &now().await), (StatusCode::CONFLICT, &both));
+    let c = &v["clashes"][0];
+    assert_eq!((&c["field"], &c["seen"], &c["theirs"], &c["mine"], &c["by"]), (&json!("memory_mib"), &json!(64), &json!(128), &json!(256), &json!("admin")), "{v}");
+    assert_eq!((&v["now"], &v["joined"]["cores"], &v["joined"]["memory_mib"], v["clashes"].as_array().unwrap().len()), (&both, &json!(2), &json!(128), 1));
+    // What would change is asked for in the same way.
+    assert_eq!(s.call("POST", "/api/vms/100/changes/check", Some(with(&with(&shown, json!({ "cores": 2 })), json!({ "seen": shown })))).await.0, StatusCode::OK);
+    // Mine, once it was seen.
+    assert_eq!(ask(&v["now"], with(&v["joined"], json!({ "memory_mib": 256 }))).await.0, StatusCode::ACCEPTED);
+    let done = now().await;
+    assert_eq!((&done["memory_mib"], &done["cores"], &done["note"]), (&json!(256), &json!(2), &json!("ask Ana")));
+
+    // A word that it does not know is refused, wherever it is, and the network of older clients is understood in both.
+    for b in [with(&done, json!({ "sen": done })), with(&done, json!({ "seen": with(&done, json!({ "x": 1 })) })), with(&done, json!({ "x": 1, "seen": done }))] {
+        assert_eq!(s.call("PUT", "/api/vms/100", Some(b)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let mut old = done.clone();
+    old.as_object_mut().unwrap().remove("networks");
+    old["network"] = json!({ "mode": "none" });
+    assert_eq!(ask(&old, with(&old, json!({ "note": "" }))).await.0, StatusCode::ACCEPTED);
+
+    // Many at once, all having seen the same: between the check and the saving of each there are others, and none is lost.
+    let seen = now().await;
+    let all = futures_util::future::join_all((0..8).map(|i| {
+        let mut want = seen.clone();
+        want["tags"].as_array_mut().unwrap().push(json!(format!("t{i}")));
+        if i == 0 { want["note"] = json!("first") }
+        if i == 1 { want["memory_mib"] = json!(512) }
+        want["seen"] = seen.clone();
+        s.task("PUT", "/api/vms/100", Some(want))
+    })).await;
+    assert!(all.iter().all(Result::is_ok), "{all:?}");
+    let v = now().await;
+    assert_eq!((v["tags"].as_array().unwrap().len(), &v["note"], &v["memory_mib"]), (10, &json!("first"), &json!(512)));
+    // And the same field: only one gets it, and the other is told, before or after its task began.
+    let cores = async |n: u32| {
+        let (status, body) = s.call("PUT", "/api/vms/100", Some(with(&v, json!({ "cores": n, "seen": v })))).await;
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        if status == StatusCode::CONFLICT { return Err(body["error"].as_str().unwrap().to_string()) }
+        loop {
+            let t = s.json(&format!("/api/tasks/{}", body["task"])).await;
+            match t["state"].as_str().unwrap() {
+                "ok" => return Ok(n),
+                "error" => return Err(t["message"].as_str().unwrap().to_string()),
+                _ => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    };
+    let (a, b) = tokio::join!(cores(3), cores(4));
+    let (Ok(won), Err(lost)) = (if a.is_ok() { (a, b) } else { (b, a) }) else { panic!("only one") };
+    assert_eq!((now().await["cores"].as_u64(), lost.as_str()), (Some(won.into()), "Nothing was saved, because somebody else changed the same in the meantime: processor"));
+
+    // Without what was seen, what comes replaces what there is, as it always did.
+    s.task("PUT", "/api/vms/100", Some(shown.clone())).await.unwrap();
+    let v = now().await;
+    assert_eq!((&v["memory_mib"], &v["note"], &v["tags"]), (&shown["memory_mib"], &shown["note"], &shown["tags"]));
+}
+
+#[tokio::test]
+async fn a_change_can_ask_for_the_machine_that_was_seen() {
+    let s = Server::new().await;
+    let rev = async || s.json("/api/vms/100").await["revision"].as_str().unwrap().to_string();
+    s.task("POST", "/api/vms?unique_name=true", Some(vm(100))).await.unwrap();
+    let (first, body) = (rev().await, vm(100)["settings"].clone());
+    let cores = |n: u32| { let mut b = body.clone(); b["cores"] = json!(n); Some(b) };
+    s.task("PUT", &format!("/api/vms/100?revision={first}"), cores(2)).await.unwrap();
+    assert_ne!(rev().await, first);
+
+    let old = |rest: &str| format!("/api/vms/100{rest}?revision={first}");
+    for (method, path, b) in [
+        ("PUT", old(""), cores(3)),
+        ("DELETE", old(""), None),
+        ("POST", old("/disks"), Some(json!({ "size_gib": 1 }))),
+        ("POST", old("/disks/0/resize"), Some(json!({ "size_gib": 5 }))),
+        ("POST", old("/disks/0/move"), Some(json!({ "location": null }))),
+        ("PUT", old("/template"), Some(json!({ "active": true }))),
+        ("PUT", old("/guest"), Some(Value::Null)),
+        ("PUT", old("/security"), Some(json!({ "secure_boot": false, "tpm": false }))),
+    ] {
+        let e = s.task(method, &path, b).await.unwrap_err();
+        assert!(e.contains("in the meantime"), "{method} {path}: {e}");
+    }
+    let v = s.json("/api/vms/100").await;
+    assert_eq!((&v["settings"]["cores"], &v["disks"][0]["size_gib"], &v["template"]), (&json!(2), &json!(1), &json!(false)));
+    // Two at once with the same one: only the first gets it.
+    let path = format!("/api/vms/100?revision={}", rev().await);
+    let (a, b) = tokio::join!(s.task("PUT", &path, cores(3)), s.task("PUT", &path, cores(4)));
+    assert!(a.is_ok() != b.is_ok(), "{a:?} {b:?}");
+    // A name written wrong would otherwise be a check that is not made.
+    assert_eq!(s.call("DELETE", "/api/vms/100?revison=x", None).await.0, StatusCode::BAD_REQUEST);
+
+    assert_eq!(s.call("POST", "/api/vms?unique_name=true", Some(vm(101))).await.0, StatusCode::CONFLICT);
+    let copy = |name: &str| Some(json!({ "name": name }));
+    assert_eq!(s.call("POST", "/api/vms/100/clone?unique_name=true", copy("test")).await.0, StatusCode::CONFLICT);
+    let ask = async || match s.call("POST", "/api/vms/100/clone?unique_name=true", copy("other")).await { (StatusCode::ACCEPTED, _) => 1, (c, _) => { assert_eq!(c, StatusCode::CONFLICT); 0 } };
+    let (a, b) = tokio::join!(ask(), ask());
+    assert_eq!(a + b, 1, "both at once");
+    while s.json("/api/vms").await.as_array().unwrap().len() < 2 { tokio::time::sleep(Duration::from_millis(50)).await }
+    s.task("POST", "/api/vms", Some(vm(103))).await.unwrap();
+}
+
 #[tokio::test]
 async fn templates_and_initial_configuration() {
     let s = Server::new().await;
@@ -497,6 +701,32 @@ async fn templates_and_initial_configuration() {
     assert_eq!(s.json("/api/vms/101").await["guest"], Value::Null);
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn copies_of_a_machine_that_runs() {
+    let s = Server::new().await;
+    s.task("POST", "/api/vms", Some(vm(100))).await.unwrap();
+    let ask = json!({ "name": "web", "count": 2, "start": false });
+    assert!(s.task("POST", "/api/vms/100/copies", Some(ask.clone())).await.unwrap_err().contains("not running"));
+    assert_eq!(s.call("POST", "/api/vms/999/copies", Some(ask.clone())).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(s.call("POST", "/api/vms/100/copies", Some(json!({ "name": "web", "memory": true }))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    s.task("POST", "/api/vms/100/power/start", None).await.unwrap();
+    assert!(s.task("POST", "/api/vms/100/copies", Some(json!({ "name": "web", "count": 21 }))).await.is_err());
+    assert!(s.task("POST", "/api/vms/100/copies/separate", None).await.is_err() && s.task("POST", "/api/vms/100/separate", None).await.is_err());
+    s.task("POST", "/api/vms/100/copies", Some(ask)).await.unwrap();
+    let list = s.json("/api/vms").await;
+    assert_eq!((&list[0]["copies"]["count"], &list[1]["settings"]["name"], &list[2]["settings"]["name"]), (&json!(2), &json!("web-1"), &json!("web-2")));
+    assert_eq!((&list[1]["sharing"]["separate"], &list[1]["apart"]["state"], &list[1]["status"]), (&json!(false), &json!("waiting"), &json!("stopped")));
+    assert_eq!(s.json("/api/vms/100/links").await["copies"], json!([101, 102]));
+    assert_eq!(s.json("/api/vms/101/links").await["original"], 100);
+    assert!(s.task("DELETE", "/api/vms/100", None).await.unwrap_err().contains("copies"), "before saying that it runs");
+    for id in [101, 102] {
+        s.task("DELETE", &format!("/api/vms/{id}"), None).await.unwrap();
+    }
+    assert_eq!(s.json("/api/vms/100/snapshots").await[0]["copies"], 0);
+    s.task("POST", "/api/vms/100/power/stop", None).await.unwrap();
+}
+
 #[tokio::test]
 async fn image_upload_and_import() {
     let s = Server::new().await;
@@ -508,7 +738,7 @@ async fn image_upload_and_import() {
     }
     assert_eq!(s.app.clone().oneshot(put("a.img", vec![7; 1 << 20])).await.unwrap().status(), StatusCode::CREATED);
     assert_eq!(s.app.clone().oneshot(put("a.img", vec![7; 512])).await.unwrap().status(), StatusCode::CONFLICT);
-    assert_eq!(s.json("/api/imports").await, json!([{ "name": "a.img", "size": 1 << 20, "progress": null }]));
+    assert_eq!(s.json("/api/imports").await, json!([{ "name": "a.img", "size": 1 << 20, "progress": null, "end": { "state": "unknown" } }]));
     s.task("POST", "/api/imports/a.img", Some(json!({ "name": "imported", "memory_mib": 64, "bus": "virtio" }))).await.unwrap();
     assert_eq!(s.json("/api/imports").await, json!([]));
     let v = s.json("/api/vms/100").await;

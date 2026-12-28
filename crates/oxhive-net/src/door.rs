@@ -120,6 +120,18 @@ pub struct Seen {
     pub sent: u64,
 }
 
+/// The end that the node has of a cable to one of its switches.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Cable {
+    pub link: String,
+    /// The end in the switch.
+    pub other: String,
+    pub mac: Mac,
+    pub mtu: u32,
+    pub addresses: Vec<Ipv4Addr>,
+    pub cidrs: Vec<Cidr>,
+}
+
 /// A card of a machine in an open network.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Reach {
@@ -269,7 +281,7 @@ impl<H: Host> Engine<H> {
         let _lock = self.door_lock()?;
         // Whoever is out is so from this moment, even if it cannot be written down.
         let saved = write_atomic(&self.door_file(), open);
-        let done = self.settle_door(Some(open.clone()));
+        let done = self.settle_door(Some(open.clone()), true);
         saved?;
         done
     }
@@ -277,16 +289,27 @@ impl<H: Host> Engine<H> {
     /// Puts it as it was last asked, and says how it is.
     pub fn door(&self) -> Result<Status> {
         let _lock = self.door_lock()?;
-        self.settle_door(read_json(&self.door_file())?)
+        self.settle_door(read_json(&self.door_file())?, true)
     }
 
-    fn settle_door(&self, open: Option<Open>) -> Result<Status> {
+    /// Only says how it is, unless it is not as it was asked. Pages ask this every few seconds.
+    pub fn see_door(&self) -> Result<Status> {
+        let _lock = self.door_lock()?;
+        self.settle_door(read_json(&self.door_file())?, false)
+    }
+
+    fn settle_door(&self, open: Option<Open>, again: bool) -> Result<Status> {
         let key = Self::key_at(&self.dir.join(KEY))?;
         let d = self.in_effect()?.map(|s| s.desired).unwrap_or_default();
         let places = places(&d, &self.node);
         let on = open.as_ref().is_some_and(|o| o.on);
         let want = open.as_ref().filter(|o| o.on).map(|o| build(o, &d, &self.node));
-        let (devices, mut problems) = if open.is_some() { self.host.door(want.as_ref())? } else { Default::default() };
+        let left = want.as_ref().filter(|_| !again).and_then(|w| self.host.door_as_left(w));
+        let (devices, mut problems) = match left {
+            Some(l) => l,
+            None if open.is_some() => self.host.door(want.as_ref())?,
+            None => Default::default(),
+        };
         problems.extend(want.iter().flat_map(|w| w.doubts(&d)));
         Ok(Status { on, key, port: open.as_ref().map_or(0, |o| o.port), range: open.map(|o| o.range), cards: reaches(&d, &places), places, devices, problems })
     }
@@ -298,10 +321,7 @@ impl<H: Host> Engine<H> {
 pub fn watch<H: Host + 'static>(engine: std::sync::Arc<Engine<H>>) {
     use std::time::{Duration, Instant};
     std::thread::spawn(move || {
-        let there = || -> BTreeSet<_> {
-            let all = std::fs::read_dir("/sys/class/net").into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned());
-            all.filter(|n| n == LINK || n.starts_with(DOOR_FAR)).collect()
-        };
+        let there = linux::there;
         let mut last = None;
         let mut said = String::new();
         loop {
@@ -333,6 +353,7 @@ pub(crate) mod linux {
     use crate::wg;
     use serde_json::Value;
     use std::path::Path;
+    use std::time::{Duration, Instant};
 
     /// What fits in a packet of 1500 with IPv6 outside.
     const MTU: u32 = 1420;
@@ -341,7 +362,38 @@ pub(crate) mod linux {
         std::fs::read_to_string(format!("/sys/class/net/{link}/{what}")).ok().map(|s| s.trim().to_string())
     }
 
-    fn exists(link: &str) -> bool {
+    /// Our interfaces, of those that there have to be.
+    pub fn there() -> BTreeSet<String> {
+        let all = std::fs::read_dir("/sys/class/net").into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned());
+        all.filter(|n| n == LINK || n.starts_with(DOOR_FAR)).collect()
+    }
+
+    /// How it was left, and when.
+    pub struct Left {
+        want: Door,
+        links: BTreeSet<String>,
+        problems: Vec<String>,
+        at: Instant,
+    }
+
+    impl Left {
+        pub fn now(want: &Door, problems: &[String]) -> Self {
+            Self { want: want.clone(), links: there(), problems: problems.to_vec(), at: Instant::now() }
+        }
+
+        /// Whoever is let in is always looked at, never remembered.
+        pub fn still(&self, want: &Door) -> Option<(Vec<Seen>, Vec<String>)> {
+            if self.want != *want || self.links != there() || self.at.elapsed() > Duration::from_secs(60) {
+                return None;
+            }
+            let (_, port, seen) = wg::devices(LINK).ok()?;
+            let in_there: BTreeSet<_> = seen.iter().map(|s| (s.key, s.address)).collect();
+            let asked = want.devices.iter().map(|d| (d.key, Some(d.address))).collect();
+            (port == want.port && in_there == asked).then(|| (seen, self.problems.clone()))
+        }
+    }
+
+    pub(crate) fn exists(link: &str) -> bool {
         Path::new("/sys/class/net").join(link).exists()
     }
 
@@ -351,24 +403,24 @@ pub(crate) mod linux {
     }
 
     /// Rules of ours that look at the table, and those that are too many.
-    fn directions(wanted: &BTreeSet<String>) -> String {
-        let number = NUMBER.to_string();
+    pub(crate) fn directions(which: u16, wanted: &BTreeSet<String>) -> String {
+        let number = which.to_string();
         let mut missing = wanted.clone();
         let mut batch = String::new();
         for r in list(&["-j", "-N", "-4", "rule", "show"]) {
-            let ours = r["priority"] == NUMBER && r["table"].as_str().map(str::to_string).or_else(|| r["table"].as_u64().map(|n| n.to_string())).as_ref() == Some(&number);
+            let ours = r["priority"] == which && r["table"].as_str().map(str::to_string).or_else(|| r["table"].as_u64().map(|n| n.to_string())).as_ref() == Some(&number);
             let (Some(from), Some(i), true) = (r["src"].as_str(), r["iif"].as_str(), ours) else { continue };
             let mark = r["fwmark"].as_str().map(|m| format!(" fwmark {m}")).unwrap_or_default();
-            let which = format!("from {from}{mark} iif {i}");
-            if !missing.remove(&which) {
-                batch += &format!("rule del pref {number} {which} lookup {number}\n");
+            let rule = format!("from {from}{mark} iif {i}");
+            if !missing.remove(&rule) {
+                batch += &format!("rule del pref {number} {rule} lookup {number}\n");
             }
         }
-        batch + &missing.iter().map(|which| format!("rule add pref {number} {which} lookup {number}\n")).collect::<String>()
+        batch + &missing.iter().map(|rule| format!("rule add pref {number} {rule} lookup {number}\n")).collect::<String>()
     }
 
-    fn ways(want: &[(Cidr, String)]) -> String {
-        let table = NUMBER.to_string();
+    pub(crate) fn ways(which: u16, want: &[(Cidr, String)]) -> String {
+        let table = which.to_string();
         let mut batch = String::new();
         for r in list(&["-j", "-N", "-4", "route", "show", "table", &table]) {
             let (Some(dst), dev) = (r["dst"].as_str(), r["dev"].as_str().unwrap_or_default()) else { continue };
@@ -385,7 +437,7 @@ pub(crate) mod linux {
             own(LINK)?;
             exec("ip", &["-batch", "-"], &format!("link delete dev {LINK}\n"))?;
         }
-        let batch = directions(&BTreeSet::new()) + &ways(&[]) + &format!("route del unreachable default table {NUMBER}\n");
+        let batch = directions(NUMBER, &BTreeSet::new()) + &ways(NUMBER, &[]) + &format!("route del unreachable default table {NUMBER}\n");
         exec("ip", &["-batch", "-"], &batch)?;
         exec("nft", &["-f", "-"], &format!("add table inet {TABLE}\ndelete table inet {TABLE}\n")).map(drop)
     }
@@ -403,20 +455,21 @@ pub(crate) mod linux {
         std::fs::write(format!("/proc/sys/net/ipv4/conf/{link}/{what}"), format!("{value}\n")).map_err(|e| Error::internal(format!("{link}: could not set {what}: {e}")))
     }
 
-    fn settings(link: &str) -> Result<()> {
+    fn settings(link: &str, forwards: bool) -> Result<()> {
         ipv6(link, false)?;
         // Only of these two, whatever the node does with the others.
-        for (what, value) in [("forwarding", 1), ("rp_filter", 1), ("arp_ignore", 1), ("accept_redirects", 0), ("send_redirects", 0), ("accept_source_route", 0)] {
+        for (what, value) in [("forwarding", u8::from(forwards)), ("rp_filter", 1), ("arp_ignore", 1), ("accept_redirects", 0), ("send_redirects", 0), ("accept_source_route", 0)] {
             set(link, what, value)?;
         }
         Ok(())
     }
 
-    fn connect(p: &Place) -> Result<()> {
+    /// Its routes go to the table `which`.
+    pub(crate) fn connect(p: &Cable, which: u16, forwards: bool) -> Result<()> {
         let link = &p.link;
-        settings(link)?;
+        settings(link, forwards)?;
         // The end in the switch, where the node must not have an address that nobody asked for.
-        ipv6(&format!("{DOOR}{}", p.network), false)?;
+        ipv6(&p.other, false)?;
         let mut batch = String::new();
         // Even the same one again would make it forget where the machines are.
         if of(link, "address") != Some(p.mac.to_string()) {
@@ -426,13 +479,14 @@ pub(crate) mod linux {
             batch += &format!("link set dev {link} mtu {}\n", p.mtu);
         }
         for a in list(&["-j", "-4", "addr", "show", "dev", link]).iter().flat_map(|l| l["addr_info"].as_array().into_iter().flatten()) {
-            if let Some(ip) = a["local"].as_str().filter(|ip| *ip != p.address.to_string()) {
+            if let Some(ip) = a["local"].as_str().filter(|ip| !p.addresses.iter().any(|a| a.to_string() == *ip)) {
                 batch += &format!("addr del {ip}/{} dev {link}\n", a["prefixlen"]);
             }
         }
         // By number, since not every system has a name for it: only of this cable (link).
-        batch += &format!("addr replace {}/32 dev {link} scope 253 noprefixroute\nlink set dev {link} up\n", p.address);
-        batch.extend(p.cidrs.iter().map(|c| format!("route replace {c} dev {link} table {NUMBER}\n")));
+        batch.extend(p.addresses.iter().map(|a| format!("addr replace {a}/32 dev {link} scope 253 noprefixroute\n")));
+        batch += &format!("link set dev {link} up\n");
+        batch.extend(p.cidrs.iter().map(|c| format!("route replace {c} dev {link} table {which}\n")));
         exec("ip", &["-batch", "-"], &batch).map(drop)
     }
 
@@ -458,7 +512,7 @@ pub(crate) mod linux {
             exec("ip", &["-batch", "-"], &format!("link add name {LINK} type wireguard\n"))?;
         }
         exec("ip", &["-batch", "-"], &format!("link set dev {LINK} alias {ALIAS}\nlink set dev {LINK} mtu {MTU}\n"))?;
-        settings(LINK)?;
+        settings(LINK, true)?;
         let mut problems = Vec::new();
         let (there, gone): (Vec<_>, Vec<_>) = w.places.iter().partition(|p| exists(&p.link));
         problems.extend(gone.iter().map(|p| format!("Network {} is not working on this node; look at it in Networks", p.network)));
@@ -468,9 +522,10 @@ pub(crate) mod linux {
         // lead back to that machine. They do not, so what leaves from that address looks here as well.
         looks.extend(there.iter().map(|p| format!("from {} iif lo", p.address)));
         looks.insert(format!("from all fwmark {NUMBER:#x} iif lo"));
-        exec("ip", &["-batch", "-"], &(ways(&routes) + &directions(&looks)))?;
+        exec("ip", &["-batch", "-"], &(ways(NUMBER, &routes) + &directions(NUMBER, &looks)))?;
         for p in there {
-            problems.extend(connect(p).err().map(|e| format!("Remote access does not reach {}: {e}", p.network)));
+            let cable = Cable { link: p.link.clone(), other: format!("{DOOR}{}", p.network), mac: p.mac, mtu: p.mtu, addresses: vec![p.address], cidrs: p.cidrs.clone() };
+            problems.extend(connect(&cable, NUMBER, true).err().map(|e| format!("Remote access does not reach {}: {e}", p.network)));
         }
         let (private, public) = crate::engine::read_key(key)?;
         let (now, port, known) = wg::devices(LINK)?;

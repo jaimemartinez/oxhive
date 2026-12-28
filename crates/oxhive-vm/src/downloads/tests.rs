@@ -1,5 +1,5 @@
 use super::*;
-use super::net::place;
+use super::net::{encrypted, place};
 use crate::api;
 use crate::auth::{Auth, random_hex};
 use crate::modules::Modules;
@@ -315,6 +315,46 @@ async fn an_answer_without_an_end_is_not_taken_for_whole() {
 }
 
 #[tokio::test]
+async fn a_disk_cut_short_is_kept_only_if_it_is_what_was_published() {
+    let lab = Lab::new().await;
+    // A qcow2 of one cluster: the header, the tables, and what they name.
+    let mut disk = vec![0u8; 6 << 16];
+    disk[..8].copy_from_slice(b"QFI\xfb\0\0\0\x02");
+    disk[20..24].copy_from_slice(&16u32.to_be_bytes());
+    disk[24..32].copy_from_slice(&(1u64 << 30).to_be_bytes());
+    disk[36..40].copy_from_slice(&2u32.to_be_bytes());
+    disk[40..48].copy_from_slice(&(3u64 << 16).to_be_bytes());
+    disk[48..56].copy_from_slice(&(1u64 << 16).to_be_bytes());
+    disk[56..60].copy_from_slice(&1u32.to_be_bytes());
+    disk[1 << 16..(1 << 16) + 8].copy_from_slice(&(2u64 << 16).to_be_bytes());
+    disk[3 << 16..(3 << 16) + 8].copy_from_slice(&((1u64 << 63) | (4 << 16)).to_be_bytes());
+    disk[4 << 16..(4 << 16) + 8].copy_from_slice(&((1u64 << 63) | (5 << 16)).to_be_bytes());
+    let cut = disk[..disk.len() - 4096].to_vec();
+    let (whole, short) = (disk.clone(), cut.clone());
+    let site = Site::new(Arc::new(move |_, path, from| part(if path == "/whole.qcow2" { &whole } else { &short }, from, usize::MAX))).await;
+    for (name, body) in [("whole.qcow2", &disk), ("short.qcow2", &cut)] {
+        lab.begin(json!({ "url": site.url(&format!("/{name}")), "name": name, "sum": sum_of(body) })).await;
+        lab.until(name, "ready").await;
+    }
+    // The same two, when nobody knows their sum.
+    let m = &lab.manager;
+    let mut ends = vec![];
+    for (name, from) in [("whole2.qcow2", "whole.qcow2"), ("short2.qcow2", "short.qcow2")] {
+        std::fs::copy(m.import_dir().join(from), partial(m, name)).unwrap();
+        m.downloads.change(|b| {
+            let mut i = b.items[from].clone();
+            (i.sum, i.step) = (None, Step::Downloading);
+            b.items.insert(name.into(), i);
+            Ok(())
+        }).unwrap();
+        ends.push(m.finish_image(name, &Arc::default()).await.map_err(Fail::text));
+    }
+    assert!(ends[0].is_ok(), "{ends:?}");
+    assert!(ends[1].as_ref().unwrap_err().starts_with("It was not kept: ") && ends[1].as_ref().unwrap_err().contains("4 KiB"), "{ends:?}");
+    assert!(m.import_dir().join("whole2.qcow2").exists() && !m.import_dir().join("short2.qcow2").exists() && !partial(m, "short2.qcow2").exists());
+}
+
+#[tokio::test]
 async fn cancelling_leaves_nothing() {
     let body = disc(200_000, 6);
     let site = Site::new(Arc::new(move |_, _, from| Reply { hang: true, ..part(&body, from, 100_000) })).await;
@@ -385,6 +425,17 @@ async fn a_redirect_is_looked_at_like_the_first_address() {
     let e = client.get(&url, &limits, &[]).await.err().unwrap();
     assert!(matches!(&e, Fail::Itself(p) if *p == place(&Url::parse(&inner.url("/")).unwrap())), "{e:?}");
     assert_eq!(inner.asked.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn an_address_without_encryption_is_tried_with_it_first() {
+    let better = |from: &str, to: &str| encrypted(&Url::parse(from).unwrap(), &Url::parse(to).unwrap()).map(String::from);
+    assert_eq!(better("https://a.example/x.iso", "http://b.example/y.iso?z=1").as_deref(), Some("https://b.example/y.iso?z=1"));
+    assert_eq!(better("https://a.example/x.iso", "http://b.example:80/y.iso").as_deref(), Some("https://b.example/y.iso"));
+    // Whoever wrote it without encryption gets it so, and on a port of its own there may be nothing else.
+    for (from, to) in [("http://a.example/x.iso", "http://a.example/y.iso"), ("https://a.example/x.iso", "http://a.example:8080/y.iso"), ("https://a.example/x.iso", "https://a.example/y.iso")] {
+        assert_eq!(better(from, to), None, "{from} {to}");
+    }
 }
 
 #[test]

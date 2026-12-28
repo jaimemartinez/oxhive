@@ -1,8 +1,8 @@
 //! Works on a repository without Oxhive, for the day everything else is gone.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
-use oxhive_backup::{Confirmed, Cost, RecoveryKey, Repo, Secret, Selection};
+use oxhive_backup::{Confirmed, Cost, RecoveryKey, Repo, Report, Secret, Selection};
 use std::fs::File;
 use std::io::{IsTerminal, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -64,12 +64,22 @@ enum Command {
     Config { id: String },
     /// Read a backup again and check every checksum
     Verify { id: String },
+    /// Put back what a backup lacks from another repository that still has it, and read it again
+    Repair {
+        id: String,
+        /// Folder of the other repository
+        #[arg(long)]
+        from: PathBuf,
+        /// File with the passphrase or the recovery key of the other repository
+        #[arg(long)]
+        from_key_file: Option<PathBuf>,
+    },
     /// Write a disk to a new raw image
     Extract { id: String, disk: String, output: PathBuf },
     /// Forbid deleting a backup for some days from now. It can be extended, never shortened
     Protect {
         id: String,
-        #[arg(value_parser = clap::value_parser!(u32).range(1..=3653))]
+        #[arg(value_parser = clap::value_parser!(u32).range(1..=i64::from(oxhive_backup::LONGEST_DAYS)))]
         days: u32,
     },
     /// Delete a backup, unless it is protected or in use
@@ -95,6 +105,15 @@ fn keep(key: RecoveryKey, file: Option<&Path>, repo: &Path) -> Result<Confirmed>
         std::io::stdin().read_line(&mut typed)?;
     }
     key.confirm(&typed).context("nothing has been changed")
+}
+
+fn say(r: &Report) -> Result<()> {
+    for d in &r.damage {
+        eprintln!("{} is damaged at byte {}", d.disk, d.offset);
+    }
+    ensure!(r.damage.is_empty(), "the backup is damaged");
+    println!("Every checksum is correct");
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -164,14 +183,23 @@ fn main() -> Result<()> {
         }
         Command::Config { id } => println!("{}", serde_json::to_string_pretty(&repo.get(&id)?.meta.config)?),
         Command::Verify { id } => {
-            let r = repo.verify(&id, &mut |_| Ok(()))?;
-            for d in &r.damage {
-                eprintln!("{} is damaged at byte {}", d.disk, d.offset);
+            say(&repo.verify(&id, &mut |_| Ok(()))?)?;
+        }
+        Command::Repair { id, from, from_key_file } => {
+            let secret = from_key_file.map(|f| Secret::from_file(&f, &[dir, &from])).transpose()?;
+            let other = Repo::open_existing(&from, secret.as_ref()).context("cannot use the other repository")?;
+            // First, so that what is damaged is set aside.
+            let mut found = repo.verify(&id, &mut |_| Ok(()))?;
+            if !found.damage.is_empty() {
+                let back = repo.repair_from(&id, &other, &mut || Ok(()))?;
+                println!("Pieces put back: {}", back.len());
+                found = repo.verify_repaired(&id, &found, &mut |_| Ok(()))?;
+                let again = repo.lost_again(&back)?;
+                if again > 0 {
+                    println!("Of those, damaged again when they were read: {again}. Do not trust that drive");
+                }
             }
-            if !r.damage.is_empty() {
-                bail!("the backup is damaged");
-            }
-            println!("Every checksum is correct");
+            say(&found)?;
         }
         Command::Extract { id, disk, output } => {
             let b = repo.get(&id)?;

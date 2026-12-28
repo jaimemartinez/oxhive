@@ -1,6 +1,6 @@
 // Audit: who did what, when, from where and with what result.
 
-import { api, btn, date, h, icon, plural, select, state } from "./lib.js";
+import { api, btn, date, h, icon, plural, redraw, select, state } from "./lib.js";
 import { showMenu, table } from "./widgets.js";
 
 const RESULT = { ok: ["running", "Done"], refused: ["warn", "Refused"], failed: ["failed", "Failed"], running: ["busy", "In progress"], unknown: ["unknown", "Unknown"] };
@@ -95,7 +95,7 @@ export function auditPage(S) {
       ...(failing ? [`The log cannot be written: ${failing}. Until it can, nothing can be deleted and no permission changed; the rest works without a record.`,
         "It goes on by itself once there is room or the errors pass. If its drive stopped answering it does not: on the node, stop what uses that drive, unmount it, check it and mount it again. If it is the drive of the system, restart the node."] : []),
       ...(checked && !checked.sound ? r.problems.slice(0, 10).map((p) => `${p}.`) : [])];
-    if (notes.dataset.key !== warnings.join("\n")) { notes.dataset.key = warnings.join("\n"); notes.replaceChildren(...warnings.map((w) => h("li", {}, w))); }
+    if (notes.dataset.key !== warnings.join("\n")) { notes.dataset.key = warnings.join("\n"); redraw(notes, warnings.map((w) => h("li", {}, w))); }
   }
   async function check() {
     checked = await api(`${S.base}/audit/verify`);

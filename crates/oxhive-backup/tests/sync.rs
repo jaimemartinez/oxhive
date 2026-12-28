@@ -105,17 +105,21 @@ fn can_be_interrupted_at_every_step() {
 }
 
 #[test]
-fn goes_on_from_where_it_was() {
+fn what_a_copy_left_halfway_is_written_again() {
     let data = noise(4, 42);
-    pairs("resume", |_, a, _, b| {
+    pairs("resume", |_, a, db, b| {
         save(&a, &data);
         let what = Selection { decrypt: true, ..Default::default() };
         let mut stop = |s: Step| -> Result<()> { if s.done >= 3 * CHUNK as u64 { bail!("interrupted") } else { Ok(()) } };
         assert!(a.sync(&b, &what, &mut stop).is_err());
         assert!(b.list().unwrap().0.is_empty());
         let s = sync(&a, &b);
-        assert!(s.added > 0 && s.added < CHUNK as u64 * 3 / 2, "three chunks were already there: {}", s.added);
+        assert!(s.added > data.len() as u64, "what was left halfway is not trusted: {}", s.added);
         assert_eq!(b.read_all(&s.copied[0].disks[0]).unwrap(), data);
+        // Neither what has the right name and rubbish inside, if no backup answers for it.
+        b.delete(&s.copied[0].id).unwrap();
+        db.chunks().iter().for_each(|p| fs::write(p, b"").unwrap());
+        assert_eq!(b.read_all(&sync(&a, &b).copied[0].disks[0]).unwrap(), data);
     });
 }
 
@@ -162,6 +166,164 @@ fn repairs_the_damage_in_the_destination() {
         assert_eq!((good.len(), bad.len()), (1, 0));
         assert_eq!(b.read_all(&good[0].backup.disks[0]).unwrap(), data);
     });
+}
+
+fn repair(r: &Repo, id: &str, from: &Repo) -> (usize, usize) {
+    let found = r.verify(id, &mut |_| Ok(())).unwrap();
+    assert!(!found.damage.is_empty());
+    let back = r.repair_from(id, from, &mut || Ok(())).unwrap();
+    let left = r.verify_repaired(id, &found, &mut |_| Ok(())).unwrap().damage.len();
+    assert_eq!(r.lost_again(&back).unwrap(), 0);
+    (back.len(), left)
+}
+
+fn large(p: &PathBuf) -> bool {
+    fs::metadata(p).unwrap().len() > 1 << 19
+}
+
+/// The other way round: what the first one lost comes back from the copy, whatever it was.
+#[test]
+fn a_damaged_backup_is_repaired_from_its_copy() {
+    let mut data = noise(4, 46);
+    data[CHUNK..2 * CHUNK].fill(0);
+    data.extend_from_slice(&[7; 1234]);
+    pairs("back", |da, a, _, b| {
+        let first = save(&a, &data);
+        sync(&a, &b);
+        // Three pieces, the short one at the end, and the list of them.
+        assert_eq!(da.chunks().len(), 5);
+        for p in da.chunks() {
+            flip(&p, 100);
+            assert_eq!(repair(&a, &first.id, &b), (1, 0));
+            fs::remove_file(&p).unwrap();
+            assert_eq!(repair(&a, &first.id, &b), (1, 0));
+        }
+        da.chunks().iter().for_each(|p| flip(p, 100));
+        // With the list lost only that is seen at first, and the rest is lost as well.
+        assert!(a.repair_from(&first.id, &b, &mut || Ok(())).unwrap().is_empty(), "nobody said yet that they are damaged");
+        while verify(&a, &first.id) > 0 {
+            assert!(!a.repair_from(&first.id, &b, &mut || Ok(())).unwrap().is_empty());
+        }
+        assert_eq!(a.read_all(&first.disks[0]).unwrap(), data);
+        assert_eq!(a.list().unwrap().0[0].verified.as_ref().map(|v| v.damaged), Some(0));
+    });
+}
+
+/// One that was not copied yet is repaired with what it shares with one that was.
+#[test]
+fn what_the_copy_does_not_have_stays_damaged() {
+    let data = noise(3, 47);
+    pairs("part", |da, a, db, b| {
+        save(&a, &data);
+        sync(&a, &b);
+        let shared: Vec<_> = da.chunks().into_iter().filter(large).collect();
+        let mut next = data.clone();
+        next[2 * CHUNK..].copy_from_slice(&noise(1, 48));
+        let second = save(&a, &next);
+        let own: Vec<_> = da.chunks().into_iter().filter(|p| large(p) && !shared.contains(p)).collect();
+        assert_eq!((shared.len(), own.len()), (3, 1));
+        shared.iter().for_each(|p| flip(p, 9));
+        assert_eq!(repair(&a, &second.id, &b), (2, 0));
+        flip(&own[0], 9);
+        assert_eq!(repair(&a, &second.id, &b), (0, 1));
+        // What is damaged there too is never taken.
+        db.chunks().iter().filter(|p| large(p)).for_each(|p| flip(p, 9));
+        shared.iter().filter(|p| p.exists()).for_each(|p| flip(p, 9));
+        assert_eq!(repair(&a, &second.id, &b), (0, 3));
+    });
+}
+
+/// It may have changed since: only what is the same serves.
+#[test]
+fn a_damaged_backup_is_repaired_from_the_disk() {
+    let mut data = noise(3, 49);
+    data.extend_from_slice(&[7; 1234]);
+    let dir = Dir::new("from-disk");
+    let r = Repo::open(&dir.0).unwrap();
+    let b = save(&r, &data);
+    let index = serde_json::to_value(&b.disks[0]).unwrap()["index"][0].as_str().unwrap().to_string();
+    dir.chunks().iter().filter(|p| !p.ends_with(&index)).for_each(|p| flip(p, 9));
+    let found = r.verify(&b.id, &mut |_| Ok(())).unwrap();
+    assert_eq!(found.damage.len(), 4);
+    let mut now = data.clone();
+    now[CHUNK + 5] ^= 1;
+    let mut read = |name: &str, at: u64, buf: &mut [u8]| {
+        assert_eq!(name, "disk-0");
+        buf.copy_from_slice(&now[at as usize..at as usize + buf.len()]);
+        Ok(true)
+    };
+    assert_eq!(r.repair_with(&b.id, &mut read).unwrap().len(), 3);
+    let left = r.verify_repaired(&b.id, &found, &mut |_| Ok(())).unwrap();
+    assert_eq!(left.damage.iter().map(|d| d.offset).collect::<Vec<_>>(), [CHUNK as u64]);
+    assert!(r.repair_with(&b.id, &mut |_, _, _| Ok(false)).unwrap().is_empty());
+}
+
+/// A drive that writes badly spoils what is put back as well.
+#[test]
+fn what_is_put_back_and_damaged_again_is_not_good() {
+    let data = noise(2, 50);
+    let dir = Dir::new("again");
+    let r = Repo::open(&dir.0).unwrap();
+    let b = save(&r, &data);
+    let pieces: Vec<_> = dir.chunks().into_iter().filter(large).collect();
+    pieces.iter().for_each(|p| flip(p, 9));
+    let found = r.verify(&b.id, &mut |_| Ok(())).unwrap();
+    let back = r.repair_with(&b.id, &mut |_, at, buf| { buf.copy_from_slice(&data[at as usize..at as usize + buf.len()]); Ok(true) }).unwrap();
+    flip(&pieces[0], 9);
+    assert_eq!(r.verify_repaired(&b.id, &found, &mut |_| Ok(())).unwrap().damage.len(), 1);
+    assert_eq!((back.len(), r.lost_again(&back).unwrap()), (2, 1));
+    assert_eq!(r.list().unwrap().0[0].verified.as_ref().map(|v| v.damaged), Some(1));
+}
+
+/// Whoever restores it meanwhile gets it whole or is told, and never something else.
+#[test]
+fn it_can_be_restored_and_deleted_while_it_is_repaired() {
+    let data = noise(3, 51);
+    let dir = Dir::new("meanwhile");
+    let (r, other) = (Repo::open(&dir.0).unwrap(), Repo::open(&dir.0).unwrap());
+    let b = save(&r, &data);
+    let spoil = || dir.chunks().iter().filter(|p| large(p)).for_each(|p| flip(p, 9));
+    let fill = |at: u64, buf: &mut [u8]| buf.copy_from_slice(&data[at as usize..at as usize + buf.len()]);
+    let get = || match other.read_all(&b.disks[0]) {
+        Ok(got) => assert!(got == data, "it is not what was saved"),
+        Err(e) => assert!(format!("{e:#}").contains("is damaged at"), "{e:#}"),
+    };
+    for _ in 0..3 {
+        spoil();
+        let found = r.verify(&b.id, &mut |_| Ok(())).unwrap();
+        assert_eq!(found.damage.len(), 3);
+        std::thread::scope(|s| {
+            let restoring = s.spawn(|| (0..8).for_each(|_| get()));
+            r.repair_with(&b.id, &mut |_, at, buf| { get(); fill(at, buf); Ok(true) }).unwrap();
+            restoring.join().unwrap();
+        });
+        assert_eq!(r.verify_repaired(&b.id, &found, &mut |_| Ok(())).unwrap().damage.len(), 0);
+        assert!(other.read_all(&b.disks[0]).unwrap() == data);
+    }
+
+    // Deleted halfway: the space waits, and nothing is left of it.
+    spoil();
+    let found = r.verify(&b.id, &mut |_| Ok(())).unwrap();
+    r.repair_with(&b.id, &mut |_, at, buf| {
+        if at == 0 {
+            other.delete(&b.id).unwrap();
+            assert_eq!(other.clean().unwrap(), None);
+        }
+        fill(at, buf);
+        Ok(true)
+    })
+    .unwrap();
+    assert!(r.verify_repaired(&b.id, &found, &mut |_| Ok(())).is_err());
+    cleaned(&r);
+    let left = |d: &str| fs::read_dir(dir.0.join(d)).unwrap().count();
+    assert_eq!((dir.chunks().len(), left("verified"), left("backups")), (0, 0, 0));
+
+    // And while it is only read.
+    let b = save(&r, &data);
+    let mut gone = false;
+    let e = r.verify(&b.id, &mut |_| { if !std::mem::replace(&mut gone, true) { other.delete(&b.id)?; } Ok(()) }).err().unwrap();
+    assert!(e.to_string().contains("was deleted while it was read"), "{e:#}");
+    assert_eq!(left("verified"), 0);
 }
 
 #[test]

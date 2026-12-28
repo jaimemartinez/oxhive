@@ -2,6 +2,7 @@
 
 import { api, ask, attempt, btn, date, h, mib, openDialog, run, select } from "./lib.js";
 import { reached } from "./nodes.js";
+import { saveSettings, withSeen } from "./together.js";
 import { can } from "./users.js";
 import { isWindows } from "./guest-tools.js";
 import { ownBackups } from "./backups.js";
@@ -23,10 +24,10 @@ export function changePlan(vm, read) {
     const mine = ++turn;
     if (old || !form.checkValidity()) return;
     try {
-      const { changes } = await api(`${vm.url}/changes/check`, { method: "POST", body: read(new FormData(form)) });
+      const { changes, cut_off } = await api(`${vm.url}/changes/check`, { method: "POST", body: withSeen(vm, read(new FormData(form)), true) });
       if (mine !== turn) return;
       const wait = changes.filter((c) => !c.now);
-      el.replaceChildren(...[list("Now", changes.filter((c) => c.now)), list("From its next start", wait), wait.length > 0 && h("p", { class: "muted" }, "It has to be shut down and started from here. Restarting from inside its system is not enough.")].filter(Boolean));
+      el.replaceChildren(...[cut_off && h("ul", { class: "notes" }, h("li", { class: "bad" }, `This node cannot tell the cluster now: ${cut_off}. The tags that you take off stop giving access here at once. If this node fails before the cluster knows, they give it on the node that starts the machine, until this one is back.`)), list("Now", changes.filter((c) => c.now)), list("From its next start", wait), wait.length > 0 && h("p", { class: "muted" }, "It has to be shut down and started from here. Restarting from inside its system is not enough.")].filter(Boolean));
     } catch (e) {
       if (mine !== turn) return;
       // A node with an older version changes nothing while the machine runs.
@@ -42,7 +43,7 @@ export function changePlan(vm, read) {
       look(form);
     },
     async save(settings) {
-      try { await run(`${vm.url}?at=${old ? "next-start" : "now"}`, { method: "PUT", body: settings }); } catch (e) {
+      try { await saveSettings(vm, settings, { at: old ? "next-start" : "now" }); } catch (e) {
         if (!e.message.startsWith("Not changed: ")) throw e;
         // The rest is done, and this form does not know: saved again, it would add its new cards twice.
         openDialog("Not everything changed", h("p", {}, e.message), "Close", async () => {}, { only: true });
@@ -103,7 +104,7 @@ export function changeBus(vm, i) {
     h("p", {}, "Almost any system starts from SATA without more drivers, but it is slower, and the disk is only detached with the machine off."),
     !win && h("p", {}, "A Linux that calls its disks /dev/vda in its settings has to find them by their UUID.")]
     : [h("p", {}, "VirtIO is faster, but the system inside needs its driver from the moment it starts."),
-      ...(win ? [h("div", { class: "line" }, h("p", {}, "Not tried yet with a real Windows: have a backup first. ", last ? `The last one is from ${date(last.created)}.` : "It has none on this node."),
+      ...(win ? [h("div", { class: "line" }, h("p", {}, "Tried with one Windows Server 2025, and not with the others: have a backup first. ", last ? `The last one is from ${date(last.created)}.` : "It has none on this node."),
         // It has to end before the disk can change.
         !vm.backup && btn("Back up now", () => { dlg.close(); save.run(); }, "plain", { why: save.why })),
         h("p", {}, "Windows stops with INACCESSIBLE_BOOT_DEVICE if it never started with a VirtIO disk before. First:"),

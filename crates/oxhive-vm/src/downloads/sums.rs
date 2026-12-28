@@ -13,7 +13,7 @@ use url::Url;
 
 const MAX: usize = 1 << 20;
 /// How they are usually called. `*` is the name of the image.
-const USUAL: [&str; 10] = ["SHA256SUMS", "*.sha256", "*.sha256sum", "sha256sums.txt", "sha256sum.txt", "SHA256SUM", "CHECKSUM", "*.CHECKSUM", "SHA512SUMS", "*.sha512"];
+const USUAL: [&str; 13] = ["SHA256SUMS", "SHA256SUMS.txt", "*.sha256", "*.SHA256", "*.SHA256SUM", "*.sha256sum", "sha256sums.txt", "sha256sum.txt", "SHA256SUM", "CHECKSUM", "*.CHECKSUM", "SHA512SUMS", "*.sha512"];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "sum", rename_all = "lowercase")]

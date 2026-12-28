@@ -1,3 +1,8 @@
+#[cfg(not(test))]
+#[macro_use]
+#[path = "../../oxhive-supervisor/src/shared/say.rs"]
+mod say;
+
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use oxhive_far::{Address, Far, Keys, May, code, tls};

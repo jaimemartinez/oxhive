@@ -3,17 +3,66 @@
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// What `h` was told of each node, for `redraw`: what it does, and the value it began with.
+const told = new WeakMap();
+const given = (el) => told.get(el) ?? (told.set(el, { does: {} }), told.get(el));
+function hear(el, type, does) {
+  const all = given(el).does;
+  if (!(type in all)) el.addEventListener(type, (e) => all[type]?.call(el, e));
+  all[type] = does;
+}
+
 export function h(tag, props = {}, ...children) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(props)) {
     if (v === undefined || v === null || v === false) continue;
-    if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    if (k.startsWith("on")) hear(el, k.slice(2), v);
     else if (k === "class") el.className = v;
-    else if (k === "value") el.value = v;
+    else if (k === "value") { el.value = v; given(el).value = v; }
     else el.setAttribute(k, v === true ? "" : v);
   }
   el.append(...children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false));
   return el;
+}
+
+/**
+ * Puts `next` in `el`, and leaves there what is already the same: a button that is replaced while somebody presses it loses the click,
+ * a field what was typed, and a text what was selected. What stays does from then on what the new one would do.
+ *
+ * The rows of a list say whose they are with `data-key`, so that the button of one does not become that of another under the finger.
+ * What a button does is given to `h`, and it does not use other nodes made in the same drawing: they may not be those of the page.
+ */
+export function redraw(el, next) {
+  next = next.flat(Infinity).filter((n) => n !== null && n !== undefined && n !== false && n !== "").map((n) => (n.nodeType ? n : document.createTextNode(n)));
+  const old = [...el.childNodes], left = new Set(old.filter((o) => !next.includes(o)));
+  const all = next.map((n, i) => {
+    if (old.includes(n)) return n;
+    // Where one more came, or one went, what is the same as before is known by saying the same.
+    const key = keyOf(n), o = key === undefined && old.length === next.length ? old[i] : first(left, (x) => (key === undefined ? x.isEqualNode(n) : keyOf(x) === key));
+    if (!left.has(o) || !follow(o, n)) return n;
+    left.delete(o);
+    return o;
+  });
+  for (const o of left) o.remove();
+  all.forEach((n, i) => { if (el.childNodes[i] !== n) el.insertBefore(n, el.childNodes[i] ?? null); });
+}
+
+const keyOf = (n) => n.dataset?.key;
+/** The rows of a long list are nearly always in the order of before, so it is found at once. */
+function first(all, is) { for (const x of all) if (is(x)) return x; }
+
+/** Whether `o` can stay as what `n` is, and then it is made so. A button that says something else is another, and a link that goes elsewhere. */
+function follow(o, n) {
+  if (o.nodeName !== n.nodeName || keyOf(o) !== keyOf(n)) return false;
+  if (o.nodeType === 3) { if (o.data !== n.data) o.data = n.data; return true; }
+  if (o.nodeName === "A" && o.getAttribute("href") !== n.getAttribute("href")) return false;
+  if (["BUTTON", "INPUT", "SELECT", "TEXTAREA"].includes(o.nodeName) && !(o.isEqualNode(n) && given(o).value === given(n).value)) return false;
+  for (const { name } of [...o.attributes]) if (!n.hasAttribute(name) && !(name === "open" && o.nodeName === "DETAILS")) o.removeAttribute(name);
+  for (const { name, value } of [...n.attributes]) if (o.getAttribute(name) !== value) { if (name === "style") o.style.cssText = value; else o.setAttribute(name, value); }
+  const does = told.get(n)?.does ?? {}, did = told.get(o)?.does ?? {};
+  for (const type of new Set([...Object.keys(did), ...Object.keys(does)])) hear(o, type, does[type]);
+  redraw(o, [...n.childNodes]);
+  return true;
 }
 
 export function svg(tag, attrs, ...children) {
@@ -143,20 +192,25 @@ export async function api(path, { method = "GET", body, signal } = {}) {
   return JSON.parse(text);
 }
 
-/** Starts an operation and waits for its task to finish. Throws if it fails. */
+/** Starts an operation and waits for its task to finish, if it is not one that is done at once. Throws if it fails. */
 export async function run(path, options) {
   // The task is on the node that does it.
   const at = /^\/at\/[^/]+/.exec(path)?.[0] ?? "";
   try {
-    const { task: id } = await api(path, options);
+    const answer = await api(path, options);
     onChange();
-    for (;;) {
-      const t = await api(`${at}/tasks/${id}`);
-      if (t.state === "ok") return;
-      if (t.state === "error") throw new Error(t.message);
-      await sleep(300);
-    }
+    if (answer?.task !== undefined) await ended(at, answer.task);
+    return answer;
   } finally { onChange(); }
+}
+/** Waits for the end of a task of that node. Throws if it failed. */
+export async function ended(at, id) {
+  for (;;) {
+    const t = await api(`${at}/tasks/${id}`);
+    if (t.state === "ok") return;
+    if (t.state === "error") throw new Error(t.message);
+    await sleep(300);
+  }
 }
 
 // ---- Messages ----
@@ -168,6 +222,11 @@ export function fail(e) {
   box.append(el);
   setTimeout(() => el.remove(), 12000);
 }
+/** Of something that went well and has to be known. It stays until it is read. */
+export const tell = (text) => {
+  const el = h("div", { class: "alert told", role: "status" }, h("span", { class: "grow" }, text), btn("Close", () => el.remove(), "plain"));
+  document.getElementById("alerts").append(el);
+};
 export const attempt = (promise) => promise.catch(fail);
 
 // ---- Formatting ----

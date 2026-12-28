@@ -1,7 +1,9 @@
 // Capacity: when something will run out, what is wasted, what if, and what each machine costs.
 // Nothing is done from here without showing first what will be done.
 
-import { api, attempt, btn, bytes, date, field, h, mib, openDialog, plural, run, select, state, svg } from "./lib.js";
+import { api, attempt, btn, bytes, date, field, h, mib, openDialog, plural, redraw, run, select, state, svg } from "./lib.js";
+import { unlessChanged } from "./together.js";
+import { inFront, saveSettings } from "./together.js";
 import { everywhere } from "./users.js";
 import { meter, showMenu, table } from "./widgets.js";
 
@@ -9,10 +11,10 @@ const day = (n) => new Date(n * 864e5).toLocaleDateString("en", { dateStyle: "me
 const enc = encodeURIComponent;
 const NONE = "There is no news from the module that gives this";
 
-/** Never fails: without the module there is simply no advice. */
-export async function loadAdvice(N) {
+/** Never fails: without the module there is simply no advice. With `fresh` it looks again before answering. */
+export async function loadAdvice(N, fresh = false) {
   try {
-    const a = await api(`${N.base}/advice`);
+    const a = await api(`${N.base}/advice${fresh ? "?fresh=true" : ""}`);
     const d = a?.data;
     if (a?.state === "ok" && !["advice", "resources", "unknown", "dismissed", "problems"].every((k) => Array.isArray(d?.[k]))) throw new Error("its answer is not understood");
     N.advice = a;
@@ -60,8 +62,8 @@ const DO = {
       on && h("p", { class: "muted" }, "Whoever uses it is cut off for a moment. The server does it all: this page can be closed. To go back, change it again."),
     ], on ? "Restart and change" : "Change", async (f) => {
       // Somebody may have changed something else meanwhile.
-      const now = await api(url + of(a)), body = { ...(now.next ?? now.settings), cores: Number(f.get("cores")), memory_mib: Number(f.get("memory")) };
-      await run(`${url}${of(a, "at=next-start")}`, { method: "PUT", body });
+      const now = await api(url + of(a)), body = { ...inFront(now, true), cores: Number(f.get("cores")), memory_mib: Number(f.get("memory")) };
+      await saveSettings({ ...now, url }, body, { at: "next-start", query: of(a).slice(1) });
       // From here on there is nothing to cancel, so the dialog closes and the task goes on in sight.
       attempt((async () => {
         try {
@@ -152,7 +154,7 @@ function outdated(N, { key, action: a }) {
 function advicePart(N, show, after) {
   const problems = h("ul", { class: "notes" }), list = h("ul", { class: "advice" }), none = h("p", { class: "calm" });
   const more = h("p", { class: "muted" }), ends = h("div", { class: "ends" }), away = h("details", { class: "source" }), unknown = h("section", {}), soon = h("section", { class: "later" });
-  const rows = new Map(), asked = new Set();
+  const asked = new Set();
   let sig = "";
 
   const putAway = (a) => openDialog("Put this away", [
@@ -165,7 +167,7 @@ function advicePart(N, show, after) {
     const go = d ? btn(d.label, () => attempt(d.run(N, act, after)), "", { why: d.needs() })
       : act.path === "/advice/what-if" ? btn(act.label, () => show("what-if")) : h("a", { class: "btn", href: `${N.link}${act.path}` }, act.label);
     const worth = a.worth ? `, worth ${money(a.worth, N.advice.data.currency)} a month` : "";
-    return h("li", {}, h("div", { class: "grow" },
+    return h("li", { "data-key": a.key }, h("div", { class: "grow" },
       h("h3", {}, a.needs && state("paused", ""), a.title), h("p", {}, a.why), a.wins && h("p", { class: "wins" }, `${a.wins}${worth}`),
       h("details", {}, h("summary", {}, "The figures and the risk"), h("dl", {}, a.figures.map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, v))),
         h("div", {}, h("dt", {}, "Said since"), h("dd", {}, date(a.since)))), a.risk && h("p", {}, a.risk))),
@@ -179,27 +181,19 @@ function advicePart(N, show, after) {
     const now = JSON.stringify([d.advice, d.resources, d.unknown, d.dismissed, d.problems, d.reading, d.currency, d.since]);
     if (now === sig) return;
     sig = now;
-    problems.replaceChildren(...d.problems.map((p) => h("li", {}, p)));
+    redraw(problems, d.problems.map((p) => h("li", {}, p)));
     // Each row is only made again if it changed: what is open stays open.
-    const seen = new Set();
-    d.advice.forEach((a, i) => {
-      seen.add(a.key);
-      const s = JSON.stringify(a);
-      let r = rows.get(a.key);
-      if (r?.s !== s) { const el = row(a), open = r?.el.querySelector("details").open; el.querySelector("details").open = !!open; r?.el.remove(); rows.set(a.key, r = { s, el }); }
-      if (list.children[i] !== r.el) list.insertBefore(r.el, list.children[i] ?? null);
-    });
-    for (const [k, r] of rows) if (!seen.has(k)) { r.el.remove(); rows.delete(k); }
+    redraw(list, d.advice.map(row));
     none.hidden = d.advice.length > 0;
     // With little history, silence does not mean that all is well.
     const today = Math.floor(Date.now() / 864e5), since = d.since ?? today, later = LATER.filter(([n]) => since + n > today);
     none.textContent = d.reading ? "Nothing yet. The history is still being read." : !d.at ? "Nothing was read yet." : later.length ? "Nothing to say for now. This node has little history, and most advice needs more." : "Nothing needs to be done.";
     soon.hidden = !later.length;
-    soon.replaceChildren(h("h2", {}, "What it will say, and from when"), h("dl", {}, later.map(([n, what]) => h("div", {}, h("dt", {}, day(since + n)), h("dd", {}, what)))),
-      h("p", { class: "muted" }, "\"What if\" and the costs do not have to wait."));
+    redraw(soon, [h("h2", {}, "What it will say, and from when"), h("dl", {}, later.map(([n, what]) => h("div", {}, h("dt", {}, day(since + n)), h("dd", {}, what)))),
+      h("p", { class: "muted" }, "\"What if\" and the costs do not have to wait.")]);
     more.hidden = !d.more;
     more.textContent = `And ${plural(d.more, "more thing", "more things")} that matter less. They are in the spreadsheet.`;
-    ends.replaceChildren(...d.resources.map((r) => {
+    redraw(ends, d.resources.map((r) => {
       const amount = (v) => (r.unit === "bytes" ? bytes(v) : `${Math.round(v)}%`);
       const alarm = r.outlook.state === "ends";
       return h("div", {}, h("div", { class: "grow" }, h("h3", {}, r.name), h("p", { class: alarm ? "" : "muted" }, r.text)),
@@ -209,11 +203,11 @@ function advicePart(N, show, after) {
     // Those of above say it there.
     for (const u of d.unknown.filter((x) => !d.resources.some((r) => r.name === x.about))) { const g = groups.get(u.why) ?? { names: [], from: u.from }; g.names.push(u.about); g.from = Math.max(g.from ?? 0, u.from ?? 0) || null; groups.set(u.why, g); }
     unknown.hidden = !groups.size;
-    unknown.replaceChildren(h("h2", {}, "Not known yet"), h("ul", {}, [...groups].map(([why, g]) => h("li", {}, h("b", {}, g.names.length > 4 ? `${g.names.slice(0, 3).join(", ")} and ${g.names.length - 3} more` : g.names.join(", ")),
-      h("span", { class: "muted" }, `: ${why}${g.from ? `. ${g.names.length > 1 ? "All known" : "Known"} from ${day(g.from)}` : ""}`)))));
+    redraw(unknown, [h("h2", {}, "Not known yet"), h("ul", {}, [...groups].map(([why, g]) => h("li", {}, h("b", {}, g.names.length > 4 ? `${g.names.slice(0, 3).join(", ")} and ${g.names.length - 3} more` : g.names.join(", ")),
+      h("span", { class: "muted" }, `: ${why}${g.from ? `. ${g.names.length > 1 ? "All known" : "Known"} from ${day(g.from)}` : ""}`))))]);
     away.hidden = !d.dismissed.length;
-    away.replaceChildren(h("summary", {}, `${plural(d.dismissed.length, "thing")} put away`), h("ul", {}, d.dismissed.map((x) => h("li", { class: "line" }, h("span", { class: "grow" }, x.title, h("span", { class: "muted" }, ` by ${x.by}, ${date(x.at)}${x.reason ? `: ${x.reason}` : ""}`)),
-      btn("Bring back", () => attempt(run(`${N.base}/advice/${enc(x.key)}/dismiss`, { method: "DELETE" }).then(() => after(null, false))), "plain", { why: lacks("operator", "alerts-handle") })))));
+    redraw(away, [h("summary", {}, `${plural(d.dismissed.length, "thing")} put away`), h("ul", {}, d.dismissed.map((x) => h("li", { class: "line", "data-key": x.key }, h("span", { class: "grow" }, x.title, h("span", { class: "muted" }, ` by ${x.by}, ${date(x.at)}${x.reason ? `: ${x.reason}` : ""}`)),
+      btn("Bring back", () => attempt(run(`${N.base}/advice/${enc(x.key)}/dismiss`, { method: "DELETE" }).then(() => after(null, false))), "plain", { why: lacks("operator", "alerts-handle") }))))]);
   }
   return { el: h("div", {}, problems, list, none, more, h("h2", {}, "What can run out"), ends, soon, unknown, away), update };
 }
@@ -252,24 +246,29 @@ function whatIfPart(N) {
   }
   const ask = select("What if", "what", ASKS, kind);
   ask.addEventListener("change", (e) => { kind = e.target.value; draw(); });
-  form.append(ask, fields, h("div", {}, h("button", { class: "btn primary" }, "Answer")));
+  const send = h("button", { class: "btn primary" }, "Answer");
+  form.append(ask, fields, h("div", {}, send));
 
   async function answer(f) {
     const n = (k) => Number(f.get(k)), gib = (k) => Math.round(n(k) * 1024);
     const body = { what: kind, ...{ fail: () => ({ node: f.get("node") }), add: () => ({ count: n("count"), cores: n("cores"), memory_mib: gib("memory"), disk_gib: n("disk") }),
       replace: () => ({ node: f.get("node"), cores: n("cores"), memory_mib: gib("memory") }), move: () => ({ vm: n("vm"), node: here(), to: f.get("to") }) }[kind]() };
-    const a = await api(`${N.base}/advice/what-if`, { method: "POST", body });
+    out.replaceChildren(h("p", { class: "muted" }, "Looking at the nodes and the machines again"));
+    send.disabled = true;
+    let a;
+    try { a = await api(`${N.base}/advice/what-if`, { method: "POST", body }); } catch (e) { out.replaceChildren(); throw e; } finally { send.disabled = false; }
     const share = (v, of) => h("span", { class: "use" }, h("span", {}, v), meter(of));
     const count = {};
     for (const p of a.placed) (count[p.node] ??= []).push(p.name);
     const some = (l) => (l.length > 12 ? `${l.slice(0, 10).join(", ")} and ${l.length - 10} more` : l.join(", "));
-    out.replaceChildren(h("h2", {}, state(a.fits ? "running" : "failed", a.text)),
+    redraw(out, [h("h2", {}, state(a.fits ? "running" : "failed", a.text)),
+      a.old && h("p", {}, state("paused", `This is old: it could not look again, and answers with what it saw at ${date(a.at)}. ${a.old}`)),
       a.left.length > 0 && h("section", {}, h("h3", {}, "Without room"), h("ul", {}, a.left.slice(0, 20).map((l) => h("li", {}, h("b", {}, l.name), h("span", { class: "muted" }, ` ${l.why}`))), a.left.length > 20 && h("li", {}, `And ${a.left.length - 20} more`))),
       a.placed.length > 0 && h("section", {}, h("h3", {}, "Where they would go"), h("ul", {}, Object.entries(count).map(([node, l]) => h("li", {}, h("b", {}, node), h("span", { class: "muted" }, ` ${some(l)}`))))),
       h("div", { class: "scroll" }, h("table", { "aria-label": "How each node would be" }, h("thead", {}, h("tr", {}, ["Node", "Memory now", "Memory then", "Cores now", "Cores then"].map((t, i) => h("th", { class: i % 2 ? "narrow" : "" }, t)))),
         h("tbody", {}, a.nodes.map((x) => h("tr", {}, h("td", {}, x.name, x.away && h("span", { class: "muted" }, `, ${x.away}`)), h("td", { class: "narrow" }, share(`${mib(x.memory_before)}`, (x.memory_before / x.memory_mib) * 100)),
           h("td", {}, share(`${mib(x.memory_after)} of ${mib(x.memory_mib)}`, (x.memory_after / x.memory_mib) * 100)), h("td", { class: "narrow num" }, x.cores_before), h("td", { class: "num" }, `${x.cores_after} of ${x.cores}`)))))),
-      h("ul", { class: "muted but" }, a.but.map((b) => h("li", {}, b)), h("li", {}, "What counts is what each machine has assigned, with four virtual cores on each real one, as high availability does.")));
+      h("ul", { class: "muted but" }, a.at && !a.old && h("li", {}, `With what there was at ${date(a.at)}.`), a.but.map((b) => h("li", {}, b)), h("li", {}, "What counts is what each machine has assigned and what its QEMU takes besides, with four virtual cores on each real one, as high availability does."))]);
     for (const x of [...out.childNodes]) if (x.nodeType === 3) x.remove();
   }
   return { el: h("div", {}, form, out), update() {
@@ -289,6 +288,7 @@ const money = (v, currency) => `${v.toLocaleString("en", { minimumFractionDigits
 function settingsDialog(N, data, after) {
   const s = data.settings, p = s.prices, price = (label, name, unit) => field(label, name, { type: "number", min: 0, step: "any", required: null, value: p[name] ?? "" }, unit);
   const part = (title, ...x) => h("fieldset", {}, h("legend", {}, title), x);
+  const keep = unlessChanged(data.revision, async () => (await api(`${N.base}/advice/costs`)).data?.revision);
   openDialog("Prices, groups and weekly summary", [
     part("Prices", h("p", { class: "muted" }, "Only what you fill in is counted. What is empty is said to be missing."),
       field("Currency", "currency", { maxlength: 8, required: null, value: p.currency, placeholder: "EUR", autocomplete: "off" }),
@@ -305,7 +305,7 @@ function settingsDialog(N, data, after) {
       if (at < 1) throw new Error(`This line needs a name, a colon and its machines: ${l}`);
       return { name: l.slice(0, at).trim(), machines: l.slice(at + 1).split(",").map((x) => x.trim()).filter(Boolean) };
     });
-    await run(`${N.base}/advice/settings`, { method: "PUT", body: { prices: { currency: f.get("currency").trim(), ...Object.fromEntries(["hardware", "years", "energy_kwh", "space_tib", "idle_watts", "busy_watts"].map((k) => [k, n(k)])) }, groups, weekly: f.has("weekly") } });
+    await keep((q) => run(`${N.base}/advice/settings${q}`, { method: "PUT", body: { prices: { currency: f.get("currency").trim(), ...Object.fromEntries(["hardware", "years", "energy_kwh", "space_tib", "idle_watts", "busy_watts"].map((k) => [k, n(k)])) }, groups, weekly: f.has("weekly") } }));
     after(null, false);
   }, { wide: true });
 }
@@ -333,10 +333,10 @@ function costsPart(N, after) {
     how.replaceChildren();
     if (!c) { lead.replaceChildren(h("p", { class: "calm" }, "No prices yet. With what the node cost and what you pay for energy, this says what each machine costs in a month."), btn("Set the prices…", () => settingsDialog(N, data, after), "primary", { why: lacks("administrator") })); return; }
     const one = (name, p) => h("div", {}, h("dt", {}, name), h("dd", {}, money(p.total, c.currency)));
-    lead.replaceChildren(h("dl", { class: "sums" }, one("The node, a month", c.node), one("Not in use by any machine", c.spare), Object.entries(c.groups).map(([n, p]) => one(n, p))));
+    redraw(lead, [h("dl", { class: "sums" }, one("The node, a month", c.node), one("Not in use by any machine", c.spare), Object.entries(c.groups).map(([n, p]) => one(n, p)))]);
     list.set(c.machines);
-    how.replaceChildren(h("p", {}, "The hardware and the energy at rest are shared by the memory of each machine while it is on; the rest of the energy, by the processor that each one used in 30 days; the space, by what its disks take."),
-      ...(c.watts ? [h("p", {}, c.measured ? `The node measured ${Math.round(c.watts)} W on average.` : `The energy is an estimate: ${Math.round(c.watts)} W on average, from its power at rest and with all its cores busy.`)] : []), ...c.missing.map((m) => h("p", {}, `Not counted. ${m}.`)));
+    redraw(how, [h("p", {}, "The hardware and the energy at rest are shared by the memory of each machine while it is on; the rest of the energy, by the processor that each one used in 30 days; the space, by what its disks take."),
+      ...(c.watts ? [h("p", {}, c.measured ? `The node measured ${Math.round(c.watts)} W on average.` : `The energy is an estimate: ${Math.round(c.watts)} W on average, from its power at rest and with all its cores busy.`)] : []), ...c.missing.map((m) => h("p", {}, `Not counted. ${m}.`))]);
   } };
 }
 
@@ -344,8 +344,16 @@ function costsPart(N, after) {
 
 export function advicePage(N) {
   const detail = h("p", { class: "muted" }), absent = h("p", { class: "calm", hidden: true });
-  let read = Date.now(), at = "advice", busy = false;
-  const again = async () => { if (busy) return; busy = true; read = Date.now(); try { await Promise.all([loadAdvice(N), at === "costs" && parts.costs.load()]); update(); } finally { busy = false; } };
+  let read = 0, at = "advice", busy = false, looking = false, gone = false;
+  const again = async () => {
+    if (busy) return;
+    busy = true;
+    read = Date.now();
+    // Said only if it takes long enough to be read.
+    const slow = setTimeout(() => { looking = true; update(); }, 300);
+    try { await Promise.all([loadAdvice(N, true), at === "costs" && parts.costs.load()]); } finally { clearTimeout(slow); busy = looking = false; }
+    if (!gone) update();
+  };
   /** After something was done, it looks again only at what changed. */
   const after = (vm, look = true) => attempt((async () => { if (look && everywhere("operator", "alerts-handle")) await run(`${N.base}/advice/refresh`, { method: "POST", body: vm ? { vm } : {} }); read = 0; await again(); })());
   const show = (name) => {
@@ -353,6 +361,7 @@ export function advicePage(N) {
     for (const [k, p] of Object.entries(parts)) p.el.hidden = k !== at;
     for (const b of tabs.children) b.setAttribute("aria-pressed", String(b.dataset.k === at));
     if (at === "costs") parts.costs.load();
+    if (at === "what-if") again();
   };
   const parts = { advice: advicePart(N, show, after), "what-if": whatIfPart(N), costs: costsPart(N, after) };
   const tabs = h("div", { class: "ranges", role: "group", "aria-label": "Show" }, [["advice", "Advice"], ["what-if", "What if"], ["costs", "Costs"]].map(([k, t]) => btn(t, () => show(k), "plain", { "data-k": k })));
@@ -379,7 +388,7 @@ export function advicePage(N) {
     absent.hidden = !a || !!d;
     absent.textContent = a?.state === "absent" ? "The service that gives advice is not running on this node. Nothing else depends on it." : a?.message ? `${NONE}: ${a.message}` : "";
     body.hidden = tools.hidden = !d;
-    detail.textContent = d ? [d.reading ? `Reading the history, ${d.reading.done} of ${d.reading.all}` : d.at ? `As of ${date(d.at)}` : "Reading for the first time", N.lost && "not in touch now"].filter(Boolean).join(", ") : "When things run out, what is wasted and what it costs";
+    detail.textContent = d ? [d.reading ? `Reading the history, ${d.reading.done} of ${d.reading.all}` : d.at ? `As of ${date(d.at)}` : "Reading for the first time", looking ? "looking again" : d.old && "it could not look again", N.lost && "not in touch now"].filter(Boolean).join(", ") : "When things run out, what is wasted and what it costs";
     if (d) { parts.advice.update(d); parts["what-if"].update(); }
   }
   show("advice");
@@ -391,6 +400,6 @@ export function advicePage(N) {
       const wait = !N.advice ? 0 : N.advice.data?.reading || (N.advice.state === "ok" && !N.advice.data.at) ? 5000 : 60000;
       if (Date.now() - read >= wait || !N.advice) again();
     },
-    stop() { busy = true; },
+    stop() { busy = gone = true; },
   };
 }

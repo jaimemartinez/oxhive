@@ -1,7 +1,8 @@
 // Signing in with the password of the company directory: the choice of the login page, and the
 // settings of the servers with their rules.
 
-import { api, ask, attempt, btn, date, field, h, openDialog, select, state } from "./lib.js";
+import { api, ask, attempt, btn, date, field, h, openDialog, redraw, select, state } from "./lib.js";
+import { unlessChanged } from "./together.js";
 import { STATES, rulesPanel } from "./oidc.js";
 import { ROLES, scope } from "./users.js";
 import { menuButton } from "./widgets.js";
@@ -45,11 +46,11 @@ const EMPTY = { enabled: true, name: "", kind: "active", servers: [], account: "
 
 export function directoryPage(S) {
   const title = h("p", { class: "muted" }), notes = h("ul", { class: "notes" }), out = h("div"), tools = h("div", { class: "tools" });
-  let config = null, checked = null;
+  let config = null, checked = null, revision;
 
   const load = async () => {
     const v = await api("/directory");
-    config = v.config;
+    ({ config, revision } = v);
     draw(v);
   };
   /** Without the password of the account: the server keeps the one it has. */
@@ -57,7 +58,7 @@ export function directoryPage(S) {
     const { secret_set, ...rest } = { ...(config ?? EMPTY), ...change };
     return { secret: null, ...rest };
   };
-  const save = async (change) => { await api("/directory", { method: "PUT", body: body(change) }); checked = null; await load(); };
+  const save = async (change) => { await unlessChanged(revision, load)((q) => api(`/directory${q}`, { method: "PUT", body: body(change) })); checked = null; await load(); };
 
   const settings = () => {
     const c = config ?? EMPTY;
@@ -114,12 +115,12 @@ export function directoryPage(S) {
   function draw({ damaged, problem }) {
     const c = config;
     title.textContent = c ? `${c.name}, ${c.enabled ? "on" : "off"}` : "People log in with the password they already have in LDAP or Active Directory";
-    tools.replaceChildren(...(c ? [check, btn("Settings", settings), menuButton(() => [{ label: "Remove…", icon: "trash", danger: true, run: remove }])] : [btn("Set up", settings, "primary")]));
+    redraw(tools, c ? [check, btn("Settings", settings), menuButton(() => [{ label: "Remove…", icon: "trash", danger: true, run: remove }])] : [btn("Set up", settings, "primary")]);
     const warnings = [
       ...(damaged ? ["The file with the settings cannot be read, so nobody can log in with the directory. Set it up again."] : []),
       ...(problem ? [`Last problem, ${date(problem.at)}: ${problem.text}.`] : []),
     ];
-    notes.replaceChildren(...warnings.map((w) => h("li", {}, w)));
+    redraw(notes, warnings.map((w) => h("li", {}, w)));
     if (!c) {
       out.replaceChildren(h("div", { class: "missing" }, h("h2", {}, "Not set up"),
         h("p", {}, "It needs the address of a server with TLS and an account that can read people and groups."),

@@ -1,6 +1,7 @@
 //! A confined program cannot open sockets or network interfaces, so those in its options are
 //! opened before and it gets their numbers instead.
 
+use super::relay::{Size, size_of};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -9,14 +10,14 @@ use std::path::PathBuf;
 pub(crate) enum Wanted {
     /// A socket where the program waits for others.
     Listen(PathBuf),
+    /// The same for a program that is not told its number: it finds it where systemd would leave it.
+    Activate(PathBuf),
     Connect(PathBuf),
     /// The same, but through somebody that connects again if the other end is restarted, and gives
-    /// up after so many seconds without it.
-    Relay(PathBuf, u64),
+    /// up after so many seconds without it, or if it is not of the size that it was.
+    Relay(PathBuf, u64, Size),
     /// An interface that already exists.
     Tap(String),
-    /// A new one, connected to a bridge.
-    Bridge(String),
 }
 
 /// `a=b,c=d`, where a literal comma is written twice.
@@ -36,17 +37,21 @@ pub(super) fn hand_over(args: Vec<String>, open: &mut dyn FnMut(Wanted) -> Resul
     let mut out = vec![];
     let mut args = args.into_iter();
     while let Some(option) = args.next() {
-        if !["-qmp", "-chardev", "-netdev", "-blockdev", "--image-opts", "--ctrl"].contains(&option.as_str()) {
+        if !["-qmp", "-chardev", "-netdev", "-blockdev", "--image-opts", "--ctrl", "--socket"].contains(&option.as_str()) {
             out.push(option);
             continue;
         }
         let text = args.next().with_context(|| format!("{option} without a value"))?;
+        if option == "--socket" {
+            open(Wanted::Activate(text.into()))?;
+            continue;
+        }
         if option == "-blockdev" {
             let mut node: Value = serde_json::from_str(&text)?;
             if node["server"]["type"] == "unix" {
                 let path = node["server"]["path"].as_str().context("a server without a path")?.into();
                 let wait = node.as_object_mut().and_then(|o| o.remove("reconnect-delay")).and_then(|s| s.as_u64()).unwrap_or(0);
-                node["server"] = json!({ "type": "fd", "str": open(Wanted::Relay(path, wait))?.to_string() });
+                node["server"] = json!({ "type": "fd", "str": open(Wanted::Relay(path, wait, size_of(&node)))?.to_string() });
             }
             out.extend([option, node.to_string()]);
             continue;
@@ -57,7 +62,7 @@ pub(super) fn hand_over(args: Vec<String>, open: &mut dyn FnMut(Wanted) -> Resul
             "-qmp" => {
                 if let Some(path) = text.strip_prefix("unix:").and(parts[0].strip_prefix("unix:")) {
                     let fd = open(Wanted::Listen(path.into()))?;
-                    out.extend(["-chardev".into(), format!("socket,id=qmp,fd={fd},server=on,wait=off"), "-mon".into(), "chardev=qmp,mode=control".into()]);
+                    out.extend(["-chardev".into(), format!("socket,id=qmp,fd={fd},server=on,wait=on"), "-mon".into(), "chardev=qmp,mode=control".into()]);
                     continue;
                 }
             }
@@ -69,15 +74,10 @@ pub(super) fn hand_over(args: Vec<String>, open: &mut dyn FnMut(Wanted) -> Resul
                     parts.push(format!("fd={fd}"));
                 }
             }
-            "-netdev" if parts[0] == "tap" || parts[0] == "bridge" => {
-                let wanted = match (value(&parts, "ifname"), value(&parts, "br")) {
-                    (Some(name), _) => Wanted::Tap(name.into()),
-                    (_, Some(bridge)) => Wanted::Bridge(bridge.into()),
-                    _ => anyhow::bail!("unexpected network option: {text}"),
-                };
-                let fd = open(wanted)?;
-                parts.retain(|p| !["ifname=", "br=", "script=", "downscript="].iter().any(|k| p.starts_with(k)));
-                parts[0] = "tap".into();
+            "-netdev" if parts[0] == "tap" => {
+                let name = value(&parts, "ifname").with_context(|| format!("unexpected network option: {text}"))?;
+                let fd = open(Wanted::Tap(name.into()))?;
+                parts.retain(|p| !["ifname=", "script=", "downscript="].iter().any(|k| p.starts_with(k)));
                 parts.push(format!("fd={fd}"));
             }
             "--image-opts" if value(&parts, "server.type") == Some("unix") => {
@@ -114,19 +114,24 @@ mod tests {
 
     #[test]
     fn what_has_to_be_opened_becomes_a_number() {
-        let (s, w) = run(&["-S", "-qmp", "unix:/a,,b/qmp.sock,server=on,wait=off", "-chardev", "socket,id=tpm,path=/a/tpm.sock", "-chardev", "socket,path=/a/agent.sock,server=on,wait=off,id=agent"]);
-        assert_eq!(s, "-S -chardev socket,id=qmp,fd=7,server=on,wait=off -mon chardev=qmp,mode=control -chardev socket,id=tpm,fd=8 -chardev socket,server=on,wait=off,id=agent,fd=9");
+        let (s, w) = run(&["-S", "-qmp", "unix:/a,,b/qmp.sock,server=on,wait=on", "-chardev", "socket,id=tpm,path=/a/tpm.sock", "-chardev", "socket,path=/a/agent.sock,server=on,wait=off,id=agent"]);
+        assert_eq!(s, "-S -chardev socket,id=qmp,fd=7,server=on,wait=on -mon chardev=qmp,mode=control -chardev socket,id=tpm,fd=8 -chardev socket,server=on,wait=off,id=agent,fd=9");
         assert_eq!(w, [Wanted::Listen("/a,b/qmp.sock".into()), Wanted::Connect("/a/tpm.sock".into()), Wanted::Listen("/a/agent.sock".into())]);
 
-        let (s, w) = run(&["-netdev", "tap,id=net0,ifname=oxt1,script=no,downscript=no", "-netdev", "bridge,id=net1,br=br0", "-netdev", "user,id=net2,hostfwd=tcp:127.0.0.1:1-:2"]);
+        let (s, w) = run(&["-netdev", "tap,id=net0,ifname=oxt1,script=no,downscript=no", "-netdev", "tap,id=net1,ifname=oxe1,script=no,downscript=no", "-netdev", "user,id=net2,hostfwd=tcp:127.0.0.1:1-:2"]);
         assert_eq!(s, "-netdev tap,id=net0,fd=7 -netdev tap,id=net1,fd=8 -netdev user,id=net2,hostfwd=tcp:127.0.0.1:1-:2");
-        assert_eq!(w, [Wanted::Tap("oxt1".into()), Wanted::Bridge("br0".into())]);
+        assert_eq!(w, [Wanted::Tap("oxt1".into()), Wanted::Tap("oxe1".into())]);
 
         let (s, w) = run(&["map", "--image-opts", "driver=nbd,server.type=unix,server.path=/a,,b/nbd.sock,export=disk0"]);
         assert_eq!((s.as_str(), w), ("map --image-opts driver=nbd,export=disk0,server.type=fd,server.str=7", vec![Wanted::Connect("/a,b/nbd.sock".into())]));
         let (s, w) = run(&["-blockdev", r#"{"driver":"nbd","node-name":"from0","reconnect-delay":30,"server":{"type":"unix","path":"/a,b/arrive.sock"}}"#]);
         assert_eq!(serde_json::from_str::<Value>(s.strip_prefix("-blockdev ").unwrap()).unwrap(), json!({ "driver": "nbd", "node-name": "from0", "server": { "type": "fd", "str": "7" } }));
-        assert_eq!(w, [Wanted::Relay("/a,b/arrive.sock".into(), 30)]);
+        assert_eq!(w, [Wanted::Relay("/a,b/arrive.sock".into(), 30, Size::Exact)]);
+        let export = "base-0123456789abcdef-0";
+        let (_, w) = run(&["-blockdev", &json!({ "driver": "nbd", "export": export, "reconnect-delay": 30, "server": { "type": "unix", "path": "/a" } }).to_string()]);
+        assert_eq!(w, [Wanted::Relay("/a".into(), 30, Size::AtLeast)]);
+        let (s, w) = run(&["-t", "--socket", "/a/base.sock"]);
+        assert_eq!((s.as_str(), w), ("-t", vec![Wanted::Activate("/a/base.sock".into())]));
         let (s, w) = run(&["--ctrl", "type=unixio,path=tpm.sock,mode=0600"]);
         assert_eq!((s.as_str(), w), ("--ctrl type=unixio,fd=7", vec![Wanted::Listen("tpm.sock".into())]));
     }

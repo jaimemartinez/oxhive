@@ -34,7 +34,12 @@ pub(super) enum By {
     Early,
     /// Signal 9 that nobody here sent, and nothing says that it was for its memory.
     Outside,
+    /// QEMU itself failed.
+    Failed,
 }
+
+/// Those with which a program ends that finds itself wrong, or is: ILL, ABRT, BUS, FPE and SEGV.
+const FAULTS: [i32; 5] = [4, 6, 7, 8, 11];
 
 impl By {
     pub(super) fn told(self) -> &'static str {
@@ -44,6 +49,7 @@ impl By {
             By::Limit => "The system stopped this machine, because a limit of memory was reached that somebody put on Oxhive as a whole.",
             By::Early => "The node was running out of memory and the system (systemd-oomd) stopped this machine.",
             By::Outside => "Something outside Oxhive ended its process.",
+            By::Failed => "QEMU, the program that runs the machine, failed. For the machine it was as a power cut. Its log says more.",
         }
     }
 
@@ -137,11 +143,18 @@ fn judge(p: &Pending, child: u32, exit: Option<(u32, Option<i32>)>) -> Verdict {
     }
     match exit.filter(|e| e.0 == p.pid) {
         Some((_, Some(9))) => Verdict::AskTheKernel { killed: true },
+        Some((_, Some(s))) if FAULTS.contains(&s) => Verdict::Known(By::Failed),
         Some(_) => Verdict::Nothing,
         None if child == p.pid => Verdict::Wait,
         // It was started by the server before this one, and only its parent hears how it ended.
         None => Verdict::AskTheKernel { killed: false },
     }
+}
+
+/// What the C library writes when a program finds itself wrong, just before it ends.
+fn says_that_it_failed(log: &[u8]) -> bool {
+    let end = String::from_utf8_lossy(&log[log.len().saturating_sub(4096)..]);
+    end.contains(": Assertion `") && end.trim_end().ends_with("' failed.")
 }
 
 /// What the group of a machine says. If the limit may be of a group above, only the kernel knows.
@@ -220,7 +233,7 @@ impl Manager {
     }
 
     fn tell_memory(&self, e: &Entry, by: By, at: u64) {
-        if by != By::Outside {
+        if !matches!(by, By::Outside | By::Failed) {
             let vm = e.vm();
             self.ends.memory.lock().unwrap().insert(vm.id, MemoryEnd { id: vm.id, name: vm.settings.name.clone(), at, own: by == By::Ceiling, why: by.told() });
         }
@@ -295,6 +308,8 @@ impl Manager {
                     return;
                 }
                 None if killed => By::Outside,
+                // All that is left of how it ended, if it was so. It is a new one at each start.
+                None if std::fs::read(self.vm_dir(e.vm().id).join("qemu.log")).is_ok_and(|t| says_that_it_failed(&t)) => By::Failed,
                 // Nobody knows how it ended.
                 None => return e.end.lock().unwrap().pending = None,
             },
@@ -348,12 +363,22 @@ mod tests {
         assert_eq!(judge(&p, 7, None), Verdict::Wait);
         assert_eq!(judge(&p, 7, Some((6, Some(9)))), Verdict::Wait, "that was another one");
         assert_eq!(judge(&p, 7, Some((7, Some(9)))), Verdict::AskTheKernel { killed: true });
-        for exit in [None, Some(6), Some(11), Some(15)] {
+        for exit in [None, Some(15)] {
             assert_eq!(judge(&p, 7, Some((7, exit))), Verdict::Nothing, "{exit:?}");
+        }
+        for exit in FAULTS {
+            assert_eq!(judge(&p, 7, Some((7, Some(exit)))), Verdict::Known(By::Failed), "{exit}");
         }
         assert_eq!(judge(&p, 0, None), Verdict::AskTheKernel { killed: false });
         assert_eq!(judge(&ended(7, Some(By::Node)), 7, None), Verdict::Known(By::Node));
         assert!(By::Node.starved() && By::Limit.starved() && By::Early.starved() && !By::Ceiling.starved() && !By::Outside.starved());
+    }
+
+    #[test]
+    fn knows_a_failure_by_the_last_thing_that_was_written() {
+        let line = "qemu-system-x86_64: block.c:2948: bdrv_replace_child_noperm: Assertion `old_bs != new_bs' failed.\n";
+        assert!(says_that_it_failed(line.as_bytes()) && says_that_it_failed(format!("{}{line}", "é".repeat(5000)).as_bytes()));
+        assert!(!says_that_it_failed(b"") && !says_that_it_failed(format!("{line}terminating on signal 15 from pid 1\n").as_bytes()));
     }
 
     #[test]

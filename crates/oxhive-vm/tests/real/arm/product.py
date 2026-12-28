@@ -201,7 +201,8 @@ class Text:
         # What was said before comes again then: each question has its number.
         Text.asked += 1
         end = f"END-{Text.asked}-"
-        self.send(f"{command}; echo {end}$?-")
+        # What is left running has its end already.
+        self.send(f"{command}{'' if command.endswith('&') else ';'} echo {end}$?-")
         out = self.expect(end.encode() + rb"\d+-[\s\S]*# $", limit)
         out = out.rsplit(f"echo {end}$?-", 1)[-1]
         assert f"{end}0-" in out, (command, out)

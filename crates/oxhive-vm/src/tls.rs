@@ -73,6 +73,38 @@ impl Secured {
     }
 }
 
+/// The two ends of the connection that a request came through. Not there if this server does not know them.
+#[derive(Clone, Copy, Debug)]
+pub struct Ends {
+    pub here: SocketAddr,
+    pub there: SocketAddr,
+}
+
+impl Ends {
+    pub fn of(tcp: &TcpStream) -> Option<Self> {
+        Some(Self { here: tcp.local_addr().ok()?, there: tcp.peer_addr().ok()? })
+    }
+}
+
+/// Of the port without TLS, which axum serves by itself.
+#[derive(Clone)]
+pub struct Plain(SocketAddr, Option<Ends>);
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TcpListener>> for Plain {
+    fn connect_info(s: axum::serve::IncomingStream<'_, TcpListener>) -> Self {
+        Self(*s.remote_addr(), Ends::of(s.io()))
+    }
+}
+
+/// As the rest of the server expects it.
+pub async fn plain(ConnectInfo(p): ConnectInfo<Plain>, mut req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    req.extensions_mut().insert(ConnectInfo(p.0));
+    if let Some(e) = p.1 {
+        req.extensions_mut().insert(e);
+    }
+    next.run(req).await
+}
+
 impl<S: Sync> FromRequestParts<S> for Secured {
     type Rejection = Infallible;
     async fn from_request_parts(p: &mut Parts, _: &S) -> std::result::Result<Self, Infallible> {
@@ -191,6 +223,8 @@ pub struct Certs {
     names: Vec<String>,
     acme: Option<acme::Acme>,
     now: RwLock<Option<Arc<Pair>>>,
+    /// The self-signed one, certificate and key, while it cannot be written.
+    unsaved: Mutex<Option<(String, String)>>,
     /// Why HTTPS is not as it should.
     problem: Mutex<Option<String>>,
 }
@@ -208,7 +242,7 @@ impl Certs {
     pub fn new(o: Options) -> Arc<Self> {
         let names = o.names.iter().map(|n| n.to_ascii_lowercase()).collect();
         let acme = o.authority.map(|a| acme::Acme::new(a, o.folder.join("acme")));
-        Arc::new(Self { own: o.own, folder: o.folder, names, acme, now: Default::default(), problem: Default::default() })
+        Arc::new(Self { own: o.own, folder: o.folder, names, acme, now: Default::default(), unsaved: Default::default(), problem: Default::default() })
     }
 
     fn current(&self) -> Option<Arc<Pair>> {
@@ -249,9 +283,10 @@ impl Certs {
     /// The self-signed pair, made again if it is about to expire or lacks a name.
     fn own_making(&self, now: i64) -> Result<Pair> {
         let (cert, key) = (self.folder.join("cert.pem"), self.folder.join("key.pem"));
+        let good = |p: &Pair| p.starts <= now && p.ends - now > RENEW_DAYS * DAY && self.names.iter().all(|n| p.names.contains(n));
         match (std::fs::read(&cert), std::fs::read(&key)) {
             (Ok(c), Ok(k)) => match parse(&c, &k) {
-                Ok(p) if p.starts <= now && p.ends - now > RENEW_DAYS * DAY && self.names.iter().all(|n| p.names.contains(n)) => return Ok(p),
+                Ok(p) if good(&p) => return Ok(p),
                 Ok(_) => {}
                 Err(e) => eprintln!("Warning: the self-signed certificate is damaged ({e:#}); making another one"),
             },
@@ -259,6 +294,24 @@ impl Certs {
                 if let Some(e) = [c.err(), k.err()].into_iter().flatten().find(|e| e.kind() != ErrorKind::NotFound) {
                     return Err(e).context("cannot read the self-signed certificate");
                 }
+            }
+        }
+        let save = |c: &str, k: &str| -> Result<()> {
+            std::fs::create_dir_all(&self.folder)?;
+            // Halfway through this they do not match, and they are made again.
+            write_private(&key, k.as_bytes())?;
+            write_atomic(&cert, c.as_bytes())
+        };
+        // The one that is in use and could not be written: another one would have another fingerprint.
+        let mut unsaved = self.unsaved.lock().unwrap();
+        if let Some((c, k)) = &*unsaved {
+            let p = parse(c.as_bytes(), k.as_bytes())?;
+            if good(&p) {
+                if save(c, k).is_ok() {
+                    println!("The self-signed certificate is written");
+                    *unsaved = None;
+                }
+                return Ok(p);
             }
         }
         let mut names: Vec<String> = ["localhost", "127.0.0.1", "::1"].map(String::from).into();
@@ -274,12 +327,12 @@ impl Certs {
         p.not_before = time::OffsetDateTime::from_unix_timestamp(now - DAY)?;
         p.not_after = time::OffsetDateTime::from_unix_timestamp(now + VALID_DAYS * DAY)?;
         let k = KeyPair::generate()?;
-        let c = p.self_signed(&k)?.pem();
-        std::fs::create_dir_all(&self.folder)?;
-        // Halfway through this they do not match, and they are made again.
-        write_private(&key, k.serialize_pem().as_bytes())?;
-        write_atomic(&cert, c.as_bytes())?;
-        parse(c.as_bytes(), k.serialize_pem().as_bytes())
+        let (c, k) = (p.self_signed(&k)?.pem(), k.serialize_pem());
+        *unsaved = save(&c, &k).err().map(|e| {
+            eprintln!("Warning: the self-signed certificate could not be written, and a restart before it is would change it: {e:#}");
+            (c.clone(), k.clone())
+        });
+        parse(c.as_bytes(), k.as_bytes())
     }
 
     fn describe(&self) -> String {
@@ -469,6 +522,7 @@ impl Server {
             let _ = tokio::time::timeout(self.limits.handshake, stream.shutdown()).await;
             return;
         }
+        let ends = Ends::of(stream.get_ref().0);
         let service = service_fn(|req: hyper::Request<Incoming>| {
             let (this, mut app) = (self.clone(), self.app.clone());
             async move {
@@ -476,6 +530,9 @@ impl Server {
                 let mut req = req.map(Body::new);
                 req.extensions_mut().insert(ConnectInfo(peer));
                 req.extensions_mut().insert(Secured(true));
+                if let Some(e) = ends {
+                    req.extensions_mut().insert(e);
+                }
                 let mut res = app.call(req).await?;
                 // It covers every port of the name, so not for one shared with other programs, nor
                 // with a certificate that may have to be accepted by hand.

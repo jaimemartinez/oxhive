@@ -1,5 +1,6 @@
 //! What each route demands, checked in a single place, and the routes about users.
 
+use crate::manager::careful::along_here;
 use crate::access::{Of, Permission::{self, *}, Rights, What};
 use crate::api::App;
 use crate::audit;
@@ -37,6 +38,8 @@ pub enum Need {
     Users,
     /// The role is enough: the handler shows only the machines the user sees.
     Some(Role),
+    /// The same, but only a person of this node at the browser.
+    Person(Role),
     /// The role, over every machine and the node itself.
     Node(Role),
     /// The role over the whole node or, with the permission, over a project: the handler checks in which one.
@@ -98,7 +101,30 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("DELETE", "/access/groups/{name}", Need::Users),
     ("PUT", "/access/people/{name}", Need::Users),
     ("POST", "/access/tags", Need::Users),
+    ("POST", "/access/tags/forget", Need::Users),
     ("GET", "/projects", Need::Some(Viewer)),
+    // The handler shows only those that they may touch.
+    ("GET", "/actions", Need::Some(Viewer)),
+    ("POST", "/actions", Need::Some(Operator)),
+    ("POST", "/actions/preview", Need::Some(Operator)),
+    ("PUT", "/actions/{rule}", Need::Some(Operator)),
+    ("DELETE", "/actions/{rule}", Need::Some(Operator)),
+    ("POST", "/actions/{rule}/pause", Need::Some(Operator)),
+    ("POST", "/actions/{rule}/skip", Need::Some(Operator)),
+    ("POST", "/actions/{rule}/dismiss", Need::Some(Operator)),
+    ("POST", "/actions/{rule}/try", Need::Some(Operator)),
+    ("GET", "/vms/{id}/actions", Vm(Viewer)),
+    // The handlers look at the project of each one.
+    ("GET", "/catalogue", Need::Some(Viewer)),
+    ("PUT", "/catalogue/{offer}", Need::Users),
+    ("DELETE", "/catalogue/{offer}", Need::Users),
+    ("GET", "/requests", Need::Some(Viewer)),
+    ("POST", "/requests", Need::Person(Operator)),
+    ("POST", "/requests/price", Need::Some(Operator)),
+    ("POST", "/requests/longer", Need::Person(Operator)),
+    ("DELETE", "/requests/{request}", Need::Person(Operator)),
+    ("POST", "/requests/{request}/approve", Need::Person(Administrator)),
+    ("POST", "/requests/{request}/refuse", Need::Person(Administrator)),
     ("PUT", "/projects/{tag}", Need::Users),
     ("DELETE", "/projects/{tag}", Need::Users),
     ("POST", "/access/preview", Need::Users),
@@ -122,10 +148,18 @@ pub const RULES: &[(&str, &str, Need)] = &[
     // It lists machines of every node.
     ("GET", "/cluster", Node(Viewer)),
     ("PUT", "/cluster/nodes/{id}/maintenance", Node(Administrator)),
+    ("GET", "/cluster/nodes/{id}/removal", Node(Administrator)),
+    // They ask again for the password of whoever gives the order, which is the one of this node.
+    ("DELETE", "/cluster/nodes/{id}", Here(Administrator)),
+    ("POST", "/cluster/leave/plan", Node(Administrator)),
+    ("POST", "/cluster/leave", Here(Administrator)),
     // The same, and it moves machines between nodes.
     ("GET", "/ha", Node(Viewer)),
     ("PUT", "/ha/machines/{id}", Node(Administrator)),
     ("DELETE", "/ha/machines/{id}", Node(Administrator)),
+    ("POST", "/ha/machines/{id}/places", Node(Administrator)),
+    ("POST", "/ha/machines/{id}/move", Node(Administrator)),
+    ("POST", "/ha/machines/{id}/start-elsewhere", Node(Administrator)),
     ("POST", "/ha/plan", Node(Administrator)),
     ("POST", "/ha/maintenance", Node(Administrator)),
     ("DELETE", "/ha/maintenance/{node}", Node(Administrator)),
@@ -136,9 +170,26 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/networks/preview", Node(Administrator)),
     ("POST", "/networks/confirm", Node(Administrator)),
     ("POST", "/networks/revert", Node(Administrator)),
+    ("POST", "/networks/groups/{id}/forget", Node(Administrator)),
     // It changes nothing, but it talks about any machine.
     ("POST", "/networks/explain", Node(Viewer)),
+    ("POST", "/networks/follow", Node(Viewer)),
+    ("POST", "/networks/try", Node(Administrator)),
+    ("GET", "/networks/captures", Node(Administrator)),
+    ("POST", "/networks/captures", Node(Administrator)),
+    ("GET", "/networks/captures/{capture}", Node(Administrator)),
+    ("DELETE", "/networks/captures/{capture}", Node(Administrator)),
+    ("POST", "/networks/captures/{capture}/stop", Node(Administrator)),
     ("GET", "/networks/talks", Node(Viewer)),
+    ("GET", "/networks/services", Node(Viewer)),
+    ("GET", "/networks/seen", Node(Administrator)),
+    ("GET", "/networks/seen/{network}", Node(Administrator)),
+    ("PUT", "/networks/seen/{network}", Node(Administrator)),
+    ("DELETE", "/networks/seen/{network}", Node(Administrator)),
+    ("GET", "/networks/drafts/{rule}", Node(Administrator)),
+    ("PUT", "/networks/drafts/{rule}", Node(Administrator)),
+    ("DELETE", "/networks/drafts/{rule}", Node(Administrator)),
+    ("GET", "/networks/past", Node(Administrator)),
     // It lists machines of every node.
     ("GET", "/networks/shared", Node(Viewer)),
     ("POST", "/networks/shared", Node(Administrator)),
@@ -155,6 +206,17 @@ pub const RULES: &[(&str, &str, Need)] = &[
     // They name machines, people and addresses.
     ("GET", "/logs", Node(Administrator)),
     ("GET", "/logs/report", Node(Administrator)),
+    // It names who may be root. What is changed there needs the second factor too, if there is one.
+    ("GET", "/setup", Node(Administrator)),
+    ("PUT", "/setup/definition", Node(Administrator)),
+    ("PUT", "/setup/kept/{point}", Node(Administrator)),
+    ("DELETE", "/setup/kept/{point}", Node(Administrator)),
+    ("POST", "/setup/show", Node(Administrator)),
+    ("POST", "/setup/make", Node(Administrator)),
+    ("POST", "/setup/confirm", Node(Administrator)),
+    ("POST", "/setup/drop", Node(Administrator)),
+    ("POST", "/setup/back/show", Node(Administrator)),
+    ("POST", "/setup/back", Node(Administrator)),
     ("GET", "/updates", Node(Administrator)),
     ("PUT", "/updates/package", Node(Administrator)),
     ("DELETE", "/updates/package", Node(Administrator)),
@@ -171,8 +233,19 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/alerts/silences", Node(Operator)),
     ("DELETE", "/alerts/silences/{id}", Node(Operator)),
     ("POST", "/alerts/{key}/accept", Node(Operator)),
+    // It makes this node connect to it, and tells it what goes wrong here: not even with a role of one's own.
+    ("POST", "/alerts/destinations", Need::Users),
+    ("DELETE", "/alerts/destinations/{name}", Need::Users),
+    ("PUT", "/alerts/destinations/{name}/everyone", Need::Users),
     ("POST", "/alerts/destinations/{name}/test", Node(Administrator)),
     // They name any machine. Nothing here touches one.
+    ("GET", "/balance", Node(Viewer)),
+    ("PUT", "/balance/rules", Node(Administrator)),
+    ("POST", "/balance/rules/check", Node(Administrator)),
+    ("PUT", "/balance/settings", Node(Administrator)),
+    ("PUT", "/balance/way", Node(Administrator)),
+    ("POST", "/balance/dismiss", Node(Administrator)),
+    ("POST", "/balance/restore", Node(Administrator)),
     ("GET", "/advice", Node(Viewer)),
     ("GET", "/advice/costs", Node(Viewer)),
     ("GET", "/advice/report", Node(Viewer)),
@@ -198,6 +271,10 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/vms/{id}/export", Vm(Administrator)),
     ("GET", "/vms/{id}/export/file", Vm(Administrator)),
     ("POST", "/vms/{id}/export/cancel", Vm(Administrator)),
+    ("POST", "/vms/{id}/copies", FromVm(Administrator)),
+    // The copies may be of others, and take up the drive.
+    ("POST", "/vms/{id}/copies/separate", FromVm(Administrator)),
+    ("POST", "/vms/{id}/separate", Vm(Administrator)),
     // It creates a machine on another node and deletes this one.
     ("POST", "/vms/{id}/migrate", FromVm(Administrator)),
     ("POST", "/vms/{id}/migrate/check", FromVm(Administrator)),
@@ -222,7 +299,9 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("PUT", "/vms/{id}/guest", Vm(Administrator)),
     ("PUT", "/vms/{id}/security", Vm(Administrator)),
     ("GET", "/imports", Node(Administrator)),
+    ("POST", "/imports/look", Node(Administrator)),
     ("PUT", "/imports/{name}", Node(Administrator)),
+    ("GET", "/imports/{name}/upload", Node(Administrator)),
     ("POST", "/imports/{name}", Node(Administrator)),
     ("DELETE", "/imports/{name}", Node(Administrator)),
     ("POST", "/imports/{name}/cancel", Node(Administrator)),
@@ -234,9 +313,11 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("POST", "/origins/{origin}/machines/{machine}", Here(Administrator)),
     ("POST", "/origins/{origin}/machines/{machine}/cancel", Here(Administrator)),
     ("POST", "/vms/{id}/disks", Vm(Administrator)),
+    ("POST", "/vms/{id}/repair", Vm(Administrator)),
     ("POST", "/vms/{id}/disks/{index}/resize", Vm(Administrator)),
     ("POST", "/vms/{id}/disks/{index}/move", Vm(Administrator)),
     ("POST", "/vms/{id}/disks/{index}/bus", Vm(Administrator)),
+    ("POST", "/vms/{id}/encrypt", Vm(Administrator)),
     ("POST", "/vms/{id}/disks/{index}/detach", Vm(Administrator)),
     ("POST", "/vms/{id}/detached/{index}/attach", Vm(Administrator)),
     ("DELETE", "/vms/{id}/detached/{index}", Vm(Administrator)),
@@ -248,6 +329,7 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("GET", "/storage/pools", Node(Administrator)),
     ("DELETE", "/storage/{name}", Node(Administrator)),
     ("PUT", "/storage/{name}/safe-writes", Node(Administrator)),
+    ("PUT", "/storage/{name}/write-safely", Node(Administrator)),
     ("GET", "/shares", Node(Administrator)),
     ("POST", "/shares", Node(Administrator)),
     ("POST", "/shares/examine", Node(Administrator)),
@@ -270,6 +352,7 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("GET", "/backups", Need::Some(Viewer)),
     ("PUT", "/backups/policy", Node(Administrator)),
     ("POST", "/backups/policy/preview", Node(Administrator)),
+    ("POST", "/backups/hours/preview", Node(Administrator)),
     ("PUT", "/vms/{id}/backups/policy", Vm(Administrator)),
     ("PUT", "/vms/{id}/replica", Vm(Administrator)),
     ("POST", "/vms/{id}/start-anyway", Vm(Administrator)),
@@ -288,6 +371,8 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("PUT", "/backups/{backup}/protection", Backup(Administrator)),
     // The last line of defence of a machine: an operator can make them, not destroy them.
     ("DELETE", "/backups/{backup}", Backup(Administrator)),
+    ("GET", "/backups/{backup}/earlier", Node(Administrator)),
+    ("DELETE", "/backups/{backup}/earlier", Node(Administrator)),
     // What is inside may be more than its operator sees on the screen, but it is of that machine.
     ("GET", "/backups/{backup}/files", Backup(Operator)),
     ("GET", "/backups/{backup}/files/{volume}", Backup(Operator)),
@@ -301,6 +386,7 @@ pub const RULES: &[(&str, &str, Need)] = &[
     // It gives backups that may be of another machine to whoever sees this one.
     ("POST", "/vms/{id}/backups/claim", FromVm(Administrator)),
     ("POST", "/vms/{id}/connect", Vm(Administrator)),
+    ("DELETE", "/vms/{id}/had", Vm(Administrator)),
     ("POST", "/vms/{id}/restored/keep", Vm(Administrator)),
     ("POST", "/vms/{id}/restored/back", Vm(Administrator)),
     ("POST", "/backups/{backup}/verify", Backup(Operator)),
@@ -328,6 +414,15 @@ pub const RULES: &[(&str, &str, Need)] = &[
     // About the keys of the backups, like about users, only a person at the browser.
     ("POST", "/backups/key/{place}", Need::Users),
     ("PUT", "/backups/key/{place}", Need::Users),
+    // The same for the keys of the encrypted disks.
+    ("GET", "/encryption", Node(Administrator)),
+    ("POST", "/encryption", Need::Users),
+    ("POST", "/encryption/open", Need::Users),
+    ("PUT", "/encryption/opening", Need::Users),
+    ("POST", "/encryption/recovery", Need::Users),
+    ("PUT", "/encryption/recovery", Need::Users),
+    ("POST", "/encryption/recovery/try", Need::Users),
+    ("POST", "/encryption/learn", Need::Users),
     // Whatever the guest has on screen may be private.
     ("GET", "/vms/{id}/screen", Vm(Operator)),
     ("GET", "/vms/{id}/console", Vm(Operator)),
@@ -346,9 +441,12 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("GET", "/containers/volumes", Node(Viewer)),
     ("POST", "/containers/volumes", Node(Administrator)),
     ("DELETE", "/containers/volumes/{name}", Node(Administrator)),
+    ("POST", "/containers/volumes/{name}/resize", Node(Administrator)),
+    ("PUT", "/containers/volumes/{name}/tags", Node(Administrator)),
     ("GET", "/containers/{id}", Vm(Viewer)),
     ("PUT", "/containers/{id}", Vm(Administrator)),
     ("DELETE", "/containers/{id}", Vm(Administrator)),
+    ("PUT", "/containers/{id}/tags", Vm(Administrator)),
     ("POST", "/containers/{id}/power/{action}", Vm(Operator)),
     // A program may write anything there, like on a screen.
     ("GET", "/containers/{id}/logs", Vm(Operator)),
@@ -362,10 +460,13 @@ pub const RULES: &[(&str, &str, Need)] = &[
     ("DELETE", "/containers/{id}/snapshots/{name}", Vm(Operator)),
     ("POST", "/containers/{id}/snapshots/{name}/rollback", Vm(Operator)),
     ("POST", "/containers/{id}/copy", FromVm(Administrator)),
+    ("POST", "/containers/{id}/connect", Vm(Administrator)),
     ("POST", "/containers/{id}/backups", Vm(Operator)),
     ("POST", "/containers/{id}/backups/cancel", Vm(Operator)),
+    // The groups are of the firewall of the node.
     ("GET", "/isos", Need::Some(Viewer)),
     ("PUT", "/isos/{name}", Node(Administrator)),
+    ("GET", "/isos/{name}/upload", Node(Administrator)),
     ("DELETE", "/isos/{name}", Node(Administrator)),
     // Its addresses may have a key in them.
     ("GET", "/downloads", Node(Administrator)),
@@ -432,6 +533,7 @@ pub async fn authorize(State(app): State<App>, path: MatchedPath, params: RawPat
     let caller = req.extensions().get::<Caller>().map(|c| c.0.clone());
     let who = caller.or_else(|| identify(&app.auth, req.headers(), Secured::of(req.extensions(), req.headers())));
     let who = who.or_else(|| crate::advice::reader(&app, req.headers(), req.method().as_str(), path.as_str().strip_prefix("/api")?));
+    let who = who.or_else(|| crate::balance::reader(&app, req.headers(), req.method().as_str(), path.as_str().strip_prefix("/api")?));
     let Some(who) = who else {
         return Error { status: StatusCode::UNAUTHORIZED, message: "Log in first".into() }.into_response();
     };
@@ -454,7 +556,22 @@ pub async fn authorize(State(app): State<App>, path: MatchedPath, params: RawPat
         req.extensions_mut().insert(Visit { audit: app.tasks.audit.clone(), draft, still });
     }
     let me = Arc::new(who.clone());
-    asked.recorded(matches!(need, Some(Known | Session)), req, |req| ME.scope(me, next.run(req))).await
+    let res = asked.recorded(matches!(need, Some(Known | Session)), req, |req| ME.scope(me, next.run(req))).await;
+    if who.access.everywhere() { res } else { modest_error(&app, res).await }
+}
+
+/// An error for whoever only sees some machines, which may come from anywhere: without the folders of the node.
+async fn modest_error(app: &App, res: Response) -> Response {
+    let json = res.headers().get(header::CONTENT_TYPE).is_some_and(|t| t.as_bytes().starts_with(b"application/json"));
+    if !json || !(res.status().is_client_error() || res.status().is_server_error()) {
+        return res;
+    }
+    let (mut parts, body) = res.into_parts();
+    let Ok(body) = axum::body::to_bytes(body, 1 << 20).await else { return Error { status: parts.status, message: "The reason cannot be shown".into() }.into_response() };
+    let Ok(mut v) = serde_json::from_slice::<Value>(&body) else { return Response::from_parts(parts, body.into()) };
+    app.manager.hide_folders(&mut v, &["error"]);
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, v.to_string().into())
 }
 
 /// Whether the one who opened something that lasts could still open it: the session goes on, and the
@@ -485,10 +602,10 @@ async fn check<'a>(app: &App, who: &Identity, need: Option<&Need>, path: &str, p
     let (role, what, p) = match need {
         None => return refuse("This route is not open to anyone"),
         Some(Known) => return Ok(()),
-        Some(Session | Need::Users | Here(_)) if who.is_remote() => return refuse("This can only be done from the web interface of that node"),
-        Some(Session | Need::Users) if who.session.is_none() => return refuse("This cannot be done with a token"),
+        Some(Session | Need::Users | Need::Person(_) | Here(_)) if who.is_remote() => return refuse("This can only be done from the web interface of that node"),
+        Some(Session | Need::Users | Need::Person(_)) if who.session.is_none() => return refuse("This cannot be done with a token"),
         Some(Session) => return Ok(()),
-        Some(Need::Some(role)) => (role, What::Something, p),
+        Some(Need::Some(role) | Need::Person(role)) => (role, What::Something, p),
         Some(Need::Users) if access.rules() => return Ok(()),
         Some(Need::Users) if access.everywhere() => return Err(lacking(None)),
         Some(Need::Users) => return refuse(ONLY_SOME),
@@ -543,6 +660,11 @@ pub(crate) fn check_networks(before: &[&Settings], after: &Settings) -> Result<(
     }
 }
 
+/// Whether a machine made from another one, or from a backup, is made without what puts that one before the others.
+pub(crate) fn modest() -> bool {
+    !me().access.may(VmPriority, What::Node)
+}
+
 /// What one gets the others do not, so it is decided by whoever has them all.
 pub(crate) fn check_resources(before: Option<Resources>, after: &mut Settings) -> Result<()> {
     let same = after.resources.is_none_or(|r| r == before.unwrap_or_default());
@@ -593,7 +715,7 @@ fn owner_of(v: &Value, key: &str) -> Option<u32> {
 pub async fn node(State(app): State<App>) -> Json<Value> {
     let mut v = app.manager.node();
     if !me().access.everywhere() {
-        (v["cpu_percent"], v["memory_used"]) = (Value::Null, Value::Null);
+        (v["cpu_percent"], v["memory_used"], v["memory_could"], v["memory_besides"]) = (Value::Null, Value::Null, Value::Null, Value::Null);
     } else {
         v["audit_failing"] = json!(app.tasks.audit.failing().is_some());
     }
@@ -633,7 +755,18 @@ pub async fn metrics(State(app): State<App>) -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], app.manager.prometheus(access.everywhere(), |id| access.sees(id)))
 }
 
-fn show_vm(mut v: Value, access: &Rights) -> Value {
+/// What Oxhive says of a machine, and not what somebody wrote in it.
+const SAID: &[&str] = &["problem", "arriving", "sharing", "apart", "copy_flaw", "unread", "folder_trouble", "lost", "migration", "restoring", "backup", "export", "disk_move", "device_states", "confinement", "changes", "unsettled"];
+
+fn show_vm(app: &App, mut v: Value, access: &Rights, left: Option<&crate::manager::LeftGroups>) -> Value {
+    if !access.everywhere() {
+        app.manager.hide_folders(&mut v, SAID);
+    }
+    crate::manager::tell_left(&mut v, left, access.may(NetworksManage, What::Node));
+    // What is free in a location would show the disks of the others.
+    if !access.everywhere() && let Some(s) = v.pointer_mut("/copies/space").and_then(Value::as_object_mut) {
+        s.insert("free".into(), Value::Null);
+    }
     if !owner_of(&v, "address_of").is_none_or(|id| access.sees(id)) {
         v["address_of"] = Value::Null;
     }
@@ -646,12 +779,12 @@ fn show_vm(mut v: Value, access: &Rights) -> Value {
 
 pub async fn vms(State(app): State<App>) -> Result<Json<Vec<Value>>> {
     let access = &me().access;
-    let all = app.manager.list().iter().map(serde_json::to_value).collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(Json(all.into_iter().filter(|v| owner_of(v, "id").is_some_and(|id| access.sees(id))).map(|v| show_vm(v, access)).collect()))
+    let (all, left) = (app.manager.list().iter().map(serde_json::to_value).collect::<std::result::Result<Vec<_>, _>>()?, app.manager.left_groups());
+    Ok(Json(all.into_iter().filter_map(|v| Some((owner_of(&v, "id").filter(|id| access.sees(*id))?, v))).map(|(id, v)| show_vm(&app, v, access, left.get(&id))).collect()))
 }
 
 pub async fn vm(State(app): State<App>, Path(id): Path<u32>) -> Result<Json<Value>> {
-    Ok(Json(show_vm(serde_json::to_value(app.manager.view(id)?)?, &me().access)))
+    Ok(Json(show_vm(&app, serde_json::to_value(app.manager.view(id)?)?, &me().access, app.manager.left_groups().get(&id))))
 }
 
 pub async fn links(State(app): State<App>, Path(id): Path<u32>) -> Result<Json<Value>> {
@@ -660,8 +793,13 @@ pub async fn links(State(app): State<App>, Path(id): Path<u32>) -> Result<Json<V
     if hidden(&v["template"]) {
         v["template"] = Value::Null;
     }
-    if let Some(list) = v["machines"].as_array_mut() {
-        list.retain(|m| !hidden(m));
+    if v.get("original").is_some_and(hidden) {
+        v["original"] = Value::Null;
+    }
+    for of in ["machines", "copies"] {
+        if let Some(list) = v.get_mut(of).and_then(Value::as_array_mut) {
+            list.retain(|m| !hidden(m));
+        }
     }
     Ok(Json(v))
 }
@@ -687,8 +825,8 @@ pub async fn backups(State(app): State<App>) -> Result<Json<Value>> {
         if v.get("error").is_some() {
             v["error"] = json!("The backups are not available now");
         }
-        for of in ["own_rules", "held", "replicas", "away", "last_whole"] {
-            if let Some(all) = v[of].as_object_mut() {
+        for of in ["/own_rules", "/held", "/replicas", "/away", "/last_whole", "/revisions/own_rules", "/revisions/replicas"] {
+            if let Some(all) = v.pointer_mut(of).and_then(Value::as_object_mut) {
                 all.retain(|id, _| id.parse().is_ok_and(|id| access.sees(id)));
             }
         }
@@ -714,8 +852,13 @@ pub async fn backups(State(app): State<App>) -> Result<Json<Value>> {
 
 pub async fn tasks(State(app): State<App>) -> Json<Vec<Task>> {
     let me = me();
-    let seen = |t: &Task| me.access.everywhere() || t.vm.map_or(t.user == me.user, |id| me.access.sees(id));
+    let seen = |t: &Task| me.access.everywhere() || t.vm.map_or(t.user == me.user, |id| me.access.sees(id) && of_now(&app, t));
     Json(app.tasks.list().into_iter().filter(seen).map(|t| told(&app, t)).collect())
+}
+
+/// One of a machine that is gone is not of the next one with its number. If it is not known, it is not told either.
+fn of_now(app: &App, t: &Task) -> bool {
+    app.tasks.is_of_now(t) == Some(true)
 }
 
 /// What one under way is doing, if it is known.
@@ -723,13 +866,17 @@ fn told(app: &App, mut t: Task) -> Task {
     if t.ended.is_none() && t.message.is_none() {
         t.message = t.vm.and_then(|id| app.manager.starting_note(id));
     }
+    if !me().access.everywhere() {
+        t.message = t.message.map(|m| app.manager.without_folders(&m));
+    }
+    t.machine = None;
     t
 }
 
 /// Also whatever the user started: after deleting a machine it is no longer on their list.
 pub async fn task(State(app): State<App>, Path(id): Path<u64>) -> Result<Json<Task>> {
     let me = me();
-    let seen = |t: &Task| me.access.everywhere() || t.user == me.user || t.vm.is_some_and(|id| me.access.sees(id));
+    let seen = |t: &Task| me.access.everywhere() || t.user == me.user || t.vm.is_some_and(|id| me.access.sees(id) && of_now(&app, t));
     app.tasks.get(id).filter(seen).map(|t| Json(told(&app, t))).ok_or_else(|| Error::not_found("That task does not exist"))
 }
 
@@ -739,7 +886,7 @@ pub async fn task(State(app): State<App>, Path(id): Path<u64>) -> Result<Json<Ta
 pub(crate) async fn change<T: Send + 'static>(app: &App, f: impl FnOnce(&Auth, &Identity) -> Result<(String, T)> + Send + 'static) -> Result<T> {
     let (auth, me) = (app.auth.clone(), me());
     let user = me.user.clone();
-    let (action, out) = tokio::task::spawn_blocking(move || f(&auth, &me)).await??;
+    let (action, out) = tokio::task::spawn_blocking(along_here(move || f(&auth, &me))).await??;
     app.tasks.spawn(&action, None, &user, async { Ok(()) });
     Ok(out)
 }
@@ -947,7 +1094,9 @@ mod tests {
         let mut routes = self::routes(include_str!("api.rs"), "let private = Router::new()", ".route_layer(");
         routes.extend(self::routes(include_str!("watch.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("advice.rs"), "pub fn bridge()", "\n}"));
+        routes.extend(self::routes(include_str!("balance.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("ha_api.rs"), "pub fn bridge()", "\n}"));
+        routes.extend(self::routes(include_str!("leave_api.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("folders_api.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("export_api.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("origin_api.rs"), "pub fn bridge()", "\n}"));
@@ -956,9 +1105,13 @@ mod tests {
         routes.extend(self::routes(include_str!("downloads.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("manager/shares.rs"), "pub(crate) fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("logs.rs"), "pub fn bridge()", "\n}"));
+        routes.extend(self::routes(include_str!("setup.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("updates.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("vpn_api.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("snapshots_api.rs"), "pub fn bridge()", "\n}"));
+        routes.extend(self::routes(include_str!("copies_api.rs"), "pub fn bridge()", "\n}"));
+        routes.extend(self::routes(include_str!("actions_api.rs"), "pub fn bridge()", "\n}"));
+        routes.extend(self::routes(include_str!("requests_api.rs"), "pub fn bridge()", "\n}"));
         routes.extend(self::routes(include_str!("containers.rs"), "pub fn router()", "\n}"));
         let mut rules: Vec<_> = RULES.iter().map(|(m, p, _)| format!("{m} {p}")).collect();
         routes.sort();
@@ -971,7 +1124,7 @@ mod tests {
                 Vm(_) | FromVm(_) => assert!(path.starts_with("/vms/{id}") || path.starts_with("/containers/{id}"), "{path}"),
                 Backup(_) => assert!(path.contains("{backup}"), "{path}"),
                 // Without looking at the id it would be open to those who do not see it.
-                Known | Session | Need::Some(_) => assert!(!path.contains("/vms/{") && !path.contains("/containers/{") && !path.contains("{backup}"), "{path}"),
+                Known | Session | Need::Some(_) | Need::Person(_) => assert!(!path.contains("/vms/{") && !path.contains("/containers/{") && !path.contains("{backup}"), "{path}"),
                 Node(_) | Here(_) | Need::Users | Need::Create(_) => {}
             }
         }

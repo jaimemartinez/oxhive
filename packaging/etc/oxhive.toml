@@ -47,4 +47,12 @@ args = ["--dir", "/var/lib/oxhive/received", "serve", "--when-needed"]
 # args = ["serve", "--cluster-dir", "/var/lib/oxhive/cluster"]
 # health_url = "http://127.0.0.1:8095/healthz"
 
+# Rules between machines, and which move between nodes is worth it, on every node of a cluster. It
+# moves nothing by itself:
+# [[modules]]
+# name = "balance"
+# command = "oxhive-balance"
+# args = ["serve", "--cluster-dir", "/var/lib/oxhive/cluster"]
+# health_url = "http://127.0.0.1:8098/healthz"
+
 # oxhive-net is not here: it needs privileges and has its own unit, `oxhive-net.service`.

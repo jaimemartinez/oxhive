@@ -5,6 +5,7 @@ use crate::audit::actions::{self, Action, Class};
 use crate::audit::{self, Actor, Audit, Doing, Draft, Entry, Head, Machine, Outcome, clean, plain, verify};
 use crate::auth::{Auth, Identity, Login, WRONG_CODE};
 use crate::error::{Error, Result};
+use crate::join::Joined;
 use crate::manager::Manager;
 use crate::remote::{Forward, Unsettled};
 use crate::users::Company;
@@ -17,7 +18,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::{StreamExt, stream};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::net::{IpAddr, SocketAddr};
 use std::ops::ControlFlow;
@@ -168,6 +169,7 @@ impl Asked<'_> {
             Ok(r) => r,
             Err(res) => return res,
         };
+        crate::traffic::only_known(&self.app.manager, action, far, &mut draft.fields);
         only_nodes(action, &mut draft.fields);
         self.only_there(action, far, &mut draft.fields);
         if let Some(to) = draft.fields.get("node").and_then(Value::as_str).filter(|_| far) {
@@ -204,8 +206,13 @@ impl Asked<'_> {
     }
 }
 
+/// What the versions of before tell of a panic: see `rollout::taken`.
+pub(crate) const BROKEN: &str = "Internal failure";
+
+/// Something here failed in a way that nobody expected. Whoever asked may be on the page of another node, and why is only in the log of this one.
 fn broken() -> Response {
-    Error { status: StatusCode::INTERNAL_SERVER_ERROR, message: "Internal failure".into() }.into_response()
+    let node = sysinfo::System::host_name().unwrap_or_else(|| "this node".into());
+    Error { status: StatusCode::INTERNAL_SERVER_ERROR, message: format!("Oxhive failed inside on {node}. The reason is in its log, vm.log: open Logs on that node") }.into_response()
 }
 
 pub fn outcome(status: StatusCode) -> Outcome {
@@ -266,7 +273,7 @@ async fn keep(req: Request, fields: &[&str], d: &mut Draft) -> std::result::Resu
             let (name, only_whether) = f.strip_suffix('?').map_or((*f, false), |n| (n, true));
             let (name, no_text) = name.strip_suffix('#').map_or((name, false), |n| (n, true));
             match pick(&v, name) {
-                Some(found) if no_text && !(found.is_number() || found.is_boolean()) => {}
+                Some(found) if no_text && !no_words(&found) => {}
                 Some(found) if only_whether => drop(d.fields.insert(name.into(), (!found.is_null()).into())),
                 // A parameter of the route is what counts, not what the body says.
                 Some(found) if !d.fields.contains_key(name) => d.fields.extend(plain(&found).map(|v| (name.into(), v))),
@@ -275,6 +282,11 @@ async fn keep(req: Request, fields: &[&str], d: &mut Draft) -> std::result::Resu
         }
     }
     Ok(Request::from_parts(parts, Body::from(bytes)))
+}
+
+/// A number or a yes, or a list of them.
+fn no_words(v: &Value) -> bool {
+    v.is_number() || v.is_boolean() || v.as_array().is_some_and(|l| l.iter().all(|v| v.is_number() || v.is_boolean()))
 }
 
 fn pick(v: &Value, path: &str) -> Option<Value> {
@@ -435,6 +447,19 @@ pub fn forget_vm(audit: &Arc<Audit>, auth: &Auth, id: u32) -> Result<()> {
     done
 }
 
+/// The network service took it out of its groups, so that the next one with its number is not let in.
+pub fn left_groups(audit: &Arc<Audit>, id: u32, name: Option<String>, groups: Vec<String>) {
+    let machine = Machine { id, name: name.map(|n| clean(&n)) };
+    let draft = Draft { vm: Some(machine), ..Draft::new(actions::LEFT, Actor::System) };
+    audit.begin_now(draft.field("groups", groups), true).finish_now(Outcome::Ok, None, None, Map::new());
+}
+
+/// The same in a network between nodes, where the groups have cards.
+pub fn cards_left_groups(audit: &Arc<Audit>, network: String, groups: Vec<String>, cards: Vec<String>) {
+    let draft = Draft::new(actions::TIDIED, Actor::System).field("name", network).field("cards", cards).field("groups", groups);
+    audit.begin_now(draft, true).finish_now(Outcome::Ok, None, None, Map::new());
+}
+
 // ---- Routes ----
 
 #[derive(Clone, Default, Deserialize)]
@@ -461,7 +486,7 @@ impl Filter {
         let is = |f: &Option<String>, t: &dyn Fn(&str) -> bool| f.as_deref().is_none_or(t);
         let of_vm = |v: &str| {
             let own = e.vm.as_ref().is_some_and(|m| m.id.to_string() == v || m.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(v)));
-            own || e.fields.get("new").is_some_and(|n| n.as_u64().is_some_and(|n| v.parse() == Ok(n)))
+            own || e.fields.get("new").is_some_and(|n| crate::tasks::numbers(n).iter().any(|n| v.parse() == Ok(*n)))
         };
         let has = |q: &str| {
             let q = q.to_lowercase();
@@ -543,6 +568,102 @@ pub async fn sign_ins(State(app): State<App>) -> Result<Json<Value>> {
     })
     .await?;
     Ok(Json(items.into()))
+}
+
+/// How far back it is looked for who changed something.
+const LOOKED: usize = 50_000;
+/// They may leave a machine with other settings without saying which.
+const WHOLE: &[&str] = &["snapshot.restore", "vm.restored_back", "vm.connect", "backup.put_back", "vm.delete", "container.snapshot_restore", "container.delete"];
+
+/// What was changed by two people.
+#[derive(Clone, Copy)]
+pub enum Of<'a> {
+    Machine(u32),
+    Container(u32),
+    Rule(&'a str),
+}
+
+/// The answer when both changed the same: nothing is saved, and all that is needed to decide goes in it.
+pub async fn clashes(app: &App, of: Of<'_>, joined: &Joined, now: impl Serialize, all: impl Serialize) -> Option<(StatusCode, Json<Value>)> {
+    let why = joined.why_not()?;
+    let clashes = with_who(app, of, &joined.clashes, |c| (c.field, &c.of, &c.theirs)).await;
+    Some((StatusCode::CONFLICT, Json(json!({ "error": why, "clashes": clashes, "theirs": theirs(app, of, joined).await, "now": now, "joined": all }))))
+}
+
+/// What others changed and stays.
+pub async fn theirs(app: &App, of: Of<'_>, joined: &Joined) -> Vec<Value> {
+    with_who(app, of, &joined.theirs, |t| (t.field, &t.of, &t.now)).await
+}
+
+/// Each change of a machine, with who made it and when, if whoever asks may know: the audit log is not for everybody, but
+/// everybody may know what they did. When the log does not say it for sure, nothing is said.
+async fn with_who<T: Serialize>(app: &App, of: Of<'_>, all: &[T], about: impl Fn(&T) -> (&'static str, &Value, &Value)) -> Vec<Value> {
+    let mut left: Vec<_> = all.iter().enumerate().map(|(i, x)| { let (field, of, now) = about(x); (i, field, crate::join::mark(field, of), now.clone()) }).collect();
+    let mut out: Vec<Value> = all.iter().map(|x| json!(x)).collect();
+    if left.is_empty() {
+        return out;
+    }
+    let me = crate::users_api::me();
+    let every = me.access.may(crate::access::Permission::AuditView, crate::access::What::Node);
+    let who = me.user.clone();
+    let mine = move |a: &Actor| match a {
+        Actor::User { user } | Actor::Token { user, .. } => *user == who,
+        Actor::Node { .. } => a.label() == who,
+        _ => false,
+    };
+    // Containers and rules are written there with what their route calls them.
+    let (vm, named) = match of {
+        Of::Machine(id) => (Some(id), None),
+        Of::Container(id) => (Some(id), Some(("container.", "id", id.to_string()))),
+        Of::Rule(id) => (None, Some(("rule.", "rule", id.to_string()))),
+    };
+    let found = alone(&app.tasks.audit, move |audit| {
+        let (mut found, mut count, mut this) = (vec![], 0, false);
+        audit.read(|e| {
+            count += 1;
+            let other = e.fields.get("new").is_some_and(|n| vm.is_some_and(|vm| crate::tasks::numbers(n).contains(&vm)));
+            let own = match &named {
+                Some((kind, key, id)) => e.action.starts_with(*kind) && e.fields.get(*key).and_then(Value::as_str) == Some(id.as_str()),
+                None => e.vm.as_ref().is_some_and(|m| Some(m.id) == vm) || e.action == "backup.put_back",
+            };
+            if count > LOOKED || left.is_empty() || other || own && e.result != "refused" && WHOLE.contains(&e.action.as_str()) {
+                return ControlFlow::Break(());
+            }
+            if !own || e.result == "refused" {
+                return ControlFlow::Continue(());
+            }
+            // What it changes is only written at its end. The first one of whoever asks is this same request.
+            if e.result == "running" {
+                let first = !this && e.actor.as_ref().is_some_and(&mine);
+                this = true;
+                return if first { ControlFlow::Continue(()) } else { ControlFlow::Break(()) };
+            }
+            let did = |field: &str, mark: &str| match e.action.as_str() {
+                "vm.disc" => field == "iso",
+                "vm.security" => ["secure_boot", "tpm"].contains(&field),
+                _ => e.fields.get("changed").and_then(Value::as_array).is_some_and(|l| l.iter().any(|x| x == mark)),
+            };
+            left.retain(|(i, field, mark, now)| {
+                if !did(field, mark) {
+                    return true;
+                }
+                // What it wrote has to be what is there. If not, something else changed it later. Of these the log does not keep the value.
+                let same = e.fields.get(*field).is_none_or(|v| ["tags", "networks", "autostart", "note"].contains(field) || v == now);
+                if let Some(actor) = e.actor.as_ref().filter(|_| same) {
+                    found.push((*i, actor.label(), mine(actor), e.ended.unwrap_or(e.at)));
+                }
+                false
+            });
+            ControlFlow::Continue(())
+        })?;
+        Ok(found)
+    }).await;
+    for (i, by, yours, at) in found.unwrap_or_default().into_iter().filter(|f| every || f.2) {
+        out[i]["by"] = by.into();
+        out[i]["yours"] = yours.into();
+        out[i]["at"] = at.into();
+    }
+    out
 }
 
 fn utc(at: u64) -> String {
@@ -651,4 +772,18 @@ pub fn verify_command(dir: &std::path::Path, known: Option<Head>) -> anyhow::Res
     println!("{}", if r.sound() { "The chain is whole" } else { "THE LOG WAS CHANGED OR DAMAGED" });
     println!("Last record: {}:{}", head.seq, head.hash);
     Ok(r.sound())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_failure_inside_says_which_node_and_where_to_look() {
+        let gone = tokio::spawn(async { panic!("on purpose") }).await.unwrap_or_else(|_| broken());
+        let status = gone.status();
+        let said = String::from_utf8(to_bytes(gone.into_body(), 4096).await.unwrap().to_vec()).unwrap();
+        let node = sysinfo::System::host_name().unwrap();
+        assert!(status == 500 && said.contains(&node) && said.contains("vm.log"), "{said}");
+    }
 }

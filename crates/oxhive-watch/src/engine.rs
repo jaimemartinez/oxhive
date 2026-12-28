@@ -4,6 +4,7 @@
 //! saved whole, so that an alert and the messages about it can never disagree after a crash.
 
 use crate::INTERVAL;
+use crate::added::Destination;
 use crate::config::Config;
 use crate::rules::{self, Memory, Rule, covers};
 use crate::source::{Observation, SourceState, Task};
@@ -218,6 +219,27 @@ impl Engine {
         self.config.webhooks.iter().map(|w| w.name.clone()).chain(self.config.email.iter().map(|e| e.name.clone())).collect()
     }
 
+    pub fn add(&mut self, d: Destination) {
+        match d {
+            Destination::Webhook(w) => self.config.webhooks.push(w),
+            Destination::Email(e) => self.config.email.push(e),
+        }
+    }
+
+    /// Those added from the page.
+    pub fn added(&self) -> Vec<Destination> {
+        let hooks = self.config.webhooks.iter().filter(|w| w.page).cloned().map(Destination::Webhook);
+        hooks.chain(self.config.email.iter().filter(|e| e.page).cloned().map(Destination::Email)).collect()
+    }
+
+    /// With what was waiting for it.
+    pub fn remove(&mut self, name: &str) {
+        self.config.webhooks.retain(|w| !w.page || w.name != name);
+        self.config.email.retain(|e| !e.page || e.name != name);
+        self.state.queue.retain(|i| i.destination != name);
+        self.state.deliveries.remove(name);
+    }
+
     pub fn tick(&mut self, obs: &Observation) {
         let now = obs.at;
         // Time nobody was looking (asleep, closed, clock corrected) does not count as lasting.
@@ -240,6 +262,7 @@ impl Engine {
                 key: key.clone(), rule: p.rule, title: String::new(), detail: String::new(), critical: spec.critical,
                 since: now, fired: None, ended: None, held: 0, clear: None, notified: false, stale: false, acceptable: false,
             });
+            a.critical = spec.critical || found.critical.contains(&key);
             a.held += if known { dt } else { 0 };
             (a.title, a.detail, a.acceptable, a.clear, a.stale) = (p.title, p.detail, p.acceptable, None, false);
             if a.fired.is_none() && a.held >= spec.hold {
@@ -350,20 +373,23 @@ impl Engine {
         self.state.silences.len() < before
     }
 
-    /// Ends the alert of a machine that is meant to be stopped, or of a lack of memory that somebody has seen.
+    /// Ends the alert of a machine or a container that is meant to be stopped, or of a lack of memory that somebody has seen.
     pub fn accept(&mut self, key: &str, now: u64) -> Result<(), String> {
-        let memory = key.starts_with("vm_memory:");
-        let id = key.strip_prefix(if memory { "vm_memory:" } else { "vm_stopped:" }).and_then(|id| id.parse().ok());
-        let (Some(id), Some(a)) = (id, self.state.alerts.get(key)) else { return Err("There is no such alert, or it cannot be accepted".into()) };
+        let of = |rule: &str| key.strip_prefix(rule)?.strip_prefix(':')?.parse::<u32>().ok();
+        let (memory, machine, container) = (of("vm_memory"), of("vm_stopped"), of("container_stopped"));
+        let (Some(id), Some(a)) = (memory.or(machine).or(container), self.state.alerts.get(key)) else { return Err("There is no such alert, or it cannot be accepted".into()) };
         if !a.acceptable {
-            return Err("The machine is halted, not stopped: it needs attention".into());
+            return Err(if container.is_none() { "The machine is halted, not stopped: it needs attention" } else { "The container is not simply stopped: it needs attention. Stop it if it is not meant to run" }.into());
         }
-        let why = if memory {
+        let why = if memory.is_some() {
             self.state.memory.accept_memory(id);
             "Accepted: somebody has seen it."
-        } else {
+        } else if machine.is_some() {
             self.state.memory.accept_stop(id);
             "Accepted: the machine is meant to be stopped."
+        } else {
+            self.state.memory.accept_box(id);
+            "Accepted: the container is meant to be stopped."
         };
         self.state.end(key, now, Some(why.into()));
         Ok(())
@@ -383,13 +409,14 @@ impl Engine {
         Ok(())
     }
 
-    /// Something to tell that is not an alert: it goes to every destination, and it does not end.
-    pub fn notice(&mut self, title: &str, text: &str, now: u64) -> Result<(), String> {
+    /// Something to tell that is not an alert: it goes to every destination, or only to `one`, and it does not end.
+    pub fn notice(&mut self, one: Option<&str>, title: &str, text: &str, now: u64) -> Result<(), String> {
         let fits = |s: &str, most: usize| !s.trim().is_empty() && s.chars().count() <= most && !s.chars().any(|c| c.is_control() && c != '\n');
         if !fits(title, 200) || title.contains('\n') || !fits(text, 4000) {
             return Err("A notice needs a title of a line and a text, of at most 200 and 4000 letters".into());
         }
-        let all = self.destinations();
+        let mut all = self.destinations();
+        all.retain(|d| one.is_none_or(|one| one == d));
         if all.is_empty() {
             return Err("There is nobody to tell: no destination is configured".into());
         }
@@ -427,13 +454,13 @@ impl Engine {
             .collect();
         let ended: Vec<Value> =
             self.state.history.iter().map(|a| json!({ "key": a.key, "title": a.title, "since": a.since, "ended": a.ended })).collect();
-        let hooks = self.config.webhooks.iter().map(|w| (&w.name, "Webhook", w.host()));
-        let mail = self.config.email.iter().map(|e| (&e.name, "E-mail", e.to.join(", ")));
+        let hooks = self.config.webhooks.iter().map(|w| (&w.name, "Webhook", w.host(), w.page));
+        let mail = self.config.email.iter().map(|e| (&e.name, "E-mail", e.to.join(", "), e.page));
         let destinations: Vec<Value> = hooks
             .chain(mail)
-            .map(|(name, kind, target)| {
+            .map(|(name, kind, target, page)| {
                 let (d, queued) = self.delivery(name);
-                json!({ "name": name, "kind": kind, "target": target, "queued": queued, "last_sent": d.last_sent, "error": d.error, "error_at": d.error_at, "dropped": d.dropped })
+                json!({ "name": name, "kind": kind, "target": target, "page": page, "queued": queued, "last_sent": d.last_sent, "error": d.error, "error_at": d.error_at, "dropped": d.dropped })
             })
             .collect();
         let rules: Vec<Value> = Rule::ALL
@@ -442,7 +469,7 @@ impl Engine {
             .map(|s| json!({ "name": s.name, "label": s.label, "disabled": self.config.rules.disabled.iter().any(|d| d == s.name) }))
             .collect();
         json!({
-            "checked": checked, "sources": sources, "backups_scheduled": backups_scheduled, "notes": self.notes, "config_file": self.config_file,
+            "checked": checked, "sources": sources, "backups_scheduled": backups_scheduled, "notes": self.notes, "config_file": self.config_file, "from_page": true,
             "alerts": alerts, "ended": ended, "silences": self.state.silences, "destinations": destinations, "rules": rules,
         })
     }

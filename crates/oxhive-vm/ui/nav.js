@@ -1,6 +1,6 @@
 // The menu, always the same, and below it the machines: grouped, folded and filtered as each one likes.
 
-import { h, icon, plural, save, saved, statusClass, statusName } from "./lib.js";
+import { h, icon, plural, redraw, save, saved, statusClass, statusName } from "./lib.js";
 import { menuButton, showMenu } from "./widgets.js";
 import { containerActions, containerRows } from "./containers.js";
 import { limitTo } from "./users.js";
@@ -36,7 +36,7 @@ export function nav(where) {
     shown = now;
     const at = menu.contains(document.activeElement) ? document.activeElement.dataset.path : null;
     const groups = [0, 1, 2, 3].map((g) => list.filter((x) => x.p.group === g)).filter((g) => g.length);
-    menu.replaceChildren(...groups.map((g) => h("ul", {}, g.map(({ p, href, mark, off, on }) => h("li", {}, h("a", { href, "data-path": p.path, "aria-current": on && "page", title: mark?.text ?? null }, icon(p.icon), h("span", { class: "grow" }, p.label),
+    redraw(menu, groups.map((g) => h("ul", {}, g.map(({ p, href, mark, off, on }) => h("li", { "data-key": p.path }, h("a", { href, "data-path": p.path, "aria-current": on && "page", title: mark?.text ?? null }, icon(p.icon), h("span", { class: "grow" }, p.label),
       mark && h("span", { class: `count ${mark.bad ? "bad" : "warn"}` }, h("span", { "aria-hidden": "true" }, String(mark.count)), h("span", { class: "sr" }, `, ${mark.text}`)),
       off && h("small", {}, "Off")))))));
     if (at) menu.querySelector(`[data-path="${at}"]`)?.focus();
@@ -61,7 +61,7 @@ export function nav(where) {
   const find = h("div", { class: "find" }, filter, how), section = h("section", { class: "machines", "aria-label": "Machines" }, total, find, tree);
 
   const label = (v) => (reached(v.home) ? statusName(v.status) : "Not reachable");
-  const item = (v) => h("li", {}, h("a", { href: v.href, title: `${fullName(v)}, ${label(v)}`,
+  const item = (v) => h("li", { "data-key": v.key }, h("a", { href: v.href, title: `${fullName(v)}, ${label(v)}`,
     oncontextmenu: (e) => { e.preventDefault(); showMenu(e.clientX, e.clientY, v.kind ? containerActions(v) : vmMenu(v.home.vms.find((x) => x.id === v.id) ?? v), e.currentTarget); } },
   h("span", { class: `vm ${!reached(v.home) ? "unknown" : v.problem ? "failed" : statusClass(v.status)}` }, icon(v.kind ? "box" : "vm")), h("span", { class: "grow" }, v.settings.name), h("span", { class: "sr" }, `${v.kind ? ", container" : ""}, ${label(v)}`)));
 
@@ -89,10 +89,10 @@ export function nav(where) {
       .sort((a, b) => rank(a) - rank(b) || a.settings.name.localeCompare(b.settings.name, "en", { numeric: true }));
     const at = tree.contains(document.activeElement) ? document.activeElement : null, focused = at?.getAttribute("href"), fold = at?.dataset.fold;
     const nothing = (text) => h("li", { class: "muted" }, text);
-    if (by() === "none") tree.replaceChildren(...(vms.length ? vms.map(item) : [nothing("No match")]));
+    if (by() === "none") redraw(tree, vms.length ? vms.map(item) : [nothing("No match")]);
     else {
       const groups = grouped(vms).filter(([, , l]) => l.length || !words.length);
-      tree.replaceChildren(...(groups.length ? groups.map(([id, name, list, href, note]) => {
+      redraw(tree, groups.length ? groups.map(([id, name, list, href, note]) => {
         const shut = !words.length && closed.has(id), bad = list.filter((v) => kindOf(v) === "trouble").length;
         const toggle = h("button", { type: "button", class: "fold", "aria-expanded": String(!shut), "aria-label": `Machines of ${name}`, "data-fold": id, onclick: () => {
           closed.has(id) ? closed.delete(id) : closed.add(id);
@@ -100,10 +100,10 @@ export function nav(where) {
           draw(true);
         } }, icon("down"));
         const count = h("small", { class: "num", title: `${list.filter(on).length} of ${list.length} on` }, note || `${list.filter(on).length}/${list.length}`, !note && h("span", { class: "sr" }, " on"));
-        return h("li", { class: note ? "group away" : "group" }, h("div", {}, toggle, href ? h("a", { href }, h("span", { class: "grow" }, name), count) : h("span", { class: "name", onclick: () => toggle.click() }, h("span", { class: "grow" }, name), count),
+        return h("li", { class: note ? "group away" : "group", "data-key": id }, h("div", {}, toggle, href ? h("a", { href }, h("span", { class: "grow" }, name), count) : h("span", { class: "name", onclick: () => toggle.click() }, h("span", { class: "grow" }, name), count),
           bad > 0 && h("span", { class: "count bad", title: plural(bad, "machine with problems", "machines with problems") }, String(bad))),
         h("ul", { hidden: shut }, list.length ? list.map(item) : nothing("No machines")));
-      }) : [nothing("No match")]));
+      }) : [nothing("No match")]);
     }
     for (const a of tree.querySelectorAll("a")) if (a.getAttribute("href") === hash) { a.setAttribute("aria-current", "page"); if (!force) a.scrollIntoView({ block: "nearest" }); }
     if (focused) tree.querySelector(`a[href="${CSS.escape(focused)}"]`)?.focus();

@@ -82,8 +82,9 @@ impl Client {
             }
             "blockdev-add" if a["driver"] == "nbd" && a["server"]["type"] == "unix" => {
                 let path = a["server"]["path"].as_str().context("no path")?.to_string();
+                let size = crate::confine::relay::size_of(&a);
                 let fd = match a.as_object_mut().and_then(|o| o.remove("reconnect-delay")).and_then(|s| s.as_u64()) {
-                    Some(wait) => crate::confine::relay::start(Path::new(&path), wait)?,
+                    Some(wait) => crate::confine::relay::start(Path::new(&path), wait, size)?,
                     None => connect(&path)?,
                 };
                 a["server"] = json!({ "type": "fd", "str": NAME });
@@ -95,13 +96,9 @@ impl Client {
                 if cmd == "migrate" { connect(&path)? } else { connected_later(Path::new(&path))? }
             }
             // The interface of a network, which it has no permission to open.
-            "netdev_add" if a["type"] == "tap" || a["type"] == "bridge" => {
-                let name = |k: &str| a[k].as_str().map(String::from);
-                let wanted = match (name("ifname"), name("br")) {
-                    (Some(n), _) => Wanted::Tap(n),
-                    (_, Some(b)) => Wanted::Bridge(b),
-                    _ => return Ok(Some(a)),
-                };
+            "netdev_add" if a["type"] == "tap" => {
+                let Some(name) = a["ifname"].as_str() else { return Ok(Some(a)) };
+                let wanted = Wanted::Tap(name.into());
                 a = json!({ "type": "tap", "id": a["id"], "fd": NAME });
                 let opened = crate::manager::apart(Duration::from_secs(15), move || crate::confine::launcher::obtain(&wanted)).await;
                 opened.context("the network does not answer")?.context("cannot open the interface of the network")?

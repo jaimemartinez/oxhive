@@ -5,7 +5,7 @@ use serde::de::DeserializeOwned;
 use std::path::Path;
 use std::time::Duration;
 
-const NOT_RUNNING: &str = "the volumes module (oxhive-volumes) is not running on this node";
+const NOT_RUNNING: &str = "the volumes module (oxhive-volumes) is not running on this node. To turn it on, write the pools in /etc/oxhive/volumes.toml and run \"sudo systemctl enable --now oxhive-volumes\" in a terminal of the node";
 
 #[cfg(unix)]
 pub fn ask<T: DeserializeOwned>(socket: &Path, ask: &Ask, limit: Duration) -> Result<T> {

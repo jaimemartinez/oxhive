@@ -155,12 +155,38 @@ pub fn trust(ca: &str) -> Result<ClientConfig> {
     Ok(config.with_root_certificates(roots).with_no_client_auth())
 }
 
+/// Somebody gave an address where this node does not go. Who it is of (a provider, an authority) is told by whoever asked.
+#[derive(Debug)]
+pub struct NotAllowed {
+    host: String,
+    address: IpAddr,
+    /// It is a good one, but further inside than whoever sent us there.
+    inside: bool,
+}
+
+impl std::fmt::Display for NotAllowed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { host, address, inside } = self;
+        if host.trim_matches(['[', ']']).parse() == Ok(*address) {
+            write!(f, "{address} is not allowed")?;
+        } else {
+            write!(f, "{host} leads to {address}, which is not allowed")?;
+        }
+        f.write_str(if *inside { ": it is further inside than the server that sent us there" } else { ": no server has an address like that, which is kept for examples or for other uses" })
+    }
+}
+
+impl std::error::Error for NotAllowed {}
+
 /// The addresses of a name that are allowed. The connection has to be made to these very ones.
 pub async fn resolve(host: &str, port: u16, limit: Reach) -> Result<Vec<(SocketAddr, Reach)>> {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     let found: Vec<SocketAddr> = tokio::net::lookup_host((bare, port)).await.map_err(|_| anyhow!("the name {host} does not exist or cannot be looked up from this server"))?.collect();
-    let good: Vec<_> = found.into_iter().filter_map(|a| Some((a, reach(a.ip()).filter(|r| *r <= limit)?))).collect();
-    ensure!(!good.is_empty(), "{host} leads to an address that is not allowed for the provider");
+    let good: Vec<_> = found.iter().copied().filter_map(|a| Some((a, reach(a.ip()).filter(|r| *r <= limit)?))).collect();
+    if good.is_empty() {
+        let address = found.first().with_context(|| format!("the name {host} has no address"))?.ip().to_canonical();
+        return Err(NotAllowed { host: host.into(), address, inside: reach(address).is_some() }.into());
+    }
     Ok(good)
 }
 
@@ -313,8 +339,10 @@ mod tests {
         let url = Url::parse(&format!("https://127.0.0.1:{}/", l.local_addr().unwrap().port())).unwrap();
         for limit in [Reach::Public, Reach::Private] {
             let e = Fetcher::new("").unwrap().send(&url, limit, None).await.err().unwrap();
-            assert!(e.to_string().contains("not allowed"), "{e}");
+            assert_eq!(e.to_string(), "127.0.0.1 is not allowed: it is further inside than the server that sent us there");
         }
+        let e = resolve("192.0.2.1", 443, Reach::Loopback).await.unwrap_err();
+        assert_eq!(e.to_string(), "192.0.2.1 is not allowed: no server has an address like that, which is kept for examples or for other uses");
         assert!(tokio::time::timeout(Duration::from_millis(50), l.accept()).await.is_err(), "it was not even called");
     }
 

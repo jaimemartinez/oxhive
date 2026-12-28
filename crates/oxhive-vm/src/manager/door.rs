@@ -134,6 +134,10 @@ const PROTECTED: &str = "protected";
 /// What the task that made one says, besides its number in the record.
 pub(crate) fn made(id: u32) -> Option<String> {
     note("new", id);
+    protected()
+}
+
+pub(crate) fn protected() -> Option<String> {
     noted(PROTECTED).then(|| "Its network cards come protected and without fixed addresses: somebody who may configure the whole node can change that".into())
 }
 
@@ -159,7 +163,7 @@ pub(super) fn container(ask: &Ask, now: impl Fn(u32) -> Option<BoxSettings>) -> 
         Ask::Logs { id, .. } => over(VmConsole, id),
         Ask::TermOpen { id, .. } | Ask::TermRead { id, .. } | Ask::TermWrite { id, .. } | Ask::TermSize { id, .. } | Ask::TermClose { id, .. } => over(VmTerminal, id),
         Ask::Systems {} | Ask::Pull { .. } | Ask::PullCancel {} | Ask::ImageDelete { .. } => need(ImagesManage, What::Node),
-        Ask::VolumeCreate { .. } | Ask::VolumeDelete { .. } => need(StorageManage, What::Node),
+        Ask::VolumeCreate { .. } | Ask::VolumeGrow { .. } | Ask::VolumeDelete { .. } => need(StorageManage, What::Node),
         Ask::Snapshot { id, .. } | Ask::SnapshotDelete { id, .. } | Ask::Rollback { id, .. } => over(VmSnapshot, id),
         Ask::Copy { .. } => need(VmClone, What::Node),
         Ask::BackupBegin { id } | Ask::BackupDisk { id, .. } | Ask::BackupEnd { id } => over(VmBackup, id),
@@ -345,7 +349,7 @@ mod tests {
             ("TermOpen", json!({ "id": 100, "rows": 1, "cols": 1 }), "ynn"), ("TermRead", json!({ "id": 100, "term": "t", "at": 0 }), "ynn"), ("TermWrite", json!({ "id": 100, "term": "t", "data": "" }), "ynn"),
             ("TermSize", json!({ "id": 100, "term": "t", "rows": 1, "cols": 1 }), "ynn"), ("TermClose", json!({ "id": 100, "term": "t" }), "ynn"),
             ("Images", json!({}), "nnn"), ("Systems", json!({}), "nnn"), ("Pull", json!({ "reference": "x" }), "nnn"), ("PullCancel", json!({}), "nnn"), ("ImageDelete", json!({ "image": "x" }), "nnn"),
-            ("Volumes", json!({}), "nnn"), ("VolumeCreate", json!({ "name": "v", "size_gib": 1 }), "nnn"), ("VolumeDelete", json!({ "name": "v" }), "nnn"),
+            ("Volumes", json!({}), "nnn"), ("VolumeCreate", json!({ "name": "v", "size_gib": 1 }), "nnn"), ("VolumeGrow", json!({ "name": "v", "size_gib": 2 }), "nnn"), ("VolumeDelete", json!({ "name": "v" }), "nnn"),
             ("Snapshot", json!({ "id": 100, "name": "s" }), "ynn"), ("SnapshotDelete", json!({ "id": 100, "name": "s" }), "ynn"), ("Rollback", json!({ "id": 100, "name": "s" }), "ynn"), ("Copy", json!({ "id": 100, "name": "d" }), "nnn"),
             ("BackupBegin", json!({ "id": 100 }), "ynn"), ("BackupDisk", json!({ "id": 100, "index": 0 }), "ynn"), ("BackupEnd", json!({ "id": 100 }), "ynn"),
             ("RestoreBegin", json!({ "saved": { "settings": plain, "image": oxhive_box::proto::Origin::default() }, "sizes": [] }), "nnn"), ("RestoreDisk", json!({ "id": 100, "index": 0 }), "nnn"), ("RestoreEnd", json!({ "id": 100, "good": true }), "nnn"),

@@ -14,7 +14,7 @@ use crate::confine::Reach;
 use crate::tasks::{Tasks, now};
 use anyhow::{bail, ensure};
 use futures_util::future::try_join_all;
-use oxhive_backup::{Backup, Listed, Meta, Repo, Report, Source, Untold, Verified, nbd};
+use oxhive_backup::{Backup, Disk, Listed, Meta, Repo, Report, Source, Untold, Verified, nbd};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -24,7 +24,11 @@ const VARS: &str = "efi-vars";
 const TPM: &str = "tpm-state";
 /// In the configuration kept with the backup of a running machine: whether its file systems were at rest.
 pub(super) const AT_REST: &str = "at_rest";
-const RETRY: Duration = Duration::from_secs(3600);
+/// Why it was not.
+const NOT_AT_REST: &str = "not_at_rest";
+/// How long it took to be.
+const REST_SECONDS: &str = "rest_seconds";
+pub(super) const RETRY: Duration = Duration::from_secs(3600);
 
 /// Why a backup is made.
 #[derive(Clone, Copy, PartialEq)]
@@ -46,11 +50,15 @@ pub(super) enum Job {
     Restore,
 }
 
+const DRIVE: &str = "A drive of the machine returned an error during the backup, so the backup was not kept";
+
 #[derive(Default)]
 pub(super) struct Busy {
     pub(super) job: Job,
     pub(super) done: AtomicU64,
     pub(super) total: AtomicU64,
+    /// What was copied is being read again, to compare it with what it came from.
+    pub(super) comparing: AtomicBool,
     cancel: AtomicBool,
 }
 
@@ -68,7 +76,11 @@ impl Busy {
     }
 
     pub(super) fn view(&self) -> Value {
-        json!({ "done": self.done.load(Ordering::Relaxed), "total": self.total.load(Ordering::Relaxed) })
+        let mut v = json!({ "done": self.done.load(Ordering::Relaxed), "total": self.total.load(Ordering::Relaxed) });
+        if self.comparing.load(Ordering::Relaxed) {
+            v["comparing"] = true.into();
+        }
+        v
     }
 
     pub(super) fn step(&self, done: u64) -> anyhow::Result<()> {
@@ -158,11 +170,24 @@ pub(super) fn end_stray(pid: Pid, program: &str, ours: impl Fn(&str) -> bool) ->
 
 /// Closes an auxiliary QEMU left behind by a server that died. False if it may still be there.
 pub(super) fn kill_stray_helper(dir: &Path) -> bool {
-    let file = dir.join("helper.pid");
-    let Some(pid) = std::fs::read_to_string(&file).ok().and_then(|t| t.trim().parse().ok()).map(Pid::from_u32) else {
+    kill_noted(&dir.join("helper.pid"), &helper_name(dir))
+}
+
+/// The number of the QEMU of a machine, from before it exists until it answers.
+pub(super) fn starting(dir: &Path) -> PathBuf {
+    dir.join("starting.pid")
+}
+
+/// Closes the one of a machine that a server started without getting to say so. It waits for its
+/// control, and has not touched its disks.
+pub(super) fn kill_half_started(dir: &Path, id: u32) -> bool {
+    kill_noted(&starting(dir), &qemu::process_name(id))
+}
+
+fn kill_noted(file: &Path, name: &str) -> bool {
+    let Some(pid) = std::fs::read_to_string(file).ok().and_then(|t| t.trim().parse().ok()).map(Pid::from_u32) else {
         return true;
     };
-    let name = helper_name(dir);
     // The note is kept until it is gone: without it, nobody would find it again.
     let ended = end_stray(pid, "qemu-system", |a| a == name);
     if ended {
@@ -224,8 +249,7 @@ impl Helper {
     }
 
     pub(super) fn log(&self) -> String {
-        let text = std::fs::read(self.dir.join("helper.log")).unwrap_or_default();
-        String::from_utf8_lossy(&text).trim().to_string()
+        qemu::said(&std::fs::read(self.dir.join("helper.log")).unwrap_or_default())
     }
 }
 
@@ -234,10 +258,30 @@ pub(super) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Resu
     tokio::task::spawn_blocking(f).await.context("internal failure")?
 }
 
+/// A location that filled up while a backup was being written to it.
+#[derive(Debug)]
+pub(super) struct Full(String);
+
+impl std::fmt::Display for Full {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Full {}
+
+pub(super) fn fits(place: &str, needed: u64, free: u64) -> anyhow::Result<()> {
+    if needed > free {
+        let [n, f, s] = [needed, free, needed - free].map(storage::size);
+        return Err(NotNow(format!("{place} does not have enough free space: the backup writes {n} and {f} are free, so {s} more are needed. Nothing was written")).into());
+    }
+    Ok(())
+}
+
 pub(super) fn damage(r: &Report) -> anyhow::Result<()> {
     if let Some(d) = r.damage.first() {
         let places = if let [_] = r.damage[..] { "one place,".into() } else { format!("{} places, the first", r.damage.len()) };
-        bail!("The backup is damaged in {places} in {} at byte {}. A new backup may repair it", d.disk, d.offset);
+        bail!("The backup is damaged in {places} in {} at byte {}", d.disk, d.offset);
     }
     Ok(())
 }
@@ -251,7 +295,8 @@ pub(super) fn item(l: Listed, owners: &Owners) -> Value {
         "id": b.id, "vm": vm, "of": of, "deleted": deleted, "name": b.meta.label, "created": b.created,
         "automatic": b.meta.automatic, "size": size, "read": b.read, "added": b.added, "verified": l.verified,
         "point": replicas::is_point(&b),
-        "tpm": b.disks.iter().any(|d| d.name == TPM), "at_rest": b.meta.config[AT_REST], "container": is_of_box(&b),
+        "tpm": b.disks.iter().any(|d| d.name == TPM), "at_rest": b.meta.config[AT_REST], "not_at_rest": b.meta.config[NOT_AT_REST], "rest_seconds": b.meta.config[REST_SECONDS], "container": is_of_box(&b),
+        "encrypted_disks": b.meta.config["disks"].as_array().is_some_and(|l| l.iter().any(|d| d["encrypted"] == true)),
         "protected_until": l.guard.until, "kept_because": kept,
     })
 }
@@ -337,9 +382,9 @@ impl Manager {
         let items: Vec<Value> = good
             .into_iter()
             .map(|l| {
-                let (copy, trial) = (self.copy_state(&l.backup.id), self.trial_state(&l.backup.id));
+                let (copy, trial, check) = (self.copy_state(&l.backup.id), self.trial_state(&l.backup.id), self.checks.state_of(&l.backup.id));
                 let mut v = item(l, &owners);
-                (v["copy"], v["trial"]) = (copy, trial);
+                (v["copy"], v["trial"], v["check"]) = (copy, trial, check);
                 v
             })
             .collect();
@@ -355,7 +400,13 @@ impl Manager {
         };
         v["location"] = json!(self.first.dir);
         (v["policy"], v["trials"]) = (json!(self.backup_policy()), json!(self.trial_policy()));
+        (v["hours"], v["longest_wait_hours"]) = (self.hours_view(), json!(self.longest_wait()));
         v["own_rules"] = json!(self.own_rules());
+        v["longest_protection"] = json!(oxhive_backup::LONGEST_DAYS);
+        // `none` is of a machine without a rule of its own or that is not copied.
+        v["revisions"] = json!({ "policy": careful::mark(&self.automatic()), "trials": careful::mark(&self.trial_policy()), "none": careful::mark(&()),
+            "own_rules": self.own_rules().iter().map(|(id, r)| (*id, careful::mark(r))).collect::<BTreeMap<_, _>>(),
+            "replicas": self.replica_revisions() });
         v["held"] = self.held_view();
         v["not_freed"] = json!(self.not_freed());
         v["away"] = self.away_view();
@@ -372,9 +423,9 @@ impl Manager {
         Ok(v)
     }
 
-    pub async fn verify_backup(self: &Arc<Self>, place: Place, id: String) -> Result<()> {
-        let v = self.vault(place)?;
-        Ok(blocking(move || damage(&v.get()?.verify(&id, &mut |_| Ok(()))?)).await?)
+    /// It says what was repaired, if something was.
+    pub async fn verify_backup(self: &Arc<Self>, place: Place, id: String) -> Result<Option<String>> {
+        self.read_back(place, id, None).await
     }
 
     /// It is deleted even if its space cannot be freed yet: then it says so.
@@ -408,7 +459,7 @@ impl Manager {
 
     // ---- Reading the disks ----
 
-    pub(super) async fn helper(&self, dir: &Path, images: &[PathBuf], writable: bool) -> anyhow::Result<(Helper, nbd::Address)> {
+    pub(super) async fn helper(&self, dir: &Path, images: &[qemu::Drive], writable: bool) -> anyhow::Result<(Helper, nbd::Address)> {
         for _ in 0..4 {
             match self.open_helper(dir, images, writable).await {
                 Err(e) if port_taken(&format!("{e:#}")) => {}
@@ -418,15 +469,29 @@ impl Manager {
         self.open_helper(dir, images, writable).await
     }
 
-    async fn open_helper(&self, dir: &Path, images: &[PathBuf], writable: bool) -> anyhow::Result<(Helper, nbd::Address)> {
-        let within = reach::images(&self.tools.templates, images.to_vec(), writable).await?;
+    async fn open_helper(&self, dir: &Path, images: &[qemu::Drive], writable: bool) -> anyhow::Result<(Helper, nbd::Address)> {
+        let within = reach::images(&self.tools.templates, images.iter().map(|d| d.path.clone()).collect(), writable).await?;
         let mut h = self.launch_helper(dir, &within, |qmp| ["-machine", "none", "-nodefaults", "-display", "none", "-qmp", &qemu::qmp_option(qmp)].map(String::from).to_vec()).await?;
         let mut nodes = vec![];
         for (i, image) in images.iter().enumerate() {
             let node = format!("image{i}");
-            let file = json!({ "driver": storage::driver_of(image), "filename": image.to_string_lossy() });
-            h.exec("blockdev-add", Some(json!({ "driver": "qcow2", "node-name": node, "read-only": !writable, "file": file }))).await?;
+            let file = json!({ "driver": storage::driver_of(&image.path), "filename": image.path.to_string_lossy() });
+            let mut image_node = json!({ "driver": "qcow2", "node-name": node, "read-only": !writable, "cache": { "no-flush": writable && super::migrate::careless(&self.data) }, "file": file });
+            if let Some(k) = &image.key {
+                let key = qemu::key_name(&node);
+                h.exec("object-add", Some(json!({ "qom-type": "secret", "id": key, "data": *k.reveal() }))).await?;
+                image_node["encrypt"] = json!({ "format": "luks", "key-secret": key });
+            }
+            h.exec("blockdev-add", Some(image_node)).await?;
             nodes.push(node);
+        }
+        // What is read or written next is somebody's disk: it has to be the one that was asked for.
+        let open = h.exec("query-named-block-nodes", Some(json!({ "flat": true }))).await?;
+        for (node, image) in nodes.iter().zip(images) {
+            let file = open.as_array().into_iter().flatten().find(|n| n["node-name"] == **node).and_then(|n| n["file"].as_str()).unwrap_or("nothing");
+            // One with a key is told with all its options.
+            let inside = file.strip_prefix("json:").and_then(|t| serde_json::from_str::<Value>(t).ok()).and_then(|v| Some(v["file"]["filename"].as_str()?.to_string()));
+            ensure!(Path::new(inside.as_deref().unwrap_or(file)) == image.path, "QEMU opened {file} instead of {}", image.path.display());
         }
         let address = share_address(dir)?;
         for (cmd, args) in share_commands(&address, &nodes, writable) {
@@ -437,34 +502,39 @@ impl Manager {
 
     /// A QEMU of our own in `dir`, which does not outlive us: if we die, the next server closes it.
     pub(super) async fn launch_helper(&self, dir: &Path, reach: &Reach, args: impl Fn(&Endpoint) -> Vec<String>) -> anyhow::Result<Helper> {
-        self.launch_helper_with(&self.tools, dir, reach, args).await
+        self.launch_helper_with(&self.tools, dir, reach, &[], args).await
     }
 
-    pub(super) async fn launch_helper_with(&self, tools: &Tools, dir: &Path, reach: &Reach, args: impl Fn(&Endpoint) -> Vec<String>) -> anyhow::Result<Helper> {
+    /// `keys` with the names that the arguments give them.
+    pub(super) async fn launch_helper_with(&self, tools: &Tools, dir: &Path, reach: &Reach, keys: &[(String, qemu::Lock)], args: impl Fn(&Endpoint) -> Vec<String>) -> anyhow::Result<Helper> {
         for _ in 0..4 {
-            match self.launch_helper_once(tools, dir, reach, &args).await {
+            match self.launch_helper_once(tools, dir, reach, keys, &args).await {
                 Err(e) if port_taken(&format!("{e:#}")) => {}
                 done => return done,
             }
         }
-        self.launch_helper_once(tools, dir, reach, &args).await
+        self.launch_helper_once(tools, dir, reach, keys, &args).await
     }
 
-    async fn launch_helper_once(&self, tools: &Tools, dir: &Path, reach: &Reach, args: impl Fn(&Endpoint) -> Vec<String>) -> anyhow::Result<Helper> {
+    async fn launch_helper_once(&self, tools: &Tools, dir: &Path, reach: &Reach, keys: &[(String, qemu::Lock)], args: impl Fn(&Endpoint) -> Vec<String>) -> anyhow::Result<Helper> {
         ensure!(kill_stray_helper(dir), "an auxiliary QEMU of an earlier server is still open");
         let endpoint = Self::endpoint_in(dir, "helper.sock")?;
         let log = std::fs::File::create(dir.join("helper.log"))?;
         let mut cmd = Program::qemu(tools, reach.clone());
         let name = helper_name(dir);
+        for (id, key) in keys {
+            let file = cmd.secret(key)?;
+            cmd.args(["-object".into(), format!("secret,id={id},file={file}")]);
+        }
         cmd.args(["-name", &name])
             .args(args(&endpoint))
             .stdout(log.try_clone()?)
             .stderr(log)
+            .note(dir.join("helper.pid"))
             .kill_on_drop(true);
         let (child, _) = cmd.spawn().await.context("could not run QEMU")?;
-        let pid = child.id().context("QEMU exited on startup")?;
+        super::migrate::reached(&self.data, "helper spawned").await;
         let mut h = Helper { child, endpoint, qmp: Default::default(), dir: dir.into() };
-        std::fs::write(dir.join("helper.pid"), pid.to_string())?;
         let deadline = Instant::now() + Duration::from_secs(20);
         while !h.exec("query-name", None).await.is_ok_and(|v| v["name"] == name) {
             if h.child.try_wait()?.is_some() || Instant::now() > deadline {
@@ -492,34 +562,55 @@ impl Manager {
 
     /// With `note` it also begins new notes of what changes, and `since` says what the old ones had.
     pub(super) async fn tap_noting(&self, e: &Entry, since: &mut Option<Since>, note: bool) -> Result<(nbd::Address, Rest)> {
+        self.tap_as(e, since, note, true).await
+    }
+
+    /// Without `rest` the guest is not asked for anything, nor held still: for whoever checks each piece by itself.
+    pub(super) async fn tap_as(&self, e: &Entry, since: &mut Option<Since>, note: bool, rest: bool) -> Result<(nbd::Address, Rest)> {
         self.release(e).await?;
+        e.require_good_drives().await?;
         let vm = e.vm();
         let (mut taps, mut sizes) = (Tapped { disks: vec![], resume: false }, vec![]);
+        // What the guest had before goes there. If we die nobody needs it, so its key is written nowhere.
+        let key = if vm.encrypted() == Some(true) { Some(oxhive_keys::DiskKey::passing()?) } else { None };
         // One started by an older version does not have it.
         std::fs::create_dir_all(reach::aside(&self.vm_dir(vm.id)))?;
         for d in e.block_devices(vm.disks.len()).await? {
             let size = d.size.to_string();
             let file = self.fleece(vm.id, taps.disks.len());
-            qemu::img(&self.tools, ["create".as_ref(), "-q".as_ref(), "-f".as_ref(), "qcow2".as_ref(), file.as_os_str(), size.as_ref()]).await?;
+            let keys: Vec<_> = key.iter().map(|k| ("key", k)).collect();
+            let how: &[&str] = if key.is_some() { &["-o", qemu::ENCRYPTED] } else { &[] };
+            let args = ["create", "-q", "-f", "qcow2"].iter().chain(how).map(std::ffi::OsStr::new).chain([file.as_os_str(), size.as_ref()]);
+            qemu::img_with(&self.tools, &keys, args).await?;
             taps.disks.push(Tap { device: d.qdev, node: d.node });
             sizes.push(d.size);
         }
         // One disk switches in a single step; several need the guest to hold still for a moment.
         let running = e.qmp("query-status", None).await?["status"] == "running";
-        taps.resume = running && taps.disks.len() > 1;
+        taps.resume = running && rest && taps.disks.len() > 1;
         self.save_taps(vm.id, &taps)?;
         if note {
             *since = Some(self.begin_notes(e, taps.disks.iter().map(|t| t.node.clone()).collect()).await?);
         }
+        let secret = qemu::key_name("aside");
+        if let Some(k) = &key {
+            e.qmp("object-add", Some(json!({ "qom-type": "secret", "id": secret, "data": *k.reveal() }))).await?;
+        }
+        let room: Vec<_> = (0..taps.disks.len()).map(|i| {
+            let mut node = json!({ "driver": "qcow2", "node-name": format!("aside{i}"), "file": { "driver": "file", "filename": self.fleece(vm.id, i).to_string_lossy() } });
+            if key.is_some() {
+                node["encrypt"] = json!({ "format": "luks", "key-secret": secret });
+            }
+            node
+        }).collect();
         // Everything slow is done already: from here until the filters are in place it holds still.
-        let resting = Resting::new(e, &self.vm_dir(vm.id)).await;
+        let resting = if rest { Resting::new(e, &self.vm_dir(vm.id)).await } else { Resting::unasked() };
         if taps.resume {
             e.qmp("stop", None).await?;
         }
         let insert = async {
             for (i, t) in taps.disks.iter().enumerate() {
-                let file = json!({ "driver": "file", "filename": self.fleece(vm.id, i).to_string_lossy() });
-                e.qmp("blockdev-add", Some(json!({ "driver": "qcow2", "node-name": format!("aside{i}"), "file": file }))).await?;
+                e.qmp("blockdev-add", Some(room[i].clone())).await?;
                 e.qmp("blockdev-add", Some(json!({
                     "driver": "copy-before-write", "node-name": format!("filter{i}"), "file": t.node, "target": format!("aside{i}"),
                     "on-cbw-error": "break-snapshot", "cbw-timeout": GUEST_WAIT_SECS,
@@ -529,12 +620,19 @@ impl Manager {
             Ok::<_, Error>(())
         };
         let inserted = insert.await;
+        if key.is_some() {
+            // They are open already, or will not be.
+            let _ = e.qmp("object-del", Some(json!({ "id": secret }))).await;
+        }
         if taps.resume {
-            e.qmp("cont", None).await?;
+            // If a drive failed in that moment, it stays paused and its page says it.
+            if e.failed_drive().await?.is_none() {
+                e.qmp("cont", None).await?;
+            }
             taps.resume = false;
             self.save_taps(vm.id, &taps)?;
         }
-        let rest = resting.end().await;
+        let rest = resting.end(e).await;
         inserted?;
         let mut nodes = vec![];
         for i in 0..taps.disks.len() {
@@ -588,6 +686,7 @@ impl Manager {
             };
             let away = astray().await.unwrap_or_default();
             // Failures here mean "it is not there"; the check below decides.
+            let _ = e.qmp("object-del", Some(json!({ "id": qemu::key_name("aside") }))).await;
             for (i, t) in taps.disks.iter().enumerate() {
                 let remove = |node: String| e.qmp("blockdev-del", Some(json!({ "node-name": node })));
                 let _ = remove(format!("frozen{i}")).await;
@@ -597,7 +696,7 @@ impl Manager {
                 let _ = remove(format!("filter{i}")).await;
                 let _ = remove(format!("aside{i}")).await;
             }
-            if taps.resume {
+            if taps.resume && e.failed_drive().await?.is_none() {
                 e.qmp("cont", None).await?;
             }
             // It may have been switched off in the meantime, and then there is nothing to put back.
@@ -656,6 +755,18 @@ impl Manager {
         let mut config = serde_json::to_value(Vm { devices: vec![], ..vm.clone() })?;
         if let Some(r) = rest {
             config[AT_REST] = json!(r.is_ok());
+            match r {
+                Ok(took) => config[REST_SECONDS] = json!(took.as_secs_f64().round() as u64),
+                Err(why) => config[NOT_AT_REST] = json!(why),
+            }
+        }
+        if net_groups::has_card(vm) {
+            // Only to tell it: whoever can write in the repository does not choose where a machine goes.
+            config[net_groups::GROUPS] = json!(match self.groups_of(vm) { Some(g) => Some(g), None => self.groups_asked(vm.id).await });
+        }
+        self.write_had(vm, &mut config);
+        if let Some(who) = self.holders_to_send(vm) {
+            config[holders::PEOPLE] = who;
         }
         if kind == Kind::Point {
             replicas::mark_point(&mut config);
@@ -680,24 +791,32 @@ impl Manager {
     /// Copies the machine and then reads the copy back: it only succeeds if it is verified. For a
     /// running one it says how its disks were caught.
     pub async fn backup(self: &Arc<Self>, id: u32, automatic: bool) -> Result<Option<String>> {
+        let (rest, backup) = self.new_backup(id, automatic, true).await?;
+        let said = self.check_waiting(&backup).await?;
+        Ok(rest.into_iter().chain(said).reduce(|a, b| format!("{a}. {b}")))
+    }
+
+    /// The same by the plan: it is read back when its turn comes, and the next machine does not wait for that.
+    pub async fn backup_unchecked(self: &Arc<Self>, id: u32) -> Result<Option<String>> {
+        Ok(self.new_backup(id, true, false).await?.0)
+    }
+
+    /// Nobody has read it back yet: it waits for it. `mine` if whoever calls does it.
+    async fn new_backup(self: &Arc<Self>, id: u32, automatic: bool, mine: bool) -> Result<(Option<String>, String)> {
         // One at a time, so as not to saturate the disks of the node.
         let _turn = self.backup_turn.lock().await;
         if self.has_box(id) {
-            return self.backup_box(id, automatic).await;
+            let (rest, b) = self.backup_box(id, automatic).await?;
+            self.wait_for_check(&b.id, None, mine);
+            self.copies.wake.notify_one();
+            return Ok((rest, b.id));
         }
         let e = self.entry(id)?;
-        let (_, rest) = self.make_backup(&e, if automatic { Kind::Automatic } else { Kind::ByHand }).await?;
+        let (backup, rest, since) = self.make_copy(&e, if automatic { Kind::Automatic } else { Kind::ByHand }).await?;
+        self.wait_for_check(&backup.id, since.as_ref().and_then(|s| s.before()), mine);
+        self.note_since(&e, since, &backup.id).await;
         self.copies.wake.notify_one();
-        let mut old = None;
-        if automatic {
-            match self.may_prune(id).await {
-                Ok(true) => old = self.prune_after(id).await,
-                Ok(false) => {}
-                // Without knowing, nothing is deleted. The next one looks again.
-                Err(e) => eprintln!("The last backup of machine {id} could not be compared with the one before: {e:#}"),
-            }
-        }
-        Ok(rest.as_ref().map(describe_rest).into_iter().chain(old).reduce(|a, b| format!("{a}. {b}")))
+        Ok((rest.as_ref().map(describe_rest), backup.id))
     }
 
     /// With `op` held. Without one, nobody would know later whose a backup is.
@@ -714,6 +833,24 @@ impl Manager {
 
     /// One that was read back, in the first repository.
     pub(super) async fn make_backup(self: &Arc<Self>, e: &Arc<Entry>, kind: Kind) -> Result<(Backup, Option<Rest>)> {
+        let (backup, rest, since) = self.make_copy(e, kind).await?;
+        let before = since.as_ref().and_then(|s| s.before()).map(str::to_owned);
+        if let Some(said) = self.read_back(Place::First, backup.id.clone(), before).await? {
+            eprintln!("The new backup of machine {}: {said}", e.vm().id);
+        }
+        self.note_since(e, since, &backup.id).await;
+        Ok((backup, rest))
+    }
+
+    async fn note_since(&self, e: &Entry, since: Option<Arc<Since>>, backup: &str) {
+        if let Some(s) = since
+            && let Err(err) = self.keep_notes(e, &s, backup).await
+        {
+            eprintln!("The next backup of machine {} will read everything: {err:#}", e.vm().id);
+        }
+    }
+
+    async fn make_copy(self: &Arc<Self>, e: &Arc<Entry>, kind: Kind) -> Result<(Backup, Option<Rest>, Option<Arc<Since>>)> {
         let id = e.vm().id;
         let first = self.first.clone();
         blocking(move || {
@@ -722,27 +859,11 @@ impl Manager {
         })
         .await?;
         let trusted = !self.distrusted(id);
-        let (backup, rest, since) = match self.copy(e, kind).await {
+        match self.copy(e, kind).await {
             // Not all that changed was noted: once more, without the notes.
-            Err(_) if trusted && self.distrusted(id) => self.copy(e, kind).await?,
-            done => done?,
-        };
-        let (bid, before) = (backup.id.clone(), since.as_ref().and_then(|s| s.before()).map(str::to_owned));
-        let first = self.first.clone();
-        blocking(move || {
-            let r = first.get()?;
-            damage(&match before {
-                Some(b) => r.verify_new(&bid, &b, &mut |_| Ok(()))?,
-                None => r.verify(&bid, &mut |_| Ok(()))?,
-            })
-        })
-        .await?;
-        if let Some(s) = since
-            && let Err(err) = self.keep_notes(e, &s, &backup.id).await
-        {
-            eprintln!("The next backup of machine {id} will read everything: {err:#}");
+            Err(_) if trusted && self.distrusted(id) => self.copy(e, kind).await,
+            done => done,
         }
-        Ok((backup, rest))
     }
 
     async fn copy(self: &Arc<Self>, e: &Arc<Entry>, kind: Kind) -> Result<(Backup, Option<Rest>, Option<Arc<Since>>)> {
@@ -764,8 +885,12 @@ impl Manager {
         }
 
         let Some(rt) = e.runtime() else {
+            // A disk with tables missing would be read as if it had zeros there.
+            if e.must_look() {
+                return Err(Error::conflict("One of its drives returned an error, and its disks have not been found sound since then: start the machine, or repair them, before making a backup"));
+            }
             drop(op);
-            let images: Vec<_> = self.drives(&vm).await?.into_iter().map(|d| d.path).collect();
+            let images = self.drives(&vm).await?;
             let (helper, address) = self.helper(&dir, &images, false).await?;
             let saved = self.save_disks(&vm, address, extra, None, None, kind, protect, busy).await;
             let closed = helper.close().await;
@@ -773,11 +898,14 @@ impl Manager {
             closed?;
             return Ok((saved, e.is_suspended().then(|| Err("the machine is suspended, and its memory is not in the backup".into())), None));
         };
+        let noted = e.failed.lock().unwrap().clone();
         let mut since = None;
         let tapped = self.tap_noting(e, &mut since, true).await;
         let since = since.map(Arc::new);
         // From here on the machine can be shut down or stopped as usual.
         drop(op);
+        #[cfg(test)]
+        super::migrate::tests::reached(&self.data, "backup tapped").await;
         let saved = match tapped {
             Ok((address, rest)) => match self.save_disks(&vm, address.clone(), extra, Some(&rest), since.clone(), kind, protect, busy.clone()).await {
                 Ok(b) => Ok((b, Some(rest), since)),
@@ -794,9 +922,21 @@ impl Manager {
         };
         let _op = e.op.lock().await;
         let gone = self.probe(rt.pid).is_none();
+        // Or while it was, and somebody has already stopped it.
+        let failed = match e.failed_drive().await {
+            Ok(Some(f)) => {
+                self.note_failed(e, &f);
+                true
+            }
+            Ok(None) => false,
+            // If it does not answer it is not known, unless it is because it was switched off.
+            Err(_) => self.probe(rt.pid).is_some(),
+        } || *e.failed.lock().unwrap() != noted;
         let released = self.release(e).await;
         let saved = saved.map_err(|err| {
-            if busy.cancel.load(Ordering::Relaxed) {
+            if failed {
+                Error::conflict(DRIVE)
+            } else if busy.cancel.load(Ordering::Relaxed) {
                 Error::conflict("Backup cancelled")
             } else if gone {
                 Error::conflict("The machine was switched off during the backup")
@@ -804,6 +944,16 @@ impl Manager {
                 Error { message: format!("The backup failed; the machine was not affected. {}", err.message), ..err }
             }
         });
+        // What it has may be what the drive forgot, and nobody would know it when it is restored.
+        let saved = match saved {
+            Ok((b, ..)) if failed => {
+                if let Err(why) = self.delete_backup(Place::First, b.id.clone()).await {
+                    return Err(Error::conflict(format!("{DRIVE}, but it is still there with the name {}: {}", b.id, why.message)));
+                }
+                Err(Error::conflict(DRIVE))
+            }
+            s => s,
+        };
         released?;
         saved
     }
@@ -831,15 +981,21 @@ impl Manager {
 
     /// The second copy is enough by itself, even if the first repository is lost.
     pub async fn restore_from(self: &Arc<Self>, place: Place, backup: String, id: Option<u32>, new_address: bool, locations: Vec<Option<String>>) -> Result<u32> {
+        Ok(self.restore_as(place, backup, id, new_address, locations, false).await?.0)
+    }
+
+    /// `modest`: see `clone_as`.
+    pub async fn restore_as(self: &Arc<Self>, place: Place, backup: String, id: Option<u32>, new_address: bool, locations: Vec<Option<String>>, modest: bool) -> Result<(u32, bool)> {
         if let Some(id) = id {
             self.pick_id(Some(id))?;
         }
         let repo = { let v = self.vault(place)?; blocking(move || v.get()).await? };
         let b = { let repo = repo.clone(); blocking(move || repo.get(&backup)).await? };
         if let Some(saved) = super::boxes::saved_in(&b) {
-            return self.restore_box(repo, b, saved).await;
+            return Ok((self.restore_box(repo, b, saved).await?, false));
         }
         let mut vm = self.machine_in(&b, new_address)?;
+        let dropped = modest && vm.settings.drop_favours();
         storage::check_choice(&locations, vm.disks.len())?;
         // Built in a separate folder: it only becomes a machine once it is complete.
         let dir = self.data.join("vms").join(format!(".restore-{}", crate::auth::random_hex(6)?));
@@ -847,14 +1003,51 @@ impl Manager {
         let mut files = vec![];
         let done = self.fill(&dir, repo, &b, &mut vm, &locations, &[], &mut files, Default::default()).await;
         let done = match done {
-            Ok(()) => self.adopt_restored(&dir, vm, id).await,
+            Ok(()) => {
+                let known = copy_live::set_restored(&dir, &vm, self.original_of(&b).await);
+                match known {
+                    Ok(()) => self.adopt_restored(&dir, vm, id, &b.meta.config, had::in_backup(&b.meta.config)).await,
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) if e.is::<Full>() => {
+                let _ = std::fs::remove_dir_all(&dir);
+                let left = if self.take_away(files).await { "Nothing was left behind" } else { "What was written there is deleted as soon as it can be" };
+                Err(Error::conflict(format!("{e}. {left}")))
+            }
             Err(e) => Err(e.into()),
         };
         if done.is_err() {
             // Ours, created a few lines above.
             let _ = std::fs::remove_dir_all(&dir);
         }
-        done
+        Ok((done?, dropped))
+    }
+
+    /// Deletes disks that no machine got. False if some is still there.
+    async fn take_away(&self, files: Vec<storage::NewFile>) -> bool {
+        // From here on nobody holds them.
+        let paths: Vec<PathBuf> = files.into_iter().map(|f| f.path.clone()).collect();
+        self.clean_leftovers().await;
+        storage::aside(storage::PATIENCE, move || paths.iter().all(|p| p.symlink_metadata().is_err())).await == Some(true)
+    }
+
+    /// Fails if what the backup has does not fit where its disks go. `only` is as in `fill`.
+    async fn require_room(&self, repo: &Arc<Repo>, b: &Backup, vm: &Vm, locations: &[Option<String>], only: &[usize]) -> anyhow::Result<()> {
+        let disks: Vec<_> = b.disks.iter().filter(|d| is_disk(&d.name)).cloned().enumerate().filter(|(i, _)| only.is_empty() || only.contains(i)).collect();
+        let repo = repo.clone();
+        let sizes = blocking(move || disks.into_iter().map(|(i, d)| Ok((i, repo.data_in(&d)?))).collect::<anyhow::Result<Vec<_>>>()).await?;
+        let mut needed: BTreeMap<Option<String>, u64> = BTreeMap::new();
+        for (i, n) in sizes {
+            // The tables of the disk are less than a thousandth of what they point to.
+            *needed.entry(self.goes_to(vm, i, locations)).or_default() += n + n / 1000;
+        }
+        for (location, n) in needed {
+            let site = self.storage.site(location.as_deref()).map_err(|e| anyhow::anyhow!(e.message))?;
+            let free = self.free_in(&site).await.map_err(|e| anyhow::anyhow!(e.message))?;
+            fits(&storage::capital(&site.words()), n, free)?;
+        }
+        Ok(())
     }
 
     /// Creates the disks of the backup in `dir` and writes them. With `only` some of them, and then
@@ -866,25 +1059,37 @@ impl Manager {
         let wanted = |i: usize| only.is_empty() || only.contains(&i);
         let disks: Vec<_> = disks.into_iter().enumerate().filter(|(i, _)| wanted(*i)).collect();
         let whole = disks.len() == b.disks.iter().filter(|d| is_disk(&d.name)).count();
+        self.require_room(&repo, b, vm, locations, only).await?;
+        self.write_disks(dir, repo, b, disks, whole, vm, locations, files, busy).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn write_disks(self: &Arc<Self>, dir: &Path, repo: Arc<Repo>, b: &Backup, disks: Vec<(usize, Disk)>, whole: bool, vm: &mut Vm, locations: &[Option<String>], files: &mut Vec<storage::NewFile>, busy: Arc<Busy>) -> anyhow::Result<()> {
         let mut images = vec![];
         for (i, d) in &disks {
             let i = *i;
             ensure!(d.size == vm.disks[i].size_gib << 30, "disk {i} of the backup has an unexpected size");
             let new = self.create_as(dir, i, vm, locations).await?;
-            images.push(new.path.clone());
+            images.push(self.drive(vm.number(i), new.path.clone()).await.map_err(|e| anyhow::anyhow!(e.message))?);
             files.push(new);
         }
         let (helper, address) = self.helper(dir, &images, true).await?;
-        let (b, own) = (b.clone(), dir.to_path_buf());
+        let (b, own, targets) = (b.clone(), dir.to_path_buf(), images.clone());
+        // Which one was being written, and how much of it was.
+        let reached = Arc::new(Mutex::new((0, 0)));
+        let (at_disk, from, all) = (reached.clone(), repo.clone(), disks.clone());
         let written = blocking(move || {
             let mut done = 0;
             for (i, (_, d)) in disks.iter().enumerate() {
                 let mut c = nbd::Client::connect(&address, &format!("disk{i}"))?;
+                *at_disk.lock().unwrap() = (i, 0);
                 repo.restore(d, &mut |at, data| {
                     done += data.len() as u64;
                     busy.done.store(done, Ordering::Relaxed);
                     ensure!(!busy.cancelled(), "Cancelled");
-                    c.write(at, data)
+                    c.write(at, data)?;
+                    at_disk.lock().unwrap().1 += data.len() as u64;
+                    Ok(())
                 })?;
                 c.flush()?;
             }
@@ -892,16 +1097,32 @@ impl Manager {
         })
         .await;
         let closed = helper.close().await;
+        if written.as_ref().is_err_and(|e| e.downcast_ref::<nbd::Refused>().is_some_and(nbd::Refused::full)) {
+            let (now, wrote) = *reached.lock().unwrap();
+            let site = self.storage.site_of(&targets[now].path);
+            // Those that were still to come, in the same place.
+            let rest: Vec<Disk> = all.into_iter().zip(&targets).skip(now).filter(|(_, t)| Arc::ptr_eq(&self.storage.site_of(&t.path), &site)).map(|((_, d), _)| d).collect();
+            let left = blocking(move || rest.iter().map(|d| from.data_in(d)).sum::<anyhow::Result<u64>>()).await.map(|n| n.saturating_sub(wrote));
+            let free = self.free_in(&site).await;
+            let short = left.ok().zip(free.ok()).map(|(l, f)| l.saturating_sub(f)).filter(|n| *n > 0);
+            let how = short.map_or(String::new(), |n| format!(": {} more are needed", storage::size(n)));
+            return Err(Full(format!("{} filled up while the backup was being written{how}", storage::capital(&site.words()))).into());
+        }
         written?;
         closed
     }
 
-    /// An empty disk like the one of the machine in the backup, which gets its new place.
-    pub(super) async fn create_as(self: &Arc<Self>, dir: &Path, i: usize, vm: &mut Vm, locations: &[Option<String>]) -> anyhow::Result<storage::NewFile> {
+    /// Where disk `i` of a machine in a backup goes.
+    fn goes_to(&self, vm: &Vm, i: usize, locations: &[Option<String>]) -> Option<String> {
         // One that this server does not know is of another: it goes to the data folder.
         let was = || vm.disks[i].place.as_ref().map(|p| p.location.clone()).filter(|l| self.storage.site(Some(l)).is_ok());
-        let location = storage::choice(locations, i).cloned().unwrap_or_else(was);
-        let disk = NewDisk { size_gib: vm.disks[i].size_gib, bus: vm.disks[i].bus, location };
+        storage::choice(locations, i).cloned().unwrap_or_else(was)
+    }
+
+    /// An empty disk like the one of the machine in the backup, which gets its new place.
+    pub(super) async fn create_as(self: &Arc<Self>, dir: &Path, i: usize, vm: &mut Vm, locations: &[Option<String>]) -> anyhow::Result<storage::NewFile> {
+        let location = self.goes_to(vm, i, locations);
+        let disk = NewDisk { size_gib: vm.disks[i].size_gib, bus: vm.disks[i].bus, location, encrypted: Some(vm.disks[i].encrypted) };
         let new = self.create_disk(dir, vm.number(i), &vm.settings.name, &disk).await.map_err(|e| anyhow::anyhow!(e.message))?;
         vm.disks[i].place = new.place.clone();
         Ok(new)
@@ -923,15 +1144,18 @@ impl Manager {
         Ok(vm)
     }
 
-    pub(super) async fn adopt_restored(self: &Arc<Self>, dir: &Path, mut vm: Vm, id: Option<u32>) -> Result<u32> {
+    pub(super) async fn adopt_restored(self: &Arc<Self>, dir: &Path, mut vm: Vm, id: Option<u32>, config: &Value, had: Option<had::Had>) -> Result<u32> {
         door::whole_machine(&mut vm)?;
-        let _guard = self.create.lock().await;
-        let original = vm.id;
+        let guard = self.create.lock().await;
+        let (original, fresh) = (vm.id, vm.address_of.is_none());
         let id = match id {
             Some(id) => self.pick_id(Some(id))?,
             None => self.pick_id(Some(vm.id)).or_else(|_| self.pick_id(None))?,
         };
-        let mut vm = Vm { id, identity: None, address_of: vm.address_of.filter(|a| *a != id), next: None, devices: vec![], detached: vec![], ..vm };
+        // One of its own from now on: what is written of it is of nobody else.
+        let identity = Some(crate::auth::random_hex(16)?);
+        let mut vm = Vm { id, identity, address_of: vm.address_of.filter(|a| *a != id), next: None, devices: vec![], detached: vec![], ..vm };
+        if fresh { self.new_macs(&mut vm) } else { self.known_macs(&mut vm) }
         if id != original {
             // The machine it was copied from may still be here, and both would start with the node.
             vm.settings.autostart = None;
@@ -949,41 +1173,89 @@ impl Manager {
         std::fs::rename(dir, self.vm_dir(id))?;
         let e = Entry::new(vm, None);
         *e.arriving.write().unwrap() = arrive::read(&self.vm_dir(id));
-        self.vms.write().unwrap().insert(id, e);
+        *e.apart.write().unwrap() = copy_live::read(&self.vm_dir(id));
+        self.vms.write().unwrap().insert(id, e.clone());
+        self.take_had(&e, had);
+        drop(guard);
+        // Its cards are known at once, also by the other nodes, and somebody can put them in a group.
+        self.check_ports();
+        if !self.is_rehearsal(id) {
+            let vm = e.vm();
+            let away = vm.isolated.iter().flatten().any(net_groups::named);
+            let apart = if vm.isolated.is_some() { Some(net_groups::ISOLATED) } else { e.is_apart().then_some(net_groups::NOT_JOINED) };
+            self.groups_again(net_groups::Who { card: net_groups::has_card(&vm) || away, ..(&vm).into() }, config, apart).await;
+        }
         Ok(id)
     }
 
     // ---- Automatic backups ----
 
-    /// Machines without a recent good backup. A machine that was off at its time is not skipped.
+    /// Machines without a recent good backup, or one that nobody has read yet. A machine that was off at its time is not skipped.
     pub async fn due(self: &Arc<Self>) -> anyhow::Result<Vec<u32>> {
-        let Some(hours) = self.backup_policy().every_hours else { return Ok(vec![]) };
+        Ok(self.due_since().await?.0)
+    }
+
+    /// Also the moment of the last one that counts of each.
+    async fn due_since(self: &Arc<Self>) -> anyhow::Result<(Vec<u32>, HashMap<u32, u64>)> {
+        let Some(hours) = self.backup_policy().every_hours else { return Ok(Default::default()) };
         let (mut last, owners): (HashMap<u32, u64>, _) = (HashMap::new(), self.owners());
-        for l in self.repo(Repo::list).await?.0.into_iter().filter(|l| is_good(&l.verified) && !replicas::is_point(&l.backup)) {
+        // Also those of before the list: one may be read meanwhile.
+        let mut waiting = self.checks.waiting();
+        let all = self.repo(Repo::list).await?.0;
+        waiting.extend(self.checks.waiting());
+        let counts = |l: &Listed| is_good(&l.verified) || l.verified.is_none() && waiting.contains(&l.backup.id);
+        for l in all.into_iter().filter(|l| counts(l) && !replicas::is_point(&l.backup)) {
             if let (Some(id), Of::Own) = owners.of(&l.backup) {
                 let t = last.entry(id).or_default();
                 *t = (*t).max(l.backup.created);
             }
         }
-        let old = |id: u32| last.get(&id).is_none_or(|t| now().saturating_sub(*t) >= hours as u64 * 3600);
-        Ok(self.entries().iter().filter(|e| e.require_arrived().is_ok()).map(|e| e.vm()).filter(|v| !v.disks.is_empty() && old(v.id)).map(|v| v.id).chain(self.boxes_due(old)).collect())
+        // They would begin from nothing, and the drive would have everything twice. After the list,
+        // which is what notices that the place changed.
+        if self.first.waits().is_some() {
+            return Ok(Default::default());
+        }
+        let all: Vec<u32> = self.entries().iter().filter(|e| e.require_arrived().is_ok()).map(|e| e.vm()).filter(|v| !v.disks.is_empty()).map(|v| v.id).chain(self.known_boxes()).collect();
+        Ok((self.whose_turn(&all, &last, hours, now()), last))
     }
 
     pub async fn schedule_backups(self: Arc<Self>, tasks: Arc<Tasks>) {
-        let mut tried: HashMap<u32, Instant> = HashMap::new();
+        let mut tried: HashMap<u32, (Instant, u64)> = HashMap::new();
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
-            for id in self.due().await.unwrap_or_default() {
-                if tried.get(&id).is_some_and(|t| t.elapsed() < RETRY) {
+            self.on_watch(now(), false);
+            let (due, last) = self.due_since().await.unwrap_or_default();
+            self.on_watch(now(), true);
+            // Whoever had its turn, or has to wait for the next one, begins again from nothing.
+            tried.retain(|id, _| due.contains(id));
+            let end = self.stretch_ends(now());
+            self.checks.round(!due.is_empty());
+            for id in due {
+                if end.is_some_and(|e| now() >= e) {
+                    break;
+                }
+                if tried.get(&id).is_some_and(|t| waits_after(t, last.get(&id))) || self.checks.failed_lately(id) {
                     continue;
                 }
-                let this = self.clone();
-                let task = tasks.spawn("automatic backup", Some(id), "oxhive", async move { this.backup(id, true).await });
+                let (this, began, at) = (self.clone(), Instant::now(), now());
+                self.turn_begins(id);
+                let task = tasks.spawn("automatic backup", Some(id), "oxhive", async move { this.backup_unchecked(id).await });
                 tasks.finished(task).await;
-                tried.insert(id, Instant::now());
+                self.on_watch(now(), true);
+                if tasks.get(task).is_some_and(|t| t.state == crate::tasks::State::Ok) {
+                    self.turn_took(id, began.elapsed().as_secs());
+                }
+                tried.insert(id, (Instant::now(), at));
             }
+            self.checks.round(false);
         }
     }
+}
+
+/// Whether the last try of a machine, which ended then and had begun `at`, makes it wait. Not if its backup is there: it is due because
+/// another turn has come, which may be only a moment later.
+fn waits_after((ended, at): &(Instant, u64), last: Option<&u64>) -> bool {
+    ended.elapsed() < RETRY && last.is_none_or(|l| l < at)
 }
 
 /// Writes what belongs to the machine and is not a disk.
@@ -1024,7 +1296,7 @@ pub(super) mod tests {
             let m = Self::open(&data);
             let settings = json!({ "name": "lab", "cores": 1, "memory_mib": 64, "iso": "gone.iso", "networks": [{ "mode": "user" }, { "mode": "user" }], "autostart": {} });
             std::fs::write(data.join("iso/gone.iso"), b"x").unwrap();
-            let disks = vec![NewDisk { size_gib: 1, ..Default::default() }, NewDisk { size_gib: 1, bus: Bus::Sata, location: None }];
+            let disks = vec![NewDisk { size_gib: 1, ..Default::default() }, NewDisk { size_gib: 1, bus: Bus::Sata, ..Default::default() }];
             m.create(None, serde_json::from_value(settings).unwrap(), disks).await.unwrap();
             Self(m, data)
         }
@@ -1072,7 +1344,7 @@ pub(super) mod tests {
         pub async fn same_disks(&self, a: u32, b: u32) {
             for i in 0..2 {
                 let (a, b) = (disk_path(&self.0.vm_dir(a), i), disk_path(&self.0.vm_dir(b), i));
-                qemu::img(&self.0.tools, ["compare".as_ref(), a.as_os_str(), b.as_os_str()]).await.unwrap();
+                qemu::img(&self.0.tools, ["compare".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-F".as_ref(), "qcow2".as_ref(), a.as_os_str(), b.as_os_str()]).await.unwrap();
             }
         }
 
@@ -1278,10 +1550,10 @@ pub(super) mod tests {
         assert_eq!((original.settings.autostart.is_some(), copy.settings.autostart), (true, None), "only the original starts with the node");
         // Pretends that the original is running, connected to a bridge.
         let e = lab.0.entry(100).unwrap();
-        copy.settings.networks[1].network = Network::Bridge { bridge: "br0".into() };
+        copy.settings.networks[1].network = Network::Bridge { bridge: "br0".into(), tap: None };
         e.vm.write().unwrap().settings.networks = copy.settings.networks.clone();
         let qmp = Endpoint::Tcp(1);
-        *e.runtime.write().unwrap() = Some(Runtime { pid: u32::MAX, qmp, status: "running".into(), cpu: 0., memory: 0, started: 0, confinement: None, nat: None, folders: vec![] });
+        *e.runtime.write().unwrap() = Some(Runtime { pid: u32::MAX, qmp, status: "running".into(), cpu: 0., memory: 0, started: 0, confinement: None, nat: None, folders: vec![], held: false });
         assert_eq!(lab.0.address_clash(&copy), Some((100, macs(&copy)[1].clone())), "both cannot run on a bridge");
         let mut alone = copy.clone();
         alone.settings.networks.swap_remove(1);
@@ -1395,6 +1667,13 @@ pub(super) mod tests {
         assert_eq!((list.len(), automatic), (3, 2), "the manual one stays");
     }
 
+    #[test]
+    fn a_turn_that_comes_just_after_a_backup_is_not_lost() {
+        let tried = (Instant::now(), 1000);
+        assert!(waits_after(&tried, None) && waits_after(&tried, Some(&999)), "it failed, so it is not tried again each minute");
+        assert!(!waits_after(&tried, Some(&1000)) && !waits_after(&tried, Some(&1060)), "it was made, and now it is another turn");
+    }
+
     fn ids(all: &Value, what: impl Fn(&Value) -> bool) -> Vec<String> {
         all["items"].as_array().unwrap().iter().filter(|b| what(b)).map(|b| b["id"].as_str().unwrap().into()).collect()
     }
@@ -1417,6 +1696,7 @@ pub(super) mod tests {
         m.set_backup_policy(only_one()).unwrap();
         m.backup(100, true).await.unwrap();
         let old = lab.newest().await["id"].as_str().unwrap().to_string();
+        let first = m.entry(100).unwrap().vm().identity;
         m.delete(100).await.unwrap();
         let settings = serde_json::from_value(json!({ "name": "other", "cores": 1, "memory_mib": 64, "networks": [] })).unwrap();
         let new = m.create(None, settings, vec![NewDisk { size_gib: 1, ..Default::default() }]).await.unwrap();
@@ -1430,8 +1710,10 @@ pub(super) mod tests {
 
         // The original may still be alive in another place, so a restored one is another.
         let restored = m.restore_backup(old.clone(), None, false, vec![]).await.unwrap();
-        assert_eq!(m.entry(restored).unwrap().vm().identity, None);
+        let its = m.entry(restored).unwrap().vm().identity;
+        assert!(first.is_some() && its.is_some() && its != first);
         m.backup(restored, true).await.unwrap();
+        assert_ne!(m.entry(restored).unwrap().vm().identity, first, "not even when the original was deleted");
         assert_eq!(whose(m).await, ["earlier", "own", "own"]);
         m.delete_backup(Place::First, old).await.unwrap();
         assert_eq!(whose(m).await, ["own", "own"], "by hand it can be deleted");
@@ -1489,6 +1771,66 @@ pub(super) mod tests {
         assert!(m.due().await.unwrap().is_empty(), "it counts as a backup of this machine");
         m.backup(100, true).await.unwrap();
         assert_eq!(whose(&m).await, ["own"], "and its rule deletes it");
+    }
+
+    #[test]
+    fn says_what_does_not_fit() {
+        assert!(fits("Location nas", 5 << 30, 5 << 30).is_ok());
+        let e = fits("Location nas", 3 << 30, 407 << 20).unwrap_err();
+        assert_eq!(e.to_string(), "Location nas does not have enough free space: the backup writes 3.0 GiB and 407 MiB are free, so 2.6 GiB more are needed. Nothing was written");
+        assert_eq!(Error::from(e).status, axum::http::StatusCode::CONFLICT);
+    }
+
+    /// `OXHIVE_TEST_SMALL` is an empty folder in a file system of about 60 MiB.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a small file system"]
+    async fn a_restore_that_does_not_fit_says_where_and_leaves_nothing() {
+        let small = PathBuf::from(std::env::var_os("OXHIVE_TEST_SMALL").expect("OXHIVE_TEST_SMALL"));
+        let lab = Lab::new().await;
+        let m = lab.0.clone();
+        m.start(100).await.unwrap();
+        lab.fill(0, 1, 48).await;
+        m.stop(100).await.unwrap();
+        m.backup(100, false).await.unwrap();
+        let backup = lab.newest().await["id"].as_str().unwrap().to_string();
+        let folder = small.join("machines");
+        std::fs::create_dir(&folder).unwrap();
+        m.add_location("small", folder.to_str().unwrap()).await.unwrap();
+        std::fs::write(small.join("full"), vec![1; 40 << 20]).unwrap();
+        fn disks(folder: &Path) -> usize {
+            std::fs::read_dir(folder).unwrap().map(|f| f.unwrap().path()).map(|p| if p.is_dir() { disks(&p) } else { usize::from(p.extension().is_some_and(|e| e == "qcow2")) }).sum()
+        }
+        let place = vec![Some("small".to_string())];
+        let e = m.restore_backup(backup.clone(), None, true, place.clone()).await.unwrap_err();
+        println!("{e}");
+        assert!(e.message.starts_with("Location small does not have enough free space") && e.message.ends_with("Nothing was written"), "{e}");
+
+        // Somebody else takes the room once it began.
+        let repo = m.first.get().unwrap();
+        let b = repo.get(&backup).unwrap();
+        let mut vm = m.machine_in(&b, true).unwrap();
+        let dir = m.building().unwrap();
+        let all: Vec<_> = b.disks.iter().filter(|d| is_disk(&d.name)).cloned().enumerate().collect();
+        let mut files = vec![];
+        let e = m.write_disks(&dir.0, repo, &b, all, true, &mut vm, &place, &mut files, Default::default()).await.unwrap_err();
+        println!("{e:#}");
+        assert!(e.is::<Full>() && e.to_string().starts_with("Location small filled up while the backup was being written: ") && e.to_string().ends_with(" more are needed"), "{e:#}");
+        assert_eq!((files.len(), disks(&folder)), (2, 2));
+        assert!(m.take_away(files).await);
+        assert_eq!(disks(&folder), 0);
+
+        std::fs::remove_file(small.join("full")).unwrap();
+        // The system may take a moment to give back what a program that has just ended had open.
+        let start = Instant::now();
+        while storage::free_space(&small).unwrap() < 55 << 20 {
+            assert!(start.elapsed().as_secs() < 10, "something still has what was deleted: {} are free", storage::size(storage::free_space(&small).unwrap()));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        println!("all the room is back after {:?}", start.elapsed());
+        let new = m.restore_backup(backup, None, true, place).await.unwrap();
+        assert_eq!(disks(&folder), 2);
+        m.delete(new).await.unwrap();
+        lab.end().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

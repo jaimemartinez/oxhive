@@ -15,6 +15,8 @@ pub const MAX_TEXT: usize = 1 << 20;
 pub const MAX_PIECE: usize = 64 << 10;
 const MAX_CHUNK: usize = 2048;
 const HEAD: usize = 20;
+/// Of each chunk that the guest sends.
+pub const MAX_SAID: usize = 64 << 10;
 
 const MONITORS: u32 = 2;
 const CLIPBOARD: u32 = 4;
@@ -96,7 +98,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
     /// Not to be cancelled halfway.
     pub async fn next(&mut self) -> Result<Option<Heard>> {
         let (port, size) = (self.io.read_u32_le().await?, self.io.read_u32_le().await? as usize);
-        ensure!((1..=2).contains(&port) && size <= 64 << 10, "the tools of the guest say something that is not understood");
+        ensure!((1..=2).contains(&port) && size <= MAX_SAID, "the tools of the guest say something that is not understood");
         let mut chunk = vec![0; size];
         self.io.read_exact(&mut chunk).await?;
         let p = &mut self.parts[port as usize - 1];
@@ -169,6 +171,10 @@ fn message(kind: u32, body: &[u8]) -> Vec<u8> {
     all.extend([0; 8]);
     all.extend((body.len() as u32).to_le_bytes());
     all.extend(body);
+    chunks(&all)
+}
+
+fn chunks(all: &[u8]) -> Vec<u8> {
     all.chunks(MAX_CHUNK).flat_map(|c| [&1u32.to_le_bytes()[..], &(c.len() as u32).to_le_bytes(), c].concat()).collect()
 }
 
@@ -235,9 +241,28 @@ pub fn goodbye() -> Vec<u8> {
     message(GONE, &[])
 }
 
+/// Of the message that begins there, with its header.
+pub fn length(begins: &[u8]) -> usize {
+    begins.get(16..HEAD).map_or(0, |b| HEAD + word(b) as usize)
+}
+
+/// Whether the guest begins to say what it can do. Each time that somebody asks, it does.
+pub fn is_greeting(chunk: &[u8]) -> bool {
+    chunk.len() > HEAD && word(chunk) == 1 && word(&chunk[4..]) == ANNOUNCE && length(chunk) == chunk.len()
+}
+
+/// For a message that was left halfway: this much of nothing.
+pub fn filler(left: usize) -> Vec<u8> {
+    chunks(&vec![0; left])
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    pub fn caps() -> Caps {
+        Caps { selection: true, ..Default::default() }
+    }
 
     pub fn here(selection: bool, crlf: bool) -> Vec<u8> {
         message(ANNOUNCE, &[1u32.to_le_bytes(), (1 << 1 | (selection as u32) << 6 | (crlf as u32) << 9).to_le_bytes()].concat())

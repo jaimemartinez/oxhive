@@ -40,6 +40,10 @@ fn read(name: &str, text: &str) -> Module {
             m.exports.extend(list(l.split('}').next().unwrap()).into_iter().map(|x| x.1));
             continue;
         }
+        if line.starts_with("export default ") {
+            m.exports.insert("default".into());
+            continue;
+        }
         let (exported, rest) = line.strip_prefix("export ").map_or((false, line), |r| (true, r));
         let rest = rest.strip_prefix("async ").unwrap_or(rest);
         let Some(rest) = ["function* ", "function ", "const ", "let ", "class "].iter().find_map(|k| rest.strip_prefix(k)) else {

@@ -161,9 +161,10 @@ function pageOf(N, path) {
   if (vm) return vmPage(N, Number(vm[1]), (el) => shell.main.replaceChildren(el));
   const { page: p, args } = path === "/local" ? {} : pageFor(path);
   if (p?.needs(N)) return { ...p.make(N, ...args), entry: p };
-  // An address that does not exist, or not for this person, goes to the first page.
-  if (path !== "/local" && !N.base) return { ...pageAt("/").make(N), entry: pageAt("/") };
-  return { ...nodePage(N), under: "/nodes" };
+  // An address that does not exist, or not for this person, goes to the first page. `asked`: what the node
+  // has may not be known yet, as when the page is opened there.
+  if (path !== "/local" && !N.base) return { ...pageAt("/").make(N), entry: pageAt("/"), asked: p };
+  return { ...nodePage(N), under: "/nodes", asked: p };
 }
 
 /** What is done on another node is recorded here and there. */
@@ -175,6 +176,7 @@ function warnUnrecorded(N) {
 }
 
 async function redraw() {
+  if (page.asked && limitTo(page.of.limit, () => page.asked.needs(page.of))) return route();
   around();
   warnUnrecorded(page.of);
   try { await page.update(); } catch (e) {

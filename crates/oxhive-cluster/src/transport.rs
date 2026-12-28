@@ -3,7 +3,7 @@
 
 use crate::clock::now;
 use crate::pace::Pace;
-use crate::model::{PublicKey, Data, NodeSpec, Peer, Outcome, Types};
+use crate::model::{PublicKey, Data, Gone, NodeSpec, Peer, Outcome, Removal, Types};
 use openraft::alias::{SnapshotMetaOf, SnapshotOf, VoteOf};
 use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Timeout, Unreachable};
 use openraft::network::RPCOption;
@@ -28,6 +28,8 @@ pub enum Proposal {
     Renew { vm: String, epoch: u64 },
     Release { vm: String, epoch: u64, renewed: u64 },
     Record { key: String, value: Option<String>, expect: u64 },
+    /// Take a node out for ever.
+    Remove { node: u64, by: String },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -51,6 +53,10 @@ pub enum Request {
     Probe,
     /// Which node has this key?
     Knows(PublicKey),
+    /// What do you know of? One of an earlier version closes the connection.
+    Version,
+    /// What would removing this node do? Only the leader answers.
+    Removal(u64),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -62,6 +68,10 @@ pub enum Response {
     Proposal(Answer),
     Probe(bool),
     Knows(Option<u64>),
+    Version(u32),
+    Removal(Removal),
+    /// Whoever asks was removed. `applied` tells which of two clusters is the newer one.
+    Removed { gone: Gone, applied: u64 },
     Error(String),
 }
 

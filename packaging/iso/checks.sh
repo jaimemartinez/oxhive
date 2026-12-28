@@ -9,7 +9,7 @@ fail() { echo "FAIL $1"; wrong+=("$1"); }
 
 look() {
     local said all=("$@")
-    [ $# != 0 ] || all=(not_mounted nothing_of_the_build nothing_of_the_computer no_policy no_password only_that_firmware licences no_zfs unchanged signed starts capabilities ours sources)
+    [ $# != 0 ] || all=(not_mounted nothing_of_the_build nothing_of_the_computer qemu no_policy no_password only_that_firmware licences no_zfs zones thin unchanged signed starts capabilities ours sources)
     for c in "${all[@]}"; do
         said=$("$c" 2>&1) || said="${said:-it ended with an error and said nothing}"
         if [ -z "$said" ]; then echo "ok   $c"; else fail "$c: $(head -c 1500 <<<"$said")"; fi
@@ -35,6 +35,16 @@ nothing_of_the_build() { grep -rn Check-Valid-Until "$root/etc/apt" || true; }
 
 nothing_of_the_computer() { grep -rIlF -e "$(cat /etc/hostname)" -e "$work" -e snapshot.debian.org "$root/etc" "$root/var" "$root/root" || true; }
 
+# Before this one, a disk that is copied while its machine writes may lack a write, and QEMU says that all went well
+# ("mirror: Fix missed dirty bitmap writes during startup", in 10.0.9; Debian went from 10.0.8 to 10.0.10).
+qemu() {
+    local least=1:10.0.10+ds-0+deb13u1 p v
+    for p in qemu-system-x86 qemu-utils; do
+        v=$(chroot "$root" dpkg-query -W -f '${Version}' "$p") || { echo "$p is not there"; continue; }
+        dpkg --compare-versions "$v" ge "$least" || echo "$p $v can leave a write out of a disk that is copied live: from $least on"
+    done
+}
+
 # With it no package could start its services when the node is updated.
 no_policy() { [ ! -e "$root/usr/sbin/policy-rc.d" ] || echo "policy-rc.d stayed"; }
 
@@ -45,6 +55,9 @@ only_that_firmware() {
     there=$(chroot "$root" dpkg-query -W -f '${Package} ${Section}\n' | sed -nE 's#^([^ ]+) (contrib|non-free|non-free-firmware)/.*#\1#p' | LC_ALL=C sort | xargs)
     [ "$there" = "${firmware[*]}" ] || echo "of what is not free there is: ${there:-nothing}"
 }
+
+# The hours of the backups are those of a place, and another package brings the list of them.
+zones() { for z in Europe/Madrid America/Santiago Australia/Lord_Howe; do [ -s "$root/usr/share/zoneinfo/$z" ] || echo "it does not know the hour of $z"; done; }
 
 # Every program that our services and our list of modules start.
 ours() {
@@ -72,7 +85,28 @@ unchanged() {
     local all
     all=$(installed 'linux-image-[0-9]*' shim-signed grub-efi-amd64-signed "${firmware[@]}")
     [ "$(wc -l <<<"$all")" -ge 7 ] || echo "some is missing, there are only: $all"
-    while read -r p; do chroot "$root" dpkg --verify "$p" | sed "s/^/$p: /"; done <<<"$all"
+    # shellcheck disable=SC2086 # one word for each
+    python3 -B "$here/thin.py" verify "$root" $all
+}
+
+# What is left out is not there, dpkg goes on leaving it out, and no driver nor licence asks for it.
+# The installer offers each one that is in the list, and the page asks for the hour of any of them.
+zones() {
+    chroot "$root" python3 -B - <<'EOF'
+import sys
+sys.path.insert(0, "/usr/lib/oxhive-install")
+import zones
+all_ = zones.all_()
+if len(all_) < 300 or not zones.table("iso3166.tab"): print("the list of time zones is not whole")
+for z in all_: zones.hour(z)
+EOF
+}
+
+thin() { python3 -B "$here/thin.py" check "$root"; }
+
+# shellcheck disable=SC2154
+light() {
+    python3 -B "$here/thin.py" weigh "$most" "$out/$name" "$root" "$iso/$id/filesystem.squashfs" "$iso/$id/boot/initrd.img-$version" "$iso/$id/boot/$kernel" 2>&1
 }
 
 # Secure Boot needs the signature inside each file. Whether the firmware accepts it is for the trial.

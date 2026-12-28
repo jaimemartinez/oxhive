@@ -1,8 +1,9 @@
 // Signing in with the company account: the button of the login page, the link in one's own
 // account and the settings of the provider with its rules.
 
-import { api, ask, attempt, btn, date, fail, field, h, icon, openDialog, select, state } from "./lib.js";
-import { ROLES, accessFields, me, readAccess, scope } from "./users.js";
+import { api, ask, attempt, btn, date, fail, field, h, icon, openDialog, redraw, select, state } from "./lib.js";
+import { unlessChanged } from "./together.js";
+import { ROLES, accessFields, guests, me, readAccess, scope } from "./users.js";
 import { menuButton, table } from "./widgets.js";
 import { passkeySecond, possible } from "./passkeys.js";
 
@@ -91,11 +92,11 @@ export function companyPanel(reload) {
       const mine = me(), company = await api("/login/company");
       const there = company?.address === location.origin;
       el.hidden = !company && !mine.company;
-      el.replaceChildren(h("header", {}, h("h2", {}, mine.directory ? "Directory" : "Company account"), !mine.managed && (mine.company ? btn("Unlink", unlink, "plain") : there && btn("Link", () => link(company.name), "plain"))),
+      redraw(el, [h("header", {}, h("h2", {}, mine.directory ? "Directory" : "Company account"), !mine.managed && (mine.company ? btn("Unlink", unlink, "plain") : there && btn("Link", () => link(company.name), "plain"))),
         muted(mine.directory ? `${mine.company}. Your access comes from your groups there, and is looked at again every few minutes`
           : mine.managed ? `${mine.company}. Your access comes from your groups there, and is looked at each time you sign in`
           : mine.company ? `Linked to ${mine.company}. Changing your password unlinks it`
-            : there ? "Not linked" : `Not linked. To link it, open Oxhive at ${company?.address}`));
+            : there ? "Not linked" : `Not linked. To link it, open Oxhive at ${company?.address}`)]);
     },
   };
 }
@@ -110,7 +111,7 @@ const EMPTY = { enabled: true, name: "", issuer: "", client_id: "", secret_set: 
 export function rulesPanel(S, { get, save, group, from, empty }) {
   const rule = (r, known = "") => openDialog(r ? `Rule for ${r.group}` : "New rule", [
     field("Group", "group", { value: r?.group ?? known, maxlength: 1000, autocomplete: "off", title: group }),
-    ...accessFields(S.vms, r?.access ?? { role: "viewer", vms: [] }, me().access),
+    ...accessFields(guests(S), r?.access ?? { role: "viewer", vms: [] }, me().access),
   ], r ? "Save" : "Create", (f) => {
     const next = { group: f.get("group").trim(), access: readAccess(f) };
     return save(r ? get().map((x) => (x.group === r.group ? next : x)) : [...get(), next]);
@@ -147,11 +148,11 @@ export function rulesPanel(S, { get, save, group, from, empty }) {
 
 export function companyPage(S) {
   const title = h("p", { class: "muted" }), notes = h("ul", { class: "notes" }), out = h("div"), tools = h("div", { class: "tools" });
-  let config = null, checked = null;
+  let config = null, checked = null, revision;
 
   const load = async () => {
     const v = await api("/oidc");
-    config = v.config;
+    ({ config, revision } = v);
     draw(v);
   };
   /** Without the secret: the server keeps the one it has. */
@@ -159,7 +160,7 @@ export function companyPage(S) {
     const { secret_set, redirect, ...rest } = { ...(config ?? EMPTY), ...change };
     return { client_secret: null, ...rest };
   };
-  const save = async (change) => { await api("/oidc", { method: "PUT", body: body(change) }); checked = null; await load(); };
+  const save = async (change) => { await unlessChanged(revision, load)((q) => api(`/oidc${q}`, { method: "PUT", body: body(change) })); checked = null; await load(); };
 
   const settings = () => {
     const c = config ?? { ...EMPTY, address: location.origin };
@@ -202,13 +203,13 @@ export function companyPage(S) {
   function draw({ damaged, problem }) {
     const c = config;
     title.textContent = c ? `${c.name}, ${c.enabled ? "on" : "off"}` : "People sign in with the account they already have at the company";
-    tools.replaceChildren(...(c ? [check, btn("Settings", settings), menuButton(() => [{ label: "Remove…", icon: "trash", danger: true, run: remove }])] : [btn("Set up", settings, "primary")]));
+    redraw(tools, c ? [check, btn("Settings", settings), menuButton(() => [{ label: "Remove…", icon: "trash", danger: true, run: remove }])] : [btn("Set up", settings, "primary")]);
     const warnings = [
       ...(damaged ? ["The file with the settings cannot be read, so nobody can sign in with the company account. Set it up again."] : []),
       ...(c && c.address !== location.origin ? [`You are using another address: the company account only works at ${c.address}.`] : []),
       ...(problem ? [`Last failed sign-in, ${date(problem.at)}: ${problem.text}.`] : []),
     ];
-    notes.replaceChildren(...warnings.map((w) => h("li", {}, w)));
+    redraw(notes, warnings.map((w) => h("li", {}, w)));
     if (!c) {
       out.replaceChildren(h("div", { class: "missing" }, h("h2", {}, "Not set up"),
         h("p", {}, "It works with any OpenID Connect provider. Register a web application there: it gives you the client ID and the secret, and asks for the redirect address that Settings shows."),

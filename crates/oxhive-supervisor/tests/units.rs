@@ -33,5 +33,5 @@ fn no_unit_stops_trying() {
         let wait: u32 = value(&service, "RestartSec").and_then(|w| w.parse().ok()).unwrap_or_else(|| panic!("{name}: without RestartSec in seconds"));
         assert!((2..=10).contains(&wait), "{name}: {wait}");
     }
-    assert!(seen >= 12, "{seen}");
+    assert!(seen >= 15, "{seen}");
 }

@@ -1,6 +1,11 @@
 //! Linux containers for the VM manager: always unprivileged, found again after a restart, and with
 //! limits that the kernel enforces. See docs/CONTAINERS.md.
 
+#[cfg(not(test))]
+#[macro_use]
+#[path = "../../oxhive-supervisor/src/shared/say.rs"]
+mod say;
+
 pub mod client;
 pub mod proto;
 pub mod reference;
