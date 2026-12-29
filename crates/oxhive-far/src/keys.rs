@@ -1,5 +1,6 @@
 //! Who can use this, and for what.
 
+use crate::locks::{Clock, Locked, Promise};
 use crate::shelf::Shelf;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -105,9 +106,19 @@ impl Keys {
     /// What was arriving when another process of this program ended. Only one has the folder.
     pub fn tidy(&self) -> Result<()> {
         for k in self.all()? {
-            self.shelf(&k).tidy()?;
+            self.shelf(&k)?.tidy()?;
         }
         Ok(())
+    }
+
+    /// What nobody has to wait for any more, and the clock of what is locked.
+    pub fn tick(&self) -> Result<()> {
+        Clock::new(&self.dir).tick(&self.dir)
+    }
+
+    /// The time that counts here, if it is not that of the system.
+    pub fn now(&self) -> Option<u64> {
+        Clock::new(&self.dir).now()
     }
 
     /// An error is not that there is no such key: it is that nobody knows now.
@@ -125,8 +136,34 @@ impl Keys {
         Ok(all?.into_iter().find(|k| k.key == key))
     }
 
-    pub fn shelf(&self, k: &Key) -> Shelf {
-        Shelf { dir: self.dir.join(&k.bucket), adds_only: k.may == May::Add, most: k.most_gib.map(|g| g << 30) }
+    pub fn shelf(&self, k: &Key) -> Result<Shelf> {
+        let locked = Locked::read(&self.dir)?;
+        let promise = locked.buckets.get(&k.bucket).cloned();
+        let now = self.now();
+        ensure!(promise.is_none() || now.is_some(), "the clock of what is locked was lost: it starts again with this program");
+        Ok(Shelf { dir: self.dir.join(&k.bucket), adds_only: k.may == May::Add && !locked.deletes.contains(&k.key), most: k.most_gib.map(|g| g << 30), promise, now })
+    }
+
+    /// What was chosen for that bucket, if anything ever was.
+    pub fn promise(&self, bucket: &str) -> Result<Option<Promise>> {
+        Ok(Locked::read(&self.dir)?.buckets.remove(bucket))
+    }
+
+    /// Nobody can delete what arrives there for so many days, nor this server. With fewer than before, what is there stays as it was.
+    pub fn lock(&self, bucket: &str, days: u32) -> Result<()> {
+        let _alone = self.alone()?;
+        let mut all = self.all()?;
+        ensure!(all.iter().any(|k| k.bucket == bucket), "there is no bucket {bucket}");
+        let mut locked = Locked::read(&self.dir)?;
+        locked.choose(&self.dir, bucket, days)?;
+        if locked.buckets.contains_key(bucket) {
+            for k in all.iter_mut().filter(|k| k.bucket == bucket && k.may == May::All) {
+                k.may = May::Add;
+                locked.deletes.insert(k.key.clone());
+            }
+        }
+        locked.write(&self.dir)?;
+        self.write(&all)
     }
 
     /// Makes a key, and the bucket if there is none.
@@ -136,7 +173,14 @@ impl Keys {
         let _alone = self.alone()?;
         let mut all = self.all()?;
         let k = Key { key: format!("OX{}", random(9)?.to_uppercase()), secret: random(24)?, bucket: bucket.into(), may, most_gib };
-        all.push(k.clone());
+        let mut there = k.clone();
+        let mut locked = Locked::read(&self.dir)?;
+        if may == May::All && locked.buckets.contains_key(bucket) {
+            there.may = May::Add;
+            locked.deletes.insert(k.key.clone());
+            locked.write(&self.dir)?;
+        }
+        all.push(there);
         std::fs::create_dir_all(self.dir.join(bucket))?;
         self.write(&all)?;
         Ok(k)
@@ -154,7 +198,9 @@ impl Keys {
     }
 
     pub fn list(&self) -> Result<Vec<Key>> {
-        self.all()
+        let (mut all, locked) = (self.all()?, Locked::read(&self.dir)?);
+        all.iter_mut().filter(|k| locked.deletes.contains(&k.key)).for_each(|k| k.may = May::All);
+        Ok(all)
     }
 
     pub fn address(&self) -> Option<Address> {

@@ -3,6 +3,8 @@
 *Storage*, *Drives* shows how each drive of the node is, what is on it and what to do. The code is in
 `crates/oxhive-node`, `crates/oxhive-vm/src/care.rs` and `ui/drives.js`.
 
+The part above, *Drives of the system*, is of another service, because that one writes: [the mirror of the system](ISO.md#the-mirror-of-the-system).
+
 ## What goes wrong elsewhere
 
 - **"Passed" is taken for healthy.** The check that a drive makes of itself fails very late, or never:
@@ -68,4 +70,6 @@ On Windows the drives are not read, and the page says so.
   emulated SATA one, from the service as systemd confines it.
 - **The real `smartctl` is only tried by `packaging/trial/drives.py`**, on a computer that is thrown away. In that trial a small program takes its place: it opens the drive as version 7.4 does
   according to its source, only to read, and sends the same ATA commands. The answers in the tests are written by hand from its documentation.
-- SAS drives and USB cases: only with answers written by hand.
+- **SAS, a RAID card, USB, SCSI that says that it will fail and NVMe that warns**: `packaging/trial/smart.py` asks the real `smartctl` and the kernel for them, up to the page and the alert, with drives that QEMU
+  and the kernel (`scsi_debug`) imitate. It has not run yet. QEMU gives no counters of errors to a SAS or USB drive, nor sectors that cannot be read to a SATA one: those
+  are only tried with answers written by hand, until there is a real drive.

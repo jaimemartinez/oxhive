@@ -28,7 +28,7 @@ export function textConsole(at, { vm, screen }) {
     // All that is remembered comes again.
     s.onopen = () => { term.reset(); any = false; say("Nothing was written yet. Press Enter: if the system uses this port, it answers"); };
     s.onmessage = (e) => {
-      if (typeof e.data !== "string") { tries = 0; if (!any) { any = true; say("What is typed goes to the machine"); } return term.write(new Uint8Array(e.data)); }
+      if (typeof e.data !== "string") { tries = 0; if (!any) { any = true; say("Typing goes to the machine. Ctrl+Alt leaves it"); } return term.write(new Uint8Array(e.data)); }
       let m;
       try { m = JSON.parse(e.data); } catch { return; }
       if (m.t === "end" || m.t === "none") end = String(m.why).slice(0, 300);
