@@ -277,6 +277,7 @@ fn machine(o: Node) -> Option<(Found, Detail)> {
         uefi: text("config.firmware").as_deref() == Some("efi"),
         secure_boot: text("config.bootOptions.efiSecureBootEnabled").as_deref() == Some("true"),
         windows: text("config.guestId").is_some_and(|g| g.to_ascii_lowercase().starts_with("win")),
+        os: text("config.guestId").as_deref().and_then(crate::systems::called).map(|r| r.id.clone()),
         ..Default::default()
     };
     let mut why = None;
@@ -382,6 +383,8 @@ mod tests {
         let (f, d) = read("poweredOff", "VirtualDiskFlatVer2BackingInfo");
         assert_eq!((f.key.as_str(), f.name.as_str(), f.running), ("vm-1", "web <1>", false));
         assert_eq!((d.cores, d.memory_mib, d.uefi, d.tpm, d.windows, d.fetch), (2, 2048, true, true, true, true));
+        assert_eq!(d.os.as_deref(), Some("windows-10"));
+        assert_eq!(d.card(), Some(crate::model::CardModel::Vmxnet3), "its driver came with the tools of there, and Windows has none for VirtIO");
         assert_eq!(d.disks.iter().map(|d| (d.name.as_str(), d.size)).collect::<Vec<_>>(), [("Hard disk 1", Some(4096)), ("Hard disk 2", Some(1 << 20))]);
         let (_, d) = read("poweredOn", "VirtualDiskFlatVer2BackingInfo");
         assert!(!d.fetch && d.why_not.unwrap().contains("not off"));

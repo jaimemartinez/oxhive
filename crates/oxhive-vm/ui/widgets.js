@@ -1,6 +1,6 @@
 // Menus, tables, charts and the command palette.
 
-import { btn, h, icon, save, saved } from "./lib.js";
+import { btn, h, icon, redraw, save, saved } from "./lib.js";
 
 // ---- Menu ----
 
@@ -17,12 +17,22 @@ export function closeMenu() {
 export function showMenu(x, y, items, from) {
   closeMenu();
   const el = h("div", { class: "menu", role: "menu" }, rows(items));
+  let typed = "", since = 0;
   el.addEventListener("keydown", (e) => {
     const list = [...el.querySelectorAll("button")];
     const at = list.indexOf(document.activeElement);
     const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: -1 }[e.key];
     if (to !== undefined) { e.preventDefault(); list.at(to % list.length)?.focus(); }
     if (e.key === "Escape" || e.key === "Tab") { e.preventDefault(); e.stopPropagation(); closeMenu(); }
+    // Its first letters lead to it, as in the menus of the system.
+    if (e.key.length === 1 && e.key !== " " && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      typed = e.timeStamp - since < 800 ? typed + e.key.toLowerCase() : e.key.toLowerCase();
+      since = e.timeStamp;
+      const begins = list.filter((b) => b.textContent.trim().toLowerCase().startsWith(typed));
+      // The same letter alone goes through all that begin with it.
+      (typed.length > 1 ? begins[0] : begins.find((b) => list.indexOf(b) > at) ?? begins[0])?.focus();
+    }
   });
   document.body.append(el);
   const r = el.getBoundingClientRect();
@@ -48,13 +58,14 @@ function rows(items) {
 }
 addEventListener("pointerdown", (e) => { if (openMenu && !openMenu.el.contains(e.target)) closeMenu(); }, true);
 addEventListener("resize", closeMenu);
+// It is of the page that was there.
+addEventListener("hashchange", closeMenu);
 
 export function menuButton(items, label = "More actions") {
-  const b = btn(icon("more"), () => {
+  return btn(icon("more"), ({ currentTarget: b }) => {
     const r = b.getBoundingClientRect();
     showMenu(r.right - 200, r.bottom + 4, items(), b);
   }, "square", { "aria-label": label, title: label, "aria-haspopup": "menu" });
-  return b;
 }
 
 // ---- Table ----
@@ -78,8 +89,8 @@ export function table({ columns, id, label, empty, menu, open, selected, onselec
     ? h("button", { type: "button", onclick: () => { up = by === c.id ? !up : true; by = c.id; paint(); } }, c.label) : c.label));
   const body = h("tbody");
   const none = h("div", { class: "none" });
-  const el = h("div", { class: "scroll" }, h("table", { "aria-label": label },
-    h("thead", {}, h("tr", {}, all && h("th", { class: "pick" }, all), heads)), body), none);
+  const el = h("div", { class: "scroll", "data-key": label }, h("table", { "aria-label": label },
+    h("thead", {}, h("tr", {}, all && h("th", { class: "pick" }, h("label", {}, all)), heads)), body), none);
 
   function create(key) {
     const row = { cells: columns.map((c) => ({ td: h("td", { class: `${c.num ? "num" : ""} ${c.hide ?? ""}` }), sig: undefined })) };
@@ -88,9 +99,9 @@ export function table({ columns, id, label, empty, menu, open, selected, onselec
       paint();
       onselect();
     } });
-    row.tr = h("tr", {}, row.check && h("td", { class: "pick" }, row.check), row.cells.map((c) => c.td));
+    row.tr = h("tr", {}, row.check && h("td", { class: "pick" }, h("label", {}, row.check)), row.cells.map((c) => c.td));
     if (menu) row.tr.addEventListener("contextmenu", (e) => { if (inside(row.data)) return; e.preventDefault(); showMenu(e.clientX, e.clientY, menu(row.data), row.tr.querySelector("a")); });
-    if (open) row.tr.addEventListener("dblclick", (e) => { if (!e.target.closest("a, button, input")) open(row.data); });
+    if (open) row.tr.addEventListener("dblclick", (e) => { if (!e.target.closest("a, button, input, label")) open(row.data); });
     return row;
   }
 
@@ -113,7 +124,7 @@ export function table({ columns, id, label, empty, menu, open, selected, onselec
         const sig = String(c.sig ? c.sig(r) : c.value(r));
         if (sig === row.cells[n].sig) return;
         row.cells[n].sig = sig;
-        row.cells[n].td.replaceChildren(...[c.cell ? c.cell(r) : String(c.value(r))].flat().filter((x) => x || x === 0));
+        redraw(row.cells[n].td, [c.cell ? c.cell(r) : String(c.value(r))]);
       });
       if (row.check) {
         row.check.checked = selected.has(key);
@@ -141,7 +152,7 @@ export function table({ columns, id, label, empty, menu, open, selected, onselec
       data = list;
       if (!list.length && (first || none.dataset.kind !== String(emptyContent))) {
         none.dataset.kind = String(emptyContent);
-        none.replaceChildren(...[emptyContent()].flat());
+        redraw(none, [emptyContent()].flat());
       }
       paint();
     },

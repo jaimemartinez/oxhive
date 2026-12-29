@@ -1,7 +1,7 @@
 // The first screen: is everything all right and, if not, what to do. Then the machines.
 // Also the page of one node, with its use over time and its machines.
 
-import { attempt, btn, bytes, date, duration, h, icon, mib, pct, plural, save, saved, statusName, usedOf } from "./lib.js";
+import { attempt, btn, bytes, date, duration, h, icon, mib, pct, plural, redraw, save, saved, statusName, usedOf } from "./lib.js";
 import { menuButton, meter, table } from "./widgets.js";
 import { usagePanel } from "./usage.js";
 import { can, everywhere, limitTo } from "./users.js";
@@ -10,15 +10,15 @@ import { fleet, lastSeen, reached } from "./nodes.js";
 import { guestAddress, guestWords } from "./guest.js";
 import { progress } from "./backups.js";
 import { signsOf } from "./signs.js";
-import { boxList, mayContain, newContainer } from "./containers.js";
+import { boxList, containerRows, mayContain, mayStart, newContainer } from "./containers.js";
 import { makers, newVm } from "./create.js";
 import { changes, tagAll } from "./settings.js";
-import { KINDS, actions, each, forceStop, fullName, go, kindOf, leaving, mayOperate, memoryShare, minutes, networks, returning, vmLabel, vmMenu, waiting } from "./machines.js";
+import { KINDS, actions, each, fallen, forceStop, fullName, go, kindOf, leaving, mayOperate, memoryShare, minutes, networks, returning, vmLabel, vmMenu, waiting } from "./machines.js";
 
 const idle = (v) => v.status === "stopped" || !reached(v.home);
 const using = (percent, text) => h("span", { class: "use fixed" }, h("span", {}, text), meter(percent));
-const boxButton = (N) => mayContain(N ?? fleet.own()) && btn("New container", () => newContainer(N ?? fleet.own()));
-const newButton = (N) => btn([icon("plus"), "New machine"], N ? () => newVm(N) : () => newVm(fleet.own()), "primary");
+const boxButton = (N = fleet.own()) => (mayContain(N) || mayStart(N)) && btn("New container…", () => attempt(newContainer(N)));
+const newButton = (N) => btn([icon("plus"), "New machine…"], N ? () => newVm(N) : () => newVm(fleet.own()), "primary");
 
 // ---- The machines of one node or of all ----
 
@@ -44,7 +44,7 @@ function machineList(vms, { all, empty }) {
       { id: "tags", label: "Tags", hide: "medium roomy of-tag", value: (v) => (v.settings.tags ?? []).join(", ") || "\uffff", cell: (v) => h("span", { class: "cut tags", title: (v.settings.tags ?? []).join(", ") }, (v.settings.tags ?? []).join(", ")) },
       ...(all ? [{ id: "node", label: "Node", hide: "narrow of-node", value: (v) => v.home.name ?? "", cell: (v) => h("a", { href: v.home.home }, v.home.name) }] : []),
       { id: "id", label: "ID", num: true, hide: "narrow slim", value: (v) => v.id },
-      { id: "status", label: "State", value: (v) => (reached(v.home) ? statusName(v.status) : "Not reachable"), sig: (v) => `${reached(v.home)} ${v.status} ${v.aside?.done} ${Boolean(v.problem)} ${v.template} ${waiting(v)} ${changes(v).length} ${leaving(v)} ${returning(v)} ${v.migration?.stage} ${v.migration?.decide} ${aside(v)}`, cell: (v) => [vmLabel(v), aside(v) && h("span", { class: "muted narrow" }, `, ${aside(v)}`)] },
+      { id: "status", label: "State", value: (v) => (reached(v.home) ? statusName(v.status) : "Not reachable"), sig: (v) => `${reached(v.home)} ${v.status} ${fallen(v)} ${v.aside?.done} ${Boolean(v.problem)} ${v.template} ${waiting(v)} ${changes(v).length} ${leaving(v)} ${returning(v)} ${v.migration?.stage} ${v.migration?.decide} ${aside(v)}`, cell: (v) => [vmLabel(v), aside(v) && h("span", { class: "muted narrow" }, `, ${aside(v)}`)] },
       { id: "cpu", label: "Processor", value: (v) => (idle(v) ? -1 : v.cpu_percent), hide: "medium", sig: (v) => `${idle(v)} ${Math.round(v.cpu_percent)} ${v.settings.cores}`,
         cell: (v) => (idle(v) ? plural(v.settings.cores, "core") : using(v.cpu_percent, `${pct(v.cpu_percent)} of ${plural(v.settings.cores, "core")}`)) },
       { id: "memory", label: "Memory", hide: "narrow", value: (v) => v.settings.memory_mib, sig: (v) => `${idle(v)} ${Math.round(memoryShare(v))} ${v.settings.memory_mib}`,
@@ -65,12 +65,12 @@ function machineList(vms, { all, empty }) {
     const some = (test) => vms.filter((v) => test(v) && mayOperate(v));
     const act = (label, targets, fn, none) => btn(targets.length && targets.length < vms.length ? `${label} ${targets.length}` : label, () => fn(targets), "", { why: !targets.length && none });
     const away = vms.filter((v) => !reached(v.home)).length;
-    bulk.replaceChildren(h("span", {}, `${vms.length} selected${away ? `, ${away} not reachable` : ""}`),
+    redraw(bulk, [h("span", {}, `${vms.length} selected${away ? `, ${away} not reachable` : ""}`),
       act("Start", some((v) => v.status === "stopped" && !v.template), (t) => attempt(each(t, "start")), "None of them can be started now"),
       act("Shut down", some((v) => v.status === "running"), (t) => attempt(each(t, "shutdown")), "None of them can be shut down now"),
       act("Force stop…", some((v) => v.status !== "stopped"), forceStop, "None of them is on, or you may not stop them"),
       act("Tags…", vms.filter((v) => reached(v.home) && limitTo(v.home.limit, () => can("administrator", "vm-configure", v.id))), tagAll, "You may not change them"),
-      btn("Clear", () => { selected.clear(); draw(); }, "plain"));
+      btn("Clear", () => { selected.clear(); draw(); }, "plain")]);
   }
   let key = "", tabs = "";
   function draw() {
@@ -115,10 +115,10 @@ export function signList() {
     if (now === key) return;
     key = now;
     const at = [...list.querySelectorAll(".btn")].indexOf(document.activeElement);
-    list.replaceChildren(...shown.map((s) => h("li", { class: s.level }, h("span", { class: `state ${LEVEL[s.level][0]}` }, h("span", { class: "sr" }, `${LEVEL[s.level][1]}: `)),
+    redraw(list, shown.map((s) => h("li", { class: s.level, "data-key": `${s.home.name} ${s.id}` }, h("span", { class: `state ${LEVEL[s.level][0]}` }, h("span", { class: "sr" }, `${LEVEL[s.level][1]}: `)),
       h("div", { class: "grow" }, h("b", {}, s.title), fleet.several() && s.key !== "node" && h("span", { class: "muted" }, ` on ${names(s)}`), s.detail && h("p", {}, s.detail)),
       h("div", { class: "line" }, s.level === "note" && btn("Not now", () => { save("hidden", [...hidden(), ...same(s).map((x) => x.id)].join("\n")); key = ""; this.set(signs); }, "plain", { "aria-label": `Not now: ${s.title}` }), act(s.also, "plain"), act(s.act)))));
-    if (at >= 0) (list.querySelectorAll(".btn")[at] ?? list.querySelector(".btn"))?.focus();
+    if (at >= 0 && !list.contains(document.activeElement)) (list.querySelectorAll(".btn")[at] ?? list.querySelector(".btn"))?.focus();
   } };
 }
 
@@ -145,9 +145,9 @@ function room() {
     if (now === key) return;
     key = now;
     const one = (name, text, share, href) => h("div", {}, h("dt", {}, name), h("dd", {}, h("a", { href }, text), meter(share)));
-    el.replaceChildren(one("Processor", `${pct(n.cpu_percent)} of ${plural(n.cores, "core")}`, n.cpu_percent, "#/local"),
+    redraw(el, [one("Processor", `${pct(n.cpu_percent)} of ${plural(n.cores, "core")}`, n.cpu_percent, "#/local"),
       one("Memory", `${bytes(n.memory_total - n.memory_used)} free of ${bytes(n.memory_total)}`, (n.memory_used / n.memory_total) * 100, "#/local"),
-      ...(drives.length ? [one("Storage", `${bytes(free)} free of ${bytes(total)}`, ((total - free) / total) * 100, "#/storage")] : []));
+      ...(drives.length ? [one("Storage", `${bytes(free)} free of ${bytes(total)}`, ((total - free) / total) * 100, "#/storage")] : [])]);
   } };
 }
 
@@ -167,12 +167,12 @@ export function overviewPage() {
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, title, detail), h("div", { class: "tools" }, contain, make)), signs.el, space.el, list.el, boxes.el],
     update() {
-      const nodes = fleet.list(), all = nodes.map(signsOf), found = all.flatMap((x) => x ?? []), vms = fleet.vms();
+      const nodes = fleet.list(), all = nodes.map(signsOf), found = all.flatMap((x) => x ?? []), vms = fleet.vms(), held = nodes.flatMap(containerRows).length;
       found.sort((a, b) => ["bad", "warn", "note"].indexOf(a.level) - ["bad", "warn", "note"].indexOf(b.level));
       title.textContent = S.lost ? "Not known now" : verdict(found, all.every(Boolean) && !S.backups.late && (!everywhere() || S.known));
       const away = nodes.filter((N) => !reached(N)).length;
       detail.textContent = S.lost ? `This is how it was at ${date(S.lost / 1000)}` : [fleet.several() && `${plural(nodes.length, "node")}${away ? `, ${away} not reachable` : ""}`,
-        vms.length > 0 && plural(vms.length, "machine")].filter(Boolean).join(", ") || S.node.hostname || "";
+        vms.length > 0 && plural(vms.length, "machine"), held > 0 && plural(held, "container")].filter(Boolean).join(", ") || S.node.hostname || "";
       make.hidden = !vms.length || !makers().length;
       if (!contain.firstChild) contain.append(...[boxButton()].filter(Boolean));
       if (S.node.refused && !fleet.several()) [title.textContent, detail.textContent] = UNSEEN;
@@ -187,15 +187,18 @@ export function overviewPage() {
 
 /** One node: what it uses and what runs on it. */
 export function nodePage(N) {
-  const title = h("h1"), detail = h("p", { class: "muted" }), signs = signList();
+  const title = h("h1"), detail = h("p", { class: "muted" }), could = h("p", { class: "muted" }), signs = signList();
   const use = usagePanel(`${N.base}/node/metrics`, () => { const n = N.node; return { on: true, cpu: n.cpu_percent, coresText: `of ${plural(n.cores, "core")}`, memory: n.memory_used, total: n.memory_total, linux: n.bridge_supported }; });
   const list = machineList(() => N.vms, { all: false, empty: () => h("p", {}, "There are no machines on this node.") }), boxes = boxList(() => [N]), contain = h("span");
   return {
-    el: [h("header", { class: "head" }, h("div", { class: "grow" }, title, detail), h("div", { class: "tools" }, contain, makers().includes(N) && newButton(N))), signs.el, use.el, list.el, boxes.el],
+    el: [h("header", { class: "head" }, h("div", { class: "grow" }, title, detail, could), h("div", { class: "tools" }, contain, makers().includes(N) && newButton(N))), signs.el, use.el, list.el, boxes.el],
     update() {
       const n = N.node;
       title.textContent = N.base ? N.name : n.hostname ?? "This node";
       detail.textContent = n.refused ? UNSEEN[1] : `${n.os ?? ""}, on for ${duration(n.uptime)}, Oxhive ${n.version}`;
+      // A node from before does not say it.
+      could.hidden = !reached(N) || !n.memory_could;
+      could.textContent = could.hidden ? "" : `All that runs here together could take ${bytes(n.memory_could)} of memory: ${bytes(n.memory_could - n.memory_besides)} that it was given and ${bytes(n.memory_besides)} for the programs that run the machines. There are ${bytes(n.memory_room)} for it.${n.memory_could > n.memory_room ? " It is not refused, but if all of it used what it has, the node would run out." : ""}`;
       signs.set(signsOf(N) ?? []);
       // Limited users do not get the load of the node.
       use.el.hidden = !everywhere() || !reached(N) || Boolean(n.refused);

@@ -279,6 +279,7 @@ async fn a_machine_of_esxi_that_is_off_comes_with_its_disks() {
     assert_eq!(bring().await.unwrap(), 200);
     let vm = m.entry(200).unwrap().vm();
     assert_eq!((vm.settings.name.as_str(), vm.disks.len(), vm.disks[0].size_gib, vm.disks[0].bus), ("Old-server---co", 1, 1, Bus::Sata));
+    assert_eq!(vm.settings.networks[0].model, Some(crate::model::CardModel::Vmxnet3), "the one that it had");
     assert!(s.state.asked.lock().unwrap().contains(&"HttpNfcLeaseComplete".to_string()));
     m.start(200).await.unwrap();
     m.stop(200).await.unwrap();

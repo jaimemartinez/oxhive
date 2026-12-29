@@ -19,11 +19,28 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What can be at the other end when it comes back.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Size {
+    /// With another size it is another disk.
+    #[default]
+    Exact,
+    /// A snapshot is given with the size that its disk has when it is opened, which may have grown.
+    /// QEMU goes on with the first one.
+    AtLeast,
+}
+
+impl Size {
+    fn fits(self, first: u64, now: u64) -> bool {
+        now == first || self == Size::AtLeast && now > first
+    }
+}
+
 /// Attends QEMU at `s` until it ends. `patience` is how long it can be without store before the
 /// guest gets errors, which pause its machine.
-pub fn run(disk: &Path, s: UnixStream, patience: Duration) -> io::Result<()> {
+pub fn run(disk: &Path, s: UnixStream, patience: Duration, size: Size) -> io::Result<()> {
     let (r, end) = (io::BufReader::with_capacity(256 << 10, s.try_clone()?), s.try_clone()?);
-    let open = |name: &str| Remote::new(disk, name, patience).map(|r| r as Arc<dyn Served>).map_err(|e| e.to_string());
+    let open = |name: &str| Remote::new(disk, name, patience, size).map(|r| r as Arc<dyn Served>).map_err(|e| e.to_string());
     nbd::serve(r, s, open, move || _ = end.shutdown(Shutdown::Both))
 }
 
@@ -40,6 +57,7 @@ struct Remote {
     name: String,
     blocks: u64,
     patience: Duration,
+    size: Size,
     /// Only whoever has it sends, so no request goes twice through a connection: the second one
     /// could undo what another wrote in between.
     to: Mutex<To>,
@@ -60,7 +78,7 @@ fn dial(disk: &Path, name: &str) -> io::Result<(UnixStream, u64)> {
 }
 
 impl Remote {
-    fn new(disk: &Path, name: &str, patience: Duration) -> io::Result<Arc<Self>> {
+    fn new(disk: &Path, name: &str, patience: Duration, size: Size) -> io::Result<Arc<Self>> {
         let start = Instant::now();
         let (s, blocks) = loop {
             match dial(disk, name) {
@@ -70,7 +88,7 @@ impl Remote {
             }
         };
         let to = To { s: None, next: 0, alone: Instant::now() };
-        let r = Arc::new(Self { disk: disk.into(), name: name.into(), blocks, patience, to: Mutex::new(to), pending: Default::default() });
+        let r = Arc::new(Self { disk: disk.into(), name: name.into(), blocks, patience, size, to: Mutex::new(to), pending: Default::default() });
         let me = r.clone();
         std::thread::spawn(move || me.follow(s));
         Ok(r)
@@ -96,7 +114,7 @@ impl Remote {
     fn follow(self: Arc<Self>, first: UnixStream) {
         let mut next = Some(first);
         loop {
-            if let Some(s) = next.take().or_else(|| dial(&self.disk, &self.name).ok().filter(|d| d.1 == self.blocks).map(|d| d.0))
+            if let Some(s) = next.take().or_else(|| dial(&self.disk, &self.name).ok().filter(|d| self.size.fits(self.blocks, d.1)).map(|d| d.0))
                 && let (Ok(from), Ok(ours)) = (s.try_clone(), s.try_clone())
             {
                 // The answers are read while everything is asked again, or both ends could be waiting to write.
@@ -179,5 +197,94 @@ impl Served for Remote {
 
     fn zero(&self, block: u64, count: u64, finish: Finish) {
         self.submit(6, block, count, vec![], finish);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    /// Everything in it is the same byte, also what is beyond.
+    struct Same(u64, u8);
+
+    impl Served for Same {
+        fn blocks(&self) -> u64 {
+            self.0
+        }
+
+        fn read(&self, _: u64, count: usize, finish: Finish) {
+            finish(Outcome::Done, vec![self.1; count * BLOCK]);
+        }
+
+        fn write(&self, _: u64, _: &[u8], finish: Finish) {
+            finish(Outcome::Lost, vec![]);
+        }
+
+        fn zero(&self, _: u64, _: u64, finish: Finish) {
+            finish(Outcome::Lost, vec![]);
+        }
+    }
+
+    /// Gives a disk to whoever comes, until what it answers with is called.
+    fn give(at: &Path, blocks: u64, byte: u8) -> impl FnOnce() + use<> {
+        let _ = std::fs::remove_file(at);
+        let l = UnixListener::bind(at).unwrap();
+        let (over, open) = (Arc::new(Mutex::new(false)), Arc::new(Mutex::new(Vec::<UnixStream>::new())));
+        let (o, all) = (over.clone(), open.clone());
+        std::thread::spawn(move || {
+            for s in l.incoming().map_while(Result::ok) {
+                let mut open = lock(&all);
+                if *lock(&o) {
+                    return;
+                }
+                open.push(s.try_clone().unwrap());
+                std::thread::spawn(move || nbd::serve(s.try_clone().unwrap(), s, |_| Ok(Arc::new(Same(blocks, byte)) as Arc<dyn Served>), || ()));
+            }
+        });
+        let at = at.to_path_buf();
+        move || {
+            *lock(&over) = true;
+            let _ = UnixStream::connect(&at);
+            std::fs::remove_file(&at).unwrap();
+            lock(&open).iter().for_each(|s| _ = s.shutdown(Shutdown::Both));
+        }
+    }
+
+    /// What is read of a disk of 8 blocks once it comes back with others, and the size that is told.
+    fn comes_back(size: Size, blocks: u64) -> (io::Result<u8>, u64) {
+        let at = std::env::temp_dir().join(format!("oxhive-relay-{}-{size:?}-{blocks}", std::process::id()));
+        let end = give(&at, 8, 1);
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let disk = at.clone();
+        std::thread::spawn(move || run(&disk, theirs, Duration::from_secs(1), size));
+        let mut d = client::Device::greet(ours).unwrap();
+        let mut one = [0];
+        d.read_exact(&mut one).unwrap();
+        assert_eq!(one, [1]);
+        end();
+        let end = give(&at, blocks, 2);
+        let read = d.read_exact(&mut one).map(|()| one[0]);
+        let mut rest = vec![];
+        let all = if read.is_ok() { 2 + d.read_to_end(&mut rest).unwrap() as u64 } else { 0 };
+        end();
+        (read, all)
+    }
+
+    #[test]
+    fn a_disk_that_comes_back_with_another_size_is_another_disk() {
+        assert_eq!(comes_back(Size::Exact, 8).0.unwrap(), 2);
+        for other in [7, 9] {
+            assert!(comes_back(Size::Exact, other).0.is_err(), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_snapshot_whose_disk_grew_is_the_same_and_what_is_beyond_is_not_read() {
+        for blocks in [8, 9, 800] {
+            let (read, all) = comes_back(Size::AtLeast, blocks);
+            assert_eq!((read.unwrap(), all), (2, 8 * BLOCK as u64), "{blocks}");
+        }
+        assert!(comes_back(Size::AtLeast, 7).0.is_err(), "it cannot be the same with less");
     }
 }

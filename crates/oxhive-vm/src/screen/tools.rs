@@ -13,8 +13,12 @@ pub const CHARDEV: &str = "tools";
 pub const MAX_TEXT: usize = 1 << 20;
 /// Of a file, in each message.
 pub const MAX_PIECE: usize = 64 << 10;
+/// Files that are said of an Android.
+const MAX_LIST: usize = 200;
 const MAX_CHUNK: usize = 2048;
 const HEAD: usize = 20;
+/// Of each chunk that the guest sends.
+pub const MAX_SAID: usize = 64 << 10;
 
 const MONITORS: u32 = 2;
 const CLIPBOARD: u32 = 4;
@@ -27,6 +31,18 @@ const FILE_STATUS: u32 = 11;
 const FILE_DATA: u32 = 12;
 const GONE: u32 = 13;
 const MAX_CLIPBOARD: u32 = 14;
+/// Only with the hands of an Android, which are ours (packaging/phone).
+const BUTTON: u32 = 1001;
+const WRITE: u32 = 1002;
+const TURN: u32 = 1003;
+const OFF: u32 = 1004;
+const TOUCH: u32 = 1005;
+const SCROLL: u32 = 1006;
+const FILES: u32 = 1007;
+const PIECE: u32 = 1008;
+const TURNED: u32 = 1010;
+const THERE: u32 = 1011;
+const HERE: u32 = 1012;
 
 const TEXT: u32 = 1;
 /// Monitors, replies, clipboard on demand, choice of clipboard and its largest size.
@@ -45,6 +61,20 @@ pub enum Heard {
     Text(String),
     /// About the file that is being sent to it.
     File { id: u32, now: FileNow },
+    /// How many quarters of a turn an Android is drawn with.
+    Turned(u8),
+    /// The files that an Android has in its downloads: name and size.
+    Files(Vec<(String, u64)>),
+    /// A piece of one of them, if it is still there.
+    Piece(Option<Piece>),
+}
+
+/// How long the whole file is, where this begins, and what it has.
+#[derive(Debug, PartialEq)]
+pub struct Piece {
+    pub size: u64,
+    pub at: u64,
+    pub data: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -96,7 +126,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
     /// Not to be cancelled halfway.
     pub async fn next(&mut self) -> Result<Option<Heard>> {
         let (port, size) = (self.io.read_u32_le().await?, self.io.read_u32_le().await? as usize);
-        ensure!((1..=2).contains(&port) && size <= 64 << 10, "the tools of the guest say something that is not understood");
+        ensure!((1..=2).contains(&port) && size <= MAX_SAID, "the tools of the guest say something that is not understood");
         let mut chunk = vec![0; size];
         self.io.read_exact(&mut chunk).await?;
         let p = &mut self.parts[port as usize - 1];
@@ -108,7 +138,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         }
         let (protocol, kind, length) = (word(&p.data), word(&p.data[4..]), word(&p.data[16..]) as usize);
         ensure!(protocol == 1, "the tools of the guest speak another protocol");
-        let known = matches!(kind, CLIPBOARD | ANNOUNCE | GRAB | REQUEST | RELEASE | FILE_STATUS);
+        let known = matches!(kind, CLIPBOARD | ANNOUNCE | GRAB | REQUEST | RELEASE | FILE_STATUS | TURNED | THERE | HERE);
         if !known || length > MAX_TEXT + 8 {
             let here = p.data.len() - HEAD;
             // A message ends where its chunk does.
@@ -128,6 +158,22 @@ impl<R: AsyncRead + Unpin> Reader<R> {
             self.caps = Caps::read(b.get(4..)?);
             return Some(Heard::Here { caps: self.caps, asks: word(b) != 0 });
         }
+        if kind == TURNED {
+            return Some(Heard::Turned((word(b.get(..4)?) & 3) as u8));
+        }
+        if kind == THERE {
+            let all = String::from_utf8_lossy(b);
+            // As with those that arrive, no name is taken as it comes.
+            let one = |l: &str| l.split_once(' ').and_then(|(size, name)| Some((file_name(name).filter(|n| n == name)?, size.parse().ok()?)));
+            return Some(Heard::Files(all.lines().take(MAX_LIST).filter_map(one).collect()));
+        }
+        if kind == HERE {
+            let long = |i: usize| b.get(i..i + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default()));
+            let (size, at) = (long(0)?, long(8)?);
+            let data = &b[16..];
+            let good = at.checked_add(data.len() as u64).is_some_and(|end| end <= size) && data.len() <= MAX_PIECE && size <= i64::MAX as u64;
+            return Some(Heard::Piece(good.then(|| Piece { size, at, data: data.into() })));
+        }
         if kind == FILE_STATUS {
             let now = match word(b.get(4..8)?) {
                 0 => FileNow::Wanted,
@@ -137,6 +183,12 @@ impl<R: AsyncRead + Unpin> Reader<R> {
                 5 => FileNow::Refused("The session inside is locked: unlock it first"),
                 6 => FileNow::Refused("Nobody is logged in inside"),
                 7 => FileNow::Refused("Its system does not accept files"),
+                100 => FileNow::Refused("Android did not install it: it only has code for ARM, and this machine has another processor"),
+                101 => FileNow::Refused("Android did not install it: the file is damaged, or is not an application"),
+                102 => FileNow::Refused("Android did not install it: a newer version of it is installed"),
+                103 => FileNow::Refused("Android did not install it: one with the same name and another signature is installed. Remove that one first"),
+                104 => FileNow::Refused("Android did not install it: it is for a newer Android"),
+                105 => FileNow::Refused("Android did not install it: it is only one part of an application that comes in several"),
                 _ => FileNow::Refused("It could not be written inside"),
             };
             return Some(Heard::File { id: word(b), now });
@@ -169,6 +221,10 @@ fn message(kind: u32, body: &[u8]) -> Vec<u8> {
     all.extend([0; 8]);
     all.extend((body.len() as u32).to_le_bytes());
     all.extend(body);
+    chunks(&all)
+}
+
+fn chunks(all: &[u8]) -> Vec<u8> {
     all.chunks(MAX_CHUNK).flat_map(|c| [&1u32.to_le_bytes()[..], &(c.len() as u32).to_le_bytes(), c].concat()).collect()
 }
 
@@ -225,6 +281,46 @@ pub fn file_stop(id: u32) -> Vec<u8> {
     message(FILE_STATUS, &[id.to_le_bytes(), 1u32.to_le_bytes()].concat())
 }
 
+/// The number that Android gives to a button.
+pub fn button(code: u32) -> Vec<u8> {
+    message(BUTTON, &code.to_le_bytes())
+}
+
+/// Typed as it is, whatever keyboard it believes to have.
+pub fn write(text: &str) -> Vec<u8> {
+    message(WRITE, text.as_bytes())
+}
+
+/// Quarters of a turn.
+pub fn turn(to: u8) -> Vec<u8> {
+    message(TURN, &u32::from(to & 3).to_le_bytes())
+}
+
+/// All the fingers that are on the screen: how many, and of each one its number and where it is, from 0 to 65535 on
+/// each side of the screen as it is seen.
+pub fn touch(fingers: &[u8]) -> Vec<u8> {
+    message(TOUCH, fingers)
+}
+
+/// The wheel: where, and how much to the right and up, in parts of 256 of a notch.
+pub fn scroll(x: u16, y: u16, right: i16, up: i16) -> Vec<u8> {
+    message(SCROLL, &[x.to_le_bytes(), y.to_le_bytes(), right.to_le_bytes(), up.to_le_bytes()].concat())
+}
+
+/// Asks which files there are in its downloads.
+pub fn files() -> Vec<u8> {
+    message(FILES, &[])
+}
+
+/// Asks for a piece of one of them. The next one is asked for when it has come: what it says is lost if nobody reads it.
+pub fn piece(name: &str, at: u64) -> Vec<u8> {
+    message(PIECE, &[&at.to_le_bytes()[..], name.as_bytes()].concat())
+}
+
+pub fn off() -> Vec<u8> {
+    message(OFF, &[])
+}
+
 /// For desktops that do not follow the video card by themselves.
 pub fn monitors(w: u16, h: u16) -> Vec<u8> {
     message(MONITORS, &[1, 0, h as u32, w as u32, 32, 0, 0].iter().flat_map(|v: &u32| v.to_le_bytes()).collect::<Vec<_>>())
@@ -235,9 +331,28 @@ pub fn goodbye() -> Vec<u8> {
     message(GONE, &[])
 }
 
+/// Of the message that begins there, with its header.
+pub fn length(begins: &[u8]) -> usize {
+    begins.get(16..HEAD).map_or(0, |b| HEAD + word(b) as usize)
+}
+
+/// Whether the guest begins to say what it can do. Each time that somebody asks, it does.
+pub fn is_greeting(chunk: &[u8]) -> bool {
+    chunk.len() > HEAD && word(chunk) == 1 && word(&chunk[4..]) == ANNOUNCE && length(chunk) == chunk.len()
+}
+
+/// For a message that was left halfway: this much of nothing.
+pub fn filler(left: usize) -> Vec<u8> {
+    chunks(&vec![0; left])
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    pub fn caps() -> Caps {
+        Caps { selection: true, ..Default::default() }
+    }
 
     pub fn here(selection: bool, crlf: bool) -> Vec<u8> {
         message(ANNOUNCE, &[1u32.to_le_bytes(), (1 << 1 | (selection as u32) << 6 | (crlf as u32) << 9).to_le_bytes()].concat())
@@ -245,6 +360,26 @@ pub mod tests {
 
     pub fn status(id: u32, result: u32) -> Vec<u8> {
         message(FILE_STATUS, &[id.to_le_bytes(), result.to_le_bytes()].concat())
+    }
+
+    pub fn there(text: &str) -> Vec<u8> {
+        message(THERE, text.as_bytes())
+    }
+
+    pub fn here_is(size: u64, at: u64, data: &[u8]) -> Vec<u8> {
+        message(HERE, &[&size.to_le_bytes()[..], &at.to_le_bytes(), data].concat())
+    }
+
+    #[tokio::test]
+    async fn what_an_android_says_of_its_files_is_not_believed() {
+        let said = [there("12 a.txt\n5 ../b\nx c\n7 letra ñ.bin\n"), here_is(10, 4, b"abc"), here_is(6, 4, b"abc"), here_is(u64::MAX, u64::MAX, b"a"), here_is(u64::MAX, 0, b"")].concat();
+        let (heard, _) = all(&said).await;
+        let good = Piece { size: 10, at: 4, data: b"abc".to_vec() };
+        assert_eq!(heard, [Heard::Files(vec![("a.txt".into(), 12), ("letra ñ.bin".into(), 7)]), Heard::Piece(Some(good)), Heard::Piece(None), Heard::Piece(None), Heard::Piece(None)]);
+    }
+
+    pub fn turned(to: u32) -> Vec<u8> {
+        message(TURNED, &to.to_le_bytes())
     }
 
     async fn all(b: &[u8]) -> (Vec<Heard>, String) {

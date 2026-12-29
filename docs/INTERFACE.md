@@ -56,7 +56,7 @@ Each machine is in one and only one of: with problems, on, off, template, not kn
 filters add up to all of them.
 
 Pages that are looked at together are tabs of one entry (`Images`: discs and disk images. `Nodes`: nodes,
-cluster, services. `Users`: users, company account, directory, audit). The bar above has the search, what is going
+placement, cluster, services. `Users`: users, company account, directory, audit). The bar above has the search, what is going
 on and the account.
 
 With several nodes, a page about one node says which one, and has the choice in the same place. Going
@@ -89,15 +89,50 @@ page of a service that is not running: why it matters, what still works, how to 
 
 Name, tags, note and automatic start change at once. For a running machine the dialog says, before
 saving, what else changes now and what waits for its next start, with the reason; its page says what is
-waiting, with "Restart now" and "Forget the change" ([how](RUNNING.md)). Detaching a disk keeps it, in
+waiting, with "Restart now..." and "Forget the change" ([how](RUNNING.md)). Detaching a disk keeps it, in
 "Detached disks"; only "Delete" loses it. Tags give no
 permission; they are to find, sort and group.
+
+**System** says which one a machine carries, and [one table](SYSTEMS.md) says what is recommended for it. In *New machine* it is filled in from
+the disc, and whoever only presses *Create* sees one line with what the machine will have. What a person changed is never replaced; *Back to what is recommended* undoes it.
+In the page of a machine there is one plain line, only if something important is far from it, and its button shows what would change before
+anything does. It is a suggestion: it is not a notice, it is not counted as a problem, and it can be put away.
+
+### Fields, texts and errors
+
+Beside a box goes its unit, a word or two ("GiB", "cores of the node"). What has to be explained of it goes
+below, from side to side, and so does a long explanation in the column of a machine: it is never squeezed
+beside a value. What advances has its text in one line and its bar below. A button without a frame is
+aligned by its text, because the text is all that is seen of it.
+
+An error stays until somebody closes it: whoever was looking elsewhere would not know that something failed.
+Four at most are kept, and the same one is not repeated. Times are written with a clock of 24 hours everywhere.
+
+If the system asks for more contrast, less movement or colours of its own, the page follows it. With colours
+of the system there are no grounds, so what only a ground would say (the entry that is chosen, a bar) has a
+frame.
+
+### Phones, tablets and larger letters
+
+Sizes are in `rem`, and the widths where the page changes its shape in `em` or `rem`: with larger letters set in the browser all of it grows,
+as with a smaller window. Only lines and frames are in points. Safari of an iPhone does not tell the page the size of letters of the system, so
+`closer()` in `ui/app.js` asks for it and brings the page closer by as much, up to twice.
+
+The keyboard of a phone covers the page and does not make it smaller. `--seen` is the height that it leaves, and is what to use instead of
+`100dvh`; `--below` is what it covers, and `--above` how far down Safari left what is seen. Lying down it leaves
+less than a dialog or a screen needs: `.low` then takes away what can wait. A field has letters of 16 px at least for a finger, or Safari enlarges the page when it is touched.
+What a browser does not have, as full screen on an iPhone, is not offered.
+
+`packaging/trial/phones.mjs` opens the page in Safari of an iPhone, an iPad and a Mac and in Firefox, over made-up data, and looks for what
+leaves the window, does not fit, is small for a finger or has no name ([the workflow](../.github/workflows/phones.yml)). With a Chrome at hand:
+`CHROME=... node packaging/trial/phones.mjs chrome FOLDER`.
 
 ### Keyboard
 
 Ctrl+K searches machines, pages and actions. The best answer goes first, what was used last wins among
 equals, and what loses something is always apart, at the end, and never chosen beforehand. Alt+N is a new
-machine and Alt+A the activity. None of them works while the screen of a machine has the keyboard.
+machine and Alt+A the activity. None of them works while the screen of a machine has the keyboard. In a menu,
+the first letters of an entry lead to it.
 
 ## Words
 
@@ -117,29 +152,60 @@ machine and Alt+A the activity. None of them works while the screen of a machine
 | GiB | MiB for memory | MiB only below 1 GiB |
 
 Buttons say what will happen ("Delete 3 disks"), never "OK" or "Yes". An ellipsis means that something
-else is asked before it is done. No exclamation marks, no "please", no "successfully".
+else is asked before it is done, in a button as much as in a menu; the dialog and its own button do not have it. No exclamation marks, no "please", no "successfully".
 
 ## What the common tasks cost
 
-Clicks from the first screen until nothing more has to be decided, without counting typing. For Oxhive
-they are counted in the browser, on two real nodes with the usual case (one node to choose, a name already
-proposed). **For Proxmox VE and vSphere Client they are counted from memory of
-their usual path, not measured**, and may be one or two off or change with the version.
+Thirty-one tasks that people really come for, done in a browser on two nodes with real machines by
+`packaging/trial/tasks.mjs`, always from the first page. Each has three figures: what is pressed, the
+fields that are written and the pages that are gone through. `packaging/trial/tasks.json` has the most
+that each one may cost, and the workflow `tasks.yml` fails when one needs more. Whoever makes a task
+shorter lowers its figures there.
 
-| Task | Oxhive before | Oxhive now | Proxmox VE | vSphere Client |
-|---|---|---|---|---|
-| Know if something is wrong, and what to do | 1 to 4, page by page | 0 | 1 to 3 | 1 to 2 |
-| New machine from a disc that is there | 4 | 2 | 11 | 12 |
-| New machine from a disc that is not there | 8, in two pages | 4 | 15, in two pages | 17, in two pages |
-| Start a machine | 2 | 1 | 2 | 2 |
-| Reach the console of a machine | 1 | 1 | 2 | 2 |
-| Shut a machine down | 2 | 2 | 3 | 4 |
-| Take a snapshot | 3 | 3 | 4 | 3 |
-| Go back to a snapshot | 4 | 4 | 5 | 5 |
-| Back up a machine now | 2 | 2 | 4 | No built-in one |
-| Restore a backup as another machine | 4 | 4 | 5 | No built-in one |
-| Give a running machine more memory | 6, after shutting it down | 3, for the next start | 5, for the next start | 4 |
-| Move a machine to another node | 3 | 3 | 4 | 7 |
+| Task | Before | Now |
+|---|---|---|
+| Enter for the first time | 1, 2, 0 | 1, 2, 0 |
+| Create a machine with Linux | did not finish | 4, 2, 0 |
+| Create a machine with Windows 11 | did not finish | 4, 2, 0 |
+| Open the screen of a machine and put a text in it | 3, 1, 1 | 3, 1, 1 |
+| Give a machine more memory while it runs | not measured | 3, 1, 1 |
+| Make a disk bigger, until its system uses it | 4, 1, 1, and did not say how the system inside uses it | 5, 2, 1 |
+| Take a snapshot before an update, and go back | not measured | 8, 1, 1 |
+| Make backups by themselves every night | 3, 1, 1 | 3, 1, 1 |
+| Get one file back from a backup | 5, 1, 2 | 5, 1, 2 |
+| Bring a whole machine back from its backup | 4, 0, 1 | 4, 0, 1 |
+| Know why a machine is slow | 1, 0, 1, and nothing said why | 1, 0, 1 |
+| Know why a machine has no network | 1, 0, 1, and nothing said why | 1, 0, 1 |
+| Know what fills the drive | 3, 0, 1 | 3, 0, 1 |
+| Open a port of a machine | not measured | 5, 1, 1 |
+| Put a machine in the network of the office | the service was off | 8, 5, 2 |
+| Let a colleague use two machines and nothing else | not measured | 5, 4, 1 |
+| Add another node | 13, 7, 2 | 9, 2, 2 |
+| Move a machine that runs to another node | 3, 0, 0 | 3, 0, 0 |
+| Empty a node, to change its memory | 2, 0, 1, and could not with two nodes | 5, 0, 1 |
+| Know what happened last night | 2, 0, 2, in three places | 3, 0, 1 |
+| Know what will fail soon | 2, 0, 2 | 2, 0, 2 |
+| Copy a machine ten times | not measured | 4, 1, 0 |
+| Bring a machine from another platform | 5, 0, 2 | 5, 0, 2 |
+| Start a container whose data outlives it | the service was off | 3, 2, 0 |
+| Update the node, up to where the new version is chosen | not measured | 3, 0, 2 |
+| Change the password | 4, 3, 1 | 4, 3, 1 |
+| Come back in without the telephone of the second factor | not measured | 6, 2, 1 |
+| Read an alert on a telephone and act | the first page did not say it | 1, 0, 0 |
+| Undo a mistake: the wrong settings | not measured | 4, 1, 1 |
+| Know whether the backups would really work | 4, 0, 1 | 3, 0, 1 |
+| Shut everything down in order | 2, 0, 0, and the node itself was not spoken of | 4, 0, 1 |
+
+In the two that create a machine, one press and one field are of a fault in the window: it does not
+recognise the system of a disc that is chosen from the computer. The trial says so until it is corrected.
+
+The network of the office and the container are counted with their services on. In a node where nobody
+turned them on, that still has to be done first in a terminal, and the page says how.
+
+A button that asked for something says so by itself after 90 ms, with a ring and `aria-busy`, and a second
+press meanwhile does nothing: `answered()` in `ui/lib.js` does it for every `btn` and every dialog.
+A window that waits for something long says after 3 s that it is being done and that it goes on if the
+window is closed. If it fails with the window closed, that is said in the page.
 
 Time budget, on a normal node and network: the first screen useful in 1 s, a click answered within
 100 ms (at least by saying that it began), and nothing that waits for a drive or for another node
@@ -153,6 +219,8 @@ English and stay beside the page that shows them.
 
 What it asks for at rest is kept small, because it is open all day and sometimes over a phone:
 
+- The page is given as three files: the page itself, its style and all its modules in one, compressed. Their
+  names change with what is in them, so the browser keeps them until then (`src/whole.rs`, `build.rs`).
 - With the tab hidden it asks for nothing.
 - `api()` keeps the last answers in memory and sends their `ETag`: a list that did not change is a `304`.
   It returns a new object each time, so a page may change what it gets.

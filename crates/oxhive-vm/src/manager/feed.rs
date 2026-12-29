@@ -42,7 +42,13 @@ pub(super) struct State {
     pub trouble: Option<String>,
     /// Requests that ended with an error.
     pub failures: u64,
+    /// The last question of the server when `failures` was counted, or 0. A version before this one does not say it.
+    #[serde(default)]
+    pub asked: Option<u64>,
 }
+
+/// Where the server writes the number of its question, beside the state.
+pub(super) const ASKED: &str = "arrive-asked";
 
 fn open(s: &Source, repos: &[PathBuf], exports: &[(String, String)]) -> Result<Vec<Reader>> {
     let repos: Vec<_> = repos.iter().map(PathBuf::as_path).collect();
@@ -73,7 +79,9 @@ pub fn main(request: &str) -> Result<()> {
         if !f.note.exists() {
             return Ok(());
         }
-        let now = State { port, trouble: server.trouble(), failures: server.failures() };
+        // Read before counting: every error that was answered before the question is in what it is told.
+        let asked = std::fs::read_to_string(f.state.with_file_name(ASKED)).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
+        let now = State { asked: Some(asked), port, trouble: server.trouble(), failures: server.failures() };
         if last.as_ref() != Some(&now) {
             // With the drive full there is nowhere to say it, and handing over data matters more.
             if write_atomic(&f.state, &serde_json::to_vec(&now)?).is_ok() {

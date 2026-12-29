@@ -133,7 +133,7 @@ fn option<'a>(all: &'a [(String, String)], key: &str) -> Option<&'a str> {
 }
 
 /// The definition of one, as qm.conf(5) says.
-fn detail(v: &Value) -> Result<Detail> {
+pub(super) fn detail(v: &Value) -> Result<Detail> {
     let all = v.as_object().context("it does not answer like Proxmox VE")?;
     let number = |key: &str, usual: u64| text(v, key).and_then(|t| parts(&t.replace("current=", "")).0.parse::<u64>().ok()).unwrap_or(usual);
     let mut d = Detail {
@@ -141,6 +141,7 @@ fn detail(v: &Value) -> Result<Detail> {
         memory_mib: number("memory", 512),
         uefi: v["bios"] == "ovmf",
         windows: v["ostype"].as_str().is_some_and(|o| o.starts_with('w')),
+        os: v["ostype"].as_str().and_then(crate::systems::called).map(|r| r.id.clone()),
         ..Default::default()
     };
     if text(v, "arch").is_some_and(|a| a != "x86_64") {
@@ -166,7 +167,7 @@ fn detail(v: &Value) -> Result<Detail> {
         }
         if let Some(n) = place(key, "net") {
             let (_, options) = parts(value);
-            let model = options.iter().find(|(k, _)| ["virtio", "e1000", "e1000e", "rtl8139", "vmxnet3"].contains(&k.as_str()));
+            let model = options.iter().find(|(k, _)| ["virtio", "e1000", "e1000e", "rtl8139", "vmxnet3", "vmxnet", "e1000-82540em", "e1000-82544gc", "e1000-82545em", "i82551", "i82557b", "i82559er", "ne2k_isa", "ne2k_pci", "pcnet"].contains(&k.as_str()));
             d.cards.push((n, Card { model: model.map(|m| tidy(&m.0, 20)), address: model.map(|m| tidy(&m.1, 20)), network: option(&options, "bridge").map(|b| tidy(b, 40)) }));
         }
         for (kind, what) in [("hostpci", "A device of its node (PCI)"), ("usb", "A USB device"), ("serial", "A serial port"), ("parallel", "A parallel port"), ("virtiofs", "A folder of its node"), ("unused", "A disk that is not connected")] {
@@ -216,6 +217,12 @@ mod tests {
         assert_eq!((d.cores, d.memory_mib, d.uefi, d.secure_boot, d.tpm, d.windows), (4, 4096, true, true, true, true));
         assert_eq!(d.disks.iter().map(|d| (d.name.as_str(), d.size)).collect::<Vec<_>>(), [("scsi1", Some(528 << 10)), ("scsi0", Some(32 << 30))]);
         assert_eq!(d.cards.iter().map(|c| c.1.network.as_deref().unwrap()).collect::<Vec<_>>(), ["vmbr0", "vmbr1"]);
+        assert_eq!((d.card(), d.cards[1].1.model.as_deref()), (None, Some("e1000")), "by the first one");
+        assert!(d.changes().iter().any(|c| c.contains("VirtIO, as it was there")), "{:?}", d.changes());
+        for (old, here) in [("e1000", "Intel e1000,"), ("e1000e", "Intel e1000e"), ("rtl8139", "RTL8139"), ("ne2k_pci", "RTL8139"), ("vmxnet3", "vmxnet3")] {
+            let d = detail(&json!({ "scsi0": "x:y,size=1G", "net0": format!("{old}=BC:24:11:00:00:02,bridge=vmbr1") })).unwrap();
+            assert!(d.card().is_some() && d.changes().iter().any(|c| c.contains(here)), "{old}");
+        }
         assert_eq!(d.left.len(), 4, "{:?}", d.left);
         assert!(d.why_not.is_none() && d.give);
         // As the version 9 writes the memory, and with what it takes when nothing is said.

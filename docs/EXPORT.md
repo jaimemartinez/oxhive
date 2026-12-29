@@ -68,7 +68,7 @@ Several disks without their machine go in one tar file with `SHA256SUMS`, which 
 - The disks are VMDK `streamOptimized`, at most 2 TiB of contents each. A fuller one is refused, and can go as qcow2.
 - Disks go on a SATA controller and the cards are Intel, because those are the ones that everybody has.
 - A file of 8 GiB or more has its size in the way of GNU tar. The standard has no way to write it.
-- What only Oxhive understands (VirtIO, ARM, Windows, Secure Boot and that it had a TPM) goes in a section of our own marked as
+- What only Oxhive understands (VirtIO, the kind of its network card, ARM, Windows, Secure Boot and that it had a TPM) goes in a section of our own marked as
   optional. When it is imported here again it comes back, except what this node cannot give, which is written in its note.
 
 When an OVA is imported, from anybody, the sums of its manifest are checked. What the manifest does not mention is not.
