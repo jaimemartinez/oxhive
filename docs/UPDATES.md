@@ -29,7 +29,7 @@ root, in `crates/oxhive-update`.
 
 A service that the version before did not have is started by the package itself, unless its unit comes disabled. One that somebody
 stopped or disabled stays so. If the version before comes back, that service is stopped before its file goes, and it counts as new the
-next time. The package writes down in `/var/lib/oxhive-update/new-units` which version did not have each one.
+next time. The same goes for one that another service brings, such as `oxhive-front`, which `oxhive-net` starts. The package writes down in `/var/lib/oxhive-update/new-units` which version did not have each one.
 
 With the first thing that fails, the files of the version before are put back and the modules that had changed
 change back in the same way. If that does not work either, it stops there, says both reasons, and
@@ -45,9 +45,13 @@ last. It is written in `DATA/rollout.json` before each step, so it goes on after
 
 1. All of them are looked at before touching the first: that they answer, that they trust a key and that no other update is under way.
 2. The node gets the package and checks it by itself, as if it had been uploaded there.
+   The versions up to `0.1.0+20261225.203127` fail when another node sends it to them. Update a node that has one of those
+   once on its own page. After that it can be done from here.
 3. With high availability, it is put in [maintenance](HA.md#maintenance) and its machines move away. If something
-   cannot be moved, or there would be a risk, it stops: that is for a person to decide. Without high availability, or if it was not
+   cannot be moved without shutting it down, or there would be a risk, it stops: that is for a person to decide. Without high availability, or if it was not
    asked for, its machines go on running there.
+   Before beginning, the page says [who would lose some machine](ACCESS.md#when-the-machine-goes-to-another-node) with the nodes as they are then,
+   and beside each node who was going to when it was emptied. It does not stop for that.
 4. It is updated as described above, and its maintenance ends.
 
 **It stops at the first problem**: the nodes after it are not touched, those before keep the new version, and the one that failed stays in maintenance,
@@ -63,6 +67,9 @@ the next start, and leaves the files of **one** version whole:
 - the new one, if it cannot.
 
 Then the rest starts, every module is checked, and only then is it said how it ended.
+
+Which version can read the data is only known with their volume mounted. On a node of the ISO that volume does not hold the start back, and after a cut its own repair can make it
+come later than this service: it waits for it. If the volume does not come, nothing is touched, and it is tried again each 10 seconds until it does.
 
 ## The format of the data
 
@@ -89,6 +96,13 @@ is no return either.
 During an update it is the version before that decides, so one from before this field does not look at it. An older
 package installed by hand with `dpkg` is not stopped by this either.
 
+### A cluster half updated
+
+Finish the update of all the nodes in the same day. While one of them has a version from before the cluster kept [who has access to
+each protected machine](ACCESS.md#what-the-cluster-knows-of-a-protected-machine), a machine that starts on another node after a
+failure can lose the access that its tags gave, and the groups of its networks. Activity and an alert say it, and it is accepted
+by hand. Nobody gains access by it.
+
 ### A machine that a version cannot read
 
 The configuration of a machine may have a setting that an earlier version does not know: it is not in every
@@ -99,7 +113,16 @@ the page says so. **They do not open their page at all if they meet such a machi
 it is cured by installing the newer version again.
 
 It also names the [suspended machines](SNAPSHOTS.md) if the earlier version does not know what that is: it would
-start them from their disks, so they have to be resumed first.
+start them from their disks, so they have to be resumed first. The same with the [copies of a machine that was
+running](COPIES.md) that still share its disks or pass for it.
+
+The same field has `node:services` if the version gives [services of several machines](FRONT.md). The page says by name
+which ones stop with a version that does not. They are kept, and the networks do not notice.
+
+The [rules for what may leave a machine](../crates/oxhive-net/README.md#what-may-leave) are not of any machine, and are
+told apart in the same list (`network-exits`). An earlier version does not apply them, and the page names them before going back.
+
+The page also tells before going back which programs the [firewall of the node](SETUP.md#firewall) closes: a version without that module leaves them open again.
 
 From the first version with that field on, only that machine waits, and it is shown with its reason and what can be
 done. Meanwhile:
@@ -120,7 +143,9 @@ Its files are looked at again every few seconds, and once they can be read it co
 | `vms/ID/config.json`, `swap.json`, `before/`, `runtime.json`; `protected/ID.json` | That machine waits, as above |
 | `moves/*.json` | The machine of that migration waits, and the other node gets no answer about it. After repairing it, the server has to be started again. If not even the number of the machine can be known, the server does not start: it could be running on the other node |
 | `leftovers.json` | It is put aside, and disks that were left over have to be deleted by hand |
+| `open-copies.json` | It is put aside, and the log says so: if a machine was being encrypted, its copy without encryption may have to be looked for by hand |
 | `tasks.jsonl`, `tasks.next`, `tasks.open` | The lines that can be read stay. Numbers go on from the clock, so that none is given twice |
+| `reopened.json` | It starts again empty: the next moves are expected by what is measured just before them |
 | `users.json`, `admin.hash`, passkeys | The server does not start: it would not know who may come in |
 | `server-id.json`, `locations.json`, `shared.json`, `nodes.json`, `node.pem` | The server does not start: it would not know which disks are its own, nor which nodes it trusts |
 
@@ -140,18 +165,40 @@ The keys are public keys of minisign, in files `.pub` in `/etc/oxhive/update-key
 one, keep its secret part away from the servers that build, and put the public one in the package. Until then the page takes no package,
 and Oxhive is updated with `apt` or `dpkg`, which restart all of it at once.
 
+## The system under Oxhive
+
+`unattended-upgrades`, a program of Debian, installs the fixes of the system once a day. The image brings it on, and in any other node of Debian
+[How the node should be](SETUP.md) says how it is and repairs it. It takes packages from two places, by the name of the installed version (`trixie`):
+
+| From | What comes |
+|---|---|
+| `trixie-security` | The security fixes, on the day. Those of the kernel come here |
+| `trixie` | The revisions of the same version (13.7, 13.8...), every few months. **Those of QEMU, of its firmware and of its network come mostly here**: the package of QEMU in `trixie-security` is older |
+
+- **Never another version of Debian.** The names are those of the version. With `stable`, which its archive also has, one day it would be another one, so the page says that such a rule is wrong.
+- Neither what Debian is still trying (`trixie-proposed-updates`) nor what it brings early (`trixie-updates`, which goes into the next revision).
+- **The node is never restarted by it.** A new kernel waits until a person does it.
+- **A machine that is on does not notice.** The packages of QEMU stop nothing when they are changed, and a machine goes on with the program that it started with. It takes the new one when it is shut down and started.
+- Moves of running machines, and memory that was kept, need the same version of QEMU, by its first two numbers. In Debian 13 all are 10.0, so a revision does not get in the way.
+- An update of Oxhive waits for it to end, up to 5 minutes.
+
 ## Limits
 
 - If a change of the data has no way back, each node is updated from its own page.
-- Only the package for Debian and Ubuntu. Not on Windows.
+- Only the Linux package, which is also what the image has. Not on Windows.
 - It does not look for new versions: Oxhive asks nobody outside anything.
-- QEMU and the system are updated with `apt`. The machines keep the QEMU with which they started.
+- QEMU and the system are updated by the packages of Debian, [by themselves](#the-system-under-oxhive) or with `apt`. The machines keep the QEMU with which they started.
+- A machine that was [arriving from a backup](STORAGE.md) keeps the program that reads it, of the version before. If that program is of one that did not yet
+  tell its own errors from those of the drive, a failure of the place of the backups is taken for one of the drive that the machine arrives to: it waits, that disk
+  is never taken for whole, and the machine has to be made again from its backup. Let it finish arriving before updating, or stop it and start it again afterwards.
 
 ## Not proved yet
 
 - **Several nodes**: only in tests that imitate them, never with real nodes and a real maintenance.
 - **Signatures of the real minisign**: only those of our own signer, which writes the same format.
-- **Drives that lie**: a power cut is imitated by killing the test machine, which loses what it had not flushed. A real
-  drive that says it has saved something and has not could do worse.
+- **A power cut with a drive that has a memory of its own**. Until now the trial only killed the test machine: that loses what its system had not
+  written yet, but what it had written and not flushed stayed, and a real cut can lose that too. The trial now has a drive that loses it, one block of 4 KiB by one and in any order
+  (`packaging/trial/forgetful.py`), and it has not run yet.
+- **Drives that lie**: one that says it has saved something and has not can leave files of two versions, or none. No program can prevent that.
 - **Real machines at work**: the trial of an installed node changes the version with a real QEMU running, but with nothing
   inside. In the trial of the package a process with its name stands for one.

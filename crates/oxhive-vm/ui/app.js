@@ -1,8 +1,9 @@
 // Oxhive console: the shell around the pages, what is asked to the server and how often.
 
 import { passkeyLogin, passkeySecond, possible } from "./passkeys.js";
-import { api, attempt, btn, clock, field, h, icon, sleep, statusName, whenChanged, whenExpired } from "./lib.js";
+import { api, attempt, btn, clock, field, h, icon, idleSecs, sleep, statusName, whenChanged, whenExpired } from "./lib.js";
 import { menuButton, palette } from "./widgets.js";
+import { setUpPage } from "./signing.js";
 import { changedSince, everywhere, limitTo, loadMe, me, sees } from "./users.js";
 import { directoryChoice } from "./directory.js";
 import { companyLogin, sayEnding } from "./oidc.js";
@@ -57,7 +58,7 @@ const without = (key) => (e) => { if (e.status !== 403) throw e; return WITHOUT[
 async function newRights(mine) {
   try { await loadMe(AbortSignal.timeout(3000)); } catch { return false; /* the rest says what is wrong */ }
   if (mine !== shell) return false;
-  const changed = changedSince(mine.rights, [...S.vms, ...(S.containers.data ?? [])].map((v) => v.id));
+  const changed = me().must_set_up || changedSince(mine.rights, [...S.vms, ...(S.containers.data ?? [])].map((v) => v.id));
   mine.rights = me().rights;
   return changed;
 }
@@ -142,12 +143,16 @@ async function refresh() {
 
 /** What the signs of the pages need, also while they are not open. Not waited for. */
 function loadPages(N) {
+  const first = !N.loaded, mine = shell, asked = [];
   N.loaded ??= {};
   for (const p of PAGES) {
     if (!p.load || Date.now() - (N.loaded[p.path] ?? 0) < (p.every ?? 60) * 1000 || !limitTo(N.limit, () => p.needs(N))) continue;
     N.loaded[p.path] = Date.now();
-    Promise.resolve(p.load(N)).catch(console.error);
+    asked.push(Promise.resolve(p.load(N)).catch(console.error));
   }
+  // The first time they are written as soon as they are known: with the next answers, what is below them would go down under the hand of
+  // whoever is already pressing something.
+  if (first && asked.length) Promise.race([Promise.all(asked), sleep(1000)]).then(() => { if (mine === shell && S.node) return redraw(); }).catch(console.error);
 }
 
 function offline(text) {
@@ -161,9 +166,10 @@ function pageOf(N, path) {
   if (vm) return vmPage(N, Number(vm[1]), (el) => shell.main.replaceChildren(el));
   const { page: p, args } = path === "/local" ? {} : pageFor(path);
   if (p?.needs(N)) return { ...p.make(N, ...args), entry: p };
-  // An address that does not exist, or not for this person, goes to the first page.
-  if (path !== "/local" && !N.base) return { ...pageAt("/").make(N), entry: pageAt("/") };
-  return { ...nodePage(N), under: "/nodes" };
+  // An address that does not exist, or not for this person, goes to the first page. `asked`: what the node
+  // has may not be known yet, as when the page is opened there.
+  if (path !== "/local" && !N.base) return { ...pageAt("/").make(N), entry: pageAt("/"), asked: p };
+  return { ...nodePage(N), under: "/nodes", asked: p };
 }
 
 /** What is done on another node is recorded here and there. */
@@ -175,6 +181,7 @@ function warnUnrecorded(N) {
 }
 
 async function redraw() {
+  if (page.asked && limitTo(page.of.limit, () => page.asked.needs(page.of))) return route();
   around();
   warnUnrecorded(page.of);
   try { await page.update(); } catch (e) {
@@ -253,6 +260,11 @@ const logout = async () => { await api("/logout", { method: "POST" }).catch(() =
 const theirs = () => [{ label: "My account", icon: "user", run: () => go("#/account") }, null, { label: "Log out", icon: "exit", run: logout }];
 
 function start() {
+  if (me().must_set_up) {
+    root.replaceChildren(setUpPage(me(), async () => { await loadMe(); start(); }, logout));
+    root.querySelector("input")?.focus();
+    return;
+  }
   const side = nav(() => ({ N: page?.of ?? S, path: page?.entry?.path ?? page?.under ?? page?.path ?? "/" })), doing = activity(), main = h("main", { tabindex: -1 });
   const blind = h("div", { class: "lost blind", role: "status", hidden: true });
   const where = whereabouts(), lost = h("div", { class: "lost", role: "alert", hidden: true }, h("span", { class: "grow" }, " "), btn("Try now", () => refresh(), "plain"));
@@ -289,10 +301,10 @@ function begin() {
   limitTo(null);
 }
 
-function showLogin() {
+function showLogin(why = "") {
   begin();
   document.querySelectorAll("dialog").forEach((d) => d.close());
-  const error = h("p", { class: "error", role: "alert" });
+  const error = h("p", { class: "error", role: "alert" }, why);
   const code = field("Code", "code", { required: false, autocomplete: "one-time-code", maxlength: 24, title: "From your authenticator, or a recovery code" });
   code.hidden = true;
   let options = null, asked = false;
@@ -342,7 +354,10 @@ function showLogin() {
   companyLogin(form, error, async () => { await loadMe(); start(); });
 }
 
-whenExpired(() => { if (shell || !root.hasChildNodes()) showLogin(); });
+whenExpired(() => {
+  const idle = me().idle_secs, unused = shell && idle && idleSecs() >= idle;
+  if (shell || !root.hasChildNodes() || me().must_set_up) showLogin(unused ? "You were logged out because nobody was using the page" : "");
+});
 whenChanged(() => { slow = 0; refresh(); });
 addEventListener("keydown", (e) => {
   // The place of the key and not its letter: with Alt, some keyboards write something else.
@@ -354,4 +369,18 @@ addEventListener("keydown", (e) => {
 addEventListener("hashchange", route);
 setInterval(() => { if (!document.hidden) refresh(); }, 2500);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+/** Safari of a phone does not tell the page that somebody has larger letters in the whole system, but it does say how large its own are to
+ * whoever asks for them by their name. The page is brought closer by as much, up to twice, and has the shape of one in a smaller window. */
+function closer() {
+  if (!CSS.supports?.("-webkit-touch-callout", "none")) return;
+  const e = h("span");
+  e.style.font = "-apple-system-body";
+  document.body.append(e);
+  const times = Math.min(2, parseFloat(getComputedStyle(e).fontSize) / 17);
+  e.remove();
+  const meta = document.querySelector("meta[name=viewport]"), now = times > 1.05 ? `initial-scale=${times.toFixed(2)}` : "width=device-width, initial-scale=1";
+  if (meta.content !== now) meta.content = now;
+}
+closer();
+document.addEventListener("visibilitychange", () => { if (!document.hidden) closer(); });
 loadMe().then(start, () => { if (!root.hasChildNodes()) showLogin(); });

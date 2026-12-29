@@ -29,8 +29,7 @@ will not be as fast as a real computer with ARM.
 
 ## What a node needs
 
-The packages `qemu-system-arm` and `qemu-efi-aarch64` in Debian and Ubuntu. They are not installed
-with Oxhive, which only suggests them. Without them, the page of a new machine says so, and a machine
+The packages `qemu-system-arm` and `qemu-efi-aarch64`, with `apt install`. The image does not have them. Without them, the page of a new machine says so, and a machine
 for ARM cannot be created, started or moved there. After installing them,
 restart Oxhive.
 

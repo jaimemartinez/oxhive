@@ -24,6 +24,11 @@ const ABOUT: &[(&str, &str)] = &[
     ("GET /audit", "The audit log, from new to old, by pages"),
     ("GET /audit/verify", "Whether a record of the audit log was changed or removed"),
     ("GET /audit/export", "The audit log as a file, in JSON lines or CSV"),
+    ("GET /audit/away", "The log server that gets the audit log, since when it does not arrive and why, and how many records wait ([more](AUDIT.md#sent-to-another-computer))"),
+    ("PUT /audit/away", "Send the audit log to a log server with syslog over TLS, from what is kept here on. It asks for the second factor, if there is one"),
+    ("DELETE /audit/away", "Send the audit log nowhere else. It asks for the second factor, if there is one"),
+    ("GET /sign-in", "What is asked of everybody to sign in: whether a second factor is required, after how long a session that nobody uses ends, and how long one lasts at most ([more](ACCESS.md#the-rules))"),
+    ("PUT /sign-in", "Change what is asked of everybody to sign in. Requiring a second factor takes having one here, and any change asks for it"),
     ("GET /users", "The users and their access"),
     ("GET /access", "The roles, the groups, what is given to each person and the machines that each tag gives access to"),
     ("GET /projects", "The projects of whoever asks: the limits of each one and what its machines have together"),
@@ -38,21 +43,67 @@ const ABOUT: &[(&str, &str)] = &[
     ("GET /metrics", "What is known now of the node and the machines, in the text format of Prometheus"),
     ("GET /networks/shared", "The networks that span several nodes, and how this one is connected to the others"),
     ("GET /storage/pools", "The LVM and ZFS pools that the administrator of the node allows, for a new location"),
+    ("POST /storage/replicated/{name}/disks/{volume}/go-on", "Uses again a disk that stopped because one node holds newer data that the others have forgotten. What only that node has is given up"),
+    ("GET /storage/replicated/{name}/disks/{volume}/aside", "What was put aside of a disk: data that only one node still had, of blocks whose last confirmed version was lost. Each run of it with its place in the disk and its size in bytes, the node that had it, and since when; `seen` names all of it"),
+    ("GET /storage/replicated/{name}/disks/{volume}/aside/file", "All that was put aside of a disk, in a tar with a file for each run and a list that explains them"),
+    ("POST /storage/replicated/{name}/disks/{volume}/aside/discard", "Discards for good what was put aside of a disk. `seen` is the one that was read: if anything changed since then, nothing is discarded"),
+    ("GET /storage/replicated", "The locations kept in several nodes: how each node and each disk is, in words, and what is left of a rebuild"),
     ("GET /node/metrics", "The use of the node over a time: average and highest of each point, null if it was not measured"),
     ("GET /vms/{id}/metrics", "The use of the machine over a time: average and highest of each point, null if it was not measured"),
     ("GET /openapi.json", "This API, described in OpenAPI 3.1"),
-    ("GET /cluster", "The state of the cluster module"),
-    ("GET /ha", "Which machines are protected, whether they could start on another node now and why not, and the state of the nodes"),
-    ("POST /ha/plan", "What emptying this node for maintenance would do, without doing it"),
+    ("GET /cluster", "The state of the cluster module. `failures_tolerated` is how many more nodes may fail now, with the ones that answer; before, it was counted as if all of them did, which is now `failures_tolerated_with_all`. `missing` has the names of those that vote and do not answer"),
+    ("GET /cluster/nodes/{id}/removal", "What removing node `id` for ever would do, without doing it: the ones that vote before and after, the ones that do not answer (`off`), its protected machines, those without a deadline, which wait for a person if it does not answer (`waiting`), the ones that could start only there (`only_there`), its networks between nodes, and in `refused` why it cannot be done now. `busy` is that it only has to be emptied first"),
+    ("DELETE /cluster/nodes/{id}", "Remove node `id` from the cluster for ever, for one that does not answer or has no protected machines. What was protected there starts elsewhere only after its lease has ended"),
+    ("POST /cluster/leave/plan", "What emptying this node and taking it out of the cluster would do, without doing it"),
+    ("POST /cluster/leave", "Empty this node, and then take it out of the cluster for ever. Until it is out, `DELETE /ha/maintenance/{node}` cancels it. What is not protected goes on running on it"),
+    ("GET /ha", "Which machines are protected, whether they could start on another node now and why not, and the state of the nodes. A machine with `left_on` had no deadline when that node stopped answering, so it may still run there and it waits for a person"),
+    ("POST /ha/machines/{id}/places", "To which nodes a protected machine of this node could be moved now, and why not to the others. `people` is who would lose it on each one, or null. It changes nothing"),
+    ("POST /ha/machines/{id}/move", "Move a protected machine to another node, whichever node has it. It answers once it is written down: how it goes is the `wish` of the machine in `GET /ha`. The last one that failed stays in `failed_wish`, with its reason. It is not protected while it moves"),
+    ("POST /ha/machines/{id}/start-elsewhere", "Say that a machine that waits for a person, as its `left_on` tells, no longer runs on that node, so that another one starts it, which also takes the permission to start the machine. Refused while that node answers. If it is not true, two copies write on the same disk and damage it"),
+    ("POST /ha/plan", "What emptying this node for maintenance would do, without doing it. `stops` are the machines that it would shut down, and `undecided` what is not known yet: the maintenance does not begin until it is known, or until it is said of each one that it stays (`leave`) or is shut down (`stop`). `people` is who would lose some machine"),
     ("GET /networks", "The virtual networks and what they are waiting for. Only their names for whoever sees some machines"),
+    ("GET /networks/map", "What there is between the cards of this node and its machines, and what fails, each thing in its place: `pieces` (cards and groups of cards), `out` (those by which the node itself goes out), `networks`, and `ways`, how many machines are on each set of networks. It names no machine but those with a fault, and at most 50 faults; `more_faults` counts the rest. Whoever sees some machines gets only those and their networks ([more](NETWORK-MAP.md))"),
+    ("GET /networks/map/machines", "The machines and containers of the map, with their cards, up to 200 at a time: those with a fault first, and then by name"),
     ("POST /networks/preview", "What a change of the networks would do, without doing it"),
     ("POST /networks/explain", "Whether a machine may reach another one, and why"),
+    ("GET /networks/services", "Services that several machines give together: where each one is, and which machines answer"),
+    ("POST /networks/follow", "Why what a machine sends does not arrive, or what is sent to it: each step, up to the first one that stops it. A step that the node cannot tell is `unknown`"),
+    ("POST /networks/try", "Follows one real packet for up to 20 seconds, while somebody tries the connection: whether it leaves, which rule drops it, whether it arrives and what is answered"),
+    ("GET /networks/captures", "The captures of what goes by the card of a machine, which delete themselves after an hour"),
+    ("POST /networks/captures", "Captures what goes by the card of a machine on a network, up to 300 seconds and 100 MiB. Only the headers, unless `whole` is asked for: whole packets can hold passwords"),
+    ("GET /networks/captures/{capture}", "One that ended, as a pcap file"),
+    ("DELETE /networks/captures/{capture}", "Deletes it, and ends it if it goes on"),
+    ("POST /networks/captures/{capture}/stop", "Ends it, and keeps what there is"),
+    ("GET /networks/seen", "The networks of this node where who calls whom is kept for 35 days"),
+    ("GET /networks/seen/{network}", "What was seen on the network from this node, on which days, and what was not covered. Reading it is written in the audit log"),
+    ("PUT /networks/seen/{network}", "Turns keeping it on or off. Off, what there is stays until its days pass"),
+    ("DELETE /networks/seen/{network}", "Deletes what was seen on the network. It cannot be brought back"),
+    ("GET /networks/drafts/{rule}", "For a wide rule: what was seen of its machines and what was not covered, narrow rules proposed from it, its draft, and what the draft would have stopped"),
+    ("PUT /networks/drafts/{rule}", "Writes the draft. It changes nothing in what may pass, and it is refused if it would let in something that the wide rule does not"),
+    ("DELETE /networks/drafts/{rule}", "Throws the draft away"),
+    ("GET /networks/past", "The rules that there were until each change of the last 35 days, from the last one. To go back to them, change the networks as always"),
     ("GET /networks/talks", "Who talks to whom, and how much. It is counted from the first question until a minute after the last one"),
     ("GET /modules", "The modules, as the supervisor sees them"),
+    ("GET /encryption", "How this node opens its encrypted disks: `state` is `never`, `closed`, `open` or `lost`, and `no_tpm` says why the TPM cannot be used, or null ([more](ENCRYPTION.md))"),
     ("GET /drives", "The drives of the node and how they are, with the reason when it is not known"),
     ("GET /devices", "The USB devices and the cards of the node: what each one is, where it is, the machine that has it, and why it cannot be given if it cannot"),
     ("GET /logs", "The messages of the modules, the services, the machines and what was done, from new to old. `next` goes in `before` for the older ones, and `missing` says what could not be read"),
     ("GET /logs/report", "A text with the state and the logs of the node to send to somebody, without passwords, names or addresses"),
+    ("GET /setup", "How the node is set up, how it should be, since when it differs, and the change that waits to be confirmed"),
+    ("PUT /setup/definition", "What a site chooses: its servers of time (`ntp`) and of names (`dns`), and whether equal memory is kept once (`ksm`, null not to look at it)"),
+    ("PUT /setup/kept/{point}", "Keep something as it is, with the reason. It counts only for the value `is`: if it changes, it is told again"),
+    ("DELETE /setup/kept/{point}", "Tell again that it differs"),
+    ("POST /setup/show", "The exact change that would repair those points, or that would leave the time zone `zone` for `time.zone`. It touches nothing"),
+    ("POST /setup/make", "Make the change that was shown, by its `sum`. If it can cut the way to the node it undoes itself after `seconds` unless it is confirmed. It asks for the second factor, if there is one"),
+    ("POST /setup/confirm", "Keep the change that waits"),
+    ("POST /setup/drop", "Undo the change that waits"),
+    ("POST /setup/back/show", "The change that would put a thing back as it was before Oxhive changed it"),
+    ("POST /setup/back", "Put it back, by the `sum` of what was shown. It asks for the second factor, if there is one"),
+    ("GET /setup/power", "What restarting or switching off the node would take with it: the machines that are on, what is half done and what its cluster would lose"),
+    ("POST /setup/power", "Restart the node, or switch it off. The machines shut down first. It asks for the second factor, if there is one, and it is refused with something half done unless `anyway` says that it does not matter"),
+    ("GET /ups", "The UPS of the node: where it is asked for, what it says, and what the node does on battery. `watch` is null if there is none, and `now.state` is `mains`, `battery`, `unknown` or `waiting`"),
+    ("PUT /ups/watch", "Use a UPS that a server of NUT looks after. It is asked first, and nothing changes if it does not answer. It asks for the second factor, if there is one"),
+    ("DELETE /ups", "Stop using the UPS"),
     ("GET /updates", "The installed version of Oxhive, the one that is ready and the last update, step by step"),
     ("PUT /updates/package", "Upload a package (.deb) of Oxhive as the body. `size` is its bytes, and `signature` the text of its .minisig file"),
     ("DELETE /updates/package", "Discard the package that was uploaded"),
@@ -63,14 +114,42 @@ const ABOUT: &[(&str, &str)] = &[
     ("GET /https", "The HTTPS certificate of the node and, if an authority gives it, when it is asked for again and why it failed. Null without HTTPS"),
     ("POST /https/renew", "Ask the authority now, if the certificate is due"),
     ("GET /alerts", "The alerts under way, the silences and the destinations"),
+    ("GET /balance", "The rules between machines and whether each one is met, how busy each node is, and which move is worth it, with its reasons"),
+    ("PUT /balance/rules", "Replace all the rules between machines. It moves and stops nothing. Refused if they cannot be met at once; what they look like is in [their design](BALANCE.md)"),
+    ("POST /balance/rules/check", "What would happen with these rules: which ones are not met now, and what would stay off if a node failed. It changes nothing"),
+    ("PUT /balance/settings", "From how much work a move is advised"),
+    ("PUT /balance/way", "Whether the moves that are advised are only said, or also made by themselves, at any time or at certain hours"),
+    ("POST /balance/dismiss", "Put away an advised move for 30 days"),
+    ("POST /balance/restore", "Bring back every advised move that was put away"),
     ("GET /advice", "What will run out, what is wasted and what is not known yet, from the most important to the least"),
     ("GET /advice/costs", "What the node and each machine cost in a month, at the prices that were given"),
     ("GET /advice/report", "A table for a spreadsheet, in CSV"),
-    ("POST /advice/what-if", "Whether everything would fit if a node failed, was replaced or got more machines. It changes nothing. The questions are in [the module](../crates/oxhive-advice/README.md)"),
+    ("POST /advice/what-if", "Whether everything would fit if a node failed, was replaced or got more machines. It looks again first, and `old` says why if it could not. It changes nothing. The questions are in [the module](../crates/oxhive-advice/README.md)"),
     ("POST /advice/refresh", "Look again now at one machine or at everything"),
     ("GET /vms", "The machines: settings, state and use"),
     ("GET /vms/{id}", "A machine: settings, state and use"),
-    ("GET /vms/{id}/links", "The template of a machine, or the machines linked to it"),
+    ("GET /vms/{id}/links", "The template of a machine, or the machines linked to it; and the one that it was copied from while it ran, or the copies that share its disks"),
+    ("GET /actions", "The rules that do something at an hour ([how](SCHEDULE.md)) or when something happens ([how](REACTIONS.md)): those that whoever asks may touch, with their next dates and how the last times went. Also the events that there are, and the destinations that whoever asks may use"),
+    ("POST /actions", "Make a rule. Not with a token nor from another node"),
+    ("POST /actions/preview", "The next dates of a rule, the machines that it would touch, those that it would not and the rules that say something else at the same minute. Of one that waits for something, how many of the last tasks it would have acted on. Nothing is saved"),
+    ("PUT /actions/{rule}", "Change a rule, and answer for it from then on. Not with a token nor from another node"),
+    ("DELETE /actions/{rule}", "Delete a rule"),
+    ("POST /actions/{rule}/pause", "Pause a rule or go on with it, from its next time. Going on is not done with a token nor from another node"),
+    ("POST /actions/{rule}/skip", "Leave out the next time of a rule, or do it after all"),
+    ("POST /actions/{rule}/dismiss", "Dismiss what is said of the last time of a rule"),
+    ("POST /actions/{rule}/try", "Send the message of a rule, marked as a test. Nothing is done to a machine. Not with a token nor from another node"),
+    ("PUT /alerts/destinations/{name}/everyone", "Say whether everybody who makes rules may send messages to a destination, or only administrators"),
+    ("GET /catalogue", "The cards that whoever asks may use, with their sizes and their longest time ([how](SELF-SERVICE.md)). To administrators of everything, all of them, with where the machines of each project go"),
+    ("PUT /catalogue/{offer}", "Write a card of the catalogue. What was asked for with the one that there was has to be asked for again. Not with a token nor from another node"),
+    ("DELETE /catalogue/{offer}", "Take a card away. The machines made from it stay as they are. Not with a token nor from another node"),
+    ("GET /requests", "What whoever asks has asked for, and what they decide about, with its price. Also the machines that have an end"),
+    ("POST /requests", "Ask for a machine of a card. It is made at once if nobody has to approve it, and otherwise it waits up to 7 days. Not with a token nor from another node"),
+    ("POST /requests/price", "What a card would cost in a month, and whether it fits in the project. What has no price is null, and it is said"),
+    ("POST /requests/longer", "Ask for a later end for a machine, also once it has ended. Not with a token nor from another node"),
+    ("DELETE /requests/{request}", "Take back what one asked for, while it waits"),
+    ("POST /requests/{request}/approve", "Say yes to what somebody else asked for. It is made once, if they may still ask for it, their card is the same and it fits. Not with a token nor from another node"),
+    ("POST /requests/{request}/refuse", "Say no, with the reason that whoever asked reads. Not with a token nor from another node"),
+    ("GET /vms/{id}/actions", "What the rules will do next with a machine"),
     ("GET /vms/{id}/snapshots", "The snapshots of a machine. `automatic` are those made by a rule, which deletes them"),
     ("GET /snapshot-rule", "When automatic snapshots are made and which stay, the machines with a rule of their own, and those that get none until there is free space, with what could be deleted"),
     ("PUT /snapshot-rule", "Change the rule of every machine without one of its own"),
@@ -82,7 +161,8 @@ const ABOUT: &[(&str, &str)] = &[
     ("DELETE /vms/{id}/memory", "Forget the memory of a suspended machine: it will start from its disks, as after a power cut"),
     ("GET /vms/{id}/screen", "What the machine has on screen, as a PNG image"),
     ("POST /vms/{id}/changes/check", "What would change now with those settings, and what would wait for the next start and why"),
-    ("POST /vms/{id}/migrate/check", "Whether the machine could move to another node, and what is against it"),
+    ("POST /vms/{id}/migrate/pause", "While the machine is being moved, accept that it is stopped for longer than was chosen. What was copied is kept. In the machine, `migration.would_ms` says for how long it would be stopped now, if that is more than `migration.pause_ms`"),
+    ("POST /vms/{id}/migrate/check", "Whether the machine could move to another node, and what is against it. `people` says who has the machine here and would not have it there, or is null"),
     ("GET /nodes", "The paired nodes and the migrations"),
     ("GET /fleet", "What is known now of the paired nodes, without waiting for them"),
     ("GET /vms/{id}/folders", "The folders that this node shares, those that the machine wants, and what is missing"),
@@ -95,14 +175,18 @@ const ABOUT: &[(&str, &str)] = &[
     ("GET /origins/{origin}/machines/{machine}", "What a machine has there, what does not come and what will be different"),
     ("POST /origins/{origin}/machines/{machine}", "Bring it: its disks come from there, if it gives them, or from images that are already in this node, one for each"),
     ("POST /origins/{origin}/machines/{machine}/cancel", "Stop bringing it"),
-    ("GET /imports", "The images that were uploaded to import, and those being converted"),
+    ("POST /imports/look", "What there is in a backup of Proxmox VE and how much its disks may take, from its beginning, before uploading the rest"),
+    ("GET /imports", "The images and backups of Proxmox VE that were uploaded to import, and those being converted"),
     ("GET /shares", "The network drives that the node keeps connected, without asking their servers. `user` is the number of the user that writes there"),
     ("POST /shares", "Connect a network drive, NFS 4, SMB 3, iSCSI or NVMe over TCP, and make it a storage location with that name. For one that is there, it changes its user and password. The password is never answered"),
-    ("POST /shares/examine", "What is in an iSCSI or NVMe drive, without changing it: `nothing`, `ours` (with the `node` that did not leave it well) or `other`. To erase it, its `seal` has to be given back"),
+    ("POST /shares/examine", "What is in an iSCSI or NVMe drive, without changing it: `nothing`, `ours` (with the `node` that did not leave it well) or `other`. To erase it, its `seal` has to be given back. `cache` is whether the drive says that it confirms what is only in its memory"),
     ("DELETE /shares/{name}", "Forget the location, if no machine has disks there, and disconnect its drive. What is in it stays. `force` leaves behind a server that is gone"),
-    ("PUT /storage/{name}/safe-writes", "What a person knows of a network drive: whether its server confirms a write only when it is on its drive (`yes`, `no`, `unknown`)"),
+    ("PUT /storage/{name}/safe-writes", "What a person knows of a network drive: whether its server keeps in a power cut what it confirms (`yes`, `no`, `unknown`)"),
+    ("PUT /storage/{name}/write-safely", "Whether each write of the disks in an iSCSI or NVMe drive is kept by its server before it is confirmed. The disks that are there are written again with all their blocks; `safely.left` in `GET /storage` has those that are not, and why"),
     ("GET /storage", "The storage locations, with their space. Only their names for whoever sees some machines"),
-    ("GET /backups", "The backups and how they are made. `repositories.drives` has the drives that the system mounts, with their units, and in `hard_lines` the lines of the service that keep it from starting without the drive of the backups"),
+    ("GET /backups", "The backups and how they are made. `repositories.drives` has the drives that the system mounts, with their units, and in `hard_lines` the lines of the service that keep it from starting without the drive of the backups. In `items`, `check` is `waiting` while a new backup waits to be read back, `running` while it is read, and null after that"),
+    ("GET /backups/{backup}/earlier", "What deleting all the backups of the machine that this one is of, which was deleted here, would do: which would go, which stay and why, and the bytes that they take and that would be freed"),
+    ("DELETE /backups/{backup}/earlier", "Delete them. The last one that is whole stays until the machine that has the number now has a verified one of its own"),
     ("GET /backups/{backup}/files", "The file systems in the disks of a backup, and what is wrong with each one"),
     ("GET /backups/{backup}/files/{volume}", "A folder inside a backup. Without `node`, the first one of the file system; with `find`, only the names that contain it"),
     ("GET /backups/{backup}/files/{volume}/{node}", "A file inside a backup, as it was"),
@@ -115,15 +199,18 @@ const ABOUT: &[(&str, &str)] = &[
     ("PUT /backups/copy/place", "Copy the backups to S3-compatible storage or to another server. It is tried first, and the answer says what the key can do there and whether there is a repository already"),
     ("POST /backups/policy/preview", "Which backups a rule would delete and which stay, and why, without changing anything"),
     ("POST /vms/{id}/backups/policy/preview", "The same for one machine"),
-    ("GET /sites", "The other servers whose copies are here, their machines and how old the last copy of each is, the plans, and what each run of a plan did"),
+    ("POST /backups/hours/preview", "What some hours for the automatic backups mean, without changing anything: the next time, the longest that a machine could go without a backup, and how long one of each takes by the last ones"),
+    ("GET /sites", "The other servers whose copies are here, their machines and how old the last copy of each is, who has each one there and would not have it here, the plans, and what each run of a plan did"),
     ("PUT /sites/{name}/key", "Give the recovery key of the copies of another server, so that its machines can start here"),
-    ("PUT /plans/{name}", "Which machines of the other site go on here, in what order and with which networks"),
+    ("PUT /plans/{name}", "Which machines of the other site go on here, in what order, with which networks, and how they are called here"),
     ("POST /plans/{name}/run", "Rehearse the plan without network, move the machines without losing anything, or take them over if the other site is gone"),
     ("POST /sites/{name}/machines/{identity}/give-back", "Let the other site start the machine again. Refused while it is a machine here"),
     ("POST /vms/{id}/start-anyway", "Start a machine that the other site could have, without asking it"),
     ("PUT /vms/{id}/replica", "Copy the machine to the place of the second copy all the time, with a limit on how far behind the copy may be. `GET /backups` says how far it is"),
     ("GET /backups/{backup}/trial/screen", "The screen of the test of a backup, as a PNG image"),
     ("GET /isos", "The ISO images"),
+    ("GET /isos/{name}/upload", "Whether a disc with that name and size would be taken now, and if not, why"),
+    ("GET /imports/{name}/upload", "Whether an image with that name and size would be taken now, and if not, why"),
     ("GET /downloads", "The images that the node downloads by itself: `state` is `queued`, `downloading`, `waiting` for another try, `checking`, `ready` or `stopped`, with its `problem`"),
     ("POST /downloads", "Download an image from its address, checked against its `sum` (SHA-256 or SHA-512) or against the list at the address `sums`. Without any of them, `unchecked` has to be true"),
     ("POST /downloads/look", "What there is at an address, and the published sum if it is found beside it. If it is a place inside the network that nobody allowed, the answer has only `inside`, and `never` if it is this node itself"),
@@ -151,17 +238,19 @@ const ABOUT: &[(&str, &str)] = &[
 
 const GROUPS: &[(&str, &[&str])] = &[
     ("Machines", &["/vms", "/snapshot-rule"]),
+    ("Rules", &["/actions"]),
+    ("Catalogue", &["/catalogue", "/requests"]),
     ("Containers", &["/containers"]),
     ("Backups", &["/backups"]),
     ("Other sites", &["/sites", "/plans"]),
     ("Images", &["/isos", "/imports", "/origins", "/downloads"]),
-    ("Storage and networks", &["/storage", "/shares", "/networks"]),
-    ("The node", &["/node", "/history", "/metrics", "/tasks", "/modules", "/drives", "/devices", "/logs", "/updates", "/https", "/cluster", "/ha", "/openapi.json"]),
+    ("Storage and networks", &["/storage", "/encryption", "/shares", "/networks"]),
+    ("The node", &["/node", "/history", "/metrics", "/tasks", "/modules", "/drives", "/devices", "/logs", "/setup", "/ups", "/updates", "/https", "/cluster", "/ha", "/balance", "/openapi.json"]),
     ("Alerts", &["/alerts"]),
     ("Capacity and costs", &["/advice"]),
     ("Other nodes", &["/nodes", "/moves", "/fleet", "/at"]),
     ("Audit", &["/audit"]),
-    ("Users and accounts", &["/me", "/logout", "/account", "/vpn", "/users", "/access", "/projects", "/oidc", "/directory"]),
+    ("Users and accounts", &["/me", "/logout", "/account", "/vpn", "/users", "/sign-in", "/access", "/projects", "/oidc", "/directory"]),
 ];
 
 const INTRO: &str = r##"# API
@@ -188,9 +277,20 @@ With the certificate that Oxhive makes for itself, give curl a copy of it that y
 - Errors answer `{"error": "why"}`. `401` is that the token is not valid, `403` that its role is not
   enough, `404` that it does not exist or that the token does not see it, `409` that it cannot be done
   now, and `400` or `422` that something in the request is wrong.
+- What starts or stops a machine besides what it says, such as returning to a snapshot with its memory or
+  starting from a backup, takes the permission `vm-power` too. The built-in roles that may do it have it.
 - A request that changes something with a cookie instead of a token needs the header `x-oxhive: 1`.
 - The number of a machine is used again after it is deleted. With `?machine=IDENTITY`, the `identity` that
   `/api/vms` gives, any route of a machine answers `409` and does nothing if the number is of another one.
+- Two may change the same machine at once. Send with the new settings those that you were shown, in `seen`: what the
+  others changed since stays, and only what both changed is refused, with who changed it if you may see the log. Or send
+  the `revision` of the machine in `?revision=`, and nothing is done if it is another one by then. Without either, what
+  you send replaces what there is ([how](RUNNING.md#two-people-at-once)).
+- What is replaced whole and is not a machine is shown with a `revision` too: the rules of backups, snapshots and copies to
+  another site, the users, the plans, the catalogue, the settings of the company account, of the directory, of remote access
+  and of the costs, how a node should be, and the places inside the network. Send it back in `?revision=` when you change it, and nothing is done
+  if somebody changed it since: it answers `409`, or the task ends in `error`. Those of the backups are in `revisions`,
+  where `none` is of a machine without a rule of its own.
 - Sizes are in bytes, unless their name ends in `_mib` or `_gib`, and times in Unix seconds.
 - Lists carry an `ETag`. Whoever asks for the same one often sends it back in `If-None-Match`, and gets a
   `304` without a body while nothing changes. With `Accept-Encoding: gzip`, answers are compressed.
@@ -383,8 +483,8 @@ impl Code {
     /// The routes behind `authorize`, with what their handlers take and answer.
     fn routes(&self) -> Vec<Route> {
         let mut out = vec![];
-        for (file, from, to) in [("api.rs", "let private = Router::new()", ".merge(watch::bridge())"), ("watch.rs", "pub fn bridge()", "\n}"), ("ha_api.rs", "pub fn bridge()", "\n}"), ("folders_api.rs", "pub fn bridge()", "\n}"), ("export_api.rs", "pub fn bridge()", "\n}"), ("origin_api.rs", "pub fn bridge()", "\n}"),
-            ("advice.rs", "pub fn bridge()", "\n}"), ("care.rs", "pub fn bridge()", "\n}"), ("devices.rs", "pub fn bridge()", "\n}"), ("downloads.rs", "pub fn bridge()", "\n}"), ("manager/shares.rs", "pub(crate) fn bridge()", "\n}"), ("logs.rs", "pub fn bridge()", "\n}"), ("updates.rs", "pub fn bridge()", "\n}"), ("vpn_api.rs", "pub fn bridge()", "\n}"), ("snapshots_api.rs", "pub fn bridge()", "\n}"), ("containers.rs", "pub fn router()", "\n}")] {
+        for (file, from, to) in [("api.rs", "let private = Router::new()", ".merge(watch::bridge())"), ("watch.rs", "pub fn bridge()", "\n}"), ("ha_api.rs", "pub fn bridge()", "\n}"), ("leave_api.rs", "pub fn bridge()", "\n}"), ("folders_api.rs", "pub fn bridge()", "\n}"), ("export_api.rs", "pub fn bridge()", "\n}"), ("origin_api.rs", "pub fn bridge()", "\n}"),
+            ("advice.rs", "pub fn bridge()", "\n}"), ("balance.rs", "pub fn bridge()", "\n}"), ("care.rs", "pub fn bridge()", "\n}"), ("devices.rs", "pub fn bridge()", "\n}"), ("downloads.rs", "pub fn bridge()", "\n}"), ("manager/shares.rs", "pub(crate) fn bridge()", "\n}"), ("logs.rs", "pub fn bridge()", "\n}"), ("setup.rs", "pub fn bridge()", "\n}"), ("power.rs", "pub fn bridge()", "\n}"), ("ups.rs", "pub fn bridge()", "\n}"), ("updates.rs", "pub fn bridge()", "\n}"), ("vpn_api.rs", "pub fn bridge()", "\n}"), ("snapshots_api.rs", "pub fn bridge()", "\n}"), ("actions_api.rs", "pub fn bridge()", "\n}"), ("requests_api.rs", "pub fn bridge()", "\n}"), ("copies_api.rs", "pub fn bridge()", "\n}"), ("containers.rs", "pub fn router()", "\n}")] {
             let text = &self.0[file];
             let text = &text[text.find(from).unwrap()..];
             for r in text[..text.find(to).unwrap()].split(".route").skip(1) {
@@ -440,7 +540,9 @@ impl Code {
         let near = |f: &str| f != BOXES || ["containers.rs", BOXES].contains(&file);
         let all: Vec<&String> = self.0.keys().filter(|f| near(f) && good(f)).collect();
         let imported = |f: &&&String| {
-            let module = f.trim_end_matches(".rs").split('/').next().unwrap();
+            // By the end of its path if it is next to `file`, and by the beginning from anywhere else.
+            let path = f.trim_end_matches(".rs");
+            let module = path.strip_prefix(&format!("{}/", file.trim_end_matches(".rs"))).unwrap_or(path).split('/').next().unwrap();
             self.0[file].split("use ").skip(1).map(|u| u.split(';').next().unwrap()).any(|u| u.contains(&format!("{module}::")) && u.contains(name))
         };
         let from = all.iter().find(|f| **f == file).or_else(|| all.iter().find(imported)).or(all.first().filter(|_| all.len() == 1));
@@ -523,6 +625,9 @@ impl Book<'_> {
             "String" | "PathBuf" => json!({ "type": "string" }),
             "Ipv4Addr" => json!({ "type": "string", "format": "ipv4" }),
             "IpAddr" => json!({ "type": "string" }),
+            "Hour" => json!({ "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" }),
+            "Day" => json!({ "type": "string", "format": "date" }),
+            "Days" => json!({ "type": "array", "items": { "type": "integer", "minimum": 1, "maximum": 7 }, "minItems": 1 }),
             "bool" => json!({ "type": "boolean" }),
             "u8" => json!({ "type": "integer", "minimum": 0, "maximum": u8::MAX }),
             "u16" => json!({ "type": "integer", "minimum": 0, "maximum": u16::MAX }),
@@ -617,6 +722,9 @@ impl Book<'_> {
             "String" | "PathBuf" => "text".into(),
             "Ipv4Addr" => "IPv4 address".into(),
             "IpAddr" => "IP address".into(),
+            "Hour" => "hour, like `08:00`".into(),
+            "Day" => "date, like `2030-01-31`".into(),
+            "Days" => "list of days, from 1 (Monday) to 7 (Sunday)".into(),
             "bool" => "yes or no".into(),
             "u8" | "u16" | "u32" | "u64" | "usize" => "number".into(),
             "Value" => "anything".into(),
@@ -684,6 +792,7 @@ fn needs(need: &Need) -> String {
         Need::Session => "Only from the browser".into(),
         Need::Users => "Administrator, only from the browser".into(),
         Need::Some(r) => format!("{}, with what they see", role(r)),
+        Need::Person(r) => format!("{}, with what they see, and only from the browser", role(r)),
         Need::Node(r) | Need::FromVm(r) => format!("{} of all", role(r)),
         Need::Create(r) => format!("{} of all, or whoever may create machines in a project", role(r)),
         Need::Here(r) => format!("{} of all. Not from another node", role(r)),
@@ -740,6 +849,7 @@ fn written() -> (String, String) {
                 (204, _) | (_, "/logout") => ("", "`204`"),
                 (_, "/metrics") => ("text/plain", "`200`, text"),
                 (_, "/audit/export") => ("application/x-ndjson", "`200`, a file"),
+                (_, "/networks/captures/{capture}") => ("application/octet-stream", "`200`, a file"),
                 _ if picture => ("image/png", "`200`, PNG"),
                 _ => ("application/json", "`200`"),
             };

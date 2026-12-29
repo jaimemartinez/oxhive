@@ -3,8 +3,33 @@
 From Proxmox VE, and from VMware ESXi or vCenter: what machines there are there, what can come and what not, and what will be
 different, said before anything comes. Then the machine is made here, with its disks. The code is in `crates/oxhive-vm/src/manager/origin.rs`.
 
-**It has only been tried against servers made for the tests**, which answer as the public documentation of each platform says. No
-real Proxmox VE, ESXi or vCenter has been used yet, so the first times should be with a machine that does not matter.
+**From Proxmox VE it has been tried with a real one**, 9.3.1, with small Linux machines: [what was tried and what was not](#what-has-been-tried). **From ESXi and vCenter, only against
+servers made for the tests**, which answer as their public documentation says. In both cases the first times should be with a machine that does not matter.
+
+## The shortest way from Proxmox VE: one file
+
+There, **Backup**, **Backup now**, with compression ZSTD. The file that comes out (`vzdump-qemu-….vma.zst`, in `/var/lib/vz/dump` for the storage *local*) is uploaded in **Import**, and
+then **Create machine…** makes it with its name, its memory and all its disks in their order. No account of there is used and nobody chooses which file is which disk.
+
+- **A backup of a machine that runs** is as if its power had been cut at that moment. With the guest agent installed and turned on there, Proxmox VE tells the file systems first, which is better.
+  Best of all is with the machine off: what it writes after the backup does not come.
+- **It is opened while it arrives**, so it is never twice in this node, nor needs room for the file besides: only for what the disks have written. Those disks become the ones of the machine, unless they go to
+  another location, where they are copied. How much they will take is not known before, but the beginning of the file says the size of each one: before
+  uploading, the page says up to how much it can be and what can be used here. 1 GiB is always left free, and if it does not fit it stops and leaves nothing.
+- **The format has no sum of the data of the disks**, only of its headers. If the compression has one, as ZSTD made by Proxmox VE does, it is checked, and the page says which of the two it was.
+- **What it starts from** (UEFI) comes from the memory of its firmware, because some systems, such as Debian, do not leave a loader where any firmware looks. Nothing else of that memory comes: the keys of Secure Boot are those of this node.
+- What does not come is said before making the machine: its TPM, the memory that it had, and disks that were left out of the backup there.
+
+What is not read, and what to do instead:
+
+| | |
+|---|---|
+| Compressed with LZO | Make the backup again with ZSTD, GZIP or none |
+| Kept in Proxmox Backup Server | It is not a file but pieces, perhaps encrypted. Make one backup of the machine to a storage of files, such as *local* |
+| Of a container | Not possible. Make a container here and copy its data |
+
+The file comes from outside, so another process understands it, which has no files, no network and no keys, only what arrives and what it answers
+(`crates/oxhive-files/src/vma.rs`, written from [the description of the format](https://git.proxmox.com/?p=pve-qemu.git;a=blob;f=vma_spec.txt)); and what it answers is checked again.
 
 ## What happens to the other platform
 
@@ -32,7 +57,9 @@ It says why a machine cannot come: containers, machines for another processor, d
 ## What does not come, and what changes
 
 It is on the page before the button, for that very machine: its snapshots, devices of its node, discs, folders and options written by hand stay there. Inside, the
-disks may have another name, and the network card is another one with another address. Windows needs the VirtIO driver for it. The TPM is a new one, so
+disks may have another name, and the network card is another one with another address. **A Linux whose network is set for the old card starts without
+network**: by the address of the card, as cloud-init leaves it, or by its name. Somebody enters by the screen, with a user and a password of the machine, and sets it
+for the new one, in `/etc/netplan`, `/etc/network/interfaces` or wherever that system keeps it; `ip link` says its name and its address. It is better to be sure of that password before. Windows needs the VirtIO driver for it. The TPM is a new one, so
 BitLocker asks for its recovery key. The machine gets one network card with NAT and is not started: its networks are chosen first.
 
 ## Certificates and passwords
@@ -58,9 +85,48 @@ compared; a disk that arrives short is refused. The data folder is never filled:
 - They switch the machine off there by themselves, or leave a snapshot that nobody deletes.
 - That Windows will not start, or that the network will be another one, is found out afterwards.
 
+## What has been tried
+
+With Proxmox VE 9.3.1, installed for this on Debian 13 in a throwaway machine, and accounts that only read (`crates/oxhive-vm/tests/real/proxmox.py`; one whole run, without failures).
+
+**A Debian 13 with two disks** (BIOS, 3 GiB of system and 2 GiB of data, ext4, SCSI there), with 240 files whose SHA-256 was known and a database that wrote without stopping.
+It was brought and started here in three ways. In all of them every file was as it was, and the database was whole, without a gap and with at least all that was surely saved before copying:
+
+| How it came | Surely saved before | Found here |
+|---|---|---|
+| Its disks, exported while it ran | 930 rows | 4016 |
+| Its backup, made while it ran | 5476 | 8569 |
+| Its disks, exported when it was off, chosen in the page with a browser | 10317 | 13363 |
+
+In all three **its network had to be set by hand inside**, because cloud-init had tied it to the old card.
+
+**Its backups**, each uploaded as one file:
+
+| | Size | Time to open it here | Sum of the data |
+|---|---|---|---|
+| ZSTD, made while it ran | 593 MiB | 14 s | Checked |
+| GZIP, made when it was off | 635 MiB | 9 s | Checked |
+| Without compression, made when it was off | 1284 MiB | 9 s | It has none, and it is said |
+
+In the three, both disks were byte by byte those that `vma extract` of Proxmox VE takes out of the same file. Half of a ZSTD file, and one with a changed byte, were refused and left nothing.
+
+**A Debian with UEFI and Secure Boot, without a loader in the usual place**, starts here from its backup, with Secure Boot on. With its disk alone it did not answer in 3 minutes: it needs what comes from the memory of its firmware.
+
+**The rest**: another certificate, a wrong password and a wrong secret are refused; an account that can do more is told; a container is listed and cannot come; two disks in the wrong order are
+refused. Afterwards the settings of those three (the Debian with two disks, the one defined as Windows and the container) and the snapshots of the first two were the same there, everything asked there
+except signing in only read, and neither the password nor the secret was in the log or in the data folder, without looking inside the disks.
+
+**Not tried from Proxmox VE**:
+
+- A real Windows. One defined as Windows 11, with UEFI, Secure Boot and TPM, came with its definition right, but its disks were empty and it was not started.
+- Disks larger than 3 GiB, or kept there in LVM, ZFS or Ceph: all were files of the storage *local*. What makes the backup or exports the disk is Proxmox VE.
+- Uploading a real backup from the page: these were sent to the API, which is what the page calls.
+- Backups with the guest agent, or of a machine with snapshots or with its memory saved.
+- Proxmox VE 8 or older, a cluster of several nodes, and an account with a second factor.
+
 ## What it does not do
 
 - Disks of a machine that runs, or with little time off: the whole copy is made with the machine off.
-- Reading backups of Proxmox VE (VMA), more than one machine at once from the same button, or choosing the networks before.
+- More than one machine at once from the same button, or choosing the networks before.
 - What was used for each function: [Proxmox VE API](https://pve.proxmox.com/pve-docs/api-viewer/), [qm.conf](https://pve.proxmox.com/pve-docs/qm.conf.5.html) and the
   [vSphere Web Services API](https://developer.broadcom.com/xapis/vsphere-web-services-api/latest/).

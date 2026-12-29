@@ -1,6 +1,6 @@
 // The HTTPS certificate of a node: what browsers are shown, and the authority that renews it.
 
-import { api, attempt, btn, date, h, run, state } from "./lib.js";
+import { api, attempt, btn, date, h, redraw, run, state } from "./lib.js";
 import { copyButton, guide, off, onLinux, withOptions } from "./steps.js";
 
 const FROM = { files: () => "Files of this node, read again when they change", authority: (a) => (a ? new URL(a.address).host : "An authority"), self: () => "Made by this node" };
@@ -8,6 +8,7 @@ const FROM = { files: () => "Files of this node, read again when they change", a
 /** Why the last try failed, for somebody who has not read the protocol. */
 const WHY = {
   reach: () => "This node could not reach the authority. Check its address and that the node gets out to it.",
+  address: (a) => `This node does not go to the address of the certificate authority, ${a.address}. Write in --https-acme the one that the authority publishes, and restart Oxhive. If it is right, see in the DNS where its name leads.`,
   account: () => "The authority does not accept this node yet.",
   order: () => "The authority does not accept these names.",
   listen: (a) => `This node could not listen at ${a.place}, where the authority comes to look.`,
@@ -42,22 +43,21 @@ export function certificatePage(S) {
 
   function draw(v) {
     const c = v?.certificate, a = v?.authority, now = Date.now() / 1000;
-    tools.replaceChildren(...(a?.due ? [btn(a.asking ? "Asking…" : "Try now", () => { const r = attempt(renew()); setTimeout(() => attempt(load()), 500); return r; }, "", { disabled: a.asking })] : v?.by === "self" && !a ? [btn("Use an authority…", () => form(S))] : []));
-    notes.replaceChildren(...[
+    redraw(tools, a?.due ? [btn(a.asking ? "Asking…" : "Try now", () => { const r = attempt(renew()); setTimeout(() => attempt(load()), 500); return r; }, "", { disabled: a.asking })] : v?.by === "self" && !a ? [btn("Use an authority…", () => form(S))] : []);
+    redraw(notes, [
       v?.problem && h("li", { class: "bad" }, `HTTPS: ${v.problem}.`),
       a?.error && h("li", {}, h("div", {}, (WHY[a.error.step] ?? (() => "The authority gave no certificate."))(a)), h("div", { class: "muted" }, `${date(a.tried)}: ${a.error.text}`)),
-    ].filter(Boolean));
+    ]);
     if (!v) {
       out.replaceChildren(off("This node does not serve HTTPS", "It only answers to browsers of this same computer, or through a proxy in front that has a certificate of its own.", "The machines work all the same.", withOptions(S, ["--https", "0.0.0.0:8443"])));
       return;
     }
     const kind = !c ? ["busy", "None yet"] : c.ends <= now ? ["bad", "Expired"] : c.starts > now ? ["bad", "Not valid yet"] : c.self_signed ? ["warn", "Browsers warn"] : ["running", "Good"];
-    out.replaceChildren(
-      h("section", { class: "panel" }, h("dl", {}, line("State", state(...kind)), line("From", FROM[v.by](a)),
+    redraw(out, [h("section", { class: "panel" }, h("dl", {}, line("State", state(...kind)), line("From", FROM[v.by](a)),
         ...(c ? [line("Names", c.names.map((n) => h("div", {}, n))), line("Valid until", date(c.ends)), line("SHA-256", h("span", { class: "secret" }, c.fingerprint), copyButton(c.fingerprint))] : []))),
       ...(c?.self_signed ? [h("p", { class: "muted" }, "Nobody else vouches for this certificate, so the browser warns the first time. Accept it only if it shows the same SHA-256.")] : []),
       ...(a ? [h("div", { class: "bar" }, h("h2", {}, "Authority")), h("section", { class: "panel" }, h("dl", {}, line("Address", a.address), line("Asked for", a.names.map((n) => h("div", {}, n))),
-        line("It comes to", `Port ${a.encrypted ? 443 : 80} of ${a.names.length > 1 ? "each name" : "the name"}`), line(a.due ? "Next try" : "Renewal", a.asking ? "Now" : a.next ? date(a.next) : "In a few seconds")))] : []));
+        line("It comes to", `Port ${a.encrypted ? 443 : 80} of ${a.names.length > 1 ? "each name" : "the name"}`), line(a.due ? "Next try" : "Renewal", a.asking ? "Now" : a.next ? date(a.next) : "In a few seconds")))] : [])]);
   }
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Certificate"), title), tools), notes, out],

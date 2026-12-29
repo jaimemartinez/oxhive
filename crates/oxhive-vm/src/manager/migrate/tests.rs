@@ -11,7 +11,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
 /// Counts at 0x8000 and writes each number to its own sector, from 2048 on, through the BIOS.
-const GUEST: [u8; 96] = [
+pub(in crate::manager) const GUEST: [u8; 96] = [
     0xfa, 0x31, 0xc0, 0x8e, 0xd8, 0x8e, 0xc0, 0x8e, 0xd0, 0xbc, 0x00, 0x7c, 0xfc, 0xfb, // no data segments, stack
     0x88, 0x16, 0x00, 0x7f, 0x66, 0xa3, 0x00, 0x80, // mov [0x7f00], dl; mov [0x8000], eax
     0x66, 0xc7, 0x06, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, // mov dword [0x8000], 0
@@ -23,14 +23,17 @@ const GUEST: [u8; 96] = [
     0x10, 0x00, 0x01, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // address packet
 ];
 const VM: u32 = 100;
+mod actions;
 mod changed;
+pub(in crate::manager) mod groups;
+mod rules;
 mod stay;
 #[cfg(target_os = "linux")]
 mod tpm;
 
 /// A place where a node waits until the test lets it go on.
 #[derive(Clone)]
-struct Gate {
+pub(in crate::manager) struct Gate {
     point: &'static str,
     here: Arc<watch::Sender<bool>>,
     open: Arc<watch::Sender<bool>>,
@@ -38,7 +41,7 @@ struct Gate {
 
 static GATES: LazyLock<Mutex<HashMap<PathBuf, Gate>>> = LazyLock::new(Default::default);
 
-pub(super) async fn reached(data: &Path, point: &str) {
+pub(in crate::manager) async fn reached(data: &Path, point: &str) {
     let gate = GATES.lock().unwrap().get(data).filter(|g| g.point == point).cloned();
     if let Some(g) = gate {
         g.here.send_replace(true);
@@ -128,9 +131,7 @@ impl Side {
     }
 
     fn gate(&self, point: &'static str) -> Gate {
-        let g = Gate { point, here: Arc::new(watch::channel(false).0), open: Arc::new(watch::channel(false).0) };
-        GATES.lock().unwrap().insert(self.data.clone(), g.clone());
-        g
+        gate_at(&self.data, point)
     }
 
     fn dir(&self) -> PathBuf {
@@ -160,7 +161,7 @@ impl Side {
             if path.extension().is_some_and(|x| x == "seal") {
                 pact::new_seal(&path).unwrap();
             } else if path.extension().is_some_and(|x| x == "json") {
-                let mut r: Record = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                let mut r: Record = serde_json::from_slice(&power::left(&path)).unwrap();
                 r.boot = r.boot.map(|_| "before".into());
                 std::fs::write(&path, serde_json::to_vec(&r).unwrap()).unwrap();
             }
@@ -313,7 +314,7 @@ impl Lab {
         let peer = |name: &str, s: &Side, address: Option<String>| Peer { name: name.into(), fingerprint: s.m().nodes.fingerprint.clone(), address };
         a.m().nodes.pair(peer("b", &b, Some(format!("127.0.0.1:{port}")))).unwrap();
         b.m().nodes.pair(peer("a", &a, None)).unwrap();
-        let disk = |bus| NewDisk { size_gib: 1, bus, location: None };
+        let disk = |bus| NewDisk { size_gib: 1, bus, location: None, encrypted: None };
         let settings = json!({ "name": "lab", "cores": 1, "memory_mib": 64, "networks": [{ "mode": "user" }], "autostart": { "order": 7 } });
         a.run(a.m().create(None, serde_json::from_value(settings).unwrap(), vec![disk(crate::model::Bus::Virtio), disk(crate::model::Bus::Sata)])).unwrap();
         let mut sector = [0; 512];
@@ -347,7 +348,7 @@ impl Lab {
     }
 
     fn trip(&self) -> Trip {
-        Trip { node: self.b_print(), limit_mib: None, patience_secs: None, pause_ms: None, never_slow: false, location: None, disks: Some(Disks::Copy) }
+        Trip { node: self.b_print(), limit_mib: None, patience_secs: None, pause_ms: None, never_slow: false, location: None, disks: Some(Disks::Copy), anyway: false, lose: false, risk: false }
     }
 
     fn b_print(&self) -> String {
@@ -450,6 +451,11 @@ impl Lab {
             assert_eq!(e.qmp("query-jobs", None).await.unwrap(), json!([]));
             let nodes = e.qmp("query-named-block-nodes", None).await.unwrap().to_string();
             assert!(!nodes.contains("moved") && !nodes.contains("mirror"), "{nodes}");
+            // Nor what the move had told QEMU.
+            let p = e.qmp("query-migrate-parameters", None).await.unwrap();
+            for (name, usual) in [("max-bandwidth", 128 << 20), ("downtime-limit", 300), ("avail-switchover-bandwidth", 0), ("cpu-throttle-initial", 20), ("cpu-throttle-increment", 10)] {
+                assert!(p.get(name).is_none_or(|v| v == usual), "{name}: {p}");
+            }
         });
     }
 }
@@ -500,8 +506,10 @@ const LONGEST: Duration = Duration::from_secs(240);
 #[track_caller]
 fn until(what: &str, mut f: impl FnMut() -> bool) {
     let since = Instant::now();
+    // Its start is not what these tests look at. With UEFI, inside of two machines and with an AMD, it takes some minutes.
+    let longest = if what == "the guest writes" { LONGEST * 4 } else { LONGEST };
     while !f() {
-        assert!(since.elapsed() < LONGEST, "waited too long until {what}");
+        assert!(since.elapsed() < longest, "waited too long until {what}");
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -527,6 +535,33 @@ fn moves_a_running_machine_that_never_stops_writing() {
     lab.check_numbers(&lab.b, before);
     // It is a machine like any other: it starts again there.
     lab.b.run(lab.b.m().start(VM)).unwrap();
+}
+
+#[test]
+fn what_was_guaranteed_goes_with_it_only_where_it_can_be_kept() {
+    let lab = Lab::new();
+    lab.start();
+    let (a, b) = (lab.a.m(), lab.b.m());
+    let settings = |r: Value| crate::model::Settings { resources: serde_json::from_value(r).unwrap(), ..a.view(VM).unwrap().vm.settings };
+    lab.a.run(a.update(VM, settings(json!({ "cpu_guaranteed": 50 })), false)).unwrap();
+    let room = b.room().cpu;
+    // Something else that is arriving there at the same time.
+    b.pretend_starting(900, room - 49);
+    let check = |anyway| lab.a.run(a.check_trip(VM, &lab.b_print(), None, Some(Disks::Copy), anyway)).unwrap()["reasons"].to_string();
+    assert!(check(false).contains("could not keep") && check(false).contains("0.5 cores"), "{}", check(false));
+    assert_eq!(check(true), "[]", "whoever empties a node takes it anywhere");
+    let (state, text) = lab.result(lab.launch(lab.trip()));
+    assert!(state == State::Error && text.contains("could not keep"), "{text}");
+    b.pretend_starting(900, room - 50);
+    let task = lab.launch(lab.trip());
+    until("it arrives", || b.arriving_running().len() == 1);
+    // It counts from the beginning, and once.
+    assert_eq!(b.loads().iter().filter(|(id, l)| *id == VM && l.promise.cpu == 50).count(), 1);
+    let (state, text) = lab.result(task);
+    assert_eq!(state, State::Ok, "{text}");
+    assert_eq!(b.loads().iter().filter(|(id, _)| *id == VM).count(), 1);
+    assert_eq!(b.view(VM).unwrap().vm.settings.resources.unwrap().cpu_guaranteed, Some(50));
+    lab.b.run(b.stop(VM)).unwrap();
 }
 
 /// Another "drive" of a side, outside its data folder.
@@ -657,6 +692,333 @@ fn a_promised_machine_keeps_its_disks_and_its_people() {
         until("it runs", || lab.running() == 1);
         lab.check_numbers(&lab.a, before);
     }
+}
+
+/// QEMU stops by itself a machine that changes nothing, as soon as its memory is there.
+#[test]
+fn an_idle_machine_does_not_wait_stopped_for_a_slow_drive() {
+    // On this same computer: with quick drives, and recording it when the machine is already stopped.
+    let (held, late) = (idle_moves(None), idle_moves(Some(When::Late)));
+    println!("ahead: {held:?}\nlate: {late:?}");
+    assert!(late[3].0 > late[0].0 + DRIVE, "it is not seen here that it waits stopped");
+    for (stopped, text) in &held[1..] {
+        assert!(*stopped < held[0].0 + DRIVE / 2, "it waited stopped for a drive, and with quick ones it is {} ms: {text}", held[0].0);
+    }
+}
+
+/// With more than what is always recorded ahead, and the end of its memory empty: nothing holds that back.
+#[test]
+fn a_large_idle_machine_does_not_wait_stopped_for_a_slow_drive() {
+    let go = |slow, when| { let lab = Lab::new(); idle_move(&lab, Trip { limit_mib: Some(100), ..lab.trip() }, NOISE, 1536, (slow, slow), when) };
+    let (quick, slow, before) = (go(false, None), go(true, None), go(true, Some(When::LastSecond)));
+    println!("quick: {quick:?}\nslow: {slow:?}\nrecorded in the last second: {before:?}");
+    assert!(before.0 > quick.0 + DRIVE / 2, "it is not seen here that it waits stopped");
+    assert!(slow.0 < quick.0 + DRIVE / 2, "it waited stopped for a drive, and with quick ones it is {} ms: {}", quick.0, slow.1);
+    // Its empty end does not go by between two looks, before anything is ready.
+    for (_, text) in [quick, slow] {
+        assert!(expects(&text).is_some(), "{text}");
+    }
+}
+
+/// What the slow drives of the idle moves take, in ms.
+const DRIVE: u64 = 1500;
+/// cli; again: hlt; jmp again
+const IDLE: &[u8] = &[0xfa, 0xf4, 0xeb, 0xfd];
+/// The same after filling 64 MiB from 16 MiB on with what cannot be made smaller, so that the speed is known. In 32 bits.
+const NOISE: &[u8] = &[
+    0xfa, 0x31, 0xc0, 0x8e, 0xd8, 0xe4, 0x92, 0x0c, 0x02, 0xe6, 0x92, 0x0f, 0x01, 0x16, 0x67, 0x7c, 0x0f, 0x20, 0xc0, 0x0c, 0x01, 0x0f, 0x22, 0xc0, 0xea, 0x1d, 0x7c, 0x08, 0x00,
+    0x66, 0xb8, 0x10, 0x00, 0x8e, 0xd8, 0x8e, 0xc0, 0xbf, 0x00, 0x00, 0x00, 0x01, 0xb9, 0x00, 0x00, 0x00, 0x01, 0xb8, 0x01, 0x00, 0x00, 0x00, // edi = 16 MiB, ecx = 16 Mi, eax = 1
+    0x89, 0xc2, 0xc1, 0xe2, 0x0d, 0x31, 0xd0, 0x89, 0xc2, 0xc1, 0xea, 0x11, 0x31, 0xd0, 0x89, 0xc2, 0xc1, 0xe2, 0x05, 0x31, 0xd0, 0xab, 0xe2, 0xe8, // xorshift; stosd; loop
+    0xf4, 0xeb, 0xfd, // hlt; jmp
+    0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0x9a, 0xcf, 0, 0xff, 0xff, 0, 0, 0, 0x92, 0xcf, 0, 0x17, 0, 0x4f, 0x7c, 0, 0, // descriptors
+];
+
+/// The same as `NOISE`, but at the end it changes a page every some ms, as a system with nothing to do.
+fn ticks() -> Vec<u8> {
+    let mut code = NOISE.to_vec();
+    // jmp to the end; again: ecx = 32 Mi; loop; inc [0x9000]; jmp again
+    code[0x4c..0x4f].copy_from_slice(&[0xeb, 0x1f, 0x90]);
+    code.extend([0xb9, 0, 0, 0, 2, 0xe2, 0xfe, 0xff, 5, 0, 0x90, 0, 0, 0xeb, 0xf1]);
+    code
+}
+
+/// QEMU stops a machine as soon as nothing is left, and it may be asked too late. Then nobody has flushed its disks nor
+/// measured anything, and it is stopped for as long as that takes, whatever was asked for.
+#[test]
+fn a_machine_that_changes_little_is_not_stopped_without_measuring() {
+    let go = |when| { let lab = Lab::new(); idle_move(&lab, Trip { limit_mib: Some(100), ..lab.trip() }, &ticks(), 256, (false, false), Some(when)).1 };
+    let before = go(When::Abrupt);
+    assert!(before.contains("it was not known before"), "it is not seen here that QEMU stops it by itself: {before}");
+    for _ in 0..3 {
+        let text = go(When::SlowLooks);
+        assert!(text.contains("were expected"), "{text}");
+    }
+}
+
+/// For how long it was expected to be stopped, in ms, if that was known before.
+fn expects(text: &str) -> Option<u64> {
+    text.split(" ms, and ").nth(1)?.split(" were expected").next()?.parse().ok()
+}
+
+/// With its disks in a shared folder or copied, and none replicated. Its memory is empty, which goes by at any limit of QEMU: 256 MiB
+/// last 2 s, 1536 MiB 11 s, and its disks take too long for 20 s.
+#[test]
+fn an_empty_machine_waits_running_for_disks_that_take_longer_than_what_is_allowed() {
+    let go = |memory, when: Option<When>| {
+        let lab = Lab::new();
+        // Of the one that does not wait it is not over before it goes, however long the machine takes to start.
+        let until = Instant::now() + Duration::from_secs(if when == Some(When::Free) { 600 } else { 20 });
+        FLUSH.lock().unwrap().push((lab.a.data.clone(), until, 3000.0));
+        let (_, text) = idle_move(&lab, Trip { pause_ms: Some(1000), ..lab.trip() }, IDLE, memory, (false, false), when);
+        (Instant::now() > until, expects(&text), text)
+    };
+    let (_, ms, text) = go(256, Some(When::Free));
+    assert!(ms.is_none_or(|ms| ms > 1000), "it is not seen here that QEMU stops it by itself: {text}");
+    for memory in [64, 256, 1536] {
+        for when in [None, Some(When::SlowLooks)] {
+            let (waited, ms, text) = go(memory, when);
+            assert!(waited && ms.is_some_and(|ms| ms <= 1000), "{memory} MiB, {when:?}: {text}");
+        }
+    }
+}
+
+/// QEMU could stop it before anybody measures again, so meanwhile the end of its memory is not let go.
+#[test]
+fn a_machine_waits_running_for_disks_that_take_longer_than_what_is_allowed() {
+    let lab = Lab::new();
+    let until = Instant::now() + Duration::from_secs(20);
+    FLUSH.lock().unwrap().push((lab.a.data.clone(), until, 3000.0));
+    let (_, text) = idle_move(&lab, Trip { pause_ms: Some(1000), ..lab.trip() }, &ticks(), 256, (false, false), Some(When::SlowLooks));
+    assert!(Instant::now() > until && text.contains("were expected"), "{text}");
+}
+
+/// Sixty-four MiB filled as in `NOISE`, and then a page after another of the first 48 changes without rest.
+fn restless() -> Vec<u8> {
+    let mut code = NOISE.to_vec();
+    // jmp to the end; edi = 16 MiB; again: inc [edi]; edi += 4096; until 64 MiB, again; jmp to the beginning
+    code[0x4c..0x4f].copy_from_slice(&[0xeb, 0x1f, 0x90]);
+    code.extend([0xbf, 0, 0, 0, 1, 0xff, 7, 0x81, 0xc7, 0, 0x10, 0, 0, 0x81, 0xff, 0, 0, 0, 4, 0x72, 0xf0, 0xeb, 0xe9]);
+    code
+}
+
+/// What the page has: for how long it may be stopped, and for how long it would be.
+fn waits(lab: &Lab) -> (Option<u64>, Option<u64>) {
+    let v = lab.a.m().entry(VM).unwrap().migration(lab.a.m()).unwrap_or_default();
+    (v["pause_ms"].as_u64(), v["would_ms"].as_u64())
+}
+
+/// Whoever moves it does not have to cancel it and begin again.
+#[test]
+fn a_longer_pause_is_accepted_while_it_waits_for_its_disks() {
+    let lab = Lab::new();
+    lab.start();
+    let allow = |ms| lab.a.m().allow_pause(VM, ms);
+    assert!(allow(5000).unwrap_err().message.contains("not being moved"));
+    let before = lab.a.number();
+    let end = Instant::now() + Duration::from_secs(150);
+    FLUSH.lock().unwrap().push((lab.a.data.clone(), end, 3000.0));
+    let id = lab.launch(Trip { pause_ms: Some(1000), ..lab.trip() });
+    until("it says how long it would be stopped", || waits(&lab).1.is_some());
+    let (longest, would) = waits(&lab);
+    assert!(longest == Some(1000) && would.is_some_and(|ms| (3000..10_000).contains(&ms)), "{longest:?} {would:?}");
+    for ms in [199, 10_001] {
+        assert!(allow(ms).unwrap_err().message.contains("longest pause"));
+    }
+    assert!(allow(1000).unwrap_err().message.contains("already"));
+    // Longer, and not enough: it goes on waiting, and says it again.
+    allow(1500).unwrap();
+    assert_eq!(waits(&lab).1, None);
+    until("it says it again", || waits(&lab).1.is_some());
+    assert_eq!(waits(&lab).0, Some(1500));
+    allow(9000).unwrap();
+    let (state, text) = lab.result(id);
+    assert!(state == State::Ok && Instant::now() < end, "it did not go when it was accepted: {text}");
+    assert!(std::ptr::eq(lab.settled(), &lab.b));
+    lab.check_numbers(&lab.b, before);
+}
+
+/// One that changes its memory faster than it is copied never gets to 300 ms, and it gets to what the page proposes.
+#[test]
+fn a_longer_pause_is_accepted_for_a_memory_that_never_rests() {
+    let lab = Lab::new();
+    boot(&lab, &restless(), 256);
+    let id = lab.launch(Trip { limit_mib: Some(50), never_slow: true, ..lab.trip() });
+    until("it says how long it would be stopped", || waits(&lab).1.is_some());
+    let (longest, would) = waits(&lab);
+    println!("{longest:?} ms allowed, and it would be stopped for {would:?}");
+    // Its own 256 MiB and little more, not the place for what may be added.
+    let all = lab.a.m().entry(VM).unwrap().migration(lab.a.m()).unwrap()["total"].as_u64().unwrap() >> 20;
+    assert!((200..400).contains(&all), "it says that it copies {all} MiB");
+    // 48 MiB at 50 MiB each second.
+    assert!(would.is_some_and(|ms| (600..5000).contains(&ms)), "{would:?}");
+    lab.a.m().allow_pause(VM, (would.unwrap() * 13).div_ceil(1000) * 100).unwrap();
+    let since = Instant::now();
+    let (state, text) = lab.result(id);
+    println!("{} s after it was accepted: {text}", since.elapsed().as_secs());
+    assert!(state == State::Ok && since.elapsed() < Duration::from_secs(60), "{text}");
+    assert!(std::ptr::eq(lab.settled(), &lab.b));
+}
+
+/// After the first round QEMU looks by itself, every 5 s, at what changed, with its main thread. If its memory waited with that taken, the
+/// machine would freeze, and nobody could tell it to go on.
+#[test]
+fn a_machine_whose_memory_is_held_back_goes_on_and_its_qemu_answers() {
+    let lab = Lab::new();
+    boot(&lab, &restless(), 256);
+    let id = lab.launch(Trip { limit_mib: Some(50), pause_ms: Some(1000), ..lab.trip() });
+    let entry = lab.a.m().entry(VM).unwrap();
+    let ask = || {
+        let since = Instant::now();
+        let v = lab.a.run(entry.qmp("query-migrate", None)).unwrap_or_else(|e| panic!("{} after {:?}", e.message, since.elapsed()));
+        (v["ram"]["dirty-sync-count"].as_u64().unwrap_or(0), since.elapsed())
+    };
+    until("the first round ends", || ask().0 > 1);
+    let end = Instant::now() + Duration::from_secs(20);
+    FLUSH.lock().unwrap().push((lab.a.data.clone(), end, 12_000.0));
+    until("it waits for its disks", || waits(&lab).1.is_some_and(|ms| ms >= 12_000));
+    assert!(end - Instant::now() > Duration::from_secs(11), "it took too long to wait");
+    let mut longest = Duration::ZERO;
+    while Instant::now() < end {
+        longest = longest.max(ask().1);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    println!("{longest:?} without an answer at most");
+    assert!(longest < Duration::from_secs(1), "{longest:?}");
+    lab.a.m().allow_pause(VM, 10_000).unwrap();
+    let (state, text) = lab.result(id);
+    assert!(state == State::Ok && std::ptr::eq(lab.settled(), &lab.b), "{text}");
+}
+
+#[test]
+fn what_a_pause_would_be_is_the_least_of_each_while() {
+    let (mut need, t) = (Need::default(), Instant::now());
+    let mut see = |ms, at| { need.see(ms, t + Duration::from_millis(at)); need.told };
+    assert_eq!([see(900.0, 0), see(400.0, 1000), see(700.0, 1999)], [None; 3]);
+    assert_eq!([see(800.0, 2000), see(950.0, 2100), see(600.0, 4000)], [Some(400.0); 3]);
+    assert_eq!(see(990.0, 4200), Some(600.0));
+}
+
+/// Before the move, because then it can still be chosen.
+#[test]
+fn an_old_qemu_is_told_before() {
+    let lab = Lab::new();
+    lab.start();
+    let ask = || lab.a.run(lab.a.m().check_migration(VM, &lab.b_print(), None, Some(Disks::Copy))).unwrap();
+    assert!(ask()["note"].is_null(), "{}", ask());
+    WHEN.lock().unwrap().push((lab.a.data.clone(), When::Old));
+    let r = ask();
+    assert!(r["note"].as_str().is_some_and(|n| n.contains("older than 8.2")) && r["reasons"] == json!([]), "{r}");
+    let (state, text) = lab.result(lab.launch(lab.trip()));
+    assert!(state == State::Ok && text.contains("The machine was stopped for"), "{text}");
+}
+
+/// It would lose a write of the guest without a word.
+#[test]
+fn a_qemu_that_loses_writes_copies_nothing_while_the_machine_runs() {
+    let lab = Lab::new();
+    let drive = Drive::new(&lab.a);
+    let pretend = |v: [u32; 3], package: &str| {
+        let v = json!({ "qemu": { "major": v[0], "minor": v[1], "micro": v[2] }, "package": package });
+        flaws::PRETEND.lock().unwrap().push((lab.a.data.clone(), v));
+    };
+    pretend([8, 2, 2], "Debian 1:8.2.2+ds-0ubuntu1.18");
+    let m = lab.a.m().clone();
+    let fast = || Some("fast".to_string());
+    // Off nobody writes, whatever the version.
+    lab.a.run(m.move_disk(VM, 0, fast())).unwrap();
+    lab.a.run(m.move_disk(VM, 0, None)).unwrap();
+    lab.start();
+    let ask = || lab.a.run(m.check_migration(VM, &lab.b_print(), None, Some(Disks::Copy))).unwrap();
+    let known = |text: &str| text.contains("can lose") && text.contains("1:8.2.2+ds-0ubuntu1.19 or later") && text.contains("stop the machine and start it again");
+    let v = ask();
+    assert!(known(&v["reasons"].to_string()) && v["risk"].is_null(), "{v}");
+    // What is known is not accepted by anybody.
+    for risk in [false, true] {
+        let (state, text) = lab.result(lab.launch(Trip { risk, ..lab.trip() }));
+        assert!(state == State::Error && known(&text), "{text}");
+        let text = lab.a.run(m.move_disk_knowing(VM, 0, fast(), risk)).unwrap_err().message;
+        assert!(known(&text), "{text}");
+    }
+    assert_eq!((drive.disks(), lab.running()), (0, 1), "nothing was begun");
+    pretend([10, 1, 0], "qemu-kvm-10.1.0-9.el10");
+    let v = ask();
+    assert!(v["reasons"] == json!([]) && v["risk"].as_str().is_some_and(|r| r.contains("not known")), "{v}");
+    let (state, text) = lab.result(lab.launch(lab.trip()));
+    assert!(state == State::Error && text.contains("if that is accepted"), "{text}");
+    let text = lab.a.run(m.move_disk(VM, 0, fast())).unwrap_err().message;
+    assert!(text.contains("if that is accepted"), "{text}");
+    lab.a.run(m.move_disk_knowing(VM, 0, fast(), true)).unwrap();
+    let before = lab.a.number();
+    let (state, text) = lab.result(lab.launch(Trip { risk: true, ..lab.trip() }));
+    assert_eq!(state, State::Ok, "{text}");
+    drop(m);
+    lab.check_numbers(lab.settled(), before);
+}
+
+/// Of an idle machine, with such a drive in no node, in one, in the other and in both.
+fn idle_moves(when: Option<When>) -> Vec<(u64, String)> {
+    let go = |slow| { let lab = Lab::new(); idle_move(&lab, lab.fast_trip(), IDLE, 64, slow, when) };
+    [(false, false), (true, false), (false, true), (true, true)].map(go).into()
+}
+
+/// Starts the machine with this code in the first sector of its disk.
+fn boot(lab: &Lab, code: &[u8], memory_mib: u64) {
+    let m = lab.a.m();
+    let mut sector = vec![0; 512];
+    sector[..code.len()].copy_from_slice(code);
+    sector[510..].copy_from_slice(&[0x55, 0xaa]);
+    let raw = lab.a.data.join("idle.raw");
+    std::fs::write(&raw, &sector).unwrap();
+    std::fs::File::options().write(true).open(&raw).unwrap().set_len(1 << 30).unwrap();
+    let e = m.entry(VM).unwrap();
+    lab.a.run(convert(m, &raw, "raw", &m.disk_file(&e.vm(), 0).unwrap(), "qcow2"));
+    let mut vm = e.vm();
+    vm.settings.memory_mib = memory_mib;
+    m.save(&e, vm).unwrap();
+    lab.a.run(m.start(VM)).unwrap();
+    // The BIOS still changes the memory until it gives way.
+    std::thread::sleep(Duration::from_secs(5));
+}
+
+/// How long it was stopped, in ms, and what its task said.
+fn idle_move(lab: &Lab, trip: Trip, code: &[u8], memory_mib: u64, (here, there): (bool, bool), when: Option<When>) -> (u64, String) {
+    WHEN.lock().unwrap().extend(when.map(|w| (lab.a.data.clone(), w)));
+    boot(lab, code, memory_mib);
+    let all = [(here, &lab.a), (there, &lab.b)];
+    SLOW.lock().unwrap().extend(all.iter().filter(|(s, _)| *s).map(|(_, s)| (s.data.clone(), Duration::from_millis(DRIVE))));
+    let (state, text) = lab.result(lab.launch(trip));
+    SLOW.lock().unwrap().retain(|(d, _)| all.iter().all(|(_, s)| s.data != *d));
+    println!("{memory_mib} MiB, slow promise {here}, slow target {there}, {when:?}: {text}");
+    assert_eq!(state, State::Ok, "{text}");
+    let ms = text.split("stopped for ").nth(1).and_then(|t| t.split(' ').next()).unwrap().parse().unwrap();
+    assert!(std::ptr::eq(lab.settled(), &lab.b));
+    let slowed: Vec<_> = SLOWED.lock().unwrap().iter().filter(|(d, _)| *d == lab.a.data).map(|(_, l)| *l).collect();
+    // As it was before, a QEMU since 9.2 did that too with one whose end was held back.
+    assert!(slowed.is_empty() || matches!(when, Some(When::Free | When::LastSecond)), "a machine that changes nothing was slowed down: {slowed:?} %");
+    (ms, text)
+}
+
+/// A promise made before any memory was sent is not left behind.
+#[test]
+fn a_move_cancelled_once_promised_leaves_nothing_recorded() {
+    let lab = Lab::new();
+    lab.start();
+    let (gate, before) = (lab.a.gate("source promised"), lab.a.number());
+    let id = lab.launch(lab.trip());
+    lab.reaches(&gate, id);
+    let records = |s: &Side| std::fs::read_dir(s.data.join("moves")).unwrap().count();
+    assert!(records(&lab.a) > 0 && records(&lab.b) > 0);
+    lab.a.m().cancel_migration(VM).unwrap();
+    let since = Instant::now();
+    gate.open.send_replace(true);
+    assert_eq!(lab.result(id).0, State::Error);
+    assert!(std::ptr::eq(lab.settled(), &lab.a));
+    println!("nothing recorded in either after {} ms", since.elapsed().as_millis());
+    lab.check_clean(&lab.a);
+    // And it can be moved.
+    let (state, text) = lab.result(lab.launch(lab.trip()));
+    assert_eq!(state, State::Ok, "{text}");
+    lab.check_numbers(lab.settled(), before);
 }
 
 #[test]
@@ -864,9 +1226,15 @@ fn moves_stopped_and_paused_machines() {
     lab.start();
     lab.a.run(lab.a.m().command(VM, "stop")).unwrap();
     let last = lab.a.number();
+    // Whoever restores a backup of it asks where it is.
+    lab.a.m().give_identity(&lab.a.m().entry(VM).unwrap()).unwrap();
+    let (own, b) = (lab.a.m().entry(VM).unwrap().vm().identity.unwrap(), lab.a.m().nodes.peers().remove(0));
+    let there = |identity: &str| lab.a.run(lab.a.m().is_at(&b, identity));
+    assert_eq!(there(&own), Some(false));
     let (state, text) = lab.result(lab.launch(lab.trip()));
     assert_eq!((state, text.as_str()), (State::Ok, "Now on b"));
     assert!(std::ptr::eq(lab.settled(), &lab.b));
+    assert_eq!((there(&own), there("other")), (Some(true), Some(false)));
     lab.net.block_on(async { assert_eq!(lab.b.status().await.as_deref(), Some("paused"), "it does not start by itself") });
     assert_eq!(lab.b.number(), last);
     lab.b.run(lab.b.m().command(VM, "cont")).unwrap();
@@ -876,7 +1244,7 @@ fn moves_stopped_and_paused_machines() {
     let address = Some(format!("127.0.0.1:{}", lab.a.port));
     lab.b.m().nodes.pair(Peer { name: "a".into(), fingerprint: lab.a.m().nodes.fingerprint.clone(), address }).unwrap();
     let node = lab.a.m().nodes.fingerprint.clone();
-    let text = lab.b.run(lab.b.m().migrate(VM, Trip { node, limit_mib: Some(500), patience_secs: None, pause_ms: None, never_slow: false, location: None, disks: Some(Disks::Copy) })).unwrap();
+    let text = lab.b.run(lab.b.m().migrate(VM, Trip { node, anyway: false, lose: false, risk: false, limit_mib: Some(500), patience_secs: None, pause_ms: None, never_slow: false, location: None, disks: Some(Disks::Copy) })).unwrap();
     assert_eq!(text, "Now on a");
     assert!(std::ptr::eq(lab.settled(), &lab.a));
     assert!(lab.a.qemu().is_none(), "a stopped machine stays stopped");
@@ -887,9 +1255,7 @@ fn moves_stopped_and_paused_machines() {
 #[test]
 fn uefi_variables_travel() {
     let lab = Lab::new();
-    if lab.a.m().tools.uefi.is_none() {
-        return;
-    }
+    assert!(lab.a.m().tools.uefi.is_some(), "install ovmf");
     let mut s = lab.a.m().entry(VM).unwrap().vm().settings;
     s.firmware = Firmware::Uefi;
     lab.a.run(async {
@@ -957,13 +1323,90 @@ fn a_machine_that_fails_while_it_is_copied_stays_and_can_be_started() {
     }
 }
 
+/// Its first disk gives an error when that machine gets to a number that it writes some seconds later.
+async fn fails_soon(e: &Entry) {
+    let number = async || {
+        let v = e.qmp("human-monitor-command", Some(json!({ "command-line": "xp /1wx 0x8000" }))).await.unwrap();
+        u32::from_str_radix(v.as_str().unwrap().trim().rsplit("0x").next().unwrap(), 16).unwrap()
+    };
+    let before = number().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let now = number().await;
+    let sector = 2048 + now + (now - before) * 8;
+    e.qmp("stop", None).await.unwrap();
+    let device = e.block_devices(1).await.unwrap().remove(0);
+    e.qmp("blockdev-add", Some(json!({ "driver": "blkdebug", "node-name": "fails", "image": device.node,
+        "inject-error": [{ "event": "none", "iotype": "write", "errno": 5, "sector": sector, "once": true, "immediately": false }] }))).await.unwrap();
+    e.qmp("qom-set", Some(json!({ "path": device.qdev, "property": "drive", "value": "fails" }))).await.unwrap();
+    e.qmp("cont", None).await.unwrap();
+}
+
+#[test]
+fn an_error_of_its_drive_during_the_move_leaves_it_paused_where_it_was() {
+    let lab = Lab::new();
+    lab.start();
+    let e = lab.a.m().entry(VM).unwrap();
+    lab.a.run(fails_soon(&e));
+    let gate = lab.a.gate("source copying");
+    let id = lab.launch(lab.trip());
+    lab.reaches(&gate, id);
+    until("its drive fails", || lab.a.run(e.failed_drive()).unwrap().is_some());
+    let last = lab.a.number();
+    gate.open.send_replace(true);
+    let (state, text) = lab.result(id);
+    assert!(state == State::Error && text.contains("A drive of the machine returned an error while it was being moved"), "{text}");
+    assert!(std::ptr::eq(lab.settled(), &lab.a));
+    lab.a.run(lab.a.m().refresh(&e));
+    let v = lab.a.m().view(VM).unwrap();
+    assert!(v.status == "paused" && v.problem_stays && v.problem.as_ref().unwrap().contains("It is not resumed"), "{:?}", v.problem);
+    assert!(lab.a.run(lab.a.m().command(VM, "cont")).is_err());
+    let why = lab.result(lab.launch(lab.trip()));
+    assert!(why.0 == State::Error, "it cannot leave like that: {}", why.1);
+    lab.a.run(lab.a.m().stop(VM)).unwrap();
+    let check = lab.a.run(lab.a.m().check_migration(VM, &lab.b_print(), None, Some(Disks::Copy))).unwrap();
+    assert!(check["reasons"].to_string().contains("its disks are looked at when it starts again"), "nor off, before its disks are looked at: {check}");
+    // The one that failed was never confirmed, and all before it was.
+    lab.check_disk(&lab.a, last - 1);
+    lab.a.run(lab.a.m().start(VM)).unwrap();
+    assert_eq!(lab.running(), 1);
+}
+
+#[test]
+fn a_backup_with_an_error_of_the_drive_is_never_a_good_one() {
+    // Whoever looks at the machine finds it first, or only the backup itself, at its end.
+    for seen in [true, false] {
+        let lab = Lab::new();
+        lab.start();
+        let (m, e) = (lab.a.m().clone(), lab.a.m().entry(VM).unwrap());
+        lab.a.run(fails_soon(&e));
+        let gate = lab.a.gate("backup tapped");
+        let (m2, tasks) = (m.clone(), lab.a.tasks.clone());
+        let id = lab.a.run(async move { tasks.spawn("back up", Some(VM), "test", async move { m2.backup(VM, false).await }) });
+        lab.reaches(&gate, id);
+        until("its drive fails", || lab.a.run(e.failed_drive()).unwrap().is_some());
+        if seen {
+            lab.a.run(m.refresh(&e));
+        }
+        gate.open.send_replace(true);
+        let (state, text) = lab.result(id);
+        assert!(state == State::Error && text.contains("A drive of the machine returned an error during the backup"), "{seen}: {text}");
+        assert_eq!(m.first.get().unwrap().list().unwrap().0.len(), 0, "{seen}: it was kept");
+        assert_eq!(lab.a.run(e.qmp("query-status", None)).unwrap()["status"], "io-error", "nor was it resumed");
+        let why = lab.a.run(m.backup(VM, false)).unwrap_err().message;
+        assert!(why.contains("It is not resumed") || why.contains("A drive of the machine returned an error"), "nor another one until it starts again: {why}");
+        assert_eq!(m.first.get().unwrap().list().unwrap().0.len(), 0, "{seen}: the second one was kept");
+        lab.a.run(m.stop(VM)).unwrap();
+        let why = lab.a.run(m.backup(VM, false)).unwrap_err().message;
+        assert!(why.contains("not been found sound"), "{seen}: {why}");
+        lab.a.run(m.start(VM)).unwrap();
+        lab.a.run(m.backup(VM, false)).unwrap();
+    }
+}
+
 #[test]
 fn secure_boot_arrives_as_strict_as_it_was() {
     let lab = Lab::new();
-    if lab.a.m().tools.secure.is_none() {
-        println!("no firmware for Secure Boot");
-        return;
-    }
+    assert!(lab.a.m().tools.secure.is_some(), "install ovmf");
     let mut s = lab.a.m().entry(VM).unwrap().vm().settings;
     (s.firmware, s.secure_boot, s.memory_mib) = (Firmware::Uefi, true, 256);
     let smm = |side: &Side| side.run(side.m().entry(VM).unwrap().qmp("qom-get", Some(json!({ "path": "/machine", "property": "smm" })))).unwrap();
@@ -990,7 +1433,8 @@ fn the_prior_check_gives_every_reason() {
     let e = lab.a.m().entry(VM).unwrap();
     let without = e.vm();
     lab.a.m().save(&e, crate::devices::with_a_device(&without)).unwrap();
-    assert_eq!(reasons(&lab.a, &node), "They stay in this node, and this machine has devices of this node: DataTraveler (drive). Take them away from it first\n");
+    assert_eq!(reasons(&lab.a, &node), "They stay in this node, and this machine has devices of this node: DataTraveler (drive). Take them away from it first\n\
+        On b: They stay in the other node, and this machine has devices of this node: DataTraveler (drive). Take them away from it first\n");
     assert!(lab.a.run(lab.a.m().migrate(VM, lab.trip())).unwrap_err().message.contains("DataTraveler"));
     lab.a.m().save(&e, without).unwrap();
     std::fs::write(lab.a.data.join("iso/x.iso"), b"x").unwrap();
@@ -1020,12 +1464,19 @@ fn the_prior_check_gives_every_reason() {
         o.used = 1 << 60;
         o.vm.settings.memory_mib = 1 << 20;
         let (version, _) = lab.a.m().versions(Default::default()).await.unwrap();
-        o.live = Some(Live { version: (version.0 + 1, 0), machine: "pc-q35-99.0".into(), accel: "hvf".into(), cpu: "max".into(), helps: vec!["hv-of-tomorrow".into()], processor: Processor { model: "Other".into(), features: String::new() }, running: true });
+        o.live = Some(Live { version: (version.0 + 1, 0), machine: "pc-q35-99.0".into(), accel: "hvf".into(), cpu: "max".into(), helps: vec!["hv-of-tomorrow".into()], nests: None, processor: Processor { model: "Other".into(), features: String::new() }, running: true });
         let all = lab.b.m().objections(&o).await.join("\n");
         for part in ["space", "memory", "the same version", "pc-q35-99.0", "hvf", "processors are different", "for Windows"] {
             assert!(all.contains(part), "{part}: {all}");
         }
     });
+    // The page asks again with each node that is chosen: one question is not an operation in the way of another.
+    let (m, to) = (lab.a.m(), lab.b_print());
+    let ask = || m.check_migration(VM, &to, None, Some(Disks::Copy));
+    let (x, y, z) = lab.a.run(async { tokio::join!(ask(), ask(), ask()) });
+    for v in [x, y, z] {
+        assert!(!v.unwrap()["reasons"].to_string().contains("Another operation"));
+    }
     lab.wire.send_replace(Wire::Cut);
     assert!(reasons(&lab.a, &node).contains("Cannot connect to b"));
     let e = lab.a.m().entry(VM).unwrap();
@@ -1036,6 +1487,37 @@ fn the_prior_check_gives_every_reason() {
 /// Data folders of nodes from before machines could be for Windows or have limits.
 static OLD: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
 
+/// What a power cut leaves of the records: a file only has what was flushed before its folder was.
+pub(in crate::manager) mod power {
+    use super::*;
+
+    /// What was flushed of each file, whatever it is called later, and then what is there for certain.
+    static FLUSHED: LazyLock<Mutex<HashMap<PathBuf, Vec<u8>>>> = LazyLock::new(Default::default);
+    static SAFE: LazyLock<Mutex<HashMap<PathBuf, Vec<u8>>>> = LazyLock::new(Default::default);
+
+    fn is_record(path: &Path) -> bool {
+        path.parent().is_some_and(|d| d.ends_with("moves"))
+    }
+
+    pub fn file(path: &Path) {
+        if is_record(path) && let Ok(b) = std::fs::read(path) {
+            FLUSHED.lock().unwrap().insert(path.with_extension("json"), b);
+        }
+    }
+
+    pub fn folder(dir: &Path) {
+        for path in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| is_record(p)) {
+            if let Ok(b) = std::fs::read(&path) && FLUSHED.lock().unwrap().get(&path) == Some(&b) {
+                SAFE.lock().unwrap().insert(path, b);
+            }
+        }
+    }
+
+    pub fn left(path: &Path) -> Vec<u8> {
+        SAFE.lock().unwrap().get(path).cloned().unwrap_or_else(|| panic!("{} was never safe", path.display()))
+    }
+}
+
 /// Data folders whose drives are of NFS, and who their nodes say they are.
 static NFS: Mutex<Vec<(PathBuf, Option<crate::nfs::Identity>)>> = Mutex::new(vec![]);
 
@@ -1043,11 +1525,122 @@ pub(super) fn nfs_name(data: &Path) -> Option<Option<crate::nfs::Identity>> {
     NFS.lock().unwrap().iter().find(|(d, _)| d == data).map(|(_, name)| name.clone())
 }
 
+/// Data folders of nodes with a slow drive, and what it takes them to record something before the pause.
+static SLOW: Mutex<Vec<(PathBuf, Duration)>> = Mutex::new(vec![]);
+
+/// Data folders of nodes whose drives take these ms to answer.
+static LAG: Mutex<Vec<(PathBuf, f64)>> = Mutex::new(vec![]);
+
+pub(super) fn lag(data: &Path) -> Option<f64> {
+    LAG.lock().unwrap().iter().find(|(d, _)| d == data).map(|(_, ms)| *ms)
+}
+
+/// When the nodes of a data folder record what they may do, to compare with how it is done.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum When {
+    /// Once the machine is stopped.
+    Late,
+    /// With 1 s of memory left, at the speed at which it goes.
+    LastSecond,
+    /// As always, but it takes long to look at how the memory goes, as in a node with a lot to do.
+    SlowLooks,
+    /// The same, sending all at full speed to the end, and without knowing before what the disks take.
+    Abrupt,
+    /// As always, but nothing holds back the memory more than the limits of QEMU do, and what QEMU stops by itself is not undone.
+    Free,
+    /// As with a QEMU older than 8.2, which cannot be told how fast the last part will go.
+    Old,
+}
+
+/// Data folders of nodes whose machine was slowed down while it was moved, and how much, in %.
+static SLOWED: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(vec![]);
+
+pub(super) fn was_slowed(data: &Path, less: u64) {
+    SLOWED.lock().unwrap().push((data.into(), less));
+}
+
+/// Data folders of nodes whose disks take these ms more to have everything written, until then.
+static FLUSH: Mutex<Vec<(PathBuf, Instant, f64)>> = Mutex::new(vec![]);
+
+pub(super) fn flush_lag(data: &Path) -> f64 {
+    FLUSH.lock().unwrap().iter().find(|(d, until, _)| d == data && Instant::now() < *until).map_or(0.0, |(_, _, ms)| *ms)
+}
+
+/// Data folders of nodes from which the replicated disks take these ms more to be taken, until then.
+static HAND: Mutex<Vec<(PathBuf, Instant, f64)>> = Mutex::new(vec![]);
+
+pub(super) fn hand_lag(data: &Path) -> f64 {
+    HAND.lock().unwrap().iter().find(|(d, until, _)| d == data && Instant::now() < *until).map_or(0.0, |(_, _, ms)| *ms)
+}
+
+pub(in crate::manager) fn hand_slowly(data: &Path, ms: f64, time: Duration) {
+    let mut all = HAND.lock().unwrap();
+    all.retain(|(d, ..)| d != data);
+    all.push((data.into(), Instant::now() + time, ms));
+}
+
+/// Data folders of nodes where no machine that arrives gets to run.
+static CANNOT: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
+
+pub(super) fn cannot_run(data: &Path) -> bool {
+    CANNOT.lock().unwrap().iter().any(|d| d == data)
+}
+
+pub(in crate::manager) fn cannot_run_at(data: &Path, yes: bool) {
+    let mut all = CANNOT.lock().unwrap();
+    all.retain(|d| d != data);
+    all.extend(yes.then(|| data.into()));
+}
+
+/// Makes a node wait at a point of its next move.
+pub(in crate::manager) fn gate_at(data: &Path, point: &'static str) -> Gate {
+    let g = Gate { point, here: Arc::new(watch::channel(false).0), open: Arc::new(watch::channel(false).0) };
+    GATES.lock().unwrap().insert(data.into(), g.clone());
+    g
+}
+
+impl Gate {
+    pub(in crate::manager) async fn reached(&self) {
+        let here = async { self.here.subscribe().wait_for(|h| *h).await.map(drop) };
+        tokio::time::timeout(LONGEST, here).await.expect("it does not get there").unwrap();
+    }
+
+    pub(in crate::manager) fn open(&self) {
+        self.open.send_replace(true);
+    }
+}
+
+pub(super) async fn look_slowly(data: &Path) {
+    if matches!(when(data), Some(When::SlowLooks | When::Abrupt)) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+static WHEN: Mutex<Vec<(PathBuf, When)>> = Mutex::new(vec![]);
+
+pub(super) fn when(data: &Path) -> Option<When> {
+    WHEN.lock().unwrap().iter().find(|(d, _)| d == data).map(|(_, w)| *w)
+}
+
+pub(super) async fn be_slow(data: &Path) {
+    let time = SLOW.lock().unwrap().iter().find(|(d, _)| d == data).map(|(_, t)| *t);
+    if let Some(t) = time {
+        tokio::time::sleep(t).await;
+    }
+}
+
 /// What such a node cannot read: it closes the connection.
 pub(super) fn too_new(data: &Path, q: &Ask) -> bool {
+    if let Ask::Rules { .. } | Ask::Tags | Ask::Groups { .. } | Ask::People { .. } = q {
+        return OLD.lock().unwrap().iter().any(|d| d == data);
+    }
     let (Ask::Check { offer } | Ask::Prepare { offer, .. }) = q else { return false };
-    let new = std::iter::once(&offer.vm.settings).chain(&offer.vm.next).any(|s| !s.system.is_other() || s.resources.is_some());
-    new && OLD.lock().unwrap().iter().any(|d| d == data)
+    let new = std::iter::once(&offer.vm.settings).chain(&offer.vm.next).any(|s| !s.system.is_other() || s.resources.is_some_and(|mut r| { r.take_later(); !r.is_plain() }));
+    new && is_old(data)
+}
+
+pub(super) fn is_old(data: &Path) -> bool {
+    OLD.lock().unwrap().iter().any(|d| d == data)
 }
 
 fn helps(side: &Side) -> Vec<String> {
@@ -1095,7 +1688,7 @@ fn a_machine_for_windows_is_the_same_on_the_other_side() {
     let err = lab.a.run(lab.a.m().migrate(VM, lab.trip())).unwrap_err().message;
     assert!(err.contains("older"), "{err}");
     assert_eq!(lab.a.unsettled() + lab.b.unsettled(), 0);
-    let critical = crate::resources::Resources { importance: crate::resources::Importance::Critical, cpu_share: None, cpu_limit: Some(150) };
+    let critical = crate::resources::Resources { importance: crate::resources::Importance::Critical, cpu_limit: Some(150), ..Default::default() };
     lab.a.run(lab.a.m().update(VM, crate::model::Settings { resources: Some(critical), ..settings(&lab.a) }, false)).unwrap();
     let why = reasons(&lab.a, &lab.b_print());
     assert!(why.contains("machines for Windows, nor priorities nor limits"), "{why}");
@@ -1109,6 +1702,44 @@ fn a_machine_for_windows_is_the_same_on_the_other_side() {
     assert_eq!(helps(&lab.b), all);
     assert_eq!(settings(&lab.b).resources, Some(critical), "what it is for goes with it");
     until("it goes on", || lab.b.number() > n);
+}
+
+/// Every cluster is updated node by node, so machines have to be able to go to the ones that wait.
+#[test]
+fn what_an_older_node_does_not_know_is_lost_only_there_and_only_if_it_is_accepted() {
+    let lab = Lab::new();
+    OLD.lock().unwrap().push(lab.b.data.clone());
+    let settings = |s: &Side| s.m().entry(VM).unwrap().vm().settings;
+    let later = crate::resources::Resources { cpu_limit: Some(150), network_limit: Some(100), memory_guaranteed: Some(16), ..Default::default() };
+    let known = crate::resources::Resources { cpu_limit: Some(150), ..Default::default() };
+    let new = crate::model::Settings { resources: Some(crate::resources::Resources { cpu_limit: None, ..later }), system: Default::default(), give_back: Some(cfg!(target_os = "linux")), ..settings(&lab.a) };
+    lab.a.run(lab.a.m().update(VM, new.clone(), false)).unwrap();
+    let check = |side: &Side, to: &str| side.run(side.m().check_migration(VM, to, None, Some(Disks::Copy))).unwrap();
+    let v = check(&lab.a, &lab.b_print());
+    let loses = v["loses"].as_str().unwrap_or_else(|| panic!("{v}"));
+    assert!(v["reasons"] == json!([]) && loses.contains("limits of disks and of network, nor guarantees") && loses.contains("when it comes back"), "{v}");
+    assert_eq!(loses.contains("free memory back"), cfg!(target_os = "linux"), "{v}");
+    let err = lab.a.run(lab.a.m().migrate(VM, lab.fast_trip())).unwrap_err().message;
+    assert!(err.contains("only moves if that is accepted"), "{err}");
+    if cfg!(target_os = "linux") {
+        lab.start();
+        let v = check(&lab.a, &lab.b_print());
+        assert!(v["reasons"][0].as_str().unwrap().contains("switch the machine off"), "{v}");
+        lab.a.run(lab.a.m().stop(VM)).unwrap();
+    }
+    let (state, text) = lab.result(lab.launch(Trip { lose: true, ..lab.fast_trip() }));
+    assert!(state == State::Ok && text.contains("runs without") && std::ptr::eq(lab.settled(), &lab.b), "{text}");
+    assert!(settings(&lab.b).resources.is_none() && !settings(&lab.b).gives_back());
+    // Somebody gives it there what that version knows.
+    lab.b.run(lab.b.m().update(VM, crate::model::Settings { resources: Some(known), ..settings(&lab.b) }, false)).unwrap();
+    let (address, node) = (Some(format!("127.0.0.1:{}", lab.a.port)), lab.a.m().nodes.fingerprint.clone());
+    lab.b.m().nodes.pair(Peer { name: "a".into(), fingerprint: node.clone(), address }).unwrap();
+    let v = check(&lab.b, &node);
+    assert!(v["reasons"] == json!([]) && v["loses"].is_null(), "{v}");
+    lab.b.run(lab.b.m().migrate(VM, Trip { node, ..lab.fast_trip() })).unwrap();
+    assert_eq!(settings(&lab.a).resources, Some(later), "it has everything again, and what was changed there");
+    assert_eq!(settings(&lab.a).gives_back(), new.gives_back());
+    OLD.lock().unwrap().retain(|d| *d != lab.b.data);
 }
 
 #[test]
@@ -1154,6 +1785,9 @@ fn can_be_cancelled_and_gives_up_if_it_does_not_converge() {
     assert!(std::ptr::eq(lab.settled(), &lab.a));
     lab.check_clean(&lab.a);
     lab.check_numbers(&lab.a, 0);
+    // After all those, one that is let go ends.
+    let (state, text) = lab.result(lab.launch(lab.trip()));
+    assert!(state == State::Ok && std::ptr::eq(lab.settled(), &lab.b), "{text}");
 }
 
 /// What the disks of the machine accept per second, all together. Without a limit, nothing.
@@ -1246,6 +1880,31 @@ fn a_disk_that_never_rests_can_be_moved_and_the_move_cancelled() {
     lab.check_numbers(&lab.a, n);
 }
 
+/// Its QEMU waits for somebody to control it, so nobody else would end it.
+#[test]
+fn a_target_that_dies_just_after_starting_its_qemu_leaves_none() {
+    for point in ["target spawned", "target noted"] {
+        let mut lab = Lab::new();
+        lab.start();
+        let gate = lab.b.gate(point);
+        let id = lab.launch(lab.trip());
+        lab.reaches(&gate, id);
+        let pid = Pid::from_u32(std::fs::read_to_string(starting(&lab.b.dir())).unwrap().parse().unwrap());
+        let runs = || {
+            let mut sys = System::new();
+            sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+            sys.process(pid).is_some_and(crate::process::runs)
+        };
+        lab.b.kill();
+        assert!(runs(), "{point}: there was nothing to end");
+        lab.b.open();
+        assert!(!runs(), "{point}: it was left waiting");
+        assert!(std::ptr::eq(lab.settled(), &lab.a), "{point}");
+        let n = lab.a.number();
+        lab.check_numbers(&lab.a, n);
+    }
+}
+
 /// The same machine moves twice. The first time it fails, and what is left of that arrives later than
 /// the second one, which worked: the only copy is at the target.
 #[test]
@@ -1314,7 +1973,7 @@ async fn a_copy_that_had_to_be_deleted_does_not_start_by_itself() {
     for (later, here) in [(true, true), (false, true), (false, false)] {
         let mut lab = backup::tests::Lab::new().await;
         let (id, folder) = ("a".repeat(32), lab.1.join("vms/100"));
-        let r = Record { id: id.clone(), node: "n".into(), stage: Refused, vm: lab.0.entry(VM).unwrap().vm(), live: false, resume: false, hooked: false, runtime: None, stays: false, stale: false, boot: None, marked: false, doubtful: None };
+        let r = Record { id: id.clone(), node: "n".into(), stage: Refused, vm: lab.0.entry(VM).unwrap().vm(), live: false, resume: false, hooked: false, runtime: None, stays: false, stale: false, boot: None, marked: false, doubtful: None, recalled: false, rules: None, told: vec![] };
         std::fs::write(lab.1.join("moves").join(format!("{id}.json")), serde_json::to_vec(&r).unwrap()).unwrap();
         if later {
             // It came again after that, so it is another copy.
@@ -1377,7 +2036,7 @@ fn a_restart_only_deletes_what_arrived_with_that_move() {
                     std::fs::remove_dir(&old).unwrap();
                     std::fs::rename(&dir, &old).unwrap();
                 }
-                let r = Record { id: id.clone(), node: "n".into(), stage, vm: vm.clone(), live: false, resume: false, hooked: false, runtime: None, stays: false, stale: false, boot: None, marked: false, doubtful: None };
+                let r = Record { id: id.clone(), node: "n".into(), stage, vm: vm.clone(), live: false, resume: false, hooked: false, runtime: None, stays: false, stale: false, boot: None, marked: false, doubtful: None, recalled: false, rules: None, told: vec![] };
                 let file = data.join("moves").join(format!("{id}.json"));
                 std::fs::write(&file, serde_json::to_vec(&r).unwrap()).unwrap();
                 // Twice: the second one finds what the first one left.
@@ -1514,7 +2173,8 @@ fn fault_in(lab: &mut Lab, stay: bool, point: &'static str, fault: Fault, expect
         until(&name, || lab.a.m().nodes_view()["moves"][0]["decide"] == true);
         let disks = |s: &Side| (0..2).all(|i| disk_path(&s.dir(), i).exists());
         assert!(lab.a.has_machine() && disks(&lab.a) && disks(&lab.b), "{name}: no copy may be deleted");
-        assert!(lab.a.run(lab.a.m().start(VM)).is_err() && lab.a.run(lab.a.m().stop(VM)).is_err(), "{name}");
+        let e = lab.a.run(lab.a.m().start(VM)).unwrap_err().message;
+        assert!(!e.contains("already running") && lab.a.run(lab.a.m().stop(VM)).is_err(), "{name}: {e}");
         assert_eq!(lab.running(), 0, "{name}");
         // It is given back, and the source goes on where it was.
         let m = lab.b.m().all_moves()[0].record().id;
@@ -1672,8 +2332,8 @@ fn waits_for_a_short_pause_and_then_for_a_reasonable_one() {
     p.see(20 << 20, ms(700));
     assert!((30.0..40.0).contains(&p.expect(0)));
     assert!(p.expect(20 << 20) > 400.0, "{}", p.expect(20 << 20));
-    assert!(aim(ms(0), 300.0) < 200.0 && aim(ms(0), 300.0) < aim(ms(2000), 300.0));
-    assert_eq!([aim(ms(5000), 300.0), aim(PATIENCE, 300.0), aim(ms(0), 170.0)], [300.0, 300.0, 170.0]);
+    assert!(aim(ms(0), 300.0, 0.0) < 200.0 && aim(ms(0), 300.0, 0.0) < aim(ms(2000), 300.0, 0.0));
+    assert_eq!([aim(ms(5000), 300.0, 0.0), aim(PATIENCE, 300.0, 0.0), aim(ms(0), 170.0, 0.0)], [300.0, 300.0, 170.0]);
     // A disk that QEMU has not counted yet is not a disk that was copied.
     let job = |now: u64, all: u64| json!({ "current-progress": now, "total-progress": all });
     let mut watch = Watch::new(Duration::from_secs(60));
@@ -1769,9 +2429,10 @@ fn a_person_decides_if_the_other_node_never_answers() {
     lab.check_numbers(&lab.a, 1);
 }
 
-/// With the pools of `storage/volumes/tests.rs`, and only if there are any.
+/// With the pools of `storage/volumes/tests.rs`.
 #[cfg(unix)]
 #[test]
+#[ignore = "needs real pools, in OXHIVE_TEST_VOLUMES"]
 fn arrives_on_volumes_and_goes_back() {
     let pools = |s: &Side| s.run(s.m().pools()).unwrap().iter().map(|p| p["name"].as_str().unwrap().to_string()).filter(|n| n.starts_with("oxt") && !n.contains("small")).collect::<Vec<_>>();
     let volumes = |s: &Side| {
@@ -1780,10 +2441,10 @@ fn arrives_on_volumes_and_goes_back() {
         assert!(l["problem"].is_null() && l["unused"].as_array().unwrap().iter().all(|v| v["ours"] == false), "{l}");
         l["disks"].as_u64().unwrap()
     };
-    if std::env::var("OXHIVE_TEST_VOLUMES").is_err() {
-        return;
-    }
-    for pool in pools(&Side::new("ask")) {
+    std::env::var("OXHIVE_TEST_VOLUMES").expect("OXHIVE_TEST_VOLUMES is the socket of oxhive-volumes");
+    let all = pools(&Side::new("ask"));
+    assert!(!all.is_empty());
+    for pool in all {
         let mut lab = Lab::new();
         lab.b.run(lab.b.m().add_pool("p", &pool)).unwrap();
         lab.start();
@@ -1832,4 +2493,38 @@ fn one_that_the_other_site_may_have_does_not_move() {
     assert!(ask().contains("It is not known whether the other site"), "{}", ask());
     let e = lab.a.run(lab.a.m().migrate(VM, lab.trip())).unwrap_err();
     assert!(e.message.contains("other site") && lab.a.has_machine() && !lab.b.has_machine(), "{}", e.message);
+}
+
+#[tokio::test]
+async fn a_closed_tap_lets_nothing_through() {
+    let (tap, (mut qemu, ours), (there, mut node)) = (Arc::new(Tap::default()), tokio::io::duplex(64), tokio::io::duplex(1024));
+    tap.close(true);
+    let going = tokio::spawn(join(Tapped::new(ours, tap.clone()), there));
+    qemu.write_all(&[7; 64]).await.unwrap();
+    // What sends waits, without an error.
+    tokio::time::timeout(Duration::from_millis(200), qemu.write_all(&[7; 64])).await.expect_err("nobody takes it");
+    let mut got = [0; 64];
+    tokio::time::timeout(Duration::from_millis(200), node.read_exact(&mut got)).await.expect_err("nothing goes on");
+    tap.close(false);
+    node.read_exact(&mut got).await.unwrap();
+    // If nobody looks any more, only a little now and then: what sends is never left there, with its lock.
+    tap.until(Some(Instant::now()));
+    let since = Instant::now();
+    let sent = tokio::spawn(async move {
+        qemu.write_all(&vec![7; 3 * DRIP.1]).await.unwrap();
+        qemu
+    });
+    let mut all = vec![0; 3 * DRIP.1];
+    node.read_exact(&mut all).await.unwrap();
+    assert!(since.elapsed() >= DRIP.0 * 5 / 2 && all.iter().all(|b| *b == 7), "{:?}", since.elapsed());
+    // And all of it when somebody does.
+    let mut qemu = sent.await.unwrap();
+    tap.until(None);
+    qemu.write_all(&[7; 64]).await.unwrap();
+    tokio::time::timeout(Duration::from_millis(200), node.read_exact(&mut got)).await.expect("it goes on").unwrap();
+    drop(qemu);
+    assert!(got == [7; 64] && node.read_to_end(&mut vec![]).await.is_ok());
+    // It ends when both have.
+    drop(node);
+    going.await.unwrap();
 }
