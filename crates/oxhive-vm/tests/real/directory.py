@@ -9,7 +9,7 @@ thrown away afterwards, and refuses to run without CI=true. Everybody in it is m
 25 minutes, almost all of it waiting for the times that docs/DIRECTORY.md declares; `--short` leaves
 those out.
 """
-import base64, http.client, json, os, secrets, subprocess, sys, tempfile, time
+import base64, hashlib, hmac, http.client, json, os, secrets, subprocess, sys, tempfile, time
 
 if os.environ.get("CI") != "true":
     sys.exit("Only for a machine that is thrown away afterwards: it installs packages and a domain controller")
@@ -124,7 +124,7 @@ class Oxhive:
         return (r.status, json.loads(t) if t else None, got and got.split(";")[0]) if r.status < 300 else (r.status, t, None)
 
     def login(self, user, secret, directory=True):
-        # Each one from another address: ten failures from the same one, and the next is not even asked.
+        # Each one from another address: eight failures from the same one, and the next is not even asked.
         self.logins += 1
         return self.call("POST", "/login", {"user": user, "password": secret, "directory": directory}, source=f"127.0.1.{self.logins % 250 + 1}")
 
@@ -190,6 +190,40 @@ def both(o, tls, starttls, pw):
     o.stays_out("somebody who does not exist", "nobody", pw["ana"])
     for typed in ("*", "an*", "ana)(objectClass=*"):
         o.stays_out(f"typing {typed}", typed, pw["ana"])
+    case("a second factor that is required", lambda: required(o, pw))
+
+
+def code(secret):
+    """The one of an authenticator app at this moment."""
+    of = hmac.new(base64.b32decode(secret), int(time.time() / 30).to_bytes(8, "big"), hashlib.sha1).digest()
+    at = of[-1] & 15
+    return f"{(int.from_bytes(of[at:at + 4], 'big') & 0x7FFFFFFF) % 1000000:06}"
+
+
+def required(o, pw):
+    """Somebody of the directory sets up an app here, and its code is asked for from then on."""
+    def set_up(cookie, secret):
+        status, begun, _ = o.call("POST", "/account/totp", {"password": secret}, cookie)
+        assert status == 200, begun
+        status, done, _ = o.call("PUT", "/account/totp", {"code": code(begun["secret"])}, cookie)
+        assert status == 200, done
+        return done["recovery"]
+    ask = lambda who, proof: o.call("PUT", "/sign-in", {"second_factor": who, "idle_minutes": None, "longest_hours": 12, "proof": {"code": proof}}, o.admin)[0]
+    mine = set_up(o.admin, o.secret)
+    check("it can be required", ask("everybody", mine[0]) == 204)
+    _, _, ana = o.login("ana", pw["ana"])
+    check("somebody of the directory sees nothing before", o.call("GET", "/vms", cookie=ana)[0] == 403)
+    hers = set_up(ana, "")
+    check("and goes on with an app", o.call("GET", "/vms", cookie=ana)[0] == 200)
+    status, body, cookie = o.login("ana", pw["ana"])
+    check("the password of the directory is not enough then", not cookie and "second_factor" in body, f"{status} {body}")
+    status, body, cookie = o.call("POST", "/login", {"user": "ana", "password": pw["ana"], "directory": True, "code": hers[0]})
+    check("with the code it is", status == 200 and o.who(cookie), f"{status} {body}")
+    # As it was, for the rest of the trial.
+    check("it can be turned off", ask("nobody", mine[1]) == 204)
+    check("an administrator takes hers away", o.call("DELETE", "/users/ana/totp", cookie=o.admin)[0] == 204)
+    status, body, _ = o.call("DELETE", "/account/totp", {"password": o.secret, "code": mine[2]}, o.admin)
+    assert status == 204, body
 
 
 # ---- OpenLDAP ----
