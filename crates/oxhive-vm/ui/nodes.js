@@ -1,11 +1,13 @@
 // The nodes managed from here: what is known of each one, where it is in the addresses, and what
 // is shown of all of them together. With a single node nothing of this is seen.
 
-import { duration, h, openDialog, pct, plural, run, select, state, usedOf } from "./lib.js";
+import { attempt, duration, h, openDialog, pct, plural, redraw, run, select, state, usedOf } from "./lib.js";
 import { problems, signsOf } from "./signs.js";
 import { everywhere, limitTo } from "./users.js";
 import { menuButton, meter, table } from "./widgets.js";
 import { emptying, loadHa, maintenanceAction } from "./ha.js";
+import { emptyNode } from "./empty.js";
+import { powerActions } from "./power.js";
 
 const ROLES = { viewer: "Viewer", operator: "Operator", administrator: "Administrator" };
 const LOST = { lost: "Not reachable", version: "Another version", bad: "Not understood", waiting: "Connecting" };
@@ -36,6 +38,8 @@ export const fleet = {
   find: (fingerprint) => (fingerprint && fingerprint === own.nodes.fingerprint ? own : far.get(fingerprint)),
   about: (fingerprint) => all.find((n) => n.fingerprint === fingerprint),
   vms: () => fleet.list().flatMap((N) => N.vms),
+  /** And the containers, which have their tags beside their settings. */
+  guests: () => fleet.list().flatMap((N) => [...N.vms, ...(N.containers?.data ?? [])]),
   tasks: () => (far.size ? fleet.list().flatMap((N) => N.tasks).sort((a, b) => b.started - a.started || b.id - a.id) : own.tasks),
 
   /** Takes what the server knows of all of them. Tells whether the list of nodes changed. */
@@ -90,20 +94,25 @@ function health(N) {
 
 /** One line for each node that is known: this one, those managed from here and those only paired.
  * `menu` gives what can be done with a paired one. */
+/** Without high availability nobody empties it by itself, but its machines can be moved all the same. */
+const emptied = (N) => { const a = maintenanceAction(N); return a.why && hasOthers(N) ? { label: "Move its machines away…", icon: "exit", run: () => attempt(emptyNode(N)) } : a; };
+const hasOthers = (N) => fleet.several() || N.nodes?.nodes?.length > 0;
 export function nodesTable(nodes, menu) {
   let paired = nodes.nodes;
   const running = (N) => N.vms.filter((v) => v.status === "running").length;
+  /** Whoever shuts it down also stops these. */
+  const boxes = (N) => { const all = N.containers?.state === "ok" ? N.containers.data : []; return all.length ? `${all.filter((c) => c.state !== "stopped").length} of ${plural(all.length, "container")} running` : ""; };
   const load = (x) => (x.N && reached(x.N) ? x.N.node : null), use = (percent, text) => h("span", { class: "use fixed" }, h("span", {}, text), meter(percent));
   const share = (n) => (n.memory_used / Math.max(1, n.memory_total)) * 100, quiet = (text, title) => h("span", { class: "muted", title }, text);
   const rows = () => [{ id: "this", name: fleet.own().name, N: fleet.own(), here: true }, ...paired.map((p) => ({ id: p.fingerprint, name: p.name, p, a: fleet.about(p.fingerprint), N: fleet.find(p.fingerprint) }))];
-  const acts = (x) => [x.N && { label: "Open", icon: "open", run: () => { location.hash = x.here ? "#/local" : x.N.home; } }, x.N && reached(x.N) && limitTo(x.N.limit, () => everywhere("administrator", "availability-manage")) && maintenanceAction(x.N), null, ...(x.p ? menu(x.p) : [])].filter((i, k) => i || (x.p && i === null));
+  const acts = (x) => [x.N && { label: "Open", icon: "open", run: () => { location.hash = x.here ? "#/local" : x.N.home; } }, x.N && reached(x.N) && limitTo(x.N.limit, () => everywhere("administrator", "availability-manage")) && emptied(x.N), ...(x.N && reached(x.N) ? powerActions(x.N) : []), null, ...(x.p ? menu(x.p) : [])].filter((i, k) => i || (x.p && i === null));
   const list = table({
     label: "Nodes", id: (x) => x.id, menu: acts,
     columns: [
       { id: "name", label: "Node", value: (x) => x.name, sig: (x) => `${x.name} ${Boolean(x.N)} ${x.p?.address}`, cell: (x) => [x.N ? h("a", { class: "name", href: x.here ? "#/local" : x.N.home }, x.name) : x.name, h("small", {}, x.here ? "This node" : x.p.address ?? "Only sends machines here")] },
       { id: "state", label: "State", value: (x) => (x.N ? LOST[x.N.state] ?? "Reachable" : "Paired"), sig: (x) => `${x.N && emptying(x.N)} ${x.N?.state} ${x.N?.message} ${x.a?.state} ${x.a?.message} ${x.N?.at && !reached(x.N) ? ago(x.N) : ""}`,
         cell: (x) => (x.N ? [reached(x.N) && emptying(x.N) ? state("paused", emptying(x.N)) : nodeState(x.N), !reached(x.N) && x.N.at && h("small", { title: x.N.message }, `seen ${ago(x.N)}`)] : !x.p.address ? quiet("No address") : x.a?.state === "denied" ? [state("stopped", "Paired"), h("small", {}, "Does not let itself be managed from here")] : x.a ? nodeState(x.a) : quiet("Not known")) },
-      { id: "vms", label: "Machines", hide: "narrow", value: (x) => x.N?.vms.length ?? -1, sig: (x) => (x.N ? `${x.N.state} ${running(x.N)} ${x.N.vms.length}` : ""), cell: (x) => (!x.N ? "" : reached(x.N) ? `${running(x.N)} of ${x.N.vms.length} running` : x.N.at ? quiet(plural(x.N.vms.length, "machine")) : "") },
+      { id: "vms", label: "Machines", hide: "narrow", value: (x) => x.N?.vms.length ?? -1, sig: (x) => (x.N ? `${x.N.state} ${running(x.N)} ${x.N.vms.length} ${boxes(x.N)}` : ""), cell: (x) => (!x.N ? "" : reached(x.N) ? [`${running(x.N)} of ${x.N.vms.length} running`, boxes(x.N) && h("small", {}, boxes(x.N))] : x.N.at ? quiet(plural(x.N.vms.length, "machine")) : "") },
       { id: "cpu", label: "Processor", hide: "medium", value: (x) => load(x)?.cpu_percent ?? -1, sig: (x) => (load(x) ? `${Math.round(load(x).cpu_percent)} ${load(x).cores}` : ""), cell: (x) => (load(x) ? use(load(x).cpu_percent, `${pct(load(x).cpu_percent)} of ${plural(load(x).cores, "core")}`) : "") },
       { id: "memory", label: "Memory", hide: "medium", value: (x) => (load(x) ? share(load(x)) : -1), sig: (x) => (load(x) ? Math.round(share(load(x))) : ""), cell: (x) => (load(x) ? use(share(load(x)), usedOf(load(x).memory_used, load(x).memory_total)) : "") },
       { id: "health", label: "Health", hide: "narrow", value: (x) => (x.N && signsOf(x.N)?.length) ?? 99, sig: (x) => (x.N ? `${x.N.state} ${signsOf(x.N)?.map((s) => s.title)}` : ""), cell: (x) => (x.N ? health(x.N) : "") },
@@ -138,7 +147,7 @@ export function whereabouts() {
     name.textContent = N.name;
     name.href = N.home;
     if (own) {
-      choice.replaceChildren(...list.map((x) => h("option", { value: `${x.link}${p.path}` }, `${x.name}${reached(x) ? "" : " (not reachable)"}`)));
+      redraw(choice, list.map((x) => h("option", { value: `${x.link}${p.path}` }, `${x.name}${reached(x) ? "" : " (not reachable)"}`)));
       choice.value = `${N.link}${p.path}`;
     }
     text.textContent = !reached(N) ? `${N.message ?? "Connecting"}.${N.at ? ` Last known state, from ${ago(N)}.` : ""}` : N.base ? `You have ${ROLES[N.limit] ?? "Viewer"} access to it from here` : "The one that serves this page";
@@ -161,14 +170,21 @@ export function waitingPage(name, retry) {
 
 // ---- After a migration ----
 
-/** Where a machine that is no longer in `S` went: { name, node }, or null if it was not moved. */
+/** The page of the machine in another node, supposing that it answers at the port of this one. The node says where the others receive
+ * machines and not where their page is, so nothing is supposed from a page that is only for its own computer. */
+function pageThere(peer, id) {
+  const host = /^(.+):\d+$/.exec(peer?.address ?? "")?.[1];
+  if (!host || location.protocol !== "https:" || /^(localhost|127\.|\[?::1)/.test(location.hostname)) return null;
+  try { return new URL(`https://${host}${location.port && `:${location.port}`}/#/vm/${id}`).href; } catch { return null; }
+}
+/** Where a machine that is no longer in `S` went: { name, node, how, page }, or null if it was not moved. `how` is what its task said of it. */
 export function whereItWent(S, id, last) {
   const m = last?.migration, told = S.tasks.find((t) => t.vm === id && t.action === "migrate" && t.state === "ok")?.message;
   const name = (m && ["copying", "handed-over", "moved"].includes(m.stage) ? m.node : null) ?? /^Now on ([A-Za-z0-9._-]+?)(?:\. |$)/.exec(told ?? "")?.[1];
   if (!name) return null;
   // Each node has its own names for the others.
-  const node = fleet.find(S.nodes.nodes.find((n) => n.name === name)?.fingerprint);
-  return { name: node?.name ?? name, node };
+  const peer = S.nodes.nodes.find((n) => n.name === name), node = fleet.find(peer?.fingerprint);
+  return { name: node?.name ?? name, node, how: /^Now on [A-Za-z0-9._-]+?\. (.+)$/s.exec(told ?? "")?.[1] ?? "", page: pageThere(peer, id) };
 }
 
 // ---- Who manages this node ----

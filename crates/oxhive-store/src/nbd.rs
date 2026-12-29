@@ -197,15 +197,15 @@ pub fn serve<W: Write + Send + 'static>(mut r: impl Read, mut w: W, open: impl F
 }
 
 fn answer(w: &Mutex<impl Write>, handle: u64, error: u32, data: &[u8], hang: &dyn Fn()) {
+    // Long ones are not copied only to be next to their header.
+    let (data, apart) = if error != 0 { (&[][..], &[][..]) } else if data.len() > 64 << 10 { (&[][..], data) } else { (data, &[][..]) };
     let mut out = Vec::with_capacity(16 + data.len());
     out.extend(ANSWER.to_be_bytes());
     out.extend(error.to_be_bytes());
     out.extend(handle.to_be_bytes());
-    if error == 0 {
-        out.extend(data);
-    }
+    out.extend(data);
     let mut w = w.lock().unwrap_or_else(PoisonError::into_inner);
-    if w.write_all(&out).and_then(|()| w.flush()).is_err() {
+    if w.write_all(&out).and_then(|()| w.write_all(apart)).and_then(|()| w.flush()).is_err() {
         hang();
     }
 }

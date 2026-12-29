@@ -4,7 +4,7 @@
 use crate::api::{Accepted, App};
 use crate::audit::note;
 use crate::error::Result;
-use crate::manager::{NewBring, NewOrigin};
+use crate::manager::{Asked, NewBring, NewOrigin};
 use crate::users_api::me;
 use axum::{
     Json, Router,
@@ -18,6 +18,7 @@ pub fn bridge() -> Router<App> {
     Router::new()
         .route("/origins", post(open))
         .route("/origins/{origin}", get(look).delete(close))
+        .route("/origins/{origin}/room", post(room))
         .route("/origins/{origin}/machines/{machine}", get(machine).post(bring))
         .route("/origins/{origin}/machines/{machine}/cancel", post(cancel))
 }
@@ -47,4 +48,8 @@ async fn bring(State(app): State<App>, Path((origin, machine)): Path<(String, St
 async fn cancel(State(app): State<App>, Path((origin, machine)): Path<(String, String)>) -> Result<StatusCode> {
     app.manager.cancel_bring(&origin, &machine, &me().user)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn room(State(app): State<App>, Path(origin): Path<String>, Json(asked): Json<Asked>) -> Result<Json<Value>> {
+    Ok(Json(app.manager.origin_room(&origin, &me().user, asked).await?))
 }
