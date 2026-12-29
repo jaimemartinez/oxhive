@@ -7,7 +7,10 @@ library; the executable works on its own, so backups can be recovered without th
 oxhive-backup --repo DIR --key-file KEY init
 oxhive-backup --repo DIR --key-file KEY list
 oxhive-backup --repo DIR --key-file KEY verify ID
+oxhive-backup --repo DIR --key-file KEY repair ID --from OTHER --from-key-file OTHER_KEY
 oxhive-backup --repo DIR --key-file KEY sync --to OTHER --to-key-file OTHER_KEY
+oxhive-backup --repo PLACE.json history
+oxhive-backup --repo PLACE.json --key-file KEY --at 2026-12-24T10:15 go-back
 oxhive-backup --help
 ```
 
@@ -27,6 +30,7 @@ encrypt an existing one, create another and `sync` to it.
 | `guards/ID.json` | Until when it cannot be deleted, and who is using it |
 | `holds/MACHINE.json` | That no rule deletes backups of a machine until a person decides, and why |
 | `damaged/` | Chunks set aside by a verification |
+| `terms/` | Only where nobody can delete for a time: which chunks are locked, by the first 16 bytes of their name, and until when. Encrypted, except in another Oxhive server, which reads them |
 
 Chunks full of zeros are not stored. The list of chunks of each disk is stored as chunks too.
 
@@ -42,10 +46,17 @@ Chunks full of zeros are not stored. The list of chunks of each disk is stored a
   [PROTECTION.md](../../docs/PROTECTION.md#only-what-changed).
 - **A backup exists only when it is whole.** Its record is written after everything it needs
   has been fsynced. After a power cut there are leftovers, never a half backup.
-- **Leftovers are not trusted.** Only chunks used by finished backups are reused. A copy also
-  uses those of its previous attempt, after reading and checking each one.
+- **Leftovers are not trusted.** Only chunks used by finished backups are reused. The rest is written
+  again even if it reads back well: after an error of the drive the system can show what never got to
+  it. Far away, a copy also uses those of its previous attempt.
 - **Verifying means reading.** Every chunk is read, decompressed and checked. A damaged one is
   set aside, so the next backup with the same data stores it again and repairs the old ones.
+- **What is verified comes from the drive.** On Linux each piece is taken out of the memory of the
+  system before it is read, also in `oxhive-far`. What another computer remembers is beyond that.
+- **Repairing takes only what is missing**, from another repository with any key, or from whoever
+  has the disks. A piece is stored only if its contents give the name that was lost, so it does not
+  matter whether the place that it comes from can be trusted. What another repository calls it is
+  known from the backups that both have, which list the same pieces in the same order.
 - **A protected backup is not deleted before its date**, by anyone who goes through this library
   or its command. The date can only be put off. It does not stop somebody who can delete files in
   the folder. What that covers is in [PROTECTION.md](../../docs/PROTECTION.md).
@@ -59,6 +70,13 @@ Chunks full of zeros are not stored. The list of chunks of each disk is stored a
   one that is not updated can still lose its own that way, but not those of an updated one.
 
 On Windows a folder cannot be fsynced, so a power cut may lose the most recent backup.
+
+## A drive that hangs
+
+`Apart` keeps a folder in another process, which runs `keep_folder`, and `Repo::open_through` uses a repository by means of it. It does the same
+steps as here and in the same order, so what is said above holds. Each thing that is asked has a thread of its own there. When one goes for 3 minutes without
+a step, that process is given up and killed, and everything that was waiting for it gets an error that `is_silent` knows.
+The keys stay on this side. See [docs/PROTECTION.md](../../docs/PROTECTION.md#when-the-drive-hangs).
 
 ## Encryption
 
@@ -115,7 +133,9 @@ An unencrypted repository put in place of the encrypted one is rejected whenever
   verifying the destination, not by copying: verify there too.
 
 Cleaning a shared folder from one machine while another writes relies on the locks of the
-network file system. If in doubt, clean only when nobody is copying.
+network file system. If in doubt, clean only when nobody is copying. An SMB server forgets them when it
+starts again, so there, on Linux, whoever uses the folder also leaves a file in `locks/`, as [below](#in-s3-compatible-storage). If
+a node dies meanwhile, the others may have to wait up to half an hour to clean.
 
 ## In S3-compatible storage
 
@@ -133,7 +153,8 @@ Where the command takes a folder, it also takes a JSON file that says how to rea
 }
 ```
 
-`limit` is in KiB per second and can be left out. `ca` takes the certificate of the server, in PEM, if
+`limit` is in KiB per second and can be left out. It is of what is sent there. What is read from there has
+no limit unless `limit_back` gives it one. `ca` takes the certificate of the server, in PEM, if
 no known authority signed it. The file has a secret in it: keep it readable only by its user.
 
 - The files are the same as in a folder, so either can be copied into the other with any tool.

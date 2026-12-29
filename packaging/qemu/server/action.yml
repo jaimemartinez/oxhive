@@ -1,0 +1,24 @@
+name: The QEMU of the image
+description: Leaves in target/qemu what build.sh, beside this file, makes. It is made once for each change of what it is made from, and kept in the cache of GitHub.
+runs:
+  using: composite
+  steps:
+    - id: of
+      shell: bash
+      # The sum of everything that says what comes out.
+      run: echo "key=qemu-$(find packaging/qemu/server packaging/iso/day packaging/iso/system.sh -type f ! -name '*.md' ! -name action.yml | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-16)" >>"$GITHUB_OUTPUT"
+    - id: kept
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      with: { path: target/qemu, key: "${{ steps.of.outputs.key }}" }
+    - if: steps.kept.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        began=$SECONDS
+        docker run --rm -v "$PWD:/src" -w /src debian:13 packaging/qemu/server/build.sh /src/target/qemu
+        sudo chown -R "$USER" target/qemu
+        echo "QEMU was made in $((SECONDS - began)) s"
+    - if: steps.kept.outputs.cache-hit != 'true'
+      uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      with: { path: target/qemu, key: "${{ steps.of.outputs.key }}" }
+    - shell: bash
+      run: cd target/qemu && sha256sum --check --strict SHA256SUMS
