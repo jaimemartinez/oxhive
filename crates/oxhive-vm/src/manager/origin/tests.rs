@@ -84,7 +84,7 @@ impl Pretend {
         let path = head.uri.path_and_query().unwrap().to_string();
         let header = |n: &str| head.headers.get(n).map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
         if head.method == Method::POST && path == "/sdk" {
-            return self.soap(&body, &header("cookie"));
+            return self.soap(&body, &header("cookie"), &header("soapaction"));
         }
         self.asked.lock().unwrap().push(format!("{} {path}", head.method));
         if path == "/nfc/1/disk-0.vmdk" {
@@ -114,7 +114,7 @@ impl Pretend {
         reply(200, json!({ "data": data }).to_string())
     }
 
-    fn soap(&self, body: &str, cookie: &str) -> Response<Body> {
+    fn soap(&self, body: &str, cookie: &str, action: &str) -> Response<Body> {
         let doc = roxmltree::Document::parse(body).unwrap();
         let op = doc.descendants().find(|n| n.tag_name().name() == "Body").unwrap().first_element_child().unwrap();
         let (name, text) = (op.tag_name().name(), |n: &str| op.descendants().find(|c| c.tag_name().name() == n).and_then(|c| c.text()).unwrap_or_default().to_string());
@@ -129,7 +129,7 @@ impl Pretend {
         let prop = |name: &str, val: &str| format!("<propSet><name>{name}</name><val>{val}</val></propSet>");
         let sum = |b: &[u8]| sha1::Sha1::digest(b).iter().map(|b| format!("{b:02x}")).collect::<String>();
         let inner = match name {
-            "RetrieveServiceContent" => "<rootFolder type=\"Folder\">ha-folder-root</rootFolder><propertyCollector type=\"PropertyCollector\">ha-property-collector</propertyCollector><viewManager type=\"ViewManager\">ViewManager</viewManager><about><fullName>VMware ESXi 8.0.3 build-1</fullName><apiType>HostAgent</apiType></about><sessionManager type=\"SessionManager\">ha-sessionmgr</sessionManager>".into(),
+            "RetrieveServiceContent" => "<rootFolder type=\"Folder\">ha-folder-root</rootFolder><propertyCollector type=\"PropertyCollector\">ha-property-collector</propertyCollector><viewManager type=\"ViewManager\">ViewManager</viewManager><about><fullName>VMware ESXi 8.0.3 build-1</fullName><apiVersion>8.0.3.0</apiVersion><apiType>HostAgent</apiType></about><sessionManager type=\"SessionManager\">ha-sessionmgr</sessionManager>".into(),
             "Login" if text("userName") == "reader" && text("password") == PASSWORD => {
                 let mut r = reply(200, envelope("<LoginResponse xmlns=\"urn:vim25\"><returnval><key>1</key></returnval></LoginResponse>"));
                 r.headers_mut().insert("set-cookie", "vmware_soap_session=\"abc\"; Path=/; HttpOnly; Secure;".parse().unwrap());
@@ -137,6 +137,8 @@ impl Pretend {
             }
             "Login" => return fault("InvalidLogin"),
             "CreateContainerView" => "session[1]view-1".into(),
+            // What a real ESXi 7.0 answers to whoever speaks to it as to a 6.0 and asks for what came in the 6.5.
+            "RetrievePropertiesEx" if action != "\"urn:vim25/6.5\"" && body.contains("config.keyId") => return fault("InvalidProperty"),
             "RetrievePropertiesEx" if text("obj") == "lease-1" => {
                 let waits = self.waits.load(Ordering::Relaxed);
                 self.waits.store(waits.saturating_sub(1), Ordering::Relaxed);
@@ -232,7 +234,7 @@ async fn a_machine_of_proxmox_comes_with_the_files_of_its_disks() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::rename(image(&lab, 1, "a.qcow2", &["-O", "qcow2"]).await, dir.join("a.qcow2")).unwrap();
     std::fs::rename(image(&lab, 2, "b.raw", &["-O", "raw"]).await, dir.join("b.raw")).unwrap();
-    let bring = |images: &[&str]| NewBring { id: Some(200), name: None, images: images.iter().map(|s| s.to_string()).collect(), locations: vec![] };
+    let bring = |images: &[&str]| NewBring { id: Some(200), name: None, images: images.iter().map(|s| s.to_string()).collect(), locations: vec![], networks: None };
     for (images, why) in [(&[][..], "export its disks"), (&["a.qcow2"], "2 disks"), (&["b.raw", "a.qcow2"], "is of another disk"), (&["a.qcow2", "a.qcow2"], "twice"), (&["a.qcow2", "../b.raw"], "")] {
         let e = m.bring(id, "100", "ana", bring(images)).await.unwrap_err();
         assert!(e.message.contains(why), "{images:?}: {}", e.message);
@@ -261,7 +263,7 @@ async fn a_machine_of_esxi_that_is_off_comes_with_its_disks() {
     let v = m.open_origin(s.origin(Kind::Vsphere, "reader", PASSWORD, f), "ana", true).await.unwrap();
     assert_eq!((v["machines"].as_array().unwrap().len(), &v["machines"][0]["name"], &v["name"]), (2, &json!("Old server & co"), &json!("VMware ESXi 8.0.3 build-1")));
     let id = v["id"].as_str().unwrap();
-    let bring = || m.bring(id, "1", "ana", NewBring { id: Some(200), name: None, images: vec![], locations: vec![] });
+    let bring = || m.bring(id, "1", "ana", NewBring { id: Some(200), name: None, images: vec![], locations: vec![], networks: serde_json::from_value(json!([{ "card": 0, "keep_address": true, "mode": "user" }])).unwrap() });
 
     s.state.on.store(true, Ordering::Relaxed);
     assert!(bring().await.unwrap_err().message.contains("not off"));
@@ -279,9 +281,20 @@ async fn a_machine_of_esxi_that_is_off_comes_with_its_disks() {
     assert_eq!(bring().await.unwrap(), 200);
     let vm = m.entry(200).unwrap().vm();
     assert_eq!((vm.settings.name.as_str(), vm.disks.len(), vm.disks[0].size_gib, vm.disks[0].bus), ("Old-server---co", 1, 1, Bus::Sata));
+    assert_eq!(vm.settings.networks[0].model, Some(crate::model::CardModel::Vmxnet3), "the one that it had");
     assert!(s.state.asked.lock().unwrap().contains(&"HttpNfcLeaseComplete".to_string()));
     m.start(200).await.unwrap();
     m.stop(200).await.unwrap();
+    let vm = m.entry(200).unwrap().vm();
+    assert_eq!(vm.mac(&vm.settings.networks[0]), "00:50:56:00:00:01", "it was asked to keep it");
+    let again = m.bring(id, "1", "ana", NewBring { id: Some(201), name: None, images: vec![], locations: vec![], networks: serde_json::from_value(json!([{ "card": 0, "keep_address": true, "mode": "user" }])).unwrap() }).await.unwrap_err();
+    assert!(again.message.contains("00:50:56:00:00:01") && m.entry(201).is_err(), "{}", again.message);
+    let seen = m.origin_view(id, "ana").await.unwrap()["machines"][0].clone();
+    assert!(seen["failed"].as_str().unwrap().contains("00:50:56:00:00:01") && seen["arriving"].is_null(), "{seen}");
+    let room = |n: usize| serde_json::from_value::<Asked>(json!({ "machines": vec![json!({ "machine": "1" }); n] })).unwrap();
+    let r = m.origin_room(id, "ana", room(3)).await.unwrap();
+    assert!(r["places"].as_array().unwrap().len() == 1 && r["places"][0]["needs"] == 5u64 << 30, "three disks of 1 GiB, and two that come at once: {r}");
+    assert!(m.origin_room(id, "ana", room(0)).await.is_err() && m.origin_room(id, "ana", room(201)).await.is_err() && m.origin_room(id, "eva", room(1)).await.is_err());
     m.close_origin(id, "ana").await.unwrap();
     assert_eq!(s.state.asked.lock().unwrap().last().unwrap(), "Logout");
     s.only_read();

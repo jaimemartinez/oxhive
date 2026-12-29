@@ -24,10 +24,37 @@ const READY: Duration = Duration::from_secs(120);
 /// Between one look at the free space and the next.
 const STEP: u64 = 64 << 20;
 
-const WANTED: [&str; 11] = [
-    "name", "runtime.powerState", "config.template", "config.guestId", "config.firmware", "config.bootOptions.efiSecureBootEnabled",
-    "config.hardware.numCPU", "config.hardware.memoryMB", "config.hardware.device", "config.keyId", "snapshot",
+const WANTED: [&str; 10] = [
+    "name", "runtime.powerState", "config.template", "config.guestId", "config.firmware",
+    "config.hardware.numCPU", "config.hardware.memoryMB", "config.hardware.device", "snapshot", "summary.storage.committed",
 ];
+/// Since 6.5. One property that a version does not know, and it answers none of them.
+const SINCE_65: [&str; 2] = ["config.bootOptions.efiSecureBootEnabled", "config.keyId"];
+
+/// Which version of the platform it is spoken to as. A later one answers what that one knew, and nothing newer.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Speech {
+    V60,
+    V65,
+}
+
+impl Speech {
+    fn of(version: &str) -> Self {
+        let mut n = version.split('.').map(|n| n.parse::<u32>().unwrap_or(0));
+        if (n.next(), n.next()) >= (Some(6), Some(5)) { Self::V65 } else { Self::V60 }
+    }
+
+    fn action(self) -> &'static str {
+        match self {
+            Self::V60 => "\"urn:vim25/6.0\"",
+            Self::V65 => "\"urn:vim25/6.5\"",
+        }
+    }
+
+    fn wanted(self) -> impl Iterator<Item = &'static str> {
+        WANTED.into_iter().chain(SINCE_65.into_iter().filter(move |_| self == Self::V65))
+    }
+}
 
 pub struct Session {
     cookie: String,
@@ -35,6 +62,7 @@ pub struct Session {
     sessions: String,
     root: String,
     views: String,
+    speech: Speech,
     here: bool,
 }
 
@@ -74,13 +102,19 @@ fn fault(xml: &str) -> (String, String) {
     (name.unwrap_or_default(), tidy(find("faultstring").and_then(|n| n.text()).unwrap_or_default(), 200))
 }
 
+/// The property that a fault says it does not know.
+fn unknown(xml: &str) -> String {
+    let name = Document::parse(xml).ok().and_then(|d| said(d.descendants().find(|n| n.tag_name().name() == "detail")?.first_element_child()?, "name"));
+    tidy(&name.unwrap_or_else(|| "it does not say what".into()), 80)
+}
+
 /// Without a cookie, before signing in.
-async fn call(door: &Door, cookie: &str, body: &str) -> Result<(String, Option<String>)> {
+async fn call(door: &Door, speech: Speech, cookie: &str, body: &str) -> Result<(String, Option<String>)> {
     let envelope = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><soapenv:Body>{body}</soapenv:Body></soapenv:Envelope>"#
     );
     let action = header::HeaderName::from_static("soapaction");
-    let mut headers = vec![(header::CONTENT_TYPE, "text/xml; charset=utf-8".to_string()), (action, "\"urn:vim25/6.0\"".into())];
+    let mut headers = vec![(header::CONTENT_TYPE, "text/xml; charset=utf-8".to_string()), (action, speech.action().into())];
     if !cookie.is_empty() {
         headers.push((header::COOKIE, cookie.into()));
     }
@@ -96,6 +130,7 @@ async fn call(door: &Door, cookie: &str, body: &str) -> Result<(String, Option<S
         "NotAuthenticatedFault" | "NotAuthenticated" => bail!("the session with {} has ended: connect again", door.host),
         "NoPermissionFault" | "NoPermission" => bail!("that account has no permission for it in {}", door.host),
         "InvalidPowerStateFault" | "InvalidPowerState" => bail!("the machine is not off in {}", door.host),
+        "InvalidPropertyFault" | "InvalidProperty" => bail!("{} does not know something that it was asked for: {}", door.host, unknown(&text)),
         "" => bail!("{} answers with error {}: is it ESXi or vCenter?", door.host, r.status.as_u16()),
         n => bail!("{} refuses it: {}", door.host, if why.is_empty() { tidy(n, 80) } else { why }),
     }
@@ -103,11 +138,11 @@ async fn call(door: &Door, cookie: &str, body: &str) -> Result<(String, Option<S
 
 impl Session {
     pub async fn open(door: &Door, user: &str, password: &str, here: bool) -> Result<(Self, String)> {
-        let (xml, _) = call(door, "", r#"<RetrieveServiceContent xmlns="urn:vim25"><_this type="ServiceInstance">ServiceInstance</_this></RetrieveServiceContent>"#).await?;
+        let (xml, _) = call(door, Speech::V60, "", r#"<RetrieveServiceContent xmlns="urn:vim25"><_this type="ServiceInstance">ServiceInstance</_this></RetrieveServiceContent>"#).await?;
         let (mut s, name) = content(&xml)?;
         s.here = here;
         let login = format!(r#"<Login xmlns="urn:vim25"><_this type="SessionManager">{}</_this><userName>{}</userName><password>{}</password></Login>"#, esc(&s.sessions), esc(user), esc(password));
-        let (_, cookie) = call(door, "", &login).await?;
+        let (_, cookie) = call(door, s.speech, "", &login).await?;
         s.cookie = cookie.filter(|c| c.len() < 1024 && c.bytes().all(|b| b.is_ascii_graphic() || b == b' ')).context("it does not answer like ESXi or vCenter")?;
         Ok((s, name))
     }
@@ -117,7 +152,7 @@ impl Session {
     }
 
     async fn call(&self, door: &Door, body: &str) -> Result<String> {
-        Ok(call(door, &self.cookie, body).await?.0)
+        Ok(call(door, self.speech, &self.cookie, body).await?.0)
     }
 
     pub async fn list(&self, door: &Door) -> Result<Vec<(Found, Detail)>> {
@@ -127,7 +162,7 @@ impl Session {
             esc(&self.views), esc(&self.root)
         )).await?;
         let view = Document::parse(&xml)?.descendants().find(|n| n.tag_name().name() == "returnval").and_then(|n| n.text()).context("it does not answer like ESXi or vCenter")?.trim().to_string();
-        let paths: String = WANTED.iter().map(|p| format!("<pathSet>{p}</pathSet>")).collect();
+        let paths: String = self.speech.wanted().map(|p| format!("<pathSet>{p}</pathSet>")).collect();
         let mut body = format!(
             r#"<RetrievePropertiesEx xmlns="urn:vim25"><_this type="PropertyCollector">{0}</_this><specSet><propSet><type>VirtualMachine</type><all>false</all>{paths}</propSet><objectSet><obj type="ContainerView">{1}</obj><skip>true</skip><selectSet xsi:type="TraversalSpec"><name>all</name><type>ContainerView</type><path>view</path><skip>false</skip></selectSet></objectSet></specSet><options><maxObjects>100</maxObjects></options></RetrievePropertiesEx>"#,
             esc(&self.collector), esc(&view)
@@ -252,7 +287,7 @@ fn content(xml: &str) -> Result<(Session, String)> {
     let r = doc.descendants().find(|n| n.tag_name().name() == "returnval").context("it does not answer like ESXi or vCenter")?;
     let get = |name: &str| said(r, name).filter(|t| !t.is_empty() && t.len() < 200).with_context(|| format!("it does not answer like ESXi or vCenter: without {name}"));
     let about = child(r, "about").context("it does not answer like ESXi or vCenter")?;
-    let session = Session { cookie: String::new(), collector: get("propertyCollector")?, sessions: get("sessionManager")?, root: get("rootFolder")?, views: get("viewManager")?, here: false };
+    let session = Session { cookie: String::new(), collector: get("propertyCollector")?, sessions: get("sessionManager")?, root: get("rootFolder")?, views: get("viewManager")?, speech: Speech::of(&said(about, "apiVersion").unwrap_or_default()), here: false };
     Ok((session, tidy(&said(about, "fullName").unwrap_or("VMware".into()), 80)))
 }
 
@@ -274,9 +309,11 @@ fn machine(o: Node) -> Option<(Found, Detail)> {
     let mut d = Detail {
         cores: text("config.hardware.numCPU").and_then(|t| t.parse().ok()).unwrap_or(0),
         memory_mib: text("config.hardware.memoryMB").and_then(|t| t.parse().ok()).unwrap_or(0),
+        used: text("summary.storage.committed").and_then(|t| t.parse().ok()),
         uefi: text("config.firmware").as_deref() == Some("efi"),
         secure_boot: text("config.bootOptions.efiSecureBootEnabled").as_deref() == Some("true"),
         windows: text("config.guestId").is_some_and(|g| g.to_ascii_lowercase().starts_with("win")),
+        os: text("config.guestId").as_deref().and_then(crate::systems::called).map(|r| r.id.clone()),
         ..Default::default()
     };
     let mut why = None;
@@ -382,6 +419,8 @@ mod tests {
         let (f, d) = read("poweredOff", "VirtualDiskFlatVer2BackingInfo");
         assert_eq!((f.key.as_str(), f.name.as_str(), f.running), ("vm-1", "web <1>", false));
         assert_eq!((d.cores, d.memory_mib, d.uefi, d.tpm, d.windows, d.fetch), (2, 2048, true, true, true, true));
+        assert_eq!(d.os.as_deref(), Some("windows-10"));
+        assert_eq!(d.card(), Some(crate::model::CardModel::Vmxnet3), "its driver came with the tools of there, and Windows has none for VirtIO");
         assert_eq!(d.disks.iter().map(|d| (d.name.as_str(), d.size)).collect::<Vec<_>>(), [("Hard disk 1", Some(4096)), ("Hard disk 2", Some(1 << 20))]);
         let (_, d) = read("poweredOn", "VirtualDiskFlatVer2BackingInfo");
         assert!(!d.fetch && d.why_not.unwrap().contains("not off"));
@@ -390,6 +429,16 @@ mod tests {
         let (_, d) = read("poweredOff", "VirtualDiskRawDiskMappingVer1BackingInfo");
         assert!(!d.fetch && d.why_not.unwrap().contains("raw"));
         assert!(machines("<a").is_err() && machines("<!DOCTYPE a [<!ENTITY b 'c'>]><a>&b;</a>").is_err());
+    }
+
+    #[test]
+    fn each_version_is_asked_only_what_it_knows() {
+        for (version, speech, many) in [("7.0.0.0", Speech::V65, 12), ("6.5", Speech::V65, 12), ("8.0.3.0", Speech::V65, 12), ("10.0", Speech::V65, 12), ("6.0", Speech::V60, 10), ("5.5", Speech::V60, 10), ("", Speech::V60, 10)] {
+            assert_eq!((Speech::of(version), speech.wanted().count()), (speech, many), "{version}");
+        }
+        let said = "<e><faultstring></faultstring><detail><InvalidPropertyFault><name>config.keyId</name></InvalidPropertyFault></detail></e>";
+        assert_eq!((fault(said).0.as_str(), unknown(said).as_str()), ("InvalidPropertyFault", "config.keyId"));
+        assert_eq!(unknown("<a"), "it does not say what");
     }
 
     #[test]

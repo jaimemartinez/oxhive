@@ -1,156 +1,115 @@
-use clap::{Parser, ValueEnum};
-use oxhive_store::disk::FileDisk;
-use oxhive_store::engine::{Config, Engine, Format};
-use oxhive_store::replica::Replica;
-use oxhive_store::tcp;
+#[cfg(not(test))]
+#[macro_use]
+#[path = "../../oxhive-supervisor/src/shared/say.rs"]
+mod say;
+
+use clap::Parser;
+use oxhive_store::daemon::{Daemon, Options};
 use serde_json::{Value, json};
 use std::error::Error;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Oxhive replicated block store (EXPERIMENTAL: do not trust it with data).
+/// Oxhive replicated disks: keeps the copies of this node and serves the disks to its machines.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
-    /// Data directory of this replica
-    #[arg(long, env = "OXHIVE_STORE_DATA")]
-    data: Option<PathBuf>,
-    /// Prepare the directory and exit. Use "replacement" if it takes the place of a lost replica
-    #[arg(long, value_enum, requires = "data")]
-    format: Option<Mode>,
+    /// Data folder of the VM manager, with the identity of this node and the ones it is paired with
+    #[arg(long, env = "OXHIVE_DATA", default_value = "data")]
+    data: PathBuf,
+    /// Address for the other nodes, opened once there is a location. Only the paired ones get in, always encrypted
+    #[arg(long, env = "OXHIVE_STORE_NODES", default_value = "0.0.0.0:14793")]
+    nodes: SocketAddr,
     /// Address of /healthz and /v1/status (loopback only)
     #[arg(long, env = "OXHIVE_STORE_LISTEN", default_value = "127.0.0.1:8093")]
     listen: SocketAddr,
-    /// Serve writers on this address (loopback only, unauthenticated)
-    #[arg(long, env = "OXHIVE_STORE_REPLICA")]
-    replica: Option<SocketAddr>,
-    /// Maximum log size, in MiB
-    #[arg(long, env = "OXHIVE_STORE_CAPACITY", default_value_t = 10240)]
-    capacity: u64,
-    /// Continuous scrub of stored data, in KiB per second (0: none)
-    #[arg(long, env = "OXHIVE_STORE_SCRUB", default_value_t = 1024)]
+    /// Limit for bringing copies up to date, in MiB per second
+    #[arg(long, env = "OXHIVE_STORE_REPAIR", default_value_t = 100)]
+    repair: u64,
+    /// Continuous scrub of the stored data, in MiB per second (0: none)
+    #[arg(long, env = "OXHIVE_STORE_SCRUB", default_value_t = 8)]
     scrub: u64,
     /// Exit when standard input closes
     #[arg(long)]
     supervised: bool,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum Mode {
-    New,
-    Replacement,
-}
-
-type Shared = Result<Arc<Mutex<Replica>>, String>;
+type Shared = Result<Arc<Daemon>, String>;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
-    if let (Some(mode), Some(dir)) = (cli.format, &cli.data) {
-        let mode = match mode {
-            Mode::New => Format::New,
-            Mode::Replacement => Format::Replacement,
-        };
-        Engine::format(Box::new(FileDisk::open(dir)?), mode)?;
-        println!("Directory ready.");
-        return Ok(());
-    }
     if cli.supervised {
-        // Every confirmed write is already fsynced: exiting is enough.
+        // Every confirmed write is already on disk: exiting is enough.
         std::thread::spawn(|| {
             let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
             std::process::exit(0);
         });
     }
-    let web = tcp::listen(cli.listen)?;
-    println!("Block store (experimental) at http://{}", web.local_addr()?);
-
-    // Serves even without an engine, to be able to explain what is wrong.
-    let shared: Shared = match &cli.data {
-        None => Err("no data directory was given (--data)".into()),
-        Some(dir) => open(dir, cli.capacity).map(|e| Arc::new(Mutex::new(Replica::new(e)))).map_err(|e| e.to_string()),
-    };
-    match &shared {
-        Err(e) => eprintln!("No storage: {e}"),
-        Ok(replica) => {
-            if let Some(addr) = cli.replica {
-                let (listener, replica) = (tcp::listen(addr)?, replica.clone());
-                println!("Replica at {} (unauthenticated)", listener.local_addr()?);
-                std::thread::spawn(move || tcp::serve(listener, replica));
-            }
-            if cli.scrub > 0 {
-                let replica = replica.clone();
-                std::thread::spawn(move || scrub(&replica, cli.scrub << 10));
-            }
+    if !cli.listen.ip().is_loopback() {
+        return Err("--listen has to be a loopback address: it is neither encrypted nor authenticated".into());
+    }
+    let web = TcpListener::bind(cli.listen)?;
+    println!("Replicated disks at http://{}", web.local_addr()?);
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let up = Arc::new(OnceLock::<Shared>::new());
+    #[cfg(unix)]
+    {
+        // From the beginning: opening much data takes its time.
+        let (up, rt) = (up.clone(), rt.handle().clone());
+        let alive = move || {
+            let _ = up.get().and_then(|s| s.as_ref().ok()).map(|d| d.status());
+            let _ = rt.block_on(rt.spawn(async {}));
+        };
+        if let Err(e) = oxhive_store::watchdog::start(alive) {
+            eprintln!("Cannot tell systemd that it works: {e}");
         }
     }
+    let options = Options { repair: cli.repair.max(1) << 20, scrub: cli.scrub << 20, ..Options::new(cli.data.clone()) };
+    // The manager creates the identity the first time that it starts.
+    while !cli.data.join("node.pem").exists() {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let shared: Shared = rt.block_on(async {
+        let daemon = Daemon::start(options).map_err(|e| e.to_string())?;
+        tokio::spawn(daemon.clone().hear(cli.nodes, |at| println!("Other nodes at {at}")));
+        Ok(daemon)
+    });
+    match &shared {
+        // It goes on, to be able to explain what is wrong.
+        Err(e) => eprintln!("Not in service: {e}"),
+        Ok(d) => {
+            #[cfg(unix)]
+            {
+                let d = d.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = d.control() {
+                        eprintln!("Cannot answer the manager: {e}");
+                        std::process::exit(1);
+                    }
+                });
+            }
+            #[cfg(not(unix))]
+            let _ = d;
+        }
+    }
+    let _ = up.set(shared.clone());
     serve_http(web, shared)
 }
 
-fn open(dir: &Path, capacity_mib: u64) -> Result<Engine, Box<dyn Error>> {
-    let cfg = Config { capacity: capacity_mib << 20, ..Config::default() };
-    let e = Engine::open(Box::new(FileDisk::open(dir)?), cfg)?;
-    for c in &e.report().corruption {
-        eprintln!("DAMAGE DETECTED: {c}");
-    }
-    Ok(e)
-}
-
-fn scrub(replica: &Mutex<Replica>, rate: u64) {
-    loop {
-        let mut read = 0;
-        if let Ok(mut r) = replica.lock() {
-            // /v1/status reports an engine that is out of service.
-            read = r.engine.scrub(rate.min(1 << 20)).map_or(0, |s| s.read);
-            let _ = r.engine.maintain();
-        }
-        std::thread::sleep(Duration::from_secs_f64((read as f64 / rate as f64).max(1.0)));
-    }
-}
-
 fn status(shared: &Shared) -> Value {
-    let base = |state: &str, why: String| json!({ "module": "store", "experimental": true, "state": state, "explanation": why });
-    let replica = match shared {
-        Err(e) => return base("unavailable", format!("No storage: {e}.")),
-        Ok(r) => r,
-    };
-    let Ok(r) = replica.lock() else { return base("unavailable", "Internal error: restart the module.".into()) };
-    let e = &r.engine;
-    if let Some(why) = e.failure() {
-        return base("unavailable", format!("Replica out of service after a disk error: {why}. Check the disk and restart the module."));
+    match shared {
+        Err(e) => json!({ "module": "store", "state": "unavailable", "explanation": e }),
+        Ok(d) => {
+            let pools = d.status();
+            let (disks, bad) = pools.iter().flat_map(|p| &p.disks).fold((0, 0), |(n, bad), (_, s)| (n + 1, bad + (s.safety != oxhive_store::api::Safety::Complete) as usize));
+            let why = if bad == 0 { format!("{disks} disks, all complete.") } else { format!("{bad} of {disks} disks are not complete.") };
+            json!({ "module": "store", "state": if bad == 0 { "ok" } else { "degraded" }, "explanation": why, "locations": pools })
+        }
     }
-    let mut all_ok = true;
-    let volumes: Vec<Value> = e
-        .volumes()
-        .map(|(id, m)| {
-            let (healthy, lost) = (e.healthy(id), e.lost(id).len());
-            all_ok &= healthy && lost == 0;
-            let why = if !healthy {
-                "Suspect replica: it lost data without knowing which. It does not vote until the writer rebuilds it.".into()
-            } else if lost > 0 {
-                format!("{lost} blocks are missing due to damage; the writer will restore them from another replica.")
-            } else {
-                "Local replica intact as of the last check.".to_string()
-            };
-            json!({
-                "id": id, "blocks": m.blocks, "written": e.block_count(id), "lost": lost,
-                "promised_epoch": m.promised.0, "sealed_epoch": m.sealed, "trusted": healthy, "explanation": why,
-            })
-        })
-        .collect();
-    let mut out = if all_ok {
-        base("ok", "Local replica in service. Whether each volume is healthy, degraded or without quorum is known by its writer.".into())
-    } else {
-        base("degraded", "The local replica has volumes to repair.".into())
-    };
-    out["volumes"] = volumes.into();
-    out["log_bytes"] = e.used().into();
-    out["segments"] = e.segments().into();
-    out["last_open"] = serde_json::to_value(e.report()).unwrap_or_default();
-    out
 }
 
 /// Minimal HTTP: two GET routes, one request per connection.
