@@ -1,0 +1,45 @@
+From 431dfff912e97d5ed63be0952a1ab3638e63c71c Mon Sep 17 00:00:00 2001
+From: Hector Cao <hector.cao@canonical.com>
+Date: Fri, 16 Oct 2026 11:57:51 -0500
+Subject: [PATCH] util/coroutine: trim sysctl's max_map_count newline before
+ parsing
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Strip trailing whitespace from max_map_count before passing it to
+qemu_strtoi(), allowing the strict full-string parse to succeed.
+Otherwise, qemu_strtoi() fails to parse the string and returns -22,
+making the global cache pool cap size set to UINT_MAX.
+
+Fixes: 86a637e48104 ("coroutine: cap per-thread local pool size")
+Signed-off-by: Hector Cao <hector.cao@canonical.com>
+Reviewed-by: Daniel P. Berrangé <berrange@redhat.com>
+Reviewed-by: Stefan Hajnoczi <stefanha@redhat.com>
+Signed-off-by: Wesley Hershberger <wesley.hershberger@canonical.com>
+Message-ID: <20261016-set-default-pool-size-v5-1-719e9e4d3f9c@canonical.com>
+Reviewed-by: Kevin Wolf <kwolf@redhat.com>
+Signed-off-by: Kevin Wolf <kwolf@redhat.com>
+---
+ util/qemu-coroutine.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/util/qemu-coroutine.c b/util/qemu-coroutine.c
+index d17135f585..5af6199543 100644
+--- a/util/qemu-coroutine.c
++++ b/util/qemu-coroutine.c
+@@ -374,8 +374,12 @@ static unsigned int get_global_pool_hard_max_size(void)
+      * VMAs.
+      */
+     if (g_file_get_contents("/proc/sys/vm/max_map_count", &contents, NULL,
+-                            NULL) &&
+-        qemu_strtoi(contents, NULL, 10, &max_map_count) == 0) {
++                            NULL)) {
++        /* contents has trailing newline, remove it before conversion */
++        g_strchomp(contents);
++        if (qemu_strtoi(contents, NULL, 10, &max_map_count) != 0) {
++            return UINT_MAX;
++        }
+         /*
+          * This is an upper bound that avoids exceeding max_map_count. Leave a
+          * fixed amount for non-coroutine users like library dependencies,
