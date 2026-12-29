@@ -3,7 +3,7 @@
 
 import { btn, fail, h, icon, openDialog, save, saved, select } from "./lib.js";
 import { showMenu } from "./widgets.js";
-import { COMBINATIONS, keyboard } from "./screen-keys.js";
+import { COMBINATIONS, keyboard, leaves } from "./screen-keys.js";
 import { lacks, menuDone, menuWaiting, isWindows, sizeHelper, toolsDisc } from "./guest-tools.js";
 import { guess, layouts, strokes } from "./screen-text.js";
 
@@ -13,7 +13,7 @@ const REST = 30000;
 
 /** `fallback(why)` is called when there is no live screen. `vm()` gives the machine, or nothing. */
 export function liveScreen(at, { fallback, vm, own, text }) {
-  const canvas = h("canvas", { tabindex: 0, "aria-label": "Machine screen. Click it to type in the machine", role: "application" });
+  const canvas = h("canvas", { tabindex: 0, "aria-label": "Machine screen. What is typed goes to the machine. Ctrl+Alt leaves it", role: "application" });
   const veil = h("p", { class: "veil", role: "status" }, "Connecting…");
   const phone = h("textarea", { class: "sr", tabindex: -1, "aria-label": "Text for the machine", autocapitalize: "off", autocomplete: "off", autocorrect: "off", spellcheck: "false", enterkeyhint: "enter" });
   const pan = h("div", { class: "pan" }, canvas);
@@ -65,8 +65,8 @@ export function liveScreen(at, { fallback, vm, own, text }) {
     shift = { x: zoom > 1 ? 1e6 : 0, y: 0 };
     place();
   }, "touch larger");
-  // The keyboard of a phone covers the page without making it smaller.
-  const room = () => { el.style.setProperty("--seen", `${Math.floor(visualViewport.height)}px`); if (phoneOn) scrollTo(0, 0); };
+  /** With its keyboard, a phone has room for little more than the screen and its keys. */
+  const room = () => { if (phoneOn && document.activeElement === phone) setTimeout(() => (document.documentElement.classList.contains("low") ? strip : bar).scrollIntoView({ block: "end" }), 50); };
   let asked = "", later, checks, deaf = false;
   /** By itself only where a desktop answers: the text screen of Linux keeps its rows, and a smaller window would hide the last ones. */
   const follows = () => { const v = saved(followKey, "auto"); return v === "on" || v !== "off" && st.tools === true; };
@@ -129,11 +129,13 @@ export function liveScreen(at, { fallback, vm, own, text }) {
     } else if (!mine()) {
       parts.push(`${who(st.control)} has the keyboard. You are only looking `, st.asking === st.you ? "(asked for it)" : btn("Ask for it", () => say({ t: "ask" }), "plain", { disabled: Boolean(st.asking) }));
     } else {
-      parts.push(st.relative ? "Click the screen to use its mouse. Esc gives it back" : touch.matches ? phoneOn ? "" : "Tap to click, hold for the other button, two fingers to scroll or enlarge" : "Click the screen to type in the machine");
+      parts.push(st.relative ? "Click the screen to use its mouse. Esc gives it back" : touch.matches ? phoneOn ? "" : "Tap to click, hold for the other button, two fingers to scroll or enlarge" : document.activeElement === canvas ? "Typing goes to the machine. Ctrl+Alt leaves it" : "Click the screen to type in the machine");
       if (users) parts.push(`. ${users} ${others.length > 1 ? "are" : "is"} looking too`);
     }
     line.replaceChildren(...parts);
     canvas.classList.toggle("only", !mine());
+    // Without the keyboard, Tab goes past it.
+    canvas.tabIndex = mine() ? 0 : -1;
     [keysButton, textButton, clipButton].forEach((b) => { b.disabled = !mine(); });
     clipButton.hidden = !st.tools;
   }
@@ -305,6 +307,9 @@ export function liveScreen(at, { fallback, vm, own, text }) {
 
   // ---- Keyboard ----
 
+  leaves(canvas);
+  // A button that is being pressed there has to stay until it is.
+  for (const e of ["focus", "blur"]) canvas.addEventListener(e, () => { if (!line.querySelector("button")) tell(); });
   const keys = keyboard(canvas, (code, down) => { if (mine()) raw(1, code, down ? 1 : 0); }, { leds: () => st.leds });
   /** Between one key and the next, or slow guests lose some. */
   const pause = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -569,6 +574,8 @@ export function liveScreen(at, { fallback, vm, own, text }) {
   }, "square", { "aria-label": "More about the screen", title: "More about the screen", "aria-haspopup": "menu" });
   [textButton, clipButton, fullButton].forEach((b) => b.classList.add("slim"));
   fullButton.classList.add("full");
+  // Safari of an iPhone only has it for videos.
+  fullButton.hidden = !document.fullscreenEnabled;
   bar.append(phoneButton, keysButton, textButton, clipButton, fullButton, more, larger);
 
   function stop() {
@@ -586,7 +593,7 @@ export function liveScreen(at, { fallback, vm, own, text }) {
     if (pointerUrl) URL.revokeObjectURL(pointerUrl);
   }
   const el = h("div", { class: "view" }, box, strip, bar, without, picker);
-  if (globalThis.visualViewport) { visualViewport.addEventListener("resize", room); room(); }
+  globalThis.visualViewport?.addEventListener("resize", room);
   tell();
   return {
     el, stats, say, stop, keys,

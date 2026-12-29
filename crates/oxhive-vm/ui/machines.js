@@ -4,9 +4,10 @@
 import { suspendAction } from "./snapshots.js";
 import { api, ask, attempt, bytes, date, duration, field, h, openDialog, pct, plural, run, state, vmState } from "./lib.js";
 import { why } from "./access.js";
-import { allow, can, everywhere, limitTo, me } from "./users.js";
+import { allow, can, everywhere, isBox, limitTo, me } from "./users.js";
 import { adopt, fleet, reached } from "./nodes.js";
 import { migrateAction, moveLabel } from "./migrate.js";
+import { inMap } from "./map.js";
 import { menuWaits } from "./guest-tools.js";
 import { trimAction } from "./guest.js";
 import { templateActions } from "./templates.js";
@@ -20,7 +21,7 @@ import { editVm, post } from "./settings.js";
 export const go = (hash) => { location.hash = hash; };
 /** Also of a container, whose numbers are above those of the machines. */
 export const nameOf = (id, N) => (N.vms.find((v) => v.id === id) ?? N.containers.data?.find((c) => c.id === id))?.settings.name;
-export const placeOf = (id, N) => `${N.link}/${id > 1_000_000 ? "containers" : "vm"}/${id}`;
+export const placeOf = (id, N) => `${N.link}/${isBox(id) ? "containers" : "vm"}/${id}`;
 /** Its name and, if there are several nodes, where it is. */
 export const fullName = (v) => `${v.settings.name}${fleet.several() ? ` on ${v.home.name}` : ""}`;
 export const memoryShare = (v) => (v.memory_used / (v.settings.memory_mib * 2 ** 20)) * 100;
@@ -84,7 +85,7 @@ function actionsHere(vm) {
   const live = vm.status !== "stopped", paused = vm.status === "paused", going = leaving(vm) || returning(vm);
   const still = vm.template ? "It is a template" : live ? "Shut it down first" : vm.suspended && "It is suspended";
   return allow({
-    ...(paused ? { start: { label: "Resume", icon: "play", run: () => attempt(power(vm, "resume")) } }
+    ...(paused ? { start: { label: "Resume", icon: "play", why: vm.problem_stays && "Its drive returned an error: it has to be stopped by force and started", run: () => attempt(power(vm, "resume")) } }
       : !live && { start: { label: vm.suspended ? "Resume" : "Start", icon: "play", why: vm.template ? "Templates do not start: make a machine from it" : vm.export && "It is being exported: wait for its download, or cancel it", run: () => attempt(startWith(vm, () => power(vm, "start"))) },
         menu: { label: "Start in its boot menu", icon: "list", why: vm.suspended ? "It is suspended" : vm.template ? "Templates do not start: make a machine from it" : vm.export && "It is being exported: wait for its download, or cancel it", run: () => attempt((async () => { await power(vm, "start-menu"); menuWaits(vm); go(vm.href); })()) } }),
     ...(live && {
@@ -97,7 +98,7 @@ function actionsHere(vm) {
       stop: { label: "Force stop…", icon: "stop", danger: true, run: () => forceStop([vm]) } }),
     ...(waiting(vm) && { stop: { label: "Cancel automatic start", icon: "stop", run: () => attempt(power(vm, "stop")) } }),
     backup: vm.backup ? { label: "Cancel backup", icon: "stop", run: () => attempt(api(`${vm.url}/backups/cancel`, { method: "POST" })) }
-      : { label: "Back up now", icon: "save", why: !vm.disks.length && "It has no disks", run: () => backUp(vm) },
+      : { label: "Back up now", icon: "save", why: !vm.disks.length ? "It has no disks" : vm.sharing && "It shares its disks with another", run: () => backUp(vm) },
     trim: trimAction(vm),
     ...(everywhere("administrator", "vm-migrate") && { migrate: migrateAction(vm) }),
     edit: { label: "Settings…", icon: "edit", why: vm.template && "Turn it back into a machine first", run: () => editVm(vm) },
@@ -111,7 +112,7 @@ function actionsHere(vm) {
 export function vmMenu(vm, open = true) {
   const a = actions(vm), own = fleet.own();
   const who = me().rules && vm.home === own && { label: "Who can do what?", icon: "search", run: () => attempt(why(own, undefined, vm.id)) };
-  return [open && [{ label: "Open", icon: "open", run: () => go(vm.href) }], [a.start, a.menu, a.shutdown, a.reboot, a.pause, a.suspend, a.reset, a.stop], [a.backup, a.edit, a.migrate, a.trim, who], [a.linked, a.clone, a.export, a.template, a.guest, a.security, a.remove]]
+  return [open && [{ label: "Open", icon: "open", run: () => go(vm.href) }], [a.start, a.menu, a.shutdown, a.reboot, a.pause, a.suspend, a.reset, a.stop], [a.backup, a.edit, a.migrate, a.trim, !vm.template && inMap(vm.home, vm.id), who], [a.linked, a.clone, a.export, a.template, a.guest, a.security, a.remove]]
     .map((g) => (g || []).filter(Boolean)).filter((g) => g.length).flatMap((g, i) => [...(i ? [null] : []), ...g]);
 }
 /** The one that makes most sense now. */

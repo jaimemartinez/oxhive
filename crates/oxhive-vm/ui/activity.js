@@ -1,28 +1,37 @@
 // What Oxhive is doing and what it did. In the bar there are only a few words: something going on, or
 // something that failed and nobody has seen yet. What went well is only told to who asks.
 
-import { api, attempt, btn, capital, clock, date, duration, h, head, icon, pct, save, saved, state } from "./lib.js";
+import { api, attempt, btn, capital, clock, date, duration, h, head, icon, pct, redraw, save, saved, state } from "./lib.js";
 import { meter, table } from "./widgets.js";
 import { fleet } from "./nodes.js";
-import { everywhere } from "./users.js";
+import { everywhere, isBox } from "./users.js";
 import { actions, nameOf } from "./machines.js";
+import { containerActions, containerRows } from "./containers.js";
 
 const TASK = { running: ["busy", "In progress"], ok: ["running", "Done"], error: ["failed", "Failed"] };
-const machineOf = (t) => (t.vm === null ? null : t.home.vms.find((v) => v.id === t.vm));
-const subject = (t) => (t.vm === null ? "" : nameOf(t.vm, t.home) ?? `machine ${t.vm}`);
+/** The machine or the container that it is about, if it is still there. */
+const machineOf = (t) => (t.vm === null ? null : (isBox(t.vm) ? containerRows(t.home) : t.home.vms).find((v) => v.id === t.vm));
+const subject = (t) => (t.vm === null ? "" : nameOf(t.vm, t.home) ?? `${isBox(t.vm) ? "container" : "machine"} ${t.vm}`);
 const words = (t) => `${capital(t.action)}${subject(t) && ` ${subject(t)}`}`;
 const when = (s) => (Date.now() / 1000 - s < 43200 ? clock(s) : date(s));
 
-/** What the machine says of the work, with how to stop it. */
+/** What the machine or the container says of the work, with how to stop it. */
 const WORK = { "back up": ["backup", "/backups/cancel"], "copy to": ["clone", "/clone/cancel"], "create linked": ["clone", "/clone/cancel"], export: ["export", "/export/cancel"], "move disk": ["disk_move", "/move/cancel"], migrate: ["migration", "/migrate/cancel"] };
 function work(t) {
-  const vm = machineOf(t), kind = vm && Object.keys(WORK).find((k) => t.action.startsWith(k)), p = kind && vm[WORK[kind][0]];
+  const vm = machineOf(t);
+  if (vm?.container) {
+    const p = t.action === "back up" && vm.container.backup, stop = p && containerActions(vm).find((a) => a.label === "Cancel backup" && !a.why);
+    return p ? { share: p.total ? Math.min(99, (p.done / p.total) * 100) : null, cancel: stop?.run, can: Boolean(stop) } : null;
+  }
+  const kind = vm && Object.keys(WORK).find((k) => t.action.startsWith(k)), p = kind && vm[WORK[kind][0]];
   return p ? { share: p.total ? Math.min(99, (p.done / p.total) * 100) : null, cancel: () => attempt(api(`${vm.url}${WORK[kind][1]}`, { method: "POST" })), can: actions(vm).edit?.why === undefined || kind === "back up" } : null;
 }
 /** The same action, if it can be asked for again without anything else to fill in. */
 const AGAIN = { start: "start", "shut down": "shutdown", restart: "reboot", pause: "pause", resume: "start", "back up": "backup", "release unused space": "trim" };
 function again(t) {
-  const vm = machineOf(t), a = vm && actions(vm)[AGAIN[t.action]];
+  const vm = machineOf(t);
+  if (vm?.container) return (AGAIN[t.action] && containerActions(vm).find((a) => !a.why && a.label?.toLowerCase().startsWith(t.action))) || null;
+  const a = vm && actions(vm)[AGAIN[t.action]];
   return a && !a.why && a.label.toLowerCase().startsWith(t.action.split(" ")[0]) ? a : null;
 }
 
@@ -62,7 +71,7 @@ export function activity() {
   function row(t) {
     const w = t.state === "running" ? work(t) : null, redo = t.state === "error" && again(t), vm = machineOf(t);
     const where = [fleet.several() && t.home.name, t.user, when(t.started), t.ended && t.ended - t.started > 1 && !t.message?.startsWith("Cut: ") && `took ${duration(t.ended - t.started)}`].filter(Boolean).join(", ");
-    return h("li", { class: t.state }, state(TASK[t.state][0], ""), h("div", { class: "grow" },
+    return h("li", { class: t.state, "data-key": `${t.home.name} ${t.id}` }, state(TASK[t.state][0], ""), h("div", { class: "grow" },
       h("div", {}, h("span", { class: "sr" }, `${TASK[t.state][1]}: `), words(t)), t.message && h("p", { class: t.state === "error" ? "error" : "muted" }, t.message), h("small", {}, where),
       w && w.share !== null && h("div", { class: "use" }, meter(w.share, true), pct(w.share)),
       (w || t.state === "error") && h("div", { class: "line" }, w?.can && btn("Cancel", w.cancel, "plain"), redo && btn("Try again", () => { close(); redo.run(); }, "plain"), t.state === "error" && vm && h("a", { class: "btn plain", href: vm.href, onclick: () => close() }, `Open ${vm.settings.name}`))));
@@ -79,8 +88,8 @@ export function activity() {
         : done && Date.now() - done < 6000 ? ["running", "Done"] : ["", "Activity"];
     if (bar !== kind + text + more) {
       bar = kind + text + more;
-      label.replaceChildren(text, h("span", { class: "narrow" }, more ?? ""));
-      mark.replaceChildren(kind ? state(kind, "") : icon("past"));
+      redraw(label, [text, h("span", { class: "narrow" }, more ?? "")]);
+      redraw(mark, [kind ? state(kind, "") : icon("past")]);
       button.setAttribute("aria-label", kind ? `Activity: ${text}${more ?? ""}` : "Activity");
       button.classList.toggle("quiet", !kind);
       if (kind) told.textContent = text.replace(/ \d+%$/, "");
@@ -91,8 +100,8 @@ export function activity() {
     if (now === key) return;
     key = now;
     const focused = body.contains(document.activeElement);
-    body.replaceChildren(shown.length ? h("ul", {}, shown.map(row)) : h("p", { class: "muted" }, "What is done here is listed here, by whoever did it."));
-    if (focused) panel.focus();
+    redraw(body, [shown.length ? h("ul", {}, shown.map(row)) : h("p", { class: "muted" }, "What is done here is listed here, by whoever did it.")]);
+    if (focused && !body.contains(document.activeElement)) panel.focus();
   }
   return { button, panel, told, close, update() { tasks = fleet.tasks(); draw(); } };
 }
@@ -107,7 +116,7 @@ export function activityPage() {
     columns: [
       { id: "state", label: "State", value: (t) => TASK[t.state][1], cell: (t) => state(...TASK[t.state]) },
       { id: "action", label: "What", value: (t) => capital(t.action), sig: (t) => `${t.action} ${t.message}`, cell: (t) => h("div", { class: "alert-text" }, capital(t.action), h("span", { class: "only-narrow" }, subject(t) && ` ${subject(t)}`), t.message && h("small", { class: t.state === "error" ? "error" : "" }, t.message)) },
-      { id: "vm", label: "Machine", hide: "narrow", value: subject, cell: (t) => (machineOf(t) ? h("a", { class: "name", href: machineOf(t).href }, subject(t)) : t.vm === null ? "" : `${t.vm}, deleted`) },
+      { id: "vm", label: "Machine or container", hide: "narrow", value: subject, cell: (t) => (machineOf(t) ? h("a", { class: "name", href: machineOf(t).href }, subject(t)) : t.vm === null ? "" : `${t.vm}, deleted`) },
       { id: "node", label: "Node", hide: "medium of-node", value: (t) => t.home.name ?? "" },
       { id: "user", label: "By", hide: "narrow", value: (t) => t.user },
       { id: "started", label: "Started", num: true, hide: "narrow", value: (t) => t.started, cell: (t) => h("span", { title: date(t.started) }, when(t.started)) },

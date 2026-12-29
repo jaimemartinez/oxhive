@@ -22,7 +22,9 @@ const LONGEST: u32 = 32 << 20;
 const PATIENCE: Duration = Duration::from_secs(12);
 const RETRY: Duration = Duration::from_millis(500);
 const WORKERS: usize = 6;
-const EIO: u32 = 5;
+/// What cannot be read from the backups. Not the usual one (5, EIO): QEMU repeats this number when it pauses the machine, and that one is
+/// what the drive of the machine would say.
+const AWAY: u32 = 108; // ESHUTDOWN
 const EPERM: u32 = 1;
 const EINVAL: u32 = 22;
 
@@ -162,7 +164,7 @@ impl Server {
         for Waiting { out, handle, .. } in late {
             self.trouble.lock().unwrap().get_or_insert_with(|| Trouble { why: "the repository of the backups does not answer".into(), export: String::new(), at: 0 });
             self.failures.fetch_add(1, Ordering::Relaxed);
-            let _ = reply(&out, handle, EIO, &[]);
+            let _ = reply(&out, handle, AWAY, &[]);
         }
     }
 
@@ -199,7 +201,7 @@ impl Server {
             Ok(()) => reply(&out, handle, 0, &buf),
             Err(_) => {
                 self.failures.fetch_add(1, Ordering::Relaxed);
-                reply(&out, handle, EIO, &[])
+                reply(&out, handle, AWAY, &[])
             }
         };
     }
@@ -383,7 +385,8 @@ mod tests {
         let away = dir.with_extension("away");
         std::fs::rename(dir.join("chunks"), &away).unwrap();
         let start = Instant::now();
-        assert!(c.read(0, &mut [0; 512]).is_err());
+        let e = c.read(0, &mut [0; 512]).unwrap_err();
+        assert_eq!(e.downcast_ref::<crate::nbd::Refused>().unwrap().0, 108, "it is told apart from an error of the drive of the machine");
         assert!(start.elapsed() < Duration::from_secs(5) && s.trouble().is_some());
         c.read(3 * MIB as u64 + 5, &mut [0; 512]).unwrap();
         std::fs::rename(&away, dir.join("chunks")).unwrap();

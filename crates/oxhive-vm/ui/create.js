@@ -3,7 +3,7 @@
 
 import { PROCESSORS, armNotice, discFor, fitTo, guessed, processorOf, readArch } from "./arm.js";
 import { api, attempt, btn, bytes, fail, field, h, openDialog, plural, select } from "./lib.js";
-import { guess, known } from "./discs.js";
+import { guess, known, room } from "./discs.js";
 import { seenFields } from "./guest-tools.js";
 import { adopt, fleet, reached } from "./nodes.js";
 import { networkNames } from "./networks.js";
@@ -117,7 +117,7 @@ export const newVm = (at) => attempt((async () => {
     const processor = select("Made for", "arch", Object.entries(PROCESSORS), "x86_64");
     const warn = h("div", { class: "hints", role: "status" }), whole = h("p", { class: "muted", hidden: true }), summary = h("span", { class: "muted" });
     const more = h("details", { class: "more" }, h("summary", {}, "More settings ", summary), h("div", { class: "fields inner" },
-      group("Disk", diskFields(N)), group("Startup", startupFields(null, node)), group("Screen", seenFields(null)), networkGroup(nat(N) ? [{ mode: "user" }] : names.length ? [{ mode: "named" }] : [], [], node.bridge_supported, names), autostartGroup(null), group("To find it", tagsField([]))));
+      group("Disk", diskFields(N, 0, true)), group("Startup", startupFields(null, node)), group("Screen", seenFields(null)), networkGroup(nat(N) ? [{ mode: "user" }] : names.length ? [{ mode: "named" }] : [], [], node.bridge_supported, names), autostartGroup(null), group("To find it", tagsField([]))));
     const start = h("label", { class: "check" }, h("input", { type: "checkbox", name: "start", value: "1", checked: true }), h("span", {}, "Start it when it is created"));
     const project = inside && select("Project", "project", mine.map((p) => [p.tag, p.tag]), mine[0]?.tag), chosenProject = () => mine.find((p) => p.tag === get("project")?.value), room = h("p", { class: "muted" });
     const own = [project, project && room, processor, system, sizeFields(null, node, 32), warn, more, start].flat().filter(Boolean);
@@ -126,7 +126,8 @@ export const newVm = (at) => attempt((async () => {
 
     /** The best values for a system, never more than the node can give. */
     function propose(key) {
-      const s = SYSTEMS[key], put = (k, v) => { const e = get(k); if (e && !e.disabled) e.value = v; };
+      const disc = source.value.startsWith("iso:") ? source.value.slice(4) : source.value === "upload" && sending?.name || "";
+      const s = key === "linux" ? { ...SYSTEMS.linux, memory: room(disc) } : SYSTEMS[key], put = (k, v) => { const e = get(k); if (e && !e.disabled) e.value = v; };
       const p = chosenProject(), fit = (n, key, by = 1) => { const l = p ? left(p, key) : null; return l === null ? n : Math.max(1, Math.min(n, Math.floor(l / by))); };
       put("cores", fit(Math.min(s.cores, node.cores), "cores"));
       put("memory", fit(Math.min(s.memory, Math.max(1, Math.floor(node.memory_total / 2 ** 31))), "memory_mib", 1024));

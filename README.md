@@ -17,9 +17,9 @@ with Linux.
 
 ## What it does
 
-**Machines.** Linux and [Windows](docs/WINDOWS.md) guests, with UEFI or BIOS, Secure Boot and TPM 2.0. Templates, full and
-linked copies, cloud-init, and import of disk images, OVA files and machines [from Proxmox VE, ESXi and vCenter](docs/BRING.md) (tried only
-against servers made for the tests). [Export](docs/EXPORT.md) as OVA, qcow2 or raw (read by the tools of VMware and VirtualBox, not yet started
+**Machines.** Linux, BSD and [Windows](docs/WINDOWS.md) guests ([those that were tried](docs/GUESTS.md)), with UEFI or BIOS, Secure Boot and TPM 2.0. Templates, full and
+linked copies, cloud-init, and import of disk images, OVA files and machines [from Proxmox VE, ESXi and vCenter](docs/BRING.md) (tried with a real Proxmox VE 9 and small Linux machines;
+ESXi and vCenter only against servers made for the tests). [Export](docs/EXPORT.md) as OVA, qcow2 or raw (read by the tools of VMware and VirtualBox, not yet started
 there; a Linux with its database starts when it is imported here again). A machine can be [suspended](docs/SNAPSHOTS.md#suspending-a-machine) and go on later where it was. Processors, memory, disks and network cards
 [change while it runs](docs/RUNNING.md), with [priorities and limits](docs/RESOURCES.md) for each machine. A [screen in the browser](docs/SCREEN.md)
 with sound and clipboard. Machines for ARM also run, [translated and slow](docs/ARM.md).
@@ -48,7 +48,7 @@ one](docs/NODES.md) that is allowed to.
 [passkeys](docs/PASSKEYS.md), company accounts through OpenID Connect, [LDAP and Active Directory](docs/DIRECTORY.md), and an [audit log](docs/AUDIT.md) where a change in what was written shows.
 
 **Every day.** [A year of history](docs/METRICS.md) for each machine, [advice](docs/ADVICE.md) about what will run out, what is wasted and what each machine costs,
-[alerts](crates/oxhive-watch/README.md) by webhook or e-mail, metrics for Prometheus, [logs in one place](docs/LOGS.md), [updates that do not stop the
+[alerts](crates/oxhive-watch/README.md) by e-mail, chat or webhook, metrics for Prometheus, [logs in one place](docs/LOGS.md), [updates that do not stop the
 machines](docs/UPDATES.md), and a [documented API](docs/API.md), which is all that the web interface uses.
 
 Each QEMU can only touch the files of its own machine, and the page of the machine says
@@ -57,41 +57,19 @@ Each QEMU can only touch the files of its own machine, and the page of the machi
 ### Not there yet
 
 - An [image that installs it](docs/ISO.md) on an empty server exists, but nobody has tried it on a real one and it is not published.
-- Storage replicated between nodes is [an experiment](crates/oxhive-store/README.md): it is not connected to the machines, and must not be trusted with data.
+- Disks [kept on several nodes at once](docs/REPLICATED.md), without a network drive, are **experimental**: they work and have been tested by breaking them on purpose, but not in use. Keep backups.
 - Containers do not move between nodes, and high availability does not cover them.
 - What comes next is in the [plan](docs/PLAN.md).
 
+## Install it
+
+Oxhive is installed with an image, on an empty computer: it brings its own system, Debian 13, asks five pages of questions and leaves a
+node with its page on the network, only with HTTPS. **[Install it](docs/guide/01-install.md)** goes step by step, in English and in
+[Spanish](docs/guide/es/01-install.md), and [the guide](docs/guide/README.md) goes on from there. The image is not published yet.
+
+If you lose access, [the same chapter](docs/guide/01-install.md#what-goes-wrong) says how to write another password from the console of the node.
+
 ## Usage
-
-You need [Rust](https://rustup.rs) and [QEMU](https://www.qemu.org/download/).
-
-```sh
-cargo build --release
-cargo run --release -p oxhive-supervisor -- run
-```
-
-`oxhive run` starts the modules and restarts any that fail without affecting the others.
-To use only the VM manager: `cargo run --release -p oxhive-vm -- serve`.
-
-Open http://127.0.0.1:8080. On first start, the `admin` password is printed to
-`.oxhive/logs/vm.log` (or to the terminal, if you run `oxhive-vm` directly).
-Add other users in "Users"; the second factor and the API tokens (`Authorization: Bearer`) are in
-"My account", with the [passkeys](docs/PASSKEYS.md), which work over HTTPS and at a name. If you
-lose access, stop Oxhive and run
-`oxhive-vm passwd --user NAME --drop-second-factor`.
-
-To reach it from other machines, turn on HTTPS with `--https 0.0.0.0:8443` in `oxhive-vm serve`, or
-with the variable `OXHIVE_HTTPS=0.0.0.0:8443` in `oxhive run`. Without a certificate of your own
-(`--https-cert` and `--https-key`, or `OXHIVE_HTTPS_CERT` and `OXHIVE_HTTPS_KEY`), it makes one and
-prints its fingerprint in the log: check that the browser shows the same one the first time. Your
-own files are read again when they change. It can also [get one from an authority](docs/CERTIFICATES.md) with
-ACME and renew it. Port 8080 stays for this machine only; with an HTTPS
-proxy on another machine in front, use `--listen` together with `--plain-http-behind-proxy`.
-
-Data is stored in `.oxhive` in your home folder (change it with `--data`).
-
-On Debian and Ubuntu there is also a [package](packaging/README.md) that installs it as a
-service. It has been tried on Ubuntu 24.04.
 
 ### Company accounts
 
@@ -147,24 +125,62 @@ oxhive-vm serve --backup-dir DIR --backup-key-file KEY \
   --backup-copy-dir OTHER_DIR --backup-copy-key-file OTHER_KEY
 ```
 
-With `oxhive run`, set `OXHIVE_BACKUP_DIR`, `OXHIVE_BACKUP_KEY_FILE`, `OXHIVE_BACKUP_COPY_DIR` and
+In a node, the page gives these options and where to write them. With `oxhive run`, set `OXHIVE_BACKUP_DIR`, `OXHIVE_BACKUP_KEY_FILE`, `OXHIVE_BACKUP_COPY_DIR` and
 `OXHIVE_BACKUP_COPY_KEY_FILE` instead. Then create each repository in "Backups", which shows its
 recovery key once. **Whoever loses both the passphrase and the recovery key loses the backups.**
-To encrypt existing backups, give a new folder: the page offers to bring the previous ones.
+To encrypt existing backups, give a new folder: the page offers to bring the previous ones, and no automatic backup begins until you bring them or leave them.
 
 ### Virtual networks
 
 Virtual networks need [`oxhive-net`](crates/oxhive-net/README.md) running as root, with the user
 that runs `oxhive-vm`: `oxhive-net serve --node NAME --restore --vm-user USER`. Without it, the
-machines on NAT or on a bridge work all the same.
+machines on NAT work all the same.
 
 ## Development
 
+For whoever changes Oxhive. To use it, [install it](#install-it) with the image.
+
+### Run it from the source
+
+You need [Rust](https://rustup.rs) and [QEMU](https://www.qemu.org/download/).
+
 ```sh
-cargo clippy --all-targets && cargo test
+cargo build --release
+cargo run --release -p oxhive-supervisor -- run
 ```
 
-The `oxhive-vm` tests need QEMU; set `OXHIVE_TEST_ACCEL=kvm` to run them with KVM, and `OXHIVE_TEST_EVERY=1` to interrupt
+`oxhive run` starts the modules and restarts any that fail without affecting the others.
+To use only the VM manager: `cargo run --release -p oxhive-vm -- serve`.
+
+Open http://127.0.0.1:8080. On first start, the `admin` password is printed to
+`.oxhive/logs/vm.log` (or to the terminal, if you run `oxhive-vm` directly).
+Add other users in "Users"; the second factor and the API tokens (`Authorization: Bearer`) are in
+"My account", with the [passkeys](docs/PASSKEYS.md), which work over HTTPS and at a name. If you
+lose access, stop Oxhive and run
+`oxhive-vm passwd --user NAME --drop-second-factor`.
+
+To reach it from other machines, turn on HTTPS with `--https 0.0.0.0:8443` in `oxhive-vm serve`, or
+with the variable `OXHIVE_HTTPS=0.0.0.0:8443` in `oxhive run`. Without a certificate of your own
+(`--https-cert` and `--https-key`, or `OXHIVE_HTTPS_CERT` and `OXHIVE_HTTPS_KEY`), it makes one and
+prints its fingerprint in the log: check that the browser shows the same one the first time. Your
+own files are read again when they change. It can also [get one from an authority](docs/CERTIFICATES.md) with
+ACME and renew it. Port 8080 stays for this machine only; with an HTTPS
+proxy on another machine in front, use `--listen` together with `--plain-http-behind-proxy`.
+
+Data is stored in `.oxhive` in your home folder (change it with `--data`).
+
+The image is made from a [package](packaging/README.md), which can also be built and installed by itself to try a change on a Debian or an Ubuntu. It
+has been tried on Ubuntu 24.04.
+
+### Check a change
+
+```sh
+sudo apt-get install -y qemu-system-x86 qemu-utils ovmf swtpm fonts-dejavu-core
+cargo clippy --all-targets && cargo build --workspace --bins && cargo test
+```
+
+A test never passes because something is missing: it fails and says what to install, or it is ignored and
+[this list](packaging/ignored.txt) says who runs it. Set `OXHIVE_TEST_ACCEL=kvm` to run them with KVM, and `OXHIVE_TEST_EVERY=1` to interrupt
 migrations at every point and not only at the main ones. See the [plan](docs/PLAN.md) and the
 [lessons from other platforms](docs/LESSONS.md).
 

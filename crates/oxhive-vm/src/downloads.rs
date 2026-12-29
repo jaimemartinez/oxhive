@@ -3,10 +3,11 @@
 //! What is being downloaded has another name, in the same folder, until it is whole and checked. What
 //! is known of it is written down in `downloads.json`, so that it goes on after a cut or a restart.
 
+use crate::manager::careful::{mark, still};
 use crate::api::{Accepted, App};
 use crate::audit::note;
 use crate::error::{Error, Result};
-use crate::manager::{Manager, check_image_name, free_space, looks_whole, sync_folder, write_atomic};
+use crate::manager::{Manager, check_image_name, disc_cut, free_space, looks_whole, sync_folder, write_atomic};
 use crate::model::check_iso_name;
 use crate::tasks::{Tasks, now};
 use crate::users_api::me;
@@ -495,7 +496,13 @@ impl Manager {
         let (file, want, go, called) = (path.clone(), item.sum.clone(), going.clone(), name.to_string());
         let work = tokio::task::spawn_blocking(move || {
             let same = sums::of_file(&file, &want, &go.done, &go.stop)?;
-            Ok::<_, Fail>((same, same != Some(true) || !is_disc(&called) || is_image(&file)?, if same == Some(true) && !is_disc(&called) { looks_whole(&file, &called).err() } else { None }))
+            let disc = is_disc(&called);
+            let wrong = match same {
+                Some(true) if !disc => looks_whole(&file, &called, want.is_none()).err(),
+                Some(true) if want.is_none() => disc_cut(&file)?.map(|(_, why)| anyhow::anyhow!(why)),
+                _ => None,
+            };
+            Ok::<_, Fail>((same, same != Some(true) || !disc || is_image(&file)?, wrong))
         });
         let (same, disc, wrong) = work.await.map_err(|e| Final(format!("It could not be checked: {e}")))??;
         let why = match same {
@@ -556,7 +563,7 @@ async fn list(Has(app): Has<App>) -> Json<Value> {
         let done = going.get(n).map_or(i.safe, |g| g.done.load(Ordering::Relaxed));
         json!({ "name": n, "url": i.url, "sum": i.sum, "sums": i.sums, "size": i.size, "done": done, "state": i.step, "problem": i.problem, "started": i.started, "ended": i.ended })
     }).collect();
-    Json(json!({ "items": items, "inside": book.inside }))
+    Json(json!({ "items": items, "inside": book.inside, "revision": mark(&book.inside) }))
 }
 
 #[derive(Deserialize)]
@@ -712,6 +719,7 @@ async fn allow(Has(app): Has<App>, Json(b): Json<Inside>) -> Result<StatusCode> 
         }
     }
     app.manager.downloads.change(|book| {
+        still(&book.inside)?;
         book.inside = b.places;
         Ok(())
     })?;

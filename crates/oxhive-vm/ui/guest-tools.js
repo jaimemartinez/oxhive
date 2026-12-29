@@ -1,6 +1,7 @@
 // What a machine is seen and used with, and what its system lacks for it.
 
-import { api, attempt, bytes, field, h, openDialog, pct, run, select } from "./lib.js";
+import { api, attempt, bytes, field, h, openDialog, pct, select } from "./lib.js";
+import { inFront, saveSettings } from "./together.js";
 import { sendFile } from "./upload.js";
 
 const CARDS = [["virtio", "VirtIO, follows the size of the window"], ["standard", "Standard, works with any system"], ["cirrus", "Cirrus, for systems older than 2000"]];
@@ -75,7 +76,7 @@ export const toolsDisc = (vm) => attempt((async () => {
       await sending.done;
       name = sending.name;
     }
-    await run(`${vm.url}${live ? "?at=next-start" : ""}`, { method: "PUT", body: { ...(vm.next ?? vm.settings), iso: name } });
+    await saveSettings(vm, { ...inFront(vm, live), iso: name }, { at: live && "next-start" });
   });
 })());
 

@@ -53,12 +53,13 @@ fn device_of_pool(pool: &str) -> Option<String> {
     })
 }
 
-/// Each drive with the storage locations that are on it; null is the data folder.
-fn placed(drives: Drives, places: &[(Option<String>, String)]) -> Value {
+/// Each drive with the storage locations that are on it, null is the data folder, and whether the containers are.
+fn placed(drives: Drives, places: &[(Option<String>, String)], containers: Option<&String>) -> Value {
     let list: Vec<Value> = drives.drives.iter().map(|d| {
         let on: Vec<&Option<String>> = places.iter().filter(|(_, device)| d.devices.contains(device)).map(|(name, _)| name).collect();
         let mut v = json!(d);
         v["locations"] = json!(on);
+        v["containers"] = json!(containers.is_some_and(|c| d.devices.contains(c)));
         if let Some(o) = v.as_object_mut() { o.remove("devices"); }
         v
     }).collect();
@@ -96,7 +97,7 @@ impl Manager {
                 let device = if l["pool"].is_null() { device_of(Path::new(path)) } else { device_of_pool(path) };
                 places.extend(device.map(|d| (Some(name.to_string()), d)));
             }
-            Ok(placed(drives, &places))
+            Ok(placed(drives, &places, device_of(Path::new(crate::watch::BOXES)).as_ref()))
         });
         let answer = match tokio::time::timeout(LIMIT + Duration::from_secs(5), work).await {
             Ok(Ok(r)) => r,
@@ -129,7 +130,7 @@ impl Manager {
 pub fn feed(app: &App) -> Value {
     let v = app.manager.node_drives();
     let Some(list) = v.pointer("/data/drives").and_then(Value::as_array) else { return Value::Null };
-    list.iter().map(|d| json!({ "id": d["id"], "name": d["name"], "model": d["model"], "health": d["health"], "why": d["why"], "mounts": d["mounts"], "locations": d["locations"] })).collect()
+    list.iter().map(|d| json!({ "id": d["id"], "name": d["name"], "model": d["model"], "health": d["health"], "why": d["why"], "mounts": d["mounts"], "locations": d["locations"], "containers": d["containers"] })).collect()
 }
 
 /// To be merged with the routes that need a session.
@@ -157,8 +158,9 @@ mod tests {
         let drives: Drives = serde_json::from_value(json!({ "smartctl": true, "drives": [
             { "name": "sda", "id": "A", "size": 1, "kind": "hdd", "health": "good", "why": [], "notes": [], "mounts": ["/"], "devices": ["8:0", "8:1"] },
             { "name": "sdb", "id": "B", "size": 1, "kind": "hdd", "health": "unknown", "why": ["x"], "notes": [], "mounts": [], "devices": ["8:16"] }] })).unwrap();
-        let v = placed(drives, &[(None, "8:1".into()), (Some("fast".into()), "8:1".into()), (Some("nas".into()), "0:40".into())]);
+        let v = placed(drives, &[(None, "8:1".into()), (Some("fast".into()), "8:1".into()), (Some("nas".into()), "0:40".into())], Some(&"8:16".into()));
         assert_eq!((&v["drives"][0]["locations"], &v["drives"][1]["locations"]), (&json!([null, "fast"]), &json!([])));
+        assert_eq!((&v["drives"][0]["containers"], &v["drives"][1]["containers"]), (&json!(false), &json!(true)));
         assert!(v["drives"][0].get("devices").is_none());
     }
 }
