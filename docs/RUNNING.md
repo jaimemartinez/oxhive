@@ -22,23 +22,55 @@ is written on a disk is lost on the way.
 | New network card | Yes; a NAT card, only if it started with another one | No |
 | Published ports of a NAT card | Yes, without cutting anything; new ones may have to wait | No |
 | Addresses and rules of a card in the same network | Yes, without cutting anything | No |
-| Card to another network, or taken out | Yes; what uses it is cut off | Yes |
+| Card to another network, or taken out, if it was added after the machine was made | Yes; what uses it is cut off | Yes |
 | New disk (VirtIO), or attach a detached one | Yes | No |
 | Grow a disk | Yes; its partition is grown inside | No |
-| Detach a disk (VirtIO, not the first) | Yes | Yes |
-| SATA disks, the first disk | No | |
+| Detach a disk (VirtIO, added after the machine was made) | Yes | Yes |
+| SATA disks, and the disks and cards that it was made with | No | |
 | A disk [from SATA to VirtIO](#virtio-or-sata), or back | With the machine off | It has to have the driver |
 | More processors, up to 4 times those it started with | On Linux nodes | It has to turn them on |
 | More memory, up to 4 times what it started with (or 8 GiB more), and back down to that | On Linux nodes | Yes |
 | Fewer processors, less memory than it started with | At its next start | |
-| Priority and limits ([how](RESOURCES.md)) | Yes | No |
-| Firmware, order of start | At its next start | |
+| Priority, guarantees and limits ([how](RESOURCES.md)) | Yes | No |
+| Firmware, order of start, virtual machines inside it | At its next start | |
 
 The settings dialog asks the node (`POST /vms/{id}/changes/check`) and shows two lists, "Now" and
 "From its next start", with the reason beside each thing that waits. It is the same code that then
 makes the change, so they cannot disagree. `PUT /vms/{id}?at=now` first writes everything down as
 waiting for the next start, and then moves each thing to the present as it succeeds. What fails, or
 what is interrupted, is still waiting.
+
+## Two people at once
+
+The page sends the settings with those that it showed (`seen`), and the node compares three things: what
+you were shown, what there is now, and what you want.
+
+- What only you changed is saved. What only somebody else changed stays, and the page says what it was,
+  who changed it and when.
+- What both of you changed, each in another way, is asked about: "Keep theirs" or "Put mine". Until you
+  answer nothing is saved, not even the rest, so a change is never left half made. What you wrote stays
+  in the form.
+- Network cards, tags and folders of the node are compared one by one. Two people can change two cards
+  of the same machine. If both change the network or the address of one card, it is asked about.
+- It is the same for a machine that is off and for what waits for its next start, for a container, and
+  for a scheduled rule or a reaction. The value of a secret variable is never shown, so if two people
+  write it, the last one stays and nobody is told.
+
+Who and when come from the audit log, so they are only said to whoever may read it, and to you about your
+own changes. If the log does not say it for sure, for example after going back to a snapshot, the page
+says "somebody else".
+
+A script gets a `409` with the same things: `clashes`, `theirs`, `now` and `joined`. To go on, send
+`joined` with your choices put in it, and `now` as `seen`. A program that has decided from what it saw and
+does not want anything joined sends `?revision=` instead, which refuses at any change. One that sends
+neither replaces everything, as before.
+
+Other settings are saved whole and are not joined: the rules of backups, snapshots and copies to another
+site, the first configuration of a machine, its firmware security, the plans, the catalogue, the access of
+a user, the company account, the directory, remote access and the prices of the costs. If somebody changed
+them since you opened the window, nothing is saved and the page says "Somebody changed it in the
+meantime". What you wrote stays in the window. Saving again puts it in the place of theirs; closing it and
+opening it again shows what there is now.
 
 ## Confined machines
 
@@ -51,21 +83,37 @@ NAT is different, because QEMU itself connects to the network. If the machine st
 card, it has no permission to, and nobody can give it later. Since Landlock 4 (Linux 6.7) it can only
 publish the ports it started with. Both wait for the next start, and it is said before saving.
 
-## Machines for ARM
+## Machines from a disc for ARM
 
 They have no empty ports yet: disks, cards, processors and memory change with the machine off. The disc
 changes while it runs if it started with one.
 
 ## Places that do not move
 
-Each machine starts with 16 empty PCIe ports, and a CD drive even without a disc. The port of each
+Each machine starts with PCIe ports, some of them empty, and a CD drive even without a disc. A new one has 4. If less
+than two would be free when it starts, or it is given devices of the node, it has 16 from then on: when it says that
+it has no place left for another device, shutting it down and starting it gives it more. The machines of the versions
+that gave 16 to all keep them. The port of each
 disk and card is written in its configuration (`seats`), and so is the number of each disk, which
 names its file, its device and the disk that people see. When one goes, the others keep theirs, also
 after shutting down, in a copy, in a restored backup and on another node.
 
+What a machine is made with goes on the root bus, and its ports start empty (`rooted` in its shape). A port is what lets a
+device come out while the machine runs, and its system can do that too, at any moment and without asking: what is on the
+root bus has no such switch. So the disks and cards that it was made with change places, networks or owners only with it off,
+and what is added later goes to a port and can come out. With more than 21 between disks and cards, the last ones go to
+ports from the beginning. In a copy, a backup that is restored, a snapshot with memory and another node, everything stays
+where it was. A machine that is imported from an export of Oxhive with its cards in ports has them in ports.
+
+Such a machine has nothing else that QEMU would add by itself (`-nodefaults`), nor the port that QEMU opens for the tools of
+VMware (`vmport=off`). The ones from before keep what their systems have already seen.
+
 Machines made before this keep every device where it was: their places are computed as QEMU used to
 do it, and written down at their first start. New disks and cards go to ports. Because of that, the
 cards that such a machine already had can only be changed for others at its next start.
+
+Why not 16 always: Linux says some ten lines on its serial console of each port, also of the empty ones, and QEMU takes them
+letter by letter. In a server that is itself virtual that is seconds at each start. On a real server it has not been measured.
 
 A node with an older version would build the machine in another way, so it is asked first, and the
 move is refused with that reason.
@@ -76,8 +124,9 @@ with VirtIO drivers as old as that, does not see them: SATA is there for its dis
 ## Processors and memory
 
 A machine starts with room to grow: free places for processors, and a `virtio-mem` device that holds
-nothing until it is asked for. Neither goes over what the node has. Memory given later can be taken
-back; what it started with cannot.
+nothing until it is asked for. Neither goes over what the node has. It is only a place: a machine
+moves with it to a node with less memory than that, and there it can be given what is free. Memory
+given later can be taken back; what it started with cannot.
 
 On a node set to never promise more memory than it has (`vm.overcommit_memory=2`), that room would be
 taken from the other machines before anybody used it. There machines start without it, and more memory
@@ -85,8 +134,14 @@ waits for the next start. A machine that already had it and moves there needs th
 
 The guest decides. Linux takes memory since 5.8 if it has the `virtio_mem` driver. If nothing is taken
 in 10 seconds the request is withdrawn, the operation says so, and the change waits for the next start.
-If only a part is, the page shows how much it has. Some systems leave a new processor off: with the
-guest agent the node turns it on, and says how many are in use if it could not.
+If only a part is, the page shows how much it has. A Linux from before 5.16, as that of Ubuntu 22.04,
+does not know a rule that QEMU asks for by default, and refused the whole device: it is not asked for
+in machines that started with this version or a later one.
+
+Some systems leave what is new off, Debian 12 also the memory: QEMU counts it as taken, and nobody can
+use it. With the guest agent the node turns on the processors and the memory that it gave, nothing else,
+and says how much is in use if it could not. It does it again after the system restarts by itself.
+Without the agent it cannot know, and the operation says that it may have to be done inside.
 
 A machine that grew moves to another node, which starts it with everything from the beginning. Its
 processors are always added in the same order, so both sides agree on which ones they are, and its disks
@@ -100,8 +155,11 @@ waiting. If the guest lets go later, or restarts, the node notices and writes it
 Meanwhile the machine cannot move to another node, because both would have to agree on what it has.
 
 Linux lets go of a disk even if a file system is mounted on it. If the machine has the guest agent,
-the node asks it first and refuses while the disk is in use, unless the person insists. Without an
-agent it cannot know, and the dialog says to unmount it first.
+the node asks it first and refuses while the disk is in use, unless the person insists. Some agents, as
+that of Gentoo, do not say on which disk each file system is. Unless its place shows that it is another
+disk, that is not known, and it is refused in the same way, with the file systems in doubt; so is it if there is an agent
+that does not answer. Without an agent it cannot know, and the dialog says to unmount it first. No agent
+tells of what uses a disk without a file system of its own on it: swap, a volume group, ZFS or a database.
 
 ## Detached disks
 
@@ -155,7 +213,11 @@ is one file for each disk, whole, and one machine that has it.
 What those tests do not show is a power cut. In them the server stops at a step and another one starts
 on the same data, so everything written before is there. After a power cut the drive may have lost what
 it had not finished writing. The configuration, the journal and the folders are written through to the
-drive in order for that reason, but it has not been tried by cutting the power.
+drive in order for that reason.
+
+It was tried by cutting the power of a server, itself a virtual machine with Debian 13 and QEMU 10.0.13, at ten steps of adding a
+disk, plugging and unplugging it, detaching it and giving it to another machine. Eight times each: with the disk in the data folder or in
+another storage location, and with a drive that lost about half of what it had not been told to keep, or all of it. Each time every disk was in one machine, and only one.
 
 ## Backups
 

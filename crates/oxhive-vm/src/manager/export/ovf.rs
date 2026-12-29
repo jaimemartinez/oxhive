@@ -1,6 +1,6 @@
 //! The description of a machine in the open format (OVF 1.1, DSP0243), and what it cannot say.
 
-use crate::model::{Arch, Bus, Firmware, Network, System, Vm};
+use crate::model::{Arch, Bus, Firmware, Network, Seat, System, Vm};
 use std::fmt::Write;
 
 /// What only we understand goes under this name, and the others may skip it.
@@ -40,7 +40,7 @@ fn item(out: &mut String, fields: &[(&str, &str)], more: &str) {
 fn network(n: &Network) -> String {
     match n {
         Network::User { .. } => "NAT".into(),
-        Network::Bridge { bridge } => bridge.clone(),
+        Network::Bridge { bridge, .. } => bridge.clone(),
         Network::Named { network, .. } => network.clone(),
     }
 }
@@ -108,8 +108,8 @@ pub fn describe(vm: &Vm, parts: &[Part]) -> String {
     }
     o.push_str("    </VirtualHardwareSection>\n    <oxhive:MachineSection ovf:required=\"false\">\n      <Info>For another Oxhive</Info>\n");
     let bus = if vm.disks.iter().any(|d| d.bus == Bus::Sata) { "sata" } else { "virtio" };
-    let arch = if s.arch() == Arch::Aarch64 { "aarch64" } else { "x86_64" };
-    for (k, v) in [("arch", arch), ("bus", bus), ("system", if windows { "windows" } else { "other" }), ("secure_boot", if s.secure_boot { "true" } else { "false" }), ("tpm", if s.tpm { "true" } else { "false" })] {
+    let arch = match s.arch() { Arch::X86_64 => "x86_64", Arch::Aarch64 => "aarch64", Arch::Arm => "arm" };
+    for (k, v) in [("arch", arch), ("bus", bus), ("system", if windows { "windows" } else { "other" }), ("secure_boot", if s.secure_boot { "true" } else { "false" }), ("tpm", if s.tpm { "true" } else { "false" }), ("ports", if s.networks.iter().any(|c| Seat::is_port(c.seat)) { "true" } else { "false" })] {
         let _ = writeln!(o, "      <oxhive:Setting oxhive:key=\"{k}\" oxhive:value=\"{v}\"/>");
     }
     o.push_str("    </oxhive:MachineSection>\n  </VirtualSystem>\n</Envelope>\n");
@@ -137,6 +137,9 @@ pub fn left_behind(vm: &Vm, running: bool, snapshots: bool) -> (Vec<String>, Vec
     if !vm.detached.is_empty() {
         both.push("Its detached disks are not included: attach them first if they are wanted".into());
     }
+    if s.nested == Some(true) {
+        both.push("That it can run virtual machines inside is not included: turn it on again where it is imported".into());
+    }
     if s.folders.is_some() {
         both.push("The folders of this node that it sees do not travel, nor what is in them. If its system mounts them when it starts, take that out before: some wait for them".into());
     }
@@ -147,7 +150,7 @@ pub fn left_behind(vm: &Vm, running: bool, snapshots: bool) -> (Vec<String>, Vec
     if vm.guest.is_some() {
         both.push("The initial configuration that Oxhive gave to the system is not included. What it already did inside stays".into());
     }
-    if s.arch() == Arch::Aarch64 {
+    if s.arch().is_arm() {
         ova.push("It is for ARM processors. The format does not say so to others, and it only starts where there is one".into());
     }
     if vm.disks.iter().any(|d| d.bus == Bus::Virtio) {

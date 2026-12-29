@@ -5,6 +5,8 @@
 
     update  --packages DIR, with what packages.sh leaves there. Its version changes with a machine running, comes back
             by hand and by itself, and the plug is pulled in the middle.
+    older   --old IMAGE, that of an earlier version, and --packages. A node that it installed gets the version of today,
+            goes back, and gets it again.
     move    with the same package installed here, on a system with an older QEMU. Machines go and come between both.
 
 It needs the same as trial.py. Only for a computer that is thrown away after."""
@@ -141,6 +143,75 @@ def update():
         m.cut()
 
 
+# What stays of a node: its settings, its machines, and how it lets people in.
+KEPT = "cat /etc/timezone /etc/hostname /etc/systemd/network/* 2>/dev/null; sha256sum /etc/oxhive/* /etc/shadow 2>/dev/null; true"
+
+
+def older():
+    disks, today = [(t.disk("older"), "DISK1")], t.IMAGE
+    t.IMAGE = os.path.abspath(OLD)
+    try:
+        if not t.installs("older", disks, "uefi", more=t.as_root()):
+            return
+    finally:
+        t.IMAGE = today
+    m = t.Machine("older-node", disks, "uefi")
+    services = lambda: set(m.run("dpkg -L oxhive | grep -oE 'oxhive[a-z-]*[.](service|socket)$' | sort -u")[1].split())
+    # Of another version, or that failed.
+    astray = lambda: sorted({l.split()[0] for l in m.run("systemctl list-units --all --plain --no-legend 'oxhive*.service' 'oxhive*.socket' | grep -v ' inactive '")[1].splitlines()} - services()) + m.run("systemctl --failed --plain --no-legend")[1].splitlines()
+    try:
+        if not check(m.login(300) and m.root(), "older", "the page answers, and root comes in by the console"):
+            return t.tail(m)
+        u = Updates(m, PACKAGES)
+        old, had, before = u.state()["installed"]["version"], services(), m.run(KEPT)[1]
+        print(f"     from {old} to {u.new}", flush=True)
+        with open(f"{PACKAGES}/trial.pub") as f:
+            m.run(f"mkdir -p /etc/oxhive/update-keys; cat >/etc/oxhive/update-keys/trial.pub <<'E'\n{f.read().strip()}\nE")
+        good, v = m.task("POST", "/vms", {"id": 111, "settings": {"name": "small", "cores": 1, "memory_mib": 256}, "disks": [{"size_gib": 1}]})
+        good = good and m.task("POST", "/vms/111/power/start")[0]
+        time.sleep(10)
+        check(good and m.api("GET", "/vms/111")[1]["status"] == "running", "older", "a machine runs", "" if good else v)
+
+        def today_works(when):
+            check(services() >= had and not wait_none(astray), "older", when, "the services are those of its version", sorted(services() - had), astray())
+            s, v = m.api("GET", "/encryption")
+            check(s == 200 and v["state"] == "never", "older", when, "what is new answers: the encrypted disks", s, v)
+            seen = lambda: v if isinstance(v := m.api("GET", "/setup")[1], dict) else {}
+            check(wait(lambda: seen().get("state") == "ok", 60, 2), "older", when, "and what looks at the node", str(seen())[:300])
+
+        for turn in ("the first time", "again"):
+            s, v = u.put(u.new)
+            if not check(s == 200, "older", turn, "the version of today is taken", "" if s == 200 else (s, v)):
+                return
+            if not u.goes(f"from the older one, {turn}", lambda: m.api("POST", "/updates/start", {"version": u.new}, seconds=180), "done", u.new):
+                print(m.run("journalctl --no-pager -n 80 -u oxhive-update")[1], flush=True)
+                return
+            today_works(turn)
+            if turn == "again":
+                break
+            if not u.goes("back to the older one", lambda: m.api("POST", "/updates/back", {"version": old}, seconds=180), "done", old):
+                return
+            check(services() == had and not wait_none(astray), "older", "nothing of the version of today stays", sorted(services() ^ had), astray())
+        after = m.run(f"rm -rf /etc/oxhive/update-keys/trial.pub; {KEPT}")[1]
+        check(set(before.splitlines()) <= set(after.splitlines()), "older", "its settings are the same", sorted(set(before.splitlines()) - set(after.splitlines())))
+        m.qmp("system_powerdown")
+        check(m.ended(240), "older", "it turns off in order")
+        m.cut()
+        m = u.m = t.Machine("older-after", disks, "uefi")
+        if check(m.login(300) and m.root() and u.state()["installed"]["version"] == u.new and not u.whole(), "older", "it starts with the version of today"):
+            today_works("after a restart")
+        good, v = m.task("POST", "/vms/111/power/start")
+        check(good, "older", "the machine starts again", "" if good else v)
+    finally:
+        m.cut()
+
+
+def wait_none(what, seconds=60):
+    """What is still there at the end, or nothing."""
+    wait(lambda: not what(), seconds, 2)
+    return what()
+
+
 # ---- between two versions of QEMU ----
 
 TAP, HERE, THERE, PORT = "trial0", "192.0.2.1", "192.0.2.10", 8445
@@ -273,15 +344,16 @@ def goes(a, b, id, what, more):
         check(good and wait(lambda: y.has(id) == "stopped", 30), "move", back, "it is turned off", "" if good else v)
 
 
-CASES = {"update": update, "move": move}
+CASES = {"update": update, "older": older, "move": move}
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for x in ("--image", "--hash-with", "--work"):
         p.add_argument(x, required=True)
     p.add_argument("--packages")
+    p.add_argument("--old")
     p.add_argument("cases", nargs="+", choices=CASES)
     a = p.parse_args()
-    PACKAGES = a.packages
+    PACKAGES, OLD = a.packages, a.old
     t.prepare(a.image, a.hash_with, a.work)
     t.everything(a.cases, CASES)

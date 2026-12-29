@@ -131,6 +131,12 @@ impl Trials {
         write_atomic(&self.dir.join("results.json"), &serde_json::to_vec(r)?)
     }
 
+    /// The next one with its number has not been tested.
+    pub(super) fn forget_machine(&self, id: u32) -> anyhow::Result<()> {
+        let mut r = self.results.lock().unwrap();
+        if r.machines.remove(&id).is_some() { self.save(&r) } else { Ok(()) }
+    }
+
     fn screen(&self, backup: &str) -> PathBuf {
         self.dir.join(format!("{backup}.png"))
     }
@@ -159,6 +165,10 @@ impl Drop for Turn<'_> {
 fn system_in_control(registers: &str) -> bool {
     let words: Vec<&str> = registers.split_whitespace().collect();
     let hex = |s: &str| u64::from_str_radix(s, 16).unwrap_or(0);
+    // On ARM of 32 bits, only a system runs programs. Where its kernel is says nothing: with a lot of memory, firmware is there too.
+    if words.contains(&"usr32") {
+        return true;
+    }
     // On ARM the kernel itself runs in the upper half, and programs in a mode that firmware does not use.
     if let Some(at) = words.iter().find_map(|w| w.strip_prefix("PC=")) {
         return hex(at) >> 63 == 1 || words.iter().any(|w| w.starts_with("EL0"));
@@ -264,6 +274,8 @@ impl Manager {
         if p.every_days.is_some_and(|d| !(1..=365).contains(&d)) {
             return Err(Error::bad("Test restores run every 1 to 365 days"));
         }
+        let _one = self.rules_turn.lock().unwrap();
+        careful::still(&self.trial_policy())?;
         Ok(write_atomic(&self.data.join("trial.json"), &serde_json::to_vec_pretty(&p)?)?)
     }
 
@@ -376,7 +388,7 @@ impl Manager {
         let free = {
             let mut sys = self.sys.lock().unwrap();
             sys.refresh_memory();
-            sys.available_memory()
+            crate::process::memory(&sys).1
         };
         if free < (vm.settings.memory_mib.min(MAX_MEMORY_MIB) << 20) + SPARE_MEMORY {
             return Err(Error::conflict("There is not enough free memory on this node"));
@@ -396,7 +408,8 @@ impl Manager {
         vm.settings.memory_mib = vm.settings.memory_mib.min(MAX_MEMORY_MIB);
         vm.settings.cores = vm.settings.cores.min(MAX_CORES);
         vm.settings.validate().map_err(|e| anyhow::anyhow!(e.message))?;
-        vm.shape = (vm.settings.arch() != Arch::Aarch64).then(Shape::new);
+        let rooted = vm.shape.is_some_and(|s| s.rooted);
+        vm.shape = (!vm.settings.arch().is_arm()).then(|| Shape { rooted, ..Shape::new(vm.ports()) });
         vm.detached.clear();
 
         // Declared before the machine, so that it is deleted after closing it. If we die, the
@@ -432,7 +445,8 @@ impl Manager {
             a.extend(["-action", "reboot=shutdown,shutdown=pause,panic=pause", "-device", "pvpanic-pci"].map(String::from));
             a
         };
-        let mut q = self.launch_helper_with(&self.tools.of(vm.settings.arch()), &dir.0, &reach::machine(&vm, &dir.0, &drives, &self.iso_dir(), code, &accel)?, args).await?;
+        let keys: Vec<_> = drives.iter().enumerate().filter_map(|(i, d)| Some((qemu::key_name(&qemu::disk_name(&vm, i)), d.key.clone()?))).collect();
+        let mut q = self.launch_helper_with(&self.tools.of(vm.settings.arch()), &dir.0, &reach::machine(&vm, &dir.0, &drives, &self.iso_dir(), code, &accel)?, &keys, args).await?;
         let mut witness = Witness { expected: b.meta.config[AT_REST] == true, ..Default::default() };
         #[cfg(test)]
         {
@@ -441,7 +455,7 @@ impl Manager {
         let seen = watch(&mut q, &busy, wait, &mut witness).await;
         let file = reach::screen(&dir.0);
         let shot = q.exec("screendump", Some(json!({ "filename": file.to_string_lossy(), "format": "png" }))).await;
-        let picture = shot.ok().and_then(|_| std::fs::read(&file).ok());
+        let picture = shot.ok().and_then(|_| reach::picture(&file).ok());
         // Nothing of it has to be kept.
         let _ = q.child.kill().await;
         let (outcome, detail) = seen?;
@@ -486,6 +500,7 @@ impl Manager {
 mod tests {
     use super::super::backup::tests::Lab;
     use super::*;
+    #[cfg(target_arch = "x86_64")]
     use crate::agent::fake::{Agent, Mood};
 
     // The smallest thing that looks like an operating system from outside: with its interrupt
@@ -547,11 +562,13 @@ mod tests {
         ".code64",
         options(att_syntax)
     );
+    #[cfg(target_arch = "x86_64")]
     unsafe extern "C" {
         static oxhive_test_system: u8;
         static oxhive_test_system_end: u8;
     }
 
+    #[cfg(target_arch = "x86_64")]
     fn boot_sector(code: &[u8]) -> Vec<u8> {
         let mut s = code.to_vec();
         assert!(s.len() <= 446);
@@ -560,6 +577,7 @@ mod tests {
         s
     }
 
+    #[cfg(target_arch = "x86_64")]
     fn system() -> Vec<u8> {
         // SAFETY: both labels are in the block above, in this order.
         boot_sector(unsafe {
@@ -580,6 +598,7 @@ mod tests {
         lab.newest().await["id"].as_str().unwrap().into()
     }
 
+    #[cfg(target_arch = "x86_64")]
     const SHORT: Patience = Patience { settle: Duration::from_secs(3), idle: Duration::from_secs(8), total: Duration::from_secs(90), services: Duration::from_secs(6) };
 
     /// The temporary ones are gone, at once or as soon as the system lets go of their files.
@@ -600,6 +619,7 @@ mod tests {
     /// It is tried in the data folder, whatever the pool has.
     #[cfg(all(target_arch = "x86_64", unix))]
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs real pools, in OXHIVE_TEST_VOLUMES"]
     async fn a_backup_of_a_volume_starts_too() {
         for (lab, _) in storage::labs().await {
             lab.0.move_disk(100, 0, Some("p".into())).await.unwrap();
@@ -625,6 +645,8 @@ mod tests {
         let arm = |pc: &str, mode: &str| system_in_control(&format!("CPU#0\n PC={pc} X00=0000000000000000 X01=ffff800081a2b3c0\nPSTATE=600000c5 -ZC- {mode}\n"));
         assert!(arm("ffff800080f2c1a4", "EL1h") && arm("0000aaaac1b21c40", "EL0t"), "Linux and one of its programs");
         assert!(!arm("000000013fb21c40", "EL1h") && !arm("0000000000000000", "EL1h"), "firmware");
+        let small = |pc: &str, mode: &str| system_in_control(&format!("CPU#0\nR00=00000000 R01=c1a2b3c4 R02=00000000 R03=00000001\nR12=00000000 R13=be9c1a30 R14=b6f01234 R15={pc}\nPSR=60000010 -ZC- A NS {mode}\n"));
+        assert!(small("b6f0a1c4", "usr32") && !small("fe8a1c40", "svc32"), "a program, and firmware with 3 GiB");
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -668,6 +690,23 @@ mod tests {
         again.delete_backup(Place::First, good.clone()).await.unwrap();
         assert!(again.trial_state(&good).is_null() && again.trial_screen(&good).await.is_err());
         assert_eq!(std::fs::read_dir(lab.1.join("trials")).unwrap().count(), 4, "three pictures and the results");
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_backup_of_an_encrypted_machine_starts_too() {
+        let lab = Lab::new().await;
+        let m = &lab.0;
+        super::super::keys::tests::begin(m).await;
+        m.encrypt_disks(100).await.unwrap();
+        let id = backup_with(&lab, &system()).await;
+        m.try_with(id.clone(), SHORT).await.unwrap();
+        assert_eq!(m.trial_state(&id)["outcome"], "started");
+        only_the_machine(&lab).await;
+        // With its keys closed it says so, and not that the backup is bad.
+        let closed = Lab::open(&lab.1);
+        assert!(closed.try_with(id.clone(), SHORT).await.unwrap_err().message.contains("are closed"));
+        assert_eq!(closed.trial_state(&id)["outcome"], "unfinished");
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -747,6 +786,10 @@ mod tests {
         assert!(lab.0.next_trial().await.unwrap().is_some());
         tested(8, Outcome::Started);
         assert!(lab.0.next_trial().await.unwrap().is_some());
+        // The next one with its number does not come already tested.
+        tested(3, Outcome::Started);
+        lab.0.delete(100).await.unwrap();
+        assert!(lab.0.trials.results.lock().unwrap().machines.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]

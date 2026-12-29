@@ -3,7 +3,7 @@
 use super::Fail::{self, Final};
 use super::net::{Client, Limits, check_url};
 use axum::http::StatusCode;
-use futures_util::future::join_all;
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use std::io::Read;
@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use url::Url;
 
 const MAX: usize = 1 << 20;
-/// How they are usually called. `*` is the name of the image.
-const USUAL: [&str; 10] = ["SHA256SUMS", "*.sha256", "*.sha256sum", "sha256sums.txt", "sha256sum.txt", "SHA256SUM", "CHECKSUM", "*.CHECKSUM", "SHA512SUMS", "*.sha512"];
+/// How they are usually called. `*` is the name of the image. The last two are those of OpenBSD and NetBSD.
+const USUAL: [&str; 15] = ["SHA256SUMS", "SHA256SUMS.txt", "*.sha256", "*.SHA256", "*.SHA256SUM", "*.sha256sum", "sha256sums.txt", "sha256sum.txt", "SHA256SUM", "CHECKSUM", "*.CHECKSUM", "SHA512SUMS", "*.sha512", "SHA256", "SHA512"];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "sum", rename_all = "lowercase")]
@@ -78,17 +78,30 @@ pub async fn read(client: &Client, limits: &Limits, list: &Url, file: &str) -> R
     find(&String::from_utf8_lossy(&text), file).ok_or_else(|| Final(format!("The list of sums does not have one for {file}")))
 }
 
-/// Looks for one where they usually are.
+/// How many are asked for at once. The server of Proxmox takes thirteen, most of them for what it does not have, for an attack, and
+/// then it does not answer at all for a while: nor when the image itself is asked for.
+const AT_ONCE: usize = 3;
+
+/// Looks for one where they usually are, in their order, and for no more once there is one.
 pub async fn beside(client: &Client, limits: &Limits, url: &Url) -> Option<(Url, Sum)> {
     let file = last_part(url);
     let raw = url.path().rsplit('/').next().unwrap_or_default().to_string();
-    let lists = USUAL.iter().filter_map(|n| {
+    let lists: Vec<Url> = USUAL.iter().filter_map(|n| {
         let mut u = url.join(&format!("./{}", n.replace('*', &raw))).ok()?;
         u.set_query(None);
         check_url(u.as_str()).ok()
-    });
-    let work = join_all(lists.map(|u| async { read(client, limits, &u, &file).await.ok().map(|s| (u, s)) }));
-    tokio::time::timeout(std::time::Duration::from_secs(15), work).await.ok()?.into_iter().flatten().next()
+    }).collect();
+    let file = &file;
+    let mut answers = stream::iter(lists).map(|u| async move { read(client, limits, &u, file).await.ok().map(|s| (u, s)) }).buffered(AT_ONCE);
+    let first = async {
+        while let Some(a) = answers.next().await {
+            if a.is_some() {
+                return a;
+            }
+        }
+        None
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(15), first).await.ok()?
 }
 
 /// Reads the whole file again, as it was written. Nothing if it is told to stop.

@@ -11,26 +11,32 @@
 //   find   other words for the search
 //   acts   optional, (N) => what is done there, also from the search: [{ label, find, run }]
 
-import { attempt } from "./lib.js";
+import { attempt, save } from "./lib.js";
 import { can, everywhere } from "./users.js";
 import { rolesPage } from "./access.js";
 import { activityPage } from "./activity.js";
 import { advicePage, adviceSigns, loadAdvice } from "./advice.js";
-import { alertsPage, tell } from "./alerts.js";
+import { alertsPage } from "./alerts.js";
+import { tell } from "./destinations.js";
 import { auditPage } from "./audit.js";
+import { balancePage, balanceSign, loadBalance } from "./balance.js";
 import { backupsPage, copiesPage, editPolicy } from "./backups.js";
 import { clusterPage, modulesPage } from "./cluster.js";
 import { devicesPage } from "./devices.js";
 import { drivesPage, driveSigns, loadDrives } from "./drives.js";
 import { haPage, haSign, loadHa } from "./ha.js";
 import { isosPage } from "./images.js";
+import { loadSetup, setupPage, setupSigns } from "./setup.js";
 import { loadUpdates, updateSigns, updatesPage } from "./updates.js";
+import { upsPage } from "./ups.js";
 import { logsPage } from "./logs.js";
 import { filesPage } from "./files.js";
 import { looksPage } from "./looks.js";
 import { screenPage } from "./machine.js";
 import { containerImagesPage, containerPage, containerSigns } from "./containers.js";
 import { nameOf } from "./machines.js";
+import { mapPage } from "./map.js";
+import { editPage } from "./editor.js";
 import { nodesPage, pair } from "./migrate.js";
 import { crossingSign, loadCrossing, networksPage } from "./networks.js";
 import { certificatePage } from "./certificate.js";
@@ -38,6 +44,9 @@ import { devicesPage as vpnPage } from "./vpn.js";
 import { directoryPage } from "./directory.js";
 import { companyPage } from "./oidc.js";
 import { overviewPage } from "./overview.js";
+import { powerActions } from "./power.js";
+import { loadRequests, requestSigns, requestsPage } from "./requests.js";
+import { scheduledPage } from "./scheduled.js";
 import { sitesPage } from "./sites.js";
 import { addLocation, storagePage } from "./storage.js";
 import { importsPage } from "./templates.js";
@@ -48,15 +57,19 @@ const all = () => everywhere(), admin = () => everywhere("administrator"), may =
 const acts = (what, ...list) => () => (everywhere("administrator", what) ? list : []);
 /** Only about the node that serves this page. */
 const here = (test) => (N) => !N.base && test();
+/** Of two ways to see the same, the entry of the menu leads to the one that was used last. */
+const kept = (path, page) => { save("tab /networks", path); return page; };
 
 export const PAGES = [
   { path: "/", label: "Overview", icon: "list", group: 0, needs: here(anyone), fleet: true, make: () => overviewPage(), find: "home start machines problems" },
+  { path: "/requests", label: "Catalogue", under: "/", needs: here(() => can("operator", "vm-ask") || can("administrator", "vm-approve")), make: requestsPage, load: loadRequests, every: 60, sign: requestSigns, find: "self service request ask approve project machine offer template end longer extend lease" },
+  { path: "/scheduled", label: "Rules", under: "/", needs: () => can("operator", "vm-power"), make: scheduledPage, find: "scheduled rules events reactions when alert tell message schedule calendar hours automatic power on off restart office cron" },
 
-  { path: "/storage", label: "Storage", icon: "disk", group: 1, needs: all, make: storagePage, find: "disks datastore location nfs lvm zfs space",
+  { path: "/storage", label: "Storage", icon: "disk", group: 1, needs: all, make: storagePage, find: "disks datastore location nfs lvm zfs space replicated copies nodes",
     acts: (N) => acts("storage-manage", { label: "Add a storage location…", find: "disk folder nfs", run: () => attempt(addLocation(N)) })() },
   { path: "/drives", label: "Drives", under: "/storage", needs: all, make: drivesPage, sign: driveSigns, load: loadDrives, every: 120, find: "smart nvme ssd hard disk health failing temperature" },
-  { path: "/devices", label: "Devices", under: "/nodes", needs: may("devices-use"), make: devicesPage, find: "usb passthrough stick key printer serial port hardware" },
-  { path: "/networks", label: "Networks", icon: "network", group: 1, needs: all, make: networksPage, sign: crossingSign, load: loadCrossing, every: 60, find: "firewall vlan bridge rules groups switch" },
+  { path: "/networks", label: "Networks", icon: "network", group: 1, needs: all, make: (N) => kept("/networks", networksPage(N)), sign: crossingSign, load: loadCrossing, every: 60, find: "firewall vlan bridge rules groups switch" },
+  { path: "/networks/map", match: /^\/networks\/map(?:\/([^?]*))?(?:\?(.*))?$/, label: "Map", under: "/networks", needs: anyone, fleet: true, make: (N, key, query) => kept("/networks/map", key === "edit" ? editPage(N, key, query) : mapPage(N, key, query)), find: "topology diagram draw edit connect drawing cable card path depends sees" },
   { path: "/isos", label: "Images", tab: "Installation discs", icon: "iso", group: 1, needs: anyone, make: isosPage, find: "iso upload cd dvd" },
   { path: "/containers/images", label: "Container images", under: "/isos", needs: (N) => all() && N.containers.state !== "absent", make: containerImagesPage, find: "docker oci registry volumes" },
   { path: "/containers", match: /^\/containers\/(\d+)$/, label: "Container", under: "/", hidden: true, needs: anyone, make: containerPage, sign: containerSigns },
@@ -70,13 +83,18 @@ export const PAGES = [
   { path: "/backups/signs", match: /^\/backups\/signs\/(\d+)$/, label: "Signs of an attack", under: "/backups", hidden: true, needs: () => can("operator", "vm-backup"), make: (N, id) => looksPage(N, Number(id)) },
   { path: "/availability", label: "Availability", icon: "shield", group: 2, needs: all, make: haPage, sign: (N) => haSign(N), load: loadHa, every: 20, find: "high availability ha failover maintenance protect" },
   { path: "/alerts", label: "Alerts", icon: "alert", group: 2, needs: all, make: alertsPage, find: "notifications mail webhook silence",
-    acts: (N) => acts(undefined, { label: "Send alerts to somebody…", find: "webhook mail email destination", run: () => tell(N) })() },
+    acts: (N) => acts(undefined, { label: "Send alerts to somebody…", find: "webhook mail email destination slack mattermost discord teams telegram ntfy gotify phone chat", run: () => attempt(tell(N)) })() },
 
   { path: "/nodes", label: "Nodes", icon: "node", group: 3, needs: here(all), fleet: true, make: nodesPage, find: "pair servers hosts",
     acts: acts(undefined, { label: "Pair with a node…", find: "add server host", run: () => pair() }) },
   { path: "/advice", label: "Capacity", under: "/nodes", needs: all, make: advicePage, sign: adviceSigns, load: loadAdvice, every: 60, find: "advice forecast waste what if costs" },
+  { path: "/placement", label: "Placement", under: "/nodes", needs: all, make: balancePage, sign: balanceSign, load: loadBalance, every: 60, find: "rules together apart affinity balance move load" },
   { path: "/cluster", label: "Cluster", under: "/nodes", needs: all, make: clusterPage, find: "quorum maintenance leader" },
   { path: "/modules", label: "Services", under: "/nodes", needs: all, make: modulesPage, find: "modules supervisor processes" },
+  { path: "/devices", label: "Devices", under: "/nodes", needs: may("devices-use"), make: devicesPage, find: "usb passthrough stick key printer serial port hardware" },
+  { path: "/setup", label: "How it should be", under: "/nodes", needs: admin, make: setupPage, load: loadSetup, every: 300, sign: setupSigns, find: "drift hardening ssh ntp time dns ksm security configuration system repair",
+    acts: (N) => powerActions(N).map((a) => ({ ...a, find: "reboot shut down power off poweroff host server" })) },
+  { path: "/ups", label: "UPS", under: "/nodes", needs: admin, make: upsPage, find: "battery power cut current nut shutdown apc eaton" },
   { path: "/updates", label: "Updates", under: "/nodes", needs: admin, make: updatesPage, load: loadUpdates, every: 60, sign: updateSigns, find: "version upgrade package return" },
   { path: "/logs", label: "Logs", under: "/nodes", needs: may("logs-view"), make: (N) => logsPage(N), find: "messages errors journal report support" },
   { path: "/logs/of", match: /^\/logs\/([a-z0-9_-]+)$/, label: "Logs", under: "/nodes", hidden: true, needs: may("logs-view"), make: logsPage },

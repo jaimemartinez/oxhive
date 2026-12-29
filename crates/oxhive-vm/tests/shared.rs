@@ -43,7 +43,7 @@ impl Node {
         let token = net_api::load_token(&token_file).unwrap();
         let host: net_api::DynHost = Box::<Simulated>::default();
         let engine = Arc::new(Engine { host, dir: data.join("net"), node: "a".into() });
-        let module = net_api::router(net_api::App { engine, token: token.into(), guard: Arc::new(|_| Ok(())), limits: Limits { owner: 990, ..Limits::default() } });
+        let module = net_api::router(net_api::App { engine, token: token.into(), guard: Arc::new(|_| Ok(())), limits: Limits { owner: 990, ..Limits::default() }, front: std::path::Path::new("/nowhere").into() });
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let module = tokio::spawn(async move { axum::serve(l, module).await.unwrap() });
@@ -131,6 +131,12 @@ impl Node {
         self.task("POST", "/vms", json!({ "id": id, "settings": settings })).await.unwrap();
     }
 
+    /// One that was made beside its original, and that nobody on its networks knows of until this.
+    async fn connect(&self, id: u32) {
+        let (status, v) = self.call("POST", &format!("/vms/{id}/connect"), Value::Null).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{v}");
+    }
+
     /// With the part of its version that `f` changes.
     async fn edit(&self, f: impl FnOnce(&mut Value)) -> Result<(), String> {
         let n = self.net().await;
@@ -214,6 +220,141 @@ async fn nothing_is_shared_until_both_accept_and_no_address_is_given_twice() {
     let key: String = key.iter().map(|b| format!("{b:02x}")).collect();
     let all = a.call("GET", "/networks/shared", Value::Null).await.1.to_string() + &std::fs::read_to_string(a.data.join("shared-networks.json")).unwrap();
     assert!(key.len() == 64 && all.contains("\"key\"") && !all.contains(&key));
+}
+
+#[tokio::test]
+async fn a_group_only_has_cards_that_some_node_has() {
+    let (a, b, _) = two().await;
+    a.machine(100, json!({})).await;
+    b.machine(101, json!({})).await;
+    a.until("the cards of both", |n| (0..2).all(|i| n["members"][i]["cards"][0]["ips"][0].is_string())).await;
+    let (mine, theirs) = (a.cards(&a).await[0].0.clone(), a.cards(&b).await[0].0.clone());
+    let group = |macs: &[&str]| json!([{ "name": "all", "macs": macs }]);
+    let e = a.edit(|c| c["groups"] = group(&[&mine, "52:54:00:00:02:2b"])).await.unwrap_err();
+    assert!(e.contains("Group all has 52:54:00:00:02:2b") && e.contains("make it first"), "{e}");
+    a.edit(|c| c["groups"] = group(&[&mine, &theirs])).await.unwrap();
+    // What is there already does not keep the rest from being changed.
+    b.until("the group arrives", |n| n["definition"]["groups"][0]["name"] == "all").await;
+    b.task("DELETE", "/vms/101", Value::Null).await.unwrap();
+    b.edit(|c| c["dns"] = json!(["192.0.2.53"])).await.unwrap();
+}
+
+/// The groups go by the card, so one with the card of another would be let in wherever that one was.
+#[tokio::test]
+async fn a_machine_made_from_another_has_cards_that_nobody_had() {
+    let (a, _b, _) = two().await;
+    let card = async |id: u32| {
+        for _ in 0..200 {
+            let own = a.net().await["members"].as_array().unwrap().iter().find(|m| m["me"] == true).unwrap()["cards"].clone();
+            let name = a.call("GET", &format!("/vms/{id}"), Value::Null).await.1["settings"]["name"].clone();
+            if let Some(c) = own.as_array().unwrap().iter().find(|c| c["name"] == name) {
+                return c["mac"].as_str().unwrap().to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no card of {id}: {}", a.net().await);
+    };
+    a.machine(100, json!({})).await;
+    let first = card(100).await;
+    a.edit(|c| c["groups"] = json!([{ "name": "db", "macs": [first] }])).await.unwrap();
+    a.task("POST", "/vms/100/clone", json!({ "id": 101, "name": "copy" })).await.unwrap();
+    a.connect(101).await;
+    let copy = card(101).await;
+    assert!(copy != first && !copy.starts_with("52:54:00"), "it does not come from its number: {copy}");
+    // The copy keeps nothing of the first one that would count again with its number.
+    a.task("DELETE", "/vms/100", Value::Null).await.unwrap();
+    a.task("POST", "/vms/101/clone", json!({ "id": 100, "name": "other" })).await.unwrap();
+    a.connect(100).await;
+    let again = card(100).await;
+    assert!(again != first && again != copy, "{again}");
+}
+
+/// A card from before the network was between nodes comes from the number of its machine.
+#[tokio::test]
+async fn a_restored_machine_does_not_bring_the_groups_of_a_number() {
+    let (a, b) = tokio::join!(Node::new(), Node::new());
+    pair(&[&a, &b]);
+    let settings = json!({ "name": "old", "cores": 1, "memory_mib": 64, "networks": [{ "mode": "named", "network": "red" }] });
+    a.task("POST", "/vms", json!({ "id": 100, "settings": settings, "disks": [{ "size_gib": 1 }] })).await.unwrap();
+    a.task("POST", "/networks/shared", json!({ "name": "red", "cidr": "10.9.0.0/24", "members": [b.id()], "shares": 4 })).await.unwrap();
+    a.until("its card", |n| n["members"][0]["cards"][0]["mac"].is_string()).await;
+    let old = a.cards(&a).await[0].0.clone();
+    assert_eq!(old, "52:54:00:00:00:64");
+    a.edit(|c| c["groups"] = json!([{ "name": "db", "macs": [old] }])).await.unwrap();
+    a.task("POST", "/vms/100/backups", Value::Null).await.unwrap();
+    let backup = a.call("GET", "/backups", Value::Null).await.1["items"][0]["id"].as_str().unwrap().to_string();
+    a.task("DELETE", "/vms/100", Value::Null).await.unwrap();
+    a.until("the card is gone", |n| n["members"][0]["cards"] == json!([])).await;
+    a.task("POST", &format!("/backups/{backup}/restore"), json!({})).await.unwrap();
+    a.until("its card again", |n| n["members"][0]["cards"][0]["mac"].is_string()).await;
+    assert_ne!(a.cards(&a).await[0].0, old);
+}
+
+#[tokio::test]
+async fn no_node_knows_of_one_restored_beside_its_original_until_it_is_connected() {
+    let (a, b, _) = two().await;
+    let settings = json!({ "name": "db", "cores": 1, "memory_mib": 64, "networks": [{ "mode": "named", "network": "red" }] });
+    a.task("POST", "/vms", json!({ "id": 100, "settings": settings, "disks": [{ "size_gib": 1 }] })).await.unwrap();
+    b.until("the card of the original", |n| n["members"][0]["cards"][0]["ips"][0].is_string()).await;
+    let original = a.cards(&a).await;
+    let first = original[0].0.clone();
+    a.edit(|c| c["groups"] = json!([{ "name": "db", "macs": [first] }])).await.unwrap();
+    a.task("POST", "/vms/100/backups", Value::Null).await.unwrap();
+    let backup = a.call("GET", "/backups", Value::Null).await.1["items"][0]["id"].as_str().unwrap().to_string();
+    // With its own address and with the one of the original.
+    for (id, new) in [(101, true), (102, false)] {
+        a.task("POST", &format!("/backups/{backup}/restore"), json!({ "id": id, "new_address": new })).await.unwrap();
+    }
+    a.manager.ports_told().await.unwrap();
+    // Longer than what a change takes to get to the other one.
+    for _ in 0..60 {
+        assert_eq!((a.cards(&a).await, b.cards(&a).await), (original.clone(), original.clone()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mac = a.call("GET", "/vms/101", Value::Null).await.1["macs"][0].as_str().unwrap().to_string();
+    assert_ne!(mac, first);
+    let both = json!([{ "name": "db", "macs": [first, mac] }]);
+    for n in [&a, &b] {
+        let e = n.edit(|c| c["groups"] = both.clone()).await.unwrap_err();
+        assert!(e.contains(&format!("Group db has {mac}")), "{e}");
+    }
+
+    a.connect(101).await;
+    let n = b.until("the card of the restored one", |n| n["members"][0]["cards"].as_array().unwrap().len() == 2).await;
+    assert_eq!(n["definition"]["groups"][0]["macs"], json!([first]), "nobody has accepted it");
+    assert!(b.cards(&a).await.iter().any(|c| c.0 == mac));
+    a.edit(|c| c["groups"] = both.clone()).await.unwrap();
+    b.until("it is in the group", |n| n["definition"]["groups"][0]["macs"].as_array().unwrap().len() == 2).await;
+}
+
+/// It takes a minute, because a machine that is on its way may be on neither side for a moment.
+#[tokio::test]
+async fn the_cards_of_a_deleted_machine_leave_the_groups_also_after_being_away() {
+    let (a, mut b, _) = two().await;
+    a.machine(100, json!({})).await;
+    b.machine(101, json!({})).await;
+    a.until("the cards of both", |n| (0..2).all(|i| n["members"][i]["cards"][0]["ips"][0].is_string())).await;
+    let (stays, goes) = (a.cards(&a).await[0].0.clone(), a.cards(&b).await[0].0.clone());
+    a.edit(|c| c["groups"] = json!([{ "name": "db", "macs": [stays, goes] }])).await.unwrap();
+    b.until("the group arrives", |n| n["definition"]["groups"][0]["name"] == "db").await;
+    b.cut();
+    b.task("DELETE", "/vms/101", Value::Null).await.unwrap();
+    b.back().await;
+    let since = std::time::Instant::now();
+    for n in [&a, &b] {
+        while n.net().await["definition"]["groups"][0]["macs"] != json!([stays]) {
+            assert!(since.elapsed() < Duration::from_secs(150), "it is still there: {}", n.net().await);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    assert!(since.elapsed() > Duration::from_secs(50), "it did not wait");
+    // The one of the two that did it wrote it down.
+    let mut said = vec![];
+    for n in [&a, &b] {
+        let v = n.call("GET", "/audit?action=network.share_left_groups", Value::Null).await.1;
+        said.extend(v["items"].as_array().unwrap().iter().map(|e| e["text"].as_str().unwrap().to_string()));
+    }
+    assert_eq!(said, [format!("Oxhive took these cards out of the groups of the network between nodes red, because no machine has them any more: {goes}. The groups: db")]);
 }
 
 #[tokio::test]

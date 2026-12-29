@@ -1,9 +1,11 @@
 // A new machine: what only the person knows is asked, and the rest is chosen from the system and
 // said before accepting. The disc can be uploaded on the way.
 
-import { PROCESSORS, armNotice, discFor, fitTo, guessed, processorOf, readArch } from "./arm.js";
+import { PROCESSORS, discFor, fitTo, guessed, isArm, ownOf, processorNotice, processorOf, processorsOf, readArch } from "./arm.js";
+import { armSystems, newArm } from "./arm-fast.js";
 import { api, attempt, btn, bytes, fail, field, h, openDialog, plural, select } from "./lib.js";
-import { guess, known } from "./discs.js";
+import { guess, known, room } from "./discs.js";
+import { ANDROID, androidDisc, androidHints, armField, readAndroid, shapeField } from "./android.js";
 import { seenFields } from "./guest-tools.js";
 import { adopt, fleet, reached } from "./nodes.js";
 import { networkNames } from "./networks.js";
@@ -34,7 +36,7 @@ const SYSTEMS = {
 const windows = (s) => ["win11", "server", "win10"].includes(s);
 /** A name nobody has, from the disc. */
 function suggest(disc, system, taken) {
-  const base = windows(system) ? { win11: "windows-11", server: "windows-server", win10: "windows-10" }[system] : known(disc)?.replace("almalinux", "alma").replace("archlinux", "arch");
+  const base = system === "android" ? "android" : windows(system) ? { win11: "windows-11", server: "windows-server", win10: "windows-10" }[system] : known(disc)?.replace("almalinux", "alma").replace("archlinux", "arch");
   if (!base) return "";
   for (let i = 1; ; i++) { const name = i === 1 ? base : `${base}-${i}`; if (!taken.has(name)) return name; }
 }
@@ -58,6 +60,7 @@ export const newVm = (at) => attempt((async () => {
   const dialog = openDialog("New machine", body, "Create and start", async (f) => {
     const [kind, ...rest] = f.get("source").split(":"), id = rest.join(":");
     if (kind === "template") { setTimeout(() => attempt(copy(N.vms.find((v) => v.id === Number(id)), true, f.get("name")))); return; }
+    if (kind === "arm") { setTimeout(() => newArm(N, f.get("name"))); return; }
     if (kind === "import") { location.hash = `${N.link}/imports`; return; }
     let iso = kind === "iso" ? id : null;
     if (kind === "upload") {
@@ -69,7 +72,7 @@ export const newVm = (at) => attempt((async () => {
     }
     const list = () => api(`${N.base}/vms`), before = new Set((await list()).map((v) => v.id)), settings = { ...readSettings(f), iso, ...readArch(f) };
     if (read.inside) settings.tags = [...new Set([f.get("project"), ...settings.tags])];
-    await post(`${N.base}/vms`, { settings, disks: [readDisk(f)] });
+    await post(`${N.base}/vms`, { settings, disks: [readDisk(f)], ...(kind === "android" ? { android: readAndroid(f) } : {}) });
     const now = await list(), vm = now.find((v) => !before.has(v.id) && v.settings.name === settings.name);
     if (!vm) return;
     // What they may do on it came with it.
@@ -107,26 +110,29 @@ export const newVm = (at) => attempt((async () => {
     const templates = inside ? [] : N.vms.filter((v) => v.template), taken = new Set(fleet.vms().map((v) => v.settings.name));
     const opt = (v, t) => h("option", { value: v }, t);
     const source = h("select", { name: "source" }, isos.length > 0 && h("optgroup", { label: "Installation discs" }, isos.map((i) => opt(`iso:${i.name}`, i.name))),
+      node.android && h("optgroup", { label: "Ready to use" }, opt("android", "Android (LineageOS)")),
       templates.length > 0 && h("optgroup", { label: "Templates" }, templates.map((v) => opt(`template:${v.id}`, v.settings.name))),
-      h("optgroup", { label: "Something else" }, images && opt("upload", "A disc on this computer…"), images && opt("import", "A disk or machine from another platform…"), opt("none", "Nothing for now")));
+      h("optgroup", { label: "Something else" }, !inside && armSystems(node).length > 0 && opt("arm", "Linux for ARM, made by Oxhive…"), images && opt("upload", "A disc on this computer…"), images && opt("import", "A disk or machine from another platform…"), opt("none", "Nothing for now")));
     const file = h("input", { type: "file", accept: ".iso", hidden: true, onchange: () => { if (file.files[0]) take(file.files[0]); file.value = ""; } });
     const progress = h("span", { class: "grow", role: "status" }, "An ISO file. It can also be dropped here"), pick = btn("Choose…", () => file.click());
     const upload = h("div", { class: "row", hidden: true }, h("span", {}, "File"), h("div", { class: "line" }, pick, progress, file));
     const system = select("System", "system", Object.entries(SYSTEMS).map(([k, s]) => [k, s.label]), "linux");
     system.querySelector("select").required = true;
-    const processor = select("Made for", "arch", Object.entries(PROCESSORS), "x86_64");
+    const processor = select("Made for", "arch", processorsOf(node), ownOf(node));
     const warn = h("div", { class: "hints", role: "status" }), whole = h("p", { class: "muted", hidden: true }), summary = h("span", { class: "muted" });
     const more = h("details", { class: "more" }, h("summary", {}, "More settings ", summary), h("div", { class: "fields inner" },
-      group("Disk", diskFields(N)), group("Startup", startupFields(null, node)), group("Screen", seenFields(null)), networkGroup(nat(N) ? [{ mode: "user" }] : names.length ? [{ mode: "named" }] : [], [], node.bridge_supported, names), autostartGroup(null), group("To find it", tagsField([]))));
+      group("Disk", diskFields(N, 0, true)), group("Startup", startupFields(null, node)), group("Screen", seenFields(null)), networkGroup(nat(N) ? [{ mode: "user" }] : names.length ? [{ mode: "named" }] : [], [], node.bridge_supported, names), autostartGroup(null), group("To find it", tagsField([]))));
     const start = h("label", { class: "check" }, h("input", { type: "checkbox", name: "start", value: "1", checked: true }), h("span", {}, "Start it when it is created"));
-    const project = inside && select("Project", "project", mine.map((p) => [p.tag, p.tag]), mine[0]?.tag), chosenProject = () => mine.find((p) => p.tag === get("project")?.value), room = h("p", { class: "muted" });
-    const own = [project, project && room, processor, system, sizeFields(null, node, 32), warn, more, start].flat().filter(Boolean);
+    const project = inside && select("Project", "project", mine.map((p) => [p.tag, p.tag]), mine[0]?.tag), chosenProject = () => mine.find((p) => p.tag === get("project")?.value), rest = h("p", { class: "muted" });
+    const shape = shapeField(), translator = armField();
+    const own = [project, project && rest, processor, system, shape, sizeFields(null, node, 32), translator, warn, more, start].flat().filter(Boolean);
     const name = field("Name", "name", { maxlength: 63, ...NAME, value: old, autocomplete: "off", oninput: (e) => { typed = Boolean(e.target.value); } });
     body.replaceChildren(...[nodes.length > 1 && nodeField(), h("label", {}, h("span", {}, "Install from"), h("span", { class: "control" }, source)), upload, whole, name, ...own].filter(Boolean));
 
     /** The best values for a system, never more than the node can give. */
     function propose(key) {
-      const s = SYSTEMS[key], put = (k, v) => { const e = get(k); if (e && !e.disabled) e.value = v; };
+      const disc = source.value.startsWith("iso:") ? source.value.slice(4) : source.value === "upload" && sending?.name || "";
+      const s = key === "linux" ? { ...SYSTEMS.linux, memory: room(disc) } : key === "android" ? ANDROID : SYSTEMS[key], put = (k, v) => { const e = get(k); if (e && !e.disabled) e.value = v; };
       const p = chosenProject(), fit = (n, key, by = 1) => { const l = p ? left(p, key) : null; return l === null ? n : Math.max(1, Math.min(n, Math.floor(l / by))); };
       put("cores", fit(Math.min(s.cores, node.cores), "cores"));
       put("memory", fit(Math.min(s.memory, Math.max(1, Math.floor(node.memory_total / 2 ** 31))), "memory_mib", 1024));
@@ -144,7 +150,7 @@ export const newVm = (at) => attempt((async () => {
     /** While the person has to choose, what the disc says. */
     let asked = null;
     /** With `arch` null, the person is asked. Returns whether there is something new to look at. */
-    function runOn(arch, first = "x86_64", disc = {}) {
+    function runOn(arch, first = ownOf(node), disc = {}) {
       const was = get("arch").value, before = asked;
       asked = arch === null ? discFor(disc) : null;
       get("arch").value = arch ?? first;
@@ -169,35 +175,41 @@ export const newVm = (at) => attempt((async () => {
       const mine = sending = sendFile(`${N.base}/isos`, f, (n, all) => { if (mine === sending) progress.textContent = `${mine.name}, ${Math.floor((n / all) * 100)}% of ${bytes(all)}`; });
       progress.textContent = mine.name;
       insert(mine.name);
-      runOn(guessed(mine.name));
+      runOn(guessed(mine.name, node));
       sync();
       try { if (await mine.done && mine === sending) progress.textContent = `${mine.name}, uploaded`; } catch (e) { if (mine === sending) { sending = null; progress.replaceChildren(h("span", { class: "error" }, e.message)); } }
     }
 
     function sync() {
-      const [kind] = source.value.split(":"), other = kind === "template" || kind === "import", v = (k) => get(k)?.value;
+      const [kind] = source.value.split(":"), other = ["template", "import", "arm"].includes(kind), v = (k) => get(k)?.value;
       upload.hidden = kind !== "upload";
       whole.hidden = !other;
-      whole.textContent = kind === "template" ? "It gets the size and the settings of the template. Next, its user and its address can be set." : "Disks and exported machines (OVA, VMDK, VHD, QCOW2) are uploaded in Images, and become machines there.";
+      whole.textContent = kind === "arm" ? "Debian or Ubuntu with programs for ARM and a kernel of the kind of this node: only the programs are translated, and the drives and the network go at full speed. Next, its size and who comes in can be set." : kind === "template" ? "It gets the size and the settings of the template. Next, its user and its address can be set." : "Disks and exported machines (OVA, VMDK, VHD, QCOW2) are uploaded in Images, and become machines there.";
       own.forEach((el) => { el.hidden = other; el.querySelectorAll("input, select, textarea").forEach((x) => { if (other) { x.dataset.was ??= String(x.disabled); x.disabled = true; } else if (x.dataset.was) { x.disabled = x.dataset.was === "true"; delete x.dataset.was; } }); });
       processor.hidden = other || asked === null;
       name.hidden = get("name").disabled = kind === "import";
-      const empty = kind === "none";
+      const empty = kind === "none", android = kind === "android";
+      shape.hidden = translator.hidden = get("shape").disabled = get("translator").disabled = !android;
+      if (android) system.hidden = true;
+      more.querySelectorAll("fieldset").forEach((g) => { if (/^(Startup|Screen)/.test(g.querySelector("legend")?.textContent)) g.hidden = android; });
       if (!other) { start.hidden = get("start").disabled = empty; }
-      dialog.ok.textContent = kind === "template" ? "Continue" : kind === "import" ? "Go to Import" : !empty && get("start").checked ? "Create and start" : "Create";
+      dialog.ok.textContent = kind === "template" || kind === "arm" ? "Continue" : kind === "import" ? "Go to Import" : !empty && get("start").checked ? "Create and start" : "Create";
       if (other) return;
-      const arm = v("arch") === "aarch64";
+      const arm = isArm({ arch: v("arch") });
       fitTo(form, arm);
       const unused = node.memory_total - node.memory_used, free = N.storage.find((l) => (l.name ?? "") === (v("location") ?? ""))?.free, sec = node.security, uefi = v("firmware") === "uefi";
       const lacks = !arm && v("system") === "win11" ? [sec.secure_boot_missing && "Secure Boot", sec.tpm_missing && "a TPM"].filter(Boolean) : [];
       const p = chosenProject(), full = p && [["machines", 1], ["cores", Number(v("cores"))], ["memory_mib", v("memory") * 1024], ["disk_gib", Number(v("size"))]].some(([k, n]) => left(p, k) !== null && n > left(p, k));
-      if (p) room.textContent = `Left in this project: ${leftText(p)}`;
+      if (p) rest.textContent = `Left in this project: ${leftText(p)}`;
       const hints = [
+        ...(android ? androidHints(node, get("translator").checked) : []),
+        kind === "iso" && androidDisc(source.value.slice(4)),
         inside && !N.storage.length && "You have no place for its disk yet: ask an administrator for a storage location, or for the data folder.",
         full && "This does not fit in what is left of the project: make it smaller, or ask an administrator for more.",
         asked !== null && !empty && (asked ? `This disc is for ${asked}: choose the processor of the machine.` : "This disc does not say which processor it is for: choose it."),
-        !v("system") && `${empty ? "" : "The name of this disc does not say which system it has. "}Choose it in System: the disk, the firmware and the screen of the machine depend on it.`,
-        arm && armNotice(node),
+        !android && !v("system") && `${empty ? "" : "The name of this disc does not say which system it has. "}Choose it in System: the disk, the firmware and the screen of the machine depend on it.`,
+        processorNotice(node, v("arch"), nodes),
+        arm && !windows(v("system")) && armSystems(node).length > 0 && "If any Linux for ARM will do, choose “Linux for ARM, made by Oxhive” above: its drives and its network are not translated, and it can compile C and C++ almost as fast as this node.",
         arm && windows(v("system")) && "Windows for ARM cannot be installed yet: its installer has no drivers for the disks and the screen of this machine.",
         lacks.length && `The Windows 11 installer will refuse this machine: this node cannot provide ${lacks.join(" or ")}. More settings says why.`,
         !arm && windows(v("system")) && "When the screen asks to press a key to boot from the disc, press one. Windows has no driver for this network card: when it asks for a network, change the disc for the one with the VirtIO drivers.",
@@ -211,12 +223,21 @@ export const newVm = (at) => attempt((async () => {
       summary.textContent = [uefi ? "UEFI" : "Legacy BIOS", uefi && v("secure_boot") === "on" && "Secure Boot", uefi && v("tpm") === "on" && "TPM", `${v("bus") === "sata" ? "SATA" : "VirtIO"} disk`,
         nets.length ? `network by ${[...new Set(nets)].join(" and ")}` : "no network", v("autostart") ? "starts with the node" : "started by hand"].filter(Boolean).join(", ");
     }
+    let was = "";
     function chosen() {
       const disc = source.value.startsWith("iso:") && isos.find((i) => i.name === source.value.slice(4));
       if (disc) insert(disc.name);
       // It is asked when there is a file with a name.
       else if (source.value === "upload" && !get("system").value) { unknown.remove(); get("system").value = "linux"; propose("linux"); }
-      runOn(disc ? processorOf(disc, node) : source.value === "none" && node.arm ? null : "x86_64", disc ? guessed(disc.name) : undefined, disc || undefined);
+      if (source.value === "android") {
+        // It is not asked, and what is not seen must not stop the form.
+        if (!get("system").value) { unknown.remove(); get("system").value = "linux"; }
+        propose("android");
+        if (!typed) get("name").value = suggest("", "android", taken);
+      }
+      else if (was === "android" && !disc) propose(get("system").value || "linux");
+      was = source.value;
+      runOn(disc ? processorOf(disc, node) : source.value === "none" && node.arm ? null : ownOf(node), disc ? guessed(disc.name, node) : undefined, disc || undefined);
       sync();
     }
     source.addEventListener("change", chosen);
