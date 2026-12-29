@@ -1,0 +1,8 @@
+qemu (1:10.0.16+ds-0+deb13u1+oxhive1) trixie; urgency=medium
+
+  * QEMU 10.0.16 as it was published, in place of the 10.0.13 of the package of Debian 13, whose packaging and patches stay.
+  * With corrections of QEMU that its 10.0 does not have: debian/patches/oxhive.
+  * Only the programs for Intel, AMD and ARM, and the tools for disks.
+
+ -- Oxhive contributors <oxhive@localhost>  Tue, 29 Dec 2026 12:00:00 +0000
+

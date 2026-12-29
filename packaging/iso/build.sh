@@ -4,18 +4,20 @@
 # It changes the system where it runs, so it only does it in a container that is thrown away after.
 #
 #   docker run --rm --privileged -v "$PWD:/src" -w /src debian:13 \
-#       packaging/iso/build.sh --deb target/deb/oxhive_0.1.0_amd64.deb --installer target/release/oxhive-installer --out target/iso --day 20261220T000000Z --home https://example.com/oxhive
+#       packaging/iso/build.sh --deb target/deb/oxhive_0.1.0_amd64.deb --installer target/release/oxhive-installer --qemu target/qemu --out target/iso --day 20261220T000000Z --home https://example.com/oxhive
 #
+# target/qemu is what packaging/qemu/server/build.sh leaves.
 # It leaves the image, its SHA-256 and the list of the packages with their sources (packages.tsv).
-# packaging/iso/sources.sh downloads the sources of that list.
+# packaging/iso/sources.sh gathers the sources of that list.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-deb='' installer='' out='' day='' home=''
+deb='' installer='' qemu='' out='' day='' home=''
 while [ $# -gt 0 ]; do
     [ $# -ge 2 ] || { echo "$1 needs a value" >&2; exit 2; }
     case $1 in
         --deb) deb=$(realpath "$2") ;;
         --installer) installer=$(realpath "$2") ;;
+        --qemu) qemu=$(realpath "$2") ;;
         --out) out=$(realpath -m "$2") ;;
         --day) day=$2 ;;
         # Where our problems are reported, never to Debian.
@@ -24,7 +26,7 @@ while [ $# -gt 0 ]; do
     esac
     shift 2
 done
-[ -f "$deb" ] && [ -x "$installer" ] && [ -n "$out" ] || { echo "--deb, --installer and --out are needed" >&2; exit 2; }
+[ -f "$deb" ] && [ -x "$installer" ] && [ -f "$qemu/SHA256SUMS" ] && [ -n "$out" ] || { echo "--deb, --installer, --qemu and --out are needed" >&2; exit 2; }
 [[ $home =~ ^https://[A-Za-z0-9./_-]+$ ]] || { echo "--home is needed: the address of the project" >&2; exit 2; }
 [[ $day =~ ^20[0-9]{6}T[0-9]{6}Z$ ]] || { echo "--day is needed, such as 20261220T000000Z" >&2; exit 2; }
 [ -e /.dockerenv ] && [ "$(id -u)" = 0 ] && grep -q '^VERSION_CODENAME=trixie$' /etc/os-release || { echo "it only runs as root in a container of Debian 13: see the beginning of this file" >&2; exit 1; }
@@ -64,9 +66,12 @@ Pin-Priority: 500
 EOF
 
 . "$here/checks.sh"
+. "$here/../qemu/server/install.sh"
 work=$(mktemp -d)
-root=$work/root iso=$work/iso id=live-$(cat "$deb" "$installer" /tmp/day.list "$here"/*.py "$here"/build.sh "$here"/checks.sh | sha256sum | cut -c1-12)
-mkdir -p "$iso/$id/pool" "$iso/boot/grub" "$out"
+root=$work/root iso=$work/iso id=live-$(cat "$deb" "$installer" "$qemu/SHA256SUMS" /tmp/day.list "$here"/*.py "$here"/build.sh "$here"/checks.sh "$here"/left-out.cfg | sha256sum | cut -c1-12)
+mkdir -p "$iso/$id" "$iso/boot/grub" "$out"
+# In MB. Whoever makes it larger has to say why, and change it here and in docs/ISO.md.
+most=330
 
 # Only of "main". Whoever adds one here has to look at its licence, and at whether its source can be had.
 packages=(
@@ -77,11 +82,21 @@ packages=(
     iproute2 nftables iputils-ping openssh-server ca-certificates openssl
     kbd console-setup keyboard-configuration whiptail python3 less nano pciutils apparmor
     adduser init-system-helpers debconf debian-archive-keyring ucf gettext-base
-    qemu-system-x86 qemu-utils ovmf swtpm smartmontools
+    qemu-system-x86 qemu-utils ovmf swtpm smartmontools tzdata
+    # To copy a drive that is failing, from the console that repairs a node: it reads first what can be read.
+    gddrescue
+    # Containers, which come off: the page turns them on, and a node installs nothing by itself.
+    runc xz-utils
+    # The fixes of Debian install themselves: updates.conf says which.
+    unattended-upgrades
+    # systemd loads them to use the TPM of the node. Without them it does not open its encrypted disks by itself.
+    libtss2-esys-3.0.2-0t64 libtss2-mu-4.0.1-0t64 libtss2-rc0t64 libtss2-tcti-device0t64
     "${firmware[@]}"
 )
+# From the first package on, dpkg leaves out what the node does without. The list stays in the node.
 mmdebstrap --mode=root --variant=apt --include="$(IFS=,; echo "${packages[*]}")" \
     --aptopt='APT::Install-Recommends "false"' --aptopt='Acquire::Retries "8"' --aptopt='Acquire::Check-Valid-Until "false"' \
+    --dpkgopt="$here/left-out.cfg" \
     trixie "$root" /tmp/day.list
 
 # What was mounted to install is not of the image.
@@ -90,7 +105,8 @@ gone() {
 }
 gone
 # Those options were for building. On a node they would hide that the lists of packages are old.
-rm -f "$root/etc/apt/apt.conf.d/99mmdebstrap"
+rm -f "$root/etc/apt/apt.conf.d/99mmdebstrap" "$root/etc/dpkg/dpkg.cfg.d/99mmdebstrap"
+install -D -m 0644 "$here/left-out.cfg" "$root/etc/dpkg/dpkg.cfg.d/oxhive"
 cp /tmp/firmware.pref "$root/etc/apt/preferences.d/oxhive-firmware"
 
 # systemd-resolved leaves a link to what only exists when it runs.
@@ -100,28 +116,24 @@ cp "$deb" "$root/root/oxhive.deb"
 mount --bind /proc "$root/proc"
 # mmdebstrap deletes the lists when it ends. The same day, with its signatures checked again.
 chroot "$root" apt-get -qq -o Acquire::Retries=8 update
+own_qemu "$qemu"
 chroot "$root" apt-get install -qy --no-install-recommends /root/oxhive.deb
 rm "$root/root/oxhive.deb"
-# The loaders cannot be installed together: each node gets its own one, without a network.
+# Of the package of the letters of the installer, only two files are used.
 mkdir "$root/root/pool"
-# The letters of the installer come the same way: of their package, only two files are used.
-chroot "$root" sh -c 'chmod 755 /root && chown _apt /root/pool && cd /root/pool && apt-get download -q -o Acquire::Retries=8 grub-pc grub-efi-amd64 fonts-inter; e=$?; chmod 700 /root; exit $e'
+chroot "$root" sh -c 'chmod 755 /root && chown _apt /root/pool && cd /root/pool && apt-get download -q -o Acquire::Retries=8 fonts-inter; e=$?; chmod 700 /root; exit $e'
 for p in "$root"/root/pool/*.deb; do
-    # Exactly the one of the signed index, and what it needs is already in the image: a node installs it without a network.
+    # Exactly the one of the signed index.
     f=root/pool/$(basename "$p")
     chroot "$root" apt-cache show "$(dpkg-deb -f "$p" Package)=$(dpkg-deb -f "$p" Version)" | grep -x "SHA256: $(sha256sum "$p" | cut -d' ' -f1)" >/dev/null || fail "$f is not the one of the index"
-    [ "${f##*/fonts-}" = "$f" ] || continue
-    new=$(chroot "$root" apt-get install -s --no-install-recommends "/$f" | grep -c '^Inst ' || true)
-    [ "$new" = 1 ] || fail "$f needs something that is not in the image"
 done
-[ "$(ls "$root/root/pool" | wc -l)" = 3 ] || { echo "a package is missing" >&2; exit 1; }
+[ "$(ls "$root/root/pool" | wc -l)" = 1 ] || { echo "a package is missing" >&2; exit 1; }
 mv "$root"/root/pool/fonts-inter_*.deb "$work/letters.deb"
-mv "$root"/root/pool/*.deb "$iso/$id/pool/"
 rmdir "$root/root/pool"
 
 # ---- What makes it an installer ----
 install -D -m 0755 "$here/install.py" "$root/usr/lib/oxhive-install/install.py"
-install -m 0644 "$here/talk.py" "$here/spanish.py" "$root/usr/lib/oxhive-install/"
+install -m 0644 "$here/repair.py" "$here/talk.py" "$here/spanish.py" "$here/zones.py" "$root/usr/lib/oxhive-install/"
 install -m 0755 "$installer" "$root/usr/lib/oxhive-install/oxhive-installer"
 dpkg-deb -x "$work/letters.deb" "$work/letters"
 for f in regular=Regular strong=SemiBold; do
@@ -157,35 +169,49 @@ WantedBy=multi-user.target
 EOF
 # Drives of others are neither put together nor turned on.
 printf 'global {\n\tevent_activation = 0\n}\nactivation {\n\tauto_activation_volume_list = []\n}\n' >"$root/etc/lvm/lvmlocal.conf"
-printf 'AUTO -all\n' >"$root/etc/mdadm/mdadm.conf"
+# Without a line that begins so, what starts first would get another file, that puts together all that it finds.
+printf 'ARRAY <ignore> UUID=00000000:00000000:00000000:00000000\nAUTO -all\n' >"$root/etc/mdadm/mdadm.conf"
 chroot "$root" systemctl enable -q oxhive-install.service systemd-networkd.service systemd-resolved.service systemd-timesyncd.service
 chroot "$root" systemctl disable -q ssh.service oxhive-screen.service
 
 # ---- What the node is like ----
 mkdir -p "$root/etc/default/grub.d"
 cat >"$root/etc/default/grub.d/oxhive.cfg" <<'EOF'
-# The menu shows our name. The package of the loader reads this too, and there it is the folder of the signed one.
-case "$0" in
-    *grub-mkconfig*) GRUB_DISTRIBUTOR=Oxhive ;;
-    *) GRUB_DISTRIBUTOR=debian ;;
-esac
+# What the kernel gets when it starts, and the seconds that the menu waits. The menu is made by oxhive-mirror, in each drive of the
+# system, after each change of the kernel. If this is what changed: /usr/lib/oxhive/oxhive-mirror start
 GRUB_TIMEOUT=3
 GRUB_CMDLINE_LINUX_DEFAULT=""
 GRUB_CMDLINE_LINUX="console=ttyS0,115200 console=tty0"
-GRUB_DISABLE_OS_PROBER=true
 EOF
-find "${root:?}/etc/apt/sources.list.d" -type f -delete
+find "${root:?}/etc/apt/sources.list.d" -type f ! -name oxhive-qemu.sources -delete
 cat >"$root/etc/apt/sources.list" <<'EOF'
 # What is not free is only the firmware that /etc/apt/preferences.d/oxhive-firmware names.
 deb http://deb.debian.org/debian trixie main non-free-firmware
 deb http://deb.debian.org/debian trixie-updates main non-free-firmware
 deb http://security.debian.org/debian-security trixie-security main non-free-firmware
 EOF
+# The same that the page writes when it is asked to, so that it can be changed there.
+install -D -m 0644 "$here/updates.conf" "$root/etc/apt/apt.conf.d/99oxhive"
+chroot "$root" systemctl enable -q apt-daily.timer apt-daily-upgrade.timer
+# The mirror of the system has its own service, that compares it little by little and says what it finds. These would do it at full
+# speed on a Sunday, and write to a mail that nobody has.
+chroot "$root" systemctl mask -q mdmonitor.service mdmonitor-oneshot.timer mdcheck_start.timer mdcheck_continue.timer
+# Not while this image is installing: what is installed is what is in it.
+for t in apt-daily apt-daily-upgrade; do
+    mkdir -p "$root/etc/systemd/system/$t.timer.d"
+    printf '[Unit]\nConditionKernelCommandLine=!oxhive.install\n' >"$root/etc/systemd/system/$t.timer.d/oxhive.conf"
+done
+# A node answers the network at its page and nothing else. It asks the servers of names, and does not look for names of the local network.
+install -D -m 0644 "$here/names.conf" "$root/etc/systemd/resolved.conf.d/10-oxhive.conf"
+# The packages of NFS bring it, and it would answer everybody. NFS 4 does not use it. docs/STORAGE.md says what to do for NFS 3.
+ln -sfn /dev/null "$root/etc/systemd/system/rpcbind.service"
+ln -sfn /dev/null "$root/etc/systemd/system/rpcbind.socket"
 printf '\\n  \\l\n\n' >"$root/etc/issue"
 cat >"$root/etc/motd" <<'EOF'
 Oxhive. The page of this node is the one to manage it; its address is on the console.
 Based on Debian 13. Debian is a registered trademark of Software in the Public Interest, Inc.
 Oxhive is not affiliated with or endorsed by Debian.
+Without manuals: /etc/dpkg/dpkg.cfg.d/oxhive says what is left out, why, and how to have it.
 EOF
 # Its own name, also after an update of the package that brings the other one.
 chroot "$root" dpkg-divert --quiet --local --rename --divert /etc/os-release.debian --add /etc/os-release
@@ -205,6 +231,11 @@ ln -sfn oxhive "$root/etc/dpkg/origins/default"
 echo installer >"$root/etc/hostname"
 printf '127.0.0.1 localhost installer\n' >"$root/etc/hosts"
 
+# What came before dpkg had the list.
+python3 -B "$here/thin.py" apply "$root"
+kernel=$(cd "$root/boot" && ls -v vmlinuz-* | tail -1)
+version=${kernel#vmlinuz-}
+chroot "$root" depmod "$version"
 chroot "$root" update-initramfs -u -k all
 umount "$root/proc"
 gone
@@ -226,7 +257,7 @@ find "${root:?}/run" "${root:?}/tmp" -mindepth 1 -delete
 row='${Package}\t${Version}\t${Architecture}\t${source:Package}\t${source:Version}\n'
 {
     chroot "$root" dpkg-query -W -f "$row"
-    for p in "$iso/$id"/pool/*.deb "$work/letters.deb"; do dpkg-deb -W --showformat "$row" "$p"; done
+    dpkg-deb -W --showformat "$row" "$work/letters.deb"
 } | LC_ALL=C sort -u >"$work/list"
 { printf 'package\tversion\tarchitecture\tsource\tsource version\n'; cat "$work/list"; } >"$out/packages.tsv"
 # Some have the code of others inside, and their licence asks for that source too.
@@ -235,16 +266,18 @@ cp "$out/packages.tsv" "$iso/packages.tsv"
 mkdir -p "$root/usr/share/doc/oxhive-image"
 {
     printf 'Oxhive, an image that installs a node. Based on Debian 13.\nDebian is a registered trademark of Software in the Public Interest, Inc.\nOxhive is not affiliated with or endorsed by Debian.\n\n'
-    printf 'Not all of it is free software. These packages are firmware, programs that run inside some network and storage\ncards, given by their makers without their source. They are here, unchanged, because without them those cards do\nnot work and the server could not be installed:\n\n'
+    printf 'Not all of it is free software. These packages are firmware, programs that run inside some network and storage\ncards, given by their makers without their source. They are here because without them those cards do not work\nand the server could not be installed. Each file is as its maker gave it; those for sound, wireless and Bluetooth are\nleft out:\n\n'
     chroot "$root" dpkg-query -W -f '  ${Package} ${Version}\n' "${firmware[@]}"
     printf '\nThe licence of every package is in /usr/share/doc/NAME/copyright. packages.tsv has all of them with their source.\n'
 } >"$iso/README.txt"
 cp "$iso/README.txt" "$iso/packages.tsv" "$root/usr/share/doc/oxhive-image/"
 look
 
-kernel=$(cd "$root/boot" && ls -v vmlinuz-* | tail -1)
-cp "$root/boot/$kernel" "$iso/$id/vmlinuz"
-cp "$root/boot/initrd.img-${kernel#vmlinuz-}" "$iso/$id/initrd"
+# Only once: the installer copies them from here to the node.
+mkdir "$iso/$id/boot"
+mv "$root/boot/$kernel" "$root/boot/initrd.img-$version" "$iso/$id/boot/"
+more=$(find "$root/boot" -name 'vmlinuz*' -o -name 'initrd*')
+[ -z "$more" ] || fail "more than one kernel: $more"
 find "$root" -xdev -newermt "@$SOURCE_DATE_EPOCH" -print0 | xargs -0r touch -hd "@$SOURCE_DATE_EPOCH"
 mksquashfs "$root" "$iso/$id/filesystem.squashfs" -noappend -quiet -no-progress -comp zstd -Xcompression-level 19 -b 1M
 look packed
@@ -253,7 +286,7 @@ look packed
 find "$root" -xdev -type f -printf '%i %s\n' | sort -u | awk '{ n += int(($2 + 4095) / 4096) * 4096 } END { printf "%d\n", n }' >"$iso/$id/size"
 
 # ---- Starting ----
-hidden="systemd.mask=oxhive.service systemd.mask=oxhive-machines.service systemd.mask=oxhive-node.service systemd.mask=oxhive-devices.socket systemd.mask=oxhive-shares.service systemd.mask=oxhive-update.service"
+hidden="systemd.mask=oxhive.service systemd.mask=oxhive-keeper.service systemd.mask=oxhive-machines.service systemd.mask=oxhive-mirror.service systemd.mask=oxhive-node.service systemd.mask=oxhive-seal.service systemd.mask=oxhive-devices.socket systemd.mask=oxhive-shares.service systemd.mask=oxhive-trace.socket systemd.mask=oxhive-update.service"
 # Nobody has a password here: a question for one by the serial port could not be answered.
 hidden+=" systemd.mask=serial-getty@ttyS0.service"
 line="boot=live live-media-path=/$id oxhive.install noeject raid=noautodetect $hidden console=ttyS0,115200 console=tty0"
@@ -265,24 +298,32 @@ fi
 set timeout=5
 set default=0
 menuentry "Install Oxhive" {
-    linux /$id/vmlinuz $line
-    initrd /$id/initrd
+    linux /$id/boot/$kernel $line
+    initrd /$id/boot/initrd.img-$version
 }
 menuentry "Install Oxhive (in text)" {
-    linux /$id/vmlinuz $line oxhive.text
-    initrd /$id/initrd
+    linux /$id/boot/$kernel $line oxhive.text
+    initrd /$id/boot/initrd.img-$version
 }
 menuentry "Install Oxhive (in text, by the serial port)" {
-    linux /$id/vmlinuz $line oxhive.serial
-    initrd /$id/initrd
+    linux /$id/boot/$kernel $line oxhive.serial
+    initrd /$id/boot/initrd.img-$version
 }
 menuentry "Install Oxhive (simple graphics, if the screen stays black)" {
-    linux /$id/vmlinuz $line nomodeset
-    initrd /$id/initrd
+    linux /$id/boot/$kernel $line nomodeset
+    initrd /$id/boot/initrd.img-$version
+}
+menuentry "Repair a node that does not start" {
+    linux /$id/boot/$kernel $line oxhive.repair
+    initrd /$id/boot/initrd.img-$version
+}
+menuentry "Repair a node that does not start (by the serial port)" {
+    linux /$id/boot/$kernel $line oxhive.repair oxhive.serial
+    initrd /$id/boot/initrd.img-$version
 }
 EOF
 # The loader starts knowing nothing of where it is: it looks for the folder that only this image has.
-printf 'search --no-floppy --set=root --file /%s/vmlinuz\nset prefix=($root)/boot/grub\nconfigfile $prefix/grub.cfg\n' "$id" >"$work/early.cfg"
+printf 'search --no-floppy --set=root --file /%s/filesystem.squashfs\nset prefix=($root)/boot/grub\nconfigfile $prefix/grub.cfg\n' "$id" >"$work/early.cfg"
 # When it reads the menu it does not know yet the list of commands that it can load: those of the menu go inside.
 grub-mkimage -O i386-pc-eltorito -p /boot/grub -c "$work/early.cfg" -o "$iso/boot/grub/bios.img" \
     biosdisk iso9660 part_gpt part_msdos fat normal configfile linux search search_fs_file test echo ls serial terminal terminfo
@@ -308,9 +349,11 @@ touch -d "@$SOURCE_DATE_EPOCH" "$work/efi.img"
 find "$iso" -print0 | xargs -0 touch -hd "@$SOURCE_DATE_EPOCH"
 # To find what changes, if two computers do not make the same image. The initrd also by its files.
 mkdir "$work/early" "$work/package"
-cp "$iso/$id/initrd" "$root/tmp/initrd"
+cp "$iso/$id/boot/initrd.img-$version" "$root/tmp/initrd"
 chroot "$root" sh -c 'unmkinitramfs /tmp/initrd /tmp/early' && mv "$root/tmp/early" "$work/early/files"
 rm "$root/tmp/initrd"
+found=$(find "$work/early/files" -path '*/etc/mdadm/mdadm.conf')
+[ -n "$found" ] && grep -qx 'AUTO -all' "$found" || { echo "what the image starts first would put together the mirrors of others" >&2; exit 1; }
 touch -d "@$SOURCE_DATE_EPOCH" "$root/tmp"
 mv "$work/efi.img" "$work/package/efi.img"
 "$here/contents.py" "system=$root" "initrd=$work/early" "image=$iso" "outside=$work/package" | sed "s/$id/live/g" >"$out/contents.tsv"
@@ -322,6 +365,9 @@ xorriso -as mkisofs -quiet -r -V OXHIVE_INSTALL -J -joliet-long -iso-level 3 -o 
     -append_partition 2 0xef "$work/efi.img" -appended_part_as_gpt \
     -c /boot/boot.cat -b /boot/grub/bios.img -no-emul-boot -boot-load-size 4 -boot-info-table --grub2-boot-info \
     -eltorito-alt-boot -e '--interval:appended_partition_2:all::' -no-emul-boot "$iso"
+look light
+# For weights.tsv, when the limit changes.
+(cd "$iso/$id" && stat -c "part %s %n" filesystem.squashfs boot/initrd.img-* boot/vmlinuz-*)
 if ! verdict; then
     rm "$out/$name"
     exit 1
