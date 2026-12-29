@@ -1,6 +1,7 @@
 // What a machine is seen and used with, and what its system lacks for it.
 
-import { api, attempt, bytes, field, h, openDialog, pct, run, select } from "./lib.js";
+import { api, attempt, bytes, field, h, openDialog, pct, select } from "./lib.js";
+import { inFront, saveSettings } from "./together.js";
 import { sendFile } from "./upload.js";
 
 const CARDS = [["virtio", "VirtIO, follows the size of the window"], ["standard", "Standard, works with any system"], ["cirrus", "Cirrus, for systems older than 2000"]];
@@ -39,6 +40,8 @@ export function preparedLines(vm) {
 }
 /** What is lost with this system, in one line, and what would give it back. `state` is that of the screen. */
 export function lacks(vm, state) {
+  // Its size is the one with which it was made, and its tools are ours.
+  if (vm.settings.system === "android") return state.tools === false ? ["its buttons, its clipboard and its files are missing: our helper inside does not answer"] : [];
   const win = isWindows(vm), out = [], seen = { card: "standard", tools: false, ...vm.settings.screen };
   if (!seen.tools) out.push("the clipboard is not shared: the machine has no port for it (Hardware, Edit)");
   else if (state.tools === false) out.push(win ? "the clipboard is not shared: the SPICE agent does not answer inside (it is missing or stopped)" : "the clipboard is not shared: spice-vdagent does not answer inside");
@@ -75,7 +78,7 @@ export const toolsDisc = (vm) => attempt((async () => {
       await sending.done;
       name = sending.name;
     }
-    await run(`${vm.url}${live ? "?at=next-start" : ""}`, { method: "PUT", body: { ...(vm.next ?? vm.settings), iso: name } });
+    await saveSettings(vm, { ...inFront(vm, live), iso: name }, { at: live && "next-start" });
   });
 })());
 
