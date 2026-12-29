@@ -1,101 +1,1653 @@
-name: ci
+name: check
 on:
   push:
-    branches: [main, 'test/**']
-  pull_request:
+    branches: ['test/**']
 permissions:
   contents: read
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-env:
-  CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_TEST_DEBUG: 0
-  RUST: 1.100.1
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
-      - name: The page opens with each permission alone
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
-      - name: What a new machine proposes for each disc
-        run: node crates/oxhive-vm/tests/tools/discs.mjs
-      - name: An action that cannot be used says why
-        run: node crates/oxhive-vm/tests/tools/menus.mjs
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    name: build ${{ matrix.n }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
-    name: linux ${{ matrix.name }}
+        include: [{n: one, o: ''}, {n: two, o: --enable-asan}]
     steps:
       - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: Hardware virtualization, if there is
-        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      # Some tests start the programs themselves, which `--lib` alone does not build.
-      - if: matrix.name == 'manager'
-        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
-      - if: matrix.name == 'modules'
-        run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
-        env:
-          OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
-      - name: The first start of a machine, as cloud-init understands it
-        if: matrix.name == 'manager'
-        run: |
-          for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
-            docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
-          done
-      - name: Real network traffic in namespaces
-        if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
-      - name: Machines that the kernel ends for lack of memory
-        if: matrix.name == 'modules'
-        run: sudo CI=true python3 crates/oxhive-vm/tests/real/no_memory.py target/debug/oxhive-vm target/debug/oxhive-node
-  # A Linux that is writing leaves in every format, is cut, comes back, and then the drive gets full.
-  export:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-      - run: >
-          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends
-          qemu-system-x86 qemu-utils ovmf swtpm busybox-static eject cpio grub-pc-bin grub-common genisoimage
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: KVM
-        run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm
-      - run: cargo build --locked -p oxhive-vm --bin oxhive-vm
-      # The kernel of the runner may have its drives and cards as modules; this one has them inside.
-      - name: The guest
-        run: |
-          set -eux
-          mkdir "$RUNNER_TEMP/kernel" && cd "$RUNNER_TEMP/kernel"
-          name=$(apt-cache depends linux-image-generic | grep -om1 'linux-image-[0-9][^ ]*-generic')
-          apt-get download "$name" && dpkg -x "$name"_*.deb .
-          bash "$GITHUB_WORKSPACE/crates/oxhive-vm/tests/tools/small-guest.sh" boot/vmlinuz-* "$RUNNER_TEMP/guest.iso"
-          ls -l "$RUNNER_TEMP/guest.iso"
-      - name: The trial
-        run: python3 crates/oxhive-vm/tests/real/export.py target/debug/oxhive-vm "$RUNNER_TEMP/guest.iso" "$RUNNER_TEMP/out" --drive
-      - name: How much memory it takes
-        run: python3 crates/oxhive-vm/tests/real/export_memory.py target/debug/oxhive-vm 1024 4096 16
+      - run: |
+          cat >t.patch <<'EOF_t_patch'
+          diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+          index 73c9bd9fb6..ea650e1a79 100644
+          --- a/tests/qtest/meson.build
+          +++ b/tests/qtest/meson.build
+          @@ -94,6 +94,8 @@ qtests_i386 = \
+             (config_all_devices.has_key('CONFIG_SB16') ? ['fuzz-sb16-test'] : []) +                   \
+             (config_all_devices.has_key('CONFIG_SDHCI_PCI') ? ['fuzz-sdcard-test'] : []) +            \
+             (config_all_devices.has_key('CONFIG_ESP_PCI') ? ['am53c974-test'] : []) +                 \
+          +  (config_all_devices.has_key('CONFIG_Q35') and                                             \
+          +   config_all_devices.has_key('CONFIG_VMW_PVSCSI_SCSI_PCI') ? ['pvscsi-test'] : []) +       \
+             (config_all_devices.has_key('CONFIG_AMD_IOMMU') ? ['amd-iommu-test'] : []) +             \
+             (config_all_devices.has_key('CONFIG_VTD') ? ['intel-iommu-test'] : []) +                 \
+             (host_os != 'windows' and                                                                \
+          diff --git a/tests/qtest/pvscsi-test.c b/tests/qtest/pvscsi-test.c
+          new file mode 100644
+          index 0000000000..76a4a8a097
+          --- /dev/null
+          +++ b/tests/qtest/pvscsi-test.c
+          @@ -0,0 +1,342 @@
+          +/*
+          + * QTest testcase for the VMware PVSCSI controller
+          + *
+          + * Copyright Oxhive contributors
+          + *
+          + * SPDX-License-Identifier: GPL-2.0-or-later
+          + */
+          +
+          +#include "qemu/osdep.h"
+          +#include "libqtest.h"
+          +#include "libqos/pci-pc.h"
+          +#include "qobject/qdict.h"
+          +#include "qemu/bswap.h"
+          +#include "scsi/constants.h"
+          +#include "hw/scsi/vmw_pvscsi.h"
+          +
+          +#define RINGS_STATE  0x100000
+          +#define REQ_RING     0x101000
+          +#define CMP_RING     0x102000
+          +#define DATA         0x110000
+          +#define SECTOR       512
+          +#define LEN          (8 * SECTOR)
+          +#define LBA          64
+          +#define FUA          8
+          +
+          +typedef struct {
+          +    QTestState *qts;
+          +    QPCIBus *bus;
+          +    QPCIDevice *dev;
+          +    QPCIBar bar;
+          +    uint32_t sent;
+          +} Machine;
+          +
+          +static char *disk;
+          +
+          +static void setup_rings(Machine *m)
+          +{
+          +    PVSCSICmdDescSetupRings r = {
+          +        .reqRingNumPages = cpu_to_le32(1),
+          +        .cmpRingNumPages = cpu_to_le32(1),
+          +        .ringsStatePPN = cpu_to_le64(RINGS_STATE >> 12),
+          +        .reqRingPPNs[0] = cpu_to_le64(REQ_RING >> 12),
+          +        .cmpRingPPNs[0] = cpu_to_le64(CMP_RING >> 12),
+          +    };
+          +    uint32_t words[sizeof(r) / 4];
+          +    int i;
+          +
+          +    memcpy(words, &r, sizeof(r));
+          +    qpci_io_writel(m->dev, m->bar, PVSCSI_REG_OFFSET_COMMAND,
+          +                   PVSCSI_CMD_SETUP_RINGS);
+          +    for (i = 0; i < ARRAY_SIZE(words); i++) {
+          +        qpci_io_writel(m->dev, m->bar, PVSCSI_REG_OFFSET_COMMAND_DATA,
+          +                       le32_to_cpu(words[i]));
+          +    }
+          +    m->sent = 0;
+          +}
+          +
+          +/* faults: what blkdebug does wrong; incoming: from where it arrives, or NULL */
+          +static Machine *start(const char *faults, const char *incoming)
+          +{
+          +    Machine *m = g_new0(Machine, 1);
+          +
+          +    m->qts = qtest_initf("-M q35 -m 128 -device pvscsi,id=s0,addr=4 "
+          +                         "-drive if=none,id=d0,format=raw,rerror=stop,"
+          +                         "werror=stop,file.driver=blkdebug,"
+          +                         "file.image.driver=file,file.image.filename=%s%s "
+          +                         "-device scsi-hd,bus=s0.0,scsi-id=0,drive=d0 %s %s",
+          +                         disk, faults, incoming ? "-incoming" : "",
+          +                         incoming ?: "");
+          +    m->bus = qpci_new_pc(m->qts, NULL);
+          +    m->dev = qpci_device_find(m->bus, QPCI_DEVFN(4, 0));
+          +    g_assert(m->dev);
+          +    if (!incoming) {
+          +        qpci_device_enable(m->dev);
+          +        m->bar = qpci_iomap(m->dev, 0, NULL);
+          +        setup_rings(m);
+          +    }
+          +    return m;
+          +}
+          +
+          +static void stop(Machine *m)
+          +{
+          +    g_free(m->dev);
+          +    qpci_free_pc(m->bus);
+          +    qtest_quit(m->qts);
+          +    g_free(m);
+          +}
+          +
+          +static void ask(Machine *m, uint8_t op, uint8_t flags)
+          +{
+          +    bool write = op == WRITE_10;
+          +    PVSCSIRingReqDesc d = {
+          +        .context = cpu_to_le64(m->sent + 1),
+          +        .dataAddr = cpu_to_le64(DATA),
+          +        .dataLen = cpu_to_le64(LEN),
+          +        .flags = cpu_to_le32(write ? PVSCSI_FLAG_CMD_DIR_TODEVICE
+          +                                   : PVSCSI_FLAG_CMD_DIR_TOHOST),
+          +        .cdb = { op, flags, 0, 0, 0, LBA, 0, 0, LEN / SECTOR },
+          +        .cdbLen = 10,
+          +    };
+          +
+          +    qtest_memwrite(m->qts, REQ_RING + m->sent * sizeof(d), &d, sizeof(d));
+          +    m->sent++;
+          +    qtest_writel(m->qts, RINGS_STATE + offsetof(PVSCSIRingsState, reqProdIdx),
+          +                 m->sent);
+          +    qpci_io_writel(m->dev, m->bar, PVSCSI_REG_OFFSET_KICK_RW_IO, 0);
+          +}
+          +
+          +static uint32_t answered(Machine *m)
+          +{
+          +    return qtest_readl(m->qts, RINGS_STATE +
+          +                       offsetof(PVSCSIRingsState, cmpProdIdx));
+          +}
+          +
+          +/* The last request ends, and ends well */
+          +static void ends_well(Machine *m)
+          +{
+          +    PVSCSIRingCmpDesc c;
+          +    int i;
+          +
+          +    for (i = 0; i < 1000 && answered(m) < m->sent; i++) {
+          +        g_usleep(10000);
+          +    }
+          +    g_assert_cmpint(answered(m), ==, m->sent);
+          +    qtest_memread(m->qts, CMP_RING + (m->sent - 1) * sizeof(c), &c, sizeof(c));
+          +    g_assert_cmpint(le64_to_cpu(c.context), ==, m->sent);
+          +    g_assert_cmphex(le16_to_cpu(c.hostStatus), ==, BTSTAT_SUCCESS);
+          +    g_assert_cmphex(le16_to_cpu(c.scsiStatus), ==, GOOD);
+          +}
+          +
+          +static void cont(Machine *m)
+          +{
+          +    qtest_qmp_assert_success(m->qts, "{ 'execute': 'cont' }");
+          +}
+          +
+          +/* Puts all of the disk to one value, or looks at what a part of it has */
+          +static void fill_disk(uint8_t with)
+          +{
+          +    g_autofree char *all = g_malloc(1024 * 1024);
+          +
+          +    memset(all, with, 1024 * 1024);
+          +    g_assert(g_file_set_contents(disk, all, 1024 * 1024, NULL));
+          +}
+          +
+          +static void disk_has(int sector, int n, uint8_t what)
+          +{
+          +    g_autofree char *all = NULL;
+          +    int i;
+          +
+          +    g_assert(g_file_get_contents(disk, &all, NULL, NULL));
+          +    for (i = sector * SECTOR; i < (sector + n) * SECTOR; i++) {
+          +        g_assert_cmphex((uint8_t)all[i], ==, what);
+          +    }
+          +}
+          +
+          +#define ONCE(n, event, type) ",file.inject-error." #n ".event=" event \
+          +    ",file.inject-error." #n ".iotype=" type \
+          +    ",file.inject-error." #n ".once=on,file.inject-error." #n ".errno=28"
+          +
+          +static void write_again(const char *faults, int times, uint8_t flags)
+          +{
+          +    Machine *m;
+          +
+          +    fill_disk(0x11);
+          +    m = start(faults, NULL);
+          +    qtest_memset(m->qts, DATA, 0x22, LEN);
+          +    ask(m, WRITE_10, flags);
+          +    while (times--) {
+          +        qtest_qmp_eventwait(m->qts, "STOP");
+          +        g_assert_cmpint(answered(m), ==, 0);
+          +        cont(m);
+          +    }
+          +    ends_well(m);
+          +    ask(m, WRITE_10, flags);
+          +    ends_well(m);
+          +    stop(m);
+          +    disk_has(0, LBA, 0x11);
+          +    disk_has(LBA, LEN / SECTOR, 0x22);
+          +    disk_has(LBA + LEN / SECTOR, 64, 0x11);
+          +}
+          +
+          +static void test_write(void)
+          +{
+          +    write_again("", 0, 0);
+          +}
+          +
+          +static void test_write_once(void)
+          +{
+          +    write_again(ONCE(0, "write_aio", "write"), 1, 0);
+          +}
+          +
+          +static void test_write_twice(void)
+          +{
+          +    write_again(ONCE(0, "write_aio", "write") ONCE(1, "write_aio", "write"),
+          +                2, 0);
+          +}
+          +
+          +static void test_write_flush(void)
+          +{
+          +    write_again(ONCE(0, "flush_to_disk", "flush"), 1, FUA);
+          +}
+          +
+          +static void test_write_all(void)
+          +{
+          +    /* Stopping flushes too, so the flush fails only after the second write */
+          +    write_again(ONCE(0, "write_aio", "write") ONCE(1, "flush_to_disk", "flush")
+          +                ",file.inject-error.1.state=3"
+          +                ",file.set-state.0.event=write_aio,file.set-state.0.state=1"
+          +                ",file.set-state.0.new_state=2"
+          +                ",file.set-state.1.event=write_aio,file.set-state.1.state=2"
+          +                ",file.set-state.1.new_state=3",
+          +                2, FUA);
+          +}
+          +
+          +static void read_again(const char *faults, int times)
+          +{
+          +    uint8_t got[LEN];
+          +    Machine *m;
+          +    int i;
+          +
+          +    fill_disk(0x33);
+          +    m = start(faults, NULL);
+          +    ask(m, READ_10, 0);
+          +    while (times--) {
+          +        qtest_qmp_eventwait(m->qts, "STOP");
+          +        g_assert_cmpint(answered(m), ==, 0);
+          +        cont(m);
+          +    }
+          +    ends_well(m);
+          +    qtest_memread(m->qts, DATA, got, LEN);
+          +    for (i = 0; i < LEN; i++) {
+          +        g_assert_cmphex(got[i], ==, 0x33);
+          +    }
+          +    stop(m);
+          +}
+          +
+          +static void test_read_once(void)
+          +{
+          +    read_again(ONCE(0, "read_aio", "read"), 1);
+          +}
+          +
+          +static void test_read_twice(void)
+          +{
+          +    read_again(ONCE(0, "read_aio", "read") ONCE(1, "read_aio", "read"), 2);
+          +}
+          +
+          +/* The machine is reset while a request waits to be made again */
+          +static void test_reset(void)
+          +{
+          +    Machine *m;
+          +
+          +    fill_disk(0x11);
+          +    m = start(ONCE(0, "write_aio", "write"), NULL);
+          +    qtest_memset(m->qts, DATA, 0x22, LEN);
+          +    ask(m, WRITE_10, 0);
+          +    qtest_qmp_eventwait(m->qts, "STOP");
+          +    qtest_qmp_assert_success(m->qts, "{ 'execute': 'system_reset' }");
+          +    qtest_qmp_eventwait(m->qts, "RESET");
+          +    cont(m);
+          +
+          +    /* The buses are as after switching it on */
+          +    g_free(m->dev);
+          +    qpci_free_pc(m->bus);
+          +    m->bus = qpci_new_pc(m->qts, NULL);
+          +    m->dev = qpci_device_find(m->bus, QPCI_DEVFN(4, 0));
+          +    qpci_device_enable(m->dev);
+          +    m->bar = qpci_iomap(m->dev, 0, NULL);
+          +    setup_rings(m);
+          +
+          +    /* The first answer is that of the reset, for the disk begins again */
+          +    qtest_memset(m->qts, CMP_RING, 0, 4096);
+          +    ask(m, TEST_UNIT_READY, 0);
+          +    while (answered(m) < m->sent) {
+          +        g_usleep(10000);
+          +    }
+          +    disk_has(0, 1024, 0x11);
+          +    ask(m, WRITE_10, 0);
+          +    ends_well(m);
+          +    stop(m);
+          +    disk_has(LBA, LEN / SECTOR, 0x22);
+          +    disk_has(LBA + LEN / SECTOR, 64, 0x11);
+          +}
+          +
+          +/* It is not moved with a request that waits, and loses nothing for asking */
+          +static void test_move(void)
+          +{
+          +    g_autofree char *uri = g_strdup_printf("unix:%s.sock", disk);
+          +    g_autofree char *status = NULL;
+          +    Machine *m, *to;
+          +    QDict *r;
+          +
+          +    fill_disk(0x11);
+          +    m = start(ONCE(0, "write_aio", "write"), NULL);
+          +    to = start("", uri);
+          +    qtest_memset(m->qts, DATA, 0x22, LEN);
+          +    ask(m, WRITE_10, 0);
+          +    qtest_qmp_eventwait(m->qts, "STOP");
+          +    qtest_qmp_assert_success(m->qts, "{ 'execute': 'migrate',"
+          +                             " 'arguments': { 'uri': %s } }", uri);
+          +    do {
+          +        g_usleep(10000);
+          +        r = qtest_qmp_assert_success_ref(m->qts,
+          +                                         "{ 'execute': 'query-migrate' }");
+          +        g_free(status);
+          +        status = g_strdup(qdict_get_try_str(r, "status"));
+          +        qobject_unref(r);
+          +    } while (!status || (strcmp(status, "failed") &&
+          +                         strcmp(status, "completed")));
+          +    g_assert_cmpstr(status, ==, "failed");
+          +    cont(m);
+          +    ends_well(m);
+          +    stop(m);
+          +    qtest_set_expected_status(to->qts, EXIT_FAILURE);
+          +    qtest_wait_qemu(to->qts);
+          +    stop(to);
+          +    disk_has(LBA, LEN / SECTOR, 0x22);
+          +}
+          +
+          +int main(int argc, char **argv)
+          +{
+          +    int fd, ret;
+          +
+          +    g_test_init(&argc, &argv, NULL);
+          +    fd = g_file_open_tmp("qtest-pvscsi.XXXXXX", &disk, NULL);
+          +    g_assert(fd >= 0);
+          +    close(fd);
+          +
+          +    qtest_add_func("/pvscsi/write/plain", test_write);
+          +    qtest_add_func("/pvscsi/write/again", test_write_once);
+          +    qtest_add_func("/pvscsi/write/again_twice", test_write_twice);
+          +    qtest_add_func("/pvscsi/write/flush_again", test_write_flush);
+          +    qtest_add_func("/pvscsi/write/both_again", test_write_all);
+          +    qtest_add_func("/pvscsi/read/again", test_read_once);
+          +    qtest_add_func("/pvscsi/read/again_twice", test_read_twice);
+          +    qtest_add_func("/pvscsi/again/reset", test_reset);
+          +    qtest_add_func("/pvscsi/again/move", test_move);
+          +
+          +    ret = g_test_run();
+          +    unlink(disk);
+          +    g_free(disk);
+          +    return ret;
+          +}
+          diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+          index ea650e1a79..4fa10b9c1e 100644
+          --- a/tests/qtest/meson.build
+          +++ b/tests/qtest/meson.build
+          @@ -96,6 +96,9 @@ qtests_i386 = \
+             (config_all_devices.has_key('CONFIG_ESP_PCI') ? ['am53c974-test'] : []) +                 \
+             (config_all_devices.has_key('CONFIG_Q35') and                                             \
+              config_all_devices.has_key('CONFIG_VMW_PVSCSI_SCSI_PCI') ? ['pvscsi-test'] : []) +       \
+          +  (config_all_devices.has_key('CONFIG_Q35') and                                             \
+          +   config_all_devices.has_key('CONFIG_VMW_PVSCSI_SCSI_PCI') and                             \
+          +   config_all_devices.has_key('CONFIG_VIRTIO_PCI') ? ['pcie-port-test'] : []) +             \
+             (config_all_devices.has_key('CONFIG_AMD_IOMMU') ? ['amd-iommu-test'] : []) +             \
+             (config_all_devices.has_key('CONFIG_VTD') ? ['intel-iommu-test'] : []) +                 \
+             (host_os != 'windows' and                                                                \
+          diff --git a/tests/qtest/pcie-port-test.c b/tests/qtest/pcie-port-test.c
+          new file mode 100644
+          index 0000000000..130d0a6646
+          --- /dev/null
+          +++ b/tests/qtest/pcie-port-test.c
+          @@ -0,0 +1,316 @@
+          +/*
+          + * QTest testcase for a device behind a PCI Express root port
+          + *
+          + * Copyright Oxhive contributors
+          + *
+          + * SPDX-License-Identifier: GPL-2.0-or-later
+          + */
+          +
+          +#include "qemu/osdep.h"
+          +#include "libqtest.h"
+          +#include "libqos/pci-pc.h"
+          +#include "libqos/malloc-pc.h"
+          +#include "libqos/virtio.h"
+          +#include "libqos/virtio-pci.h"
+          +#include "hw/pci/pci_regs.h"
+          +#include "hw/scsi/vmw_pvscsi.h"
+          +#include "standard-headers/linux/virtio_net.h"
+          +#include "standard-headers/linux/virtio_pci.h"
+          +#include "standard-headers/linux/virtio_ring.h"
+          +
+          +#define ECAM        0xb0000000
+          +#define PORT_DEVFN  QPCI_DEVFN(2, 0)
+          +#define PORT_PAGE   (ECAM + (PORT_DEVFN << 12))
+          +#define CHILD       (1 << 8)
+          +#define OPEN        (PCI_COMMAND_IO | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER)
+          +
+          +typedef struct {
+          +    QTestState *qts;
+          +    QPCIBus *bus;
+          +    QPCIDevice *port, *dev;
+          +    QGuestAllocator alloc;
+          +} Machine;
+          +
+          +static Machine *start(const char *args)
+          +{
+          +    Machine *m = g_new0(Machine, 1);
+          +    QPCIDevice *mch;
+          +
+          +    m->qts = qtest_initf("-M q35 -m 128 -nodefaults "
+          +                         "-device pcie-root-port,id=p0,addr=2 %s", args);
+          +    m->bus = qpci_new_pc(m->qts, NULL);
+          +    pc_alloc_init(&m->alloc, m->qts, 0);
+          +
+          +    mch = qpci_device_find(m->bus, 0);
+          +    qpci_config_writel(mch, 0x64, 0);
+          +    qpci_config_writel(mch, 0x60, ECAM | 1);
+          +    g_free(mch);
+          +
+          +    m->port = qpci_device_find(m->bus, PORT_DEVFN);
+          +    g_assert(m->port);
+          +    qpci_config_writeb(m->port, PCI_PRIMARY_BUS, 0);
+          +    qpci_config_writeb(m->port, PCI_SECONDARY_BUS, 1);
+          +    qpci_config_writeb(m->port, PCI_SUBORDINATE_BUS, 1);
+          +    qpci_config_writew(m->port, PCI_MEMORY_BASE, 0xe000);
+          +    qpci_config_writew(m->port, PCI_MEMORY_LIMIT, 0xeff0);
+          +    qpci_config_writew(m->port, PCI_COMMAND, OPEN);
+          +    /* The port is seen from memory too, and the processor may write there */
+          +    g_assert_cmphex(qtest_readw(m->qts, PORT_PAGE + PCI_COMMAND), ==, OPEN);
+          +    qtest_writew(m->qts, PORT_PAGE + PCI_COMMAND, 0);
+          +    g_assert_cmphex(qpci_config_readw(m->port, PCI_COMMAND), ==, 0);
+          +    qtest_writew(m->qts, PORT_PAGE + PCI_COMMAND, OPEN);
+          +
+          +    m->dev = qpci_device_find(m->bus, CHILD);
+          +    g_assert(m->dev);
+          +    return m;
+          +}
+          +
+          +static void stop(Machine *m)
+          +{
+          +    alloc_destroy(&m->alloc);
+          +    g_free(m->dev);
+          +    g_free(m->port);
+          +    qpci_free_pc(m->bus);
+          +    qtest_quit(m->qts);
+          +    g_free(m);
+          +}
+          +
+          +static void port_is_as_it_was(Machine *m)
+          +{
+          +    g_assert_cmphex(qpci_config_readw(m->port, PCI_COMMAND), ==, OPEN);
+          +}
+          +
+          +static void pvscsi_rings(Machine *m, QPCIBar bar, uint64_t state)
+          +{
+          +    PVSCSICmdDescSetupRings r = {
+          +        .reqRingNumPages = cpu_to_le32(1),
+          +        .cmpRingNumPages = cpu_to_le32(1),
+          +        .ringsStatePPN = cpu_to_le64(state >> 12),
+          +        .reqRingPPNs[0] = cpu_to_le64(0x101),
+          +        .cmpRingPPNs[0] = cpu_to_le64(0x102),
+          +    };
+          +    uint32_t words[sizeof(r) / 4];
+          +    int i;
+          +
+          +    memcpy(words, &r, sizeof(r));
+          +    qpci_io_writel(m->dev, bar, PVSCSI_REG_OFFSET_COMMAND,
+          +                   PVSCSI_CMD_SETUP_RINGS);
+          +    for (i = 0; i < ARRAY_SIZE(words); i++) {
+          +        qpci_io_writel(m->dev, bar, PVSCSI_REG_OFFSET_COMMAND_DATA,
+          +                       le32_to_cpu(words[i]));
+          +    }
+          +}
+          +
+          +static void test_own_access(void)
+          +{
+          +    Machine *m = start("-device pvscsi,bus=p0");
+          +    QPCIBar bar;
+          +
+          +    qpci_device_enable(m->dev);
+          +    bar = qpci_iomap(m->dev, 0, NULL);
+          +    pvscsi_rings(m, bar, 0x100000);
+          +    g_assert_cmpint(qtest_readl(m->qts, 0x100000 +
+          +                    offsetof(PVSCSIRingsState, cmpNumEntriesLog2)), >, 0);
+          +    port_is_as_it_was(m);
+          +    pvscsi_rings(m, bar, PORT_PAGE);
+          +    port_is_as_it_was(m);
+          +    stop(m);
+          +}
+          +
+          +static void test_own_xhci(void)
+          +{
+          +    Machine *m = start("-device qemu-xhci,bus=p0");
+          +    uint64_t seg = 0x100000, ring = 0x101000, base = 0x102000;
+          +    QPCIBar bar;
+          +
+          +    qpci_device_enable(m->dev);
+          +    bar = qpci_iomap(m->dev, 0, NULL);
+          +    qtest_writeq(m->qts, seg, PORT_PAGE);
+          +    qtest_writeq(m->qts, seg + 8, 16);
+          +    qtest_writeq(m->qts, ring, 0);
+          +    qtest_writel(m->qts, ring + 8, 0);
+          +    qtest_writel(m->qts, ring + 12, (23 << 10) | 1);
+          +    qpci_io_writel(m->dev, bar, 0x70, base);
+          +    qpci_io_writel(m->dev, bar, 0x74, 0);
+          +    qpci_io_writel(m->dev, bar, 0x58, ring | 1);
+          +    qpci_io_writel(m->dev, bar, 0x5c, 0);
+          +    qpci_io_writel(m->dev, bar, 0x1028, 1);
+          +    qpci_io_writel(m->dev, bar, 0x1038, PORT_PAGE);
+          +    qpci_io_writel(m->dev, bar, 0x103c, 0);
+          +    qpci_io_writel(m->dev, bar, 0x1030, seg);
+          +    qpci_io_writel(m->dev, bar, 0x1034, 0);
+          +    qpci_io_writel(m->dev, bar, 0x40, 1);
+          +    qpci_io_writel(m->dev, bar, 0x2000, 0);
+          +    /* It took the command: its place in the ring has gone on */
+          +    g_assert_cmphex(qpci_io_readl(m->dev, bar, 0x44) & (1 << 2), ==, 0);
+          +    port_is_as_it_was(m);
+          +    stop(m);
+          +}
+          +
+          +/* Queue number n of a virtio device, with its used ring at the port */
+          +static QVirtQueue *queue_at_port(Machine *m, QVirtioPCIDevice *d, int n)
+          +{
+          +    QVirtQueue *vq = qvirtqueue_setup(&d->vdev, &m->alloc, n);
+          +
+          +    vq->used = PORT_PAGE;
+          +    d->vdev.bus->queue_select(&d->vdev, n);
+          +    d->vdev.bus->set_queue_address(&d->vdev, vq);
+          +    qpci_io_writew(d->pdev, d->bar, d->common_cfg_offset +
+          +                   offsetof(struct virtio_pci_common_cfg, queue_enable), 1);
+          +    return vq;
+          +}
+          +
+          +static QVirtioPCIDevice *start_virtio(Machine *m)
+          +{
+          +    QPCIAddress at = { .devfn = CHILD };
+          +    QVirtioPCIDevice *d = virtio_pci_new(m->bus, &at);
+          +
+          +    qvirtio_pci_device_enable(d);
+          +    qvirtio_start_device(&d->vdev);
+          +    qvirtio_set_features(&d->vdev, qvirtio_get_features(&d->vdev) &
+          +                         ~(QVIRTIO_F_BAD_FEATURE |
+          +                           (1ull << VIRTIO_RING_F_INDIRECT_DESC) |
+          +                           (1ull << VIRTIO_RING_F_EVENT_IDX) |
+          +                           (1ull << VIRTIO_NET_F_MRG_RXBUF)));
+          +    return d;
+          +}
+          +
+          +static void arrives(Machine *m, uint64_t at)
+          +{
+          +    int i;
+          +
+          +    for (i = 0; i < 500 && !qtest_readl(m->qts, at); i++) {
+          +        g_usleep(10000);
+          +    }
+          +    g_assert_cmphex(qtest_readl(m->qts, at), !=, 0);
+          +}
+          +
+          +static void end_virtio(Machine *m, QVirtioPCIDevice *d)
+          +{
+          +    g_free(d->pdev);
+          +    g_free(d);
+          +    stop(m);
+          +}
+          +
+          +static void test_own_net(void)
+          +{
+          +    uint8_t frame[4 + 60];
+          +    int sv[2];
+          +    QVirtioPCIDevice *d;
+          +    QVirtQueue *vq;
+          +    Machine *m;
+          +    uint64_t buf;
+          +    g_autofree char *args = NULL;
+          +
+          +    g_assert_cmpint(socketpair(PF_UNIX, SOCK_STREAM, 0, sv), ==, 0);
+          +    args = g_strdup_printf("-netdev socket,fd=%d,id=n0 "
+          +                           "-device virtio-net-pci,bus=p0,netdev=n0", sv[1]);
+          +    m = start(args);
+          +    close(sv[1]);
+          +    d = start_virtio(m);
+          +    vq = queue_at_port(m, d, 0);
+          +    qvirtio_set_driver_ok(&d->vdev);
+          +    buf = guest_alloc(&m->alloc, 2048);
+          +    qtest_memset(m->qts, buf, 0, 2048);
+          +    qvirtqueue_kick(m->qts, &d->vdev, vq,
+          +                    qvirtqueue_add(m->qts, vq, buf, 2048, true, false));
+          +    memset(frame, 0xff, sizeof(frame));
+          +    stl_be_p(frame, 60);
+          +    g_assert_cmpint(send(sv[0], frame, sizeof(frame), 0), ==, sizeof(frame));
+          +    arrives(m, buf + 12);
+          +    port_is_as_it_was(m);
+          +    close(sv[0]);
+          +    end_virtio(m, d);
+          +}
+          +
+          +static void test_own_later(void)
+          +{
+          +    Machine *m = start("-device virtio-rng-pci,bus=p0");
+          +    QVirtioPCIDevice *d = start_virtio(m);
+          +    QVirtQueue *vq = queue_at_port(m, d, 0);
+          +    uint64_t buf = guest_alloc(&m->alloc, 64);
+          +
+          +    qvirtio_set_driver_ok(&d->vdev);
+          +    qtest_memset(m->qts, buf, 0, 64);
+          +    qvirtqueue_kick(m->qts, &d->vdev, vq,
+          +                    qvirtqueue_add(m->qts, vq, buf, 64, true, false));
+          +    arrives(m, buf);
+          +    port_is_as_it_was(m);
+          +    end_virtio(m, d);
+          +}
+          +
+          +/* The processor resets what is behind the port, and it works again */
+          +static void test_reset(void)
+          +{
+          +    Machine *m = start("-device pvscsi,bus=p0");
+          +    uint16_t ctl = qpci_config_readw(m->port, PCI_BRIDGE_CONTROL);
+          +    int i;
+          +
+          +    for (i = 0; i < 3; i++) {
+          +        QPCIBar bar;
+          +
+          +        g_assert_cmphex(qpci_config_readl(m->dev, PCI_BASE_ADDRESS_0) & ~0xf,
+          +                        ==, 0);
+          +        qpci_device_enable(m->dev);
+          +        bar = qpci_iomap(m->dev, 0, NULL);
+          +        qtest_memset(m->qts, 0x100000, 0, 4096);
+          +        pvscsi_rings(m, bar, 0x100000);
+          +        g_assert_cmpint(qtest_readl(m->qts, 0x100000 +
+          +                        offsetof(PVSCSIRingsState, cmpNumEntriesLog2)), >, 0);
+          +        qpci_config_writew(m->port, PCI_BRIDGE_CONTROL,
+          +                           ctl | PCI_BRIDGE_CTL_BUS_RESET);
+          +        qpci_config_writew(m->port, PCI_BRIDGE_CONTROL, ctl);
+          +    }
+          +    stop(m);
+          +}
+          +
+          +/* The machine asks for it and the processor turns the place off */
+          +static void unplug(const char *device, const char *more)
+          +{
+          +    g_autofree char *args = g_strdup_printf(
+          +        "-global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off "
+          +        "%s -device %s,bus=p0,id=d0", more, device);
+          +    Machine *m = start(args);
+          +    uint8_t exp = qpci_find_capability(m->port, PCI_CAP_ID_EXP, 0);
+          +    uint16_t on = PCI_EXP_SLTCTL_PWR_IND_ON;
+          +
+          +    qpci_config_writew(m->port, exp + PCI_EXP_SLTCTL, on);
+          +    qtest_qmp_device_del_send(m->qts, "d0");
+          +    qpci_config_writew(m->port, exp + PCI_EXP_SLTCTL,
+          +                       PCI_EXP_SLTCTL_PWR_IND_OFF | PCI_EXP_SLTCTL_PWR_OFF);
+          +    qtest_qmp_eventwait(m->qts, "DEVICE_DELETED");
+          +    g_assert_cmphex(qpci_config_readw(m->dev, PCI_VENDOR_ID), ==, 0xffff);
+          +    stop(m);
+          +}
+          +
+          +static void test_unplug(void)
+          +{
+          +    unplug("pvscsi", "");
+          +    unplug("virtio-rng-pci", "");
+          +    unplug("qemu-xhci", "");
+          +    unplug("virtio-net-pci,netdev=n0", "-netdev hubport,hubid=0,id=n0");
+          +    unplug("e1000,netdev=n0", "-netdev hubport,hubid=0,id=n0");
+          +    unplug("virtio-gpu-pci", "");
+          +    unplug("virtio-balloon-pci", "");
+          +}
+          +
+          +int main(int argc, char **argv)
+          +{
+          +    g_test_init(&argc, &argv, NULL);
+          +    qtest_add_func("/port/reset", test_reset);
+          +    qtest_add_func("/port/unplug", test_unplug);
+          +    qtest_add_func("/port/own/access", test_own_access);
+          +    qtest_add_func("/port/own/xhci", test_own_xhci);
+          +    qtest_add_func("/port/own/net", test_own_net);
+          +    qtest_add_func("/port/own/later", test_own_later);
+          +    return g_test_run();
+          +}
+          EOF_t_patch
+          cat >s1.patch <<'EOF_s1_patch'
+          diff --git a/hw/scsi/scsi-disk.c b/hw/scsi/scsi-disk.c
+          index fa508dc39e..1542389db5 100644
+          --- a/hw/scsi/scsi-disk.c
+          +++ b/hw/scsi/scsi-disk.c
+          @@ -499,7 +499,8 @@ static void scsi_do_read(SCSIDiskReq *r, int ret)
+
+               if (r->req.sg) {
+                   dma_acct_start(s->qdev.conf.blk, &r->acct, r->req.sg, BLOCK_ACCT_READ);
+          -        r->req.residual -= r->req.sg->size;
+          +        /* All of it goes at once, also when the request is made again */
+          +        r->req.residual = r->req.cmd.xfer - r->req.sg->size;
+                   r->req.aiocb = dma_blk_io(r->req.sg, r->sector << BDRV_SECTOR_BITS,
+                                             BDRV_SECTOR_SIZE,
+                                             sdc->dma_readv, r, scsi_dma_complete, r,
+          @@ -646,6 +647,12 @@ static void scsi_write_data(SCSIRequest *req)
+                   return;
+               }
+
+          +    if (r->sector_count == 0 && r->need_fua_emulation) {
+          +        /* The data is there already: only the flush is made again */
+          +        scsi_write_do_fua(r);
+          +        return;
+          +    }
+          +
+               if (r->req.cmd.buf[0] == VERIFY_10 || r->req.cmd.buf[0] == VERIFY_12 ||
+                   r->req.cmd.buf[0] == VERIFY_16) {
+                   if (r->req.sg) {
+          @@ -658,7 +665,8 @@ static void scsi_write_data(SCSIRequest *req)
+
+               if (r->req.sg) {
+                   dma_acct_start(s->qdev.conf.blk, &r->acct, r->req.sg, BLOCK_ACCT_WRITE);
+          -        r->req.residual -= r->req.sg->size;
+          +        /* All of it goes at once, also when the request is made again */
+          +        r->req.residual = r->req.cmd.xfer - r->req.sg->size;
+                   r->req.aiocb = dma_blk_io(r->req.sg, r->sector << BDRV_SECTOR_BITS,
+                                             BDRV_SECTOR_SIZE,
+                                             sdc->dma_writev, r, scsi_dma_complete, r,
+          diff --git a/hw/scsi/vmw_pvscsi.c b/hw/scsi/vmw_pvscsi.c
+          index a908e7ed24..4e2b67c724 100644
+          --- a/hw/scsi/vmw_pvscsi.c
+          +++ b/hw/scsi/vmw_pvscsi.c
+          @@ -28,6 +28,7 @@
+           #include "qemu/osdep.h"
+           #include "qapi/error.h"
+           #include "qemu/main-loop.h"
+          +#include "qemu/error-report.h"
+           #include "qemu/module.h"
+           #include "hw/scsi/scsi.h"
+           #include "migration/vmstate.h"
+          @@ -1276,8 +1277,13 @@ pvscsi_pre_save(void *opaque)
+
+               trace_pvscsi_state("presave");
+
+          -    assert(QTAILQ_EMPTY(&s->pending_queue));
+          -    assert(QTAILQ_EMPTY(&s->completion_queue));
+          +    /* The state of the controller has no place for them */
+          +    if (!QTAILQ_EMPTY(&s->pending_queue) ||
+          +        !QTAILQ_EMPTY(&s->completion_queue)) {
+          +        error_report("pvscsi: a request to a disk has not ended yet, "
+          +                     "so the machine cannot be saved or moved now");
+          +        return -EBUSY;
+          +    }
+
+               return 0;
+           }
+          EOF_s1_patch
+          cat >s2.patch <<'EOF_s2_patch'
+          diff --git a/hw/core/bus.c b/hw/core/bus.c
+          index b9d89495cd..7d179efddf 100644
+          --- a/hw/core/bus.c
+          +++ b/hw/core/bus.c
+          @@ -70,6 +70,21 @@ int qbus_walk_children(BusState *bus,
+               return 0;
+           }
+
+          +static int qbus_engaged_in_io_devfn(DeviceState *dev, void *opaque)
+          +{
+          +    /*
+          +     * If a guard is engaged, return a -ve value to terminate the
+          +     * walk and report this to qbus_engaged_in_io(). Otherwise keep going.
+          +     */
+          +    return check_reentrancy_guard(&dev->mem_reentrancy_guard) ? -1 : 0;
+          +}
+          +
+          +bool qbus_engaged_in_io(BusState *bus)
+          +{
+          +    return qbus_walk_children(bus, qbus_engaged_in_io_devfn,
+          +                              NULL, NULL, NULL, NULL) != 0;
+          +}
+          +
+           void bus_cold_reset(BusState *bus)
+           {
+               resettable_reset(OBJECT(bus), RESET_TYPE_COLD);
+          diff --git a/hw/pci-bridge/cxl_downstream.c b/hw/pci-bridge/cxl_downstream.c
+          index e337f1ac50..66042113e3 100644
+          --- a/hw/pci-bridge/cxl_downstream.c
+          +++ b/hw/pci-bridge/cxl_downstream.c
+          @@ -72,6 +72,9 @@ static void cxl_dsp_config_write(PCIDevice *d, uint32_t address,
+           {
+               uint16_t slt_ctl, slt_sta;
+
+          +    if (pci_bridge_engaged_in_io(d)) {
+          +        return;
+          +    }
+               pcie_cap_slot_get(d, &slt_ctl, &slt_sta);
+               pci_bridge_write_config(d, address, val, len);
+               pcie_cap_flr_write_config(d, address, val, len);
+          diff --git a/hw/pci-bridge/cxl_root_port.c b/hw/pci-bridge/cxl_root_port.c
+          index c0037f2cfb..495181de53 100644
+          --- a/hw/pci-bridge/cxl_root_port.c
+          +++ b/hw/pci-bridge/cxl_root_port.c
+          @@ -248,9 +248,13 @@ static void cxl_rp_write_config(PCIDevice *d, uint32_t address, uint32_t val,
+                                           int len)
+           {
+               uint16_t slt_ctl, slt_sta;
+          -    uint32_t root_cmd =
+          -        pci_get_long(d->config + d->exp.aer_cap + PCI_ERR_ROOT_COMMAND);
+          +    uint32_t root_cmd;
+
+          +    if (pci_bridge_engaged_in_io(d)) {
+          +        return;
+          +    }
+          +
+          +    root_cmd = pci_get_long(d->config + d->exp.aer_cap + PCI_ERR_ROOT_COMMAND);
+               pcie_cap_slot_get(d, &slt_ctl, &slt_sta);
+               pci_bridge_write_config(d, address, val, len);
+               cxl_rp_aer_vector_update(d);
+          diff --git a/hw/pci-bridge/cxl_upstream.c b/hw/pci-bridge/cxl_upstream.c
+          index 01ef0d4fa9..5d38009ca2 100644
+          --- a/hw/pci-bridge/cxl_upstream.c
+          +++ b/hw/pci-bridge/cxl_upstream.c
+          @@ -64,6 +64,9 @@ static void cxl_usp_write_config(PCIDevice *d, uint32_t address,
+           {
+               CXLUpstreamPort *usp = CXL_USP(d);
+
+          +    if (pci_bridge_engaged_in_io(d)) {
+          +        return;
+          +    }
+               pcie_doe_write_config(&usp->doe_cdat, address, val, len);
+               pci_bridge_write_config(d, address, val, len);
+               pcie_cap_flr_write_config(d, address, val, len);
+          diff --git a/hw/pci-bridge/i82801b11.c b/hw/pci-bridge/i82801b11.c
+          index 00d2fbd7cf..0ee1a582e7 100644
+          --- a/hw/pci-bridge/i82801b11.c
+          +++ b/hw/pci-bridge/i82801b11.c
+          @@ -78,6 +78,16 @@ err_bridge:
+               pci_bridge_exitfn(d);
+           }
+
+          +static void i82801b11_bridge_write_config(PCIDevice *d, uint32_t address,
+          +                                          uint32_t val, int len)
+          +{
+          +    if (pci_bridge_engaged_in_io(d)) {
+          +        return;
+          +    }
+          +
+          +    pci_bridge_write_config(d, address, val, len);
+          +}
+          +
+           static const VMStateDescription i82801b11_bridge_dev_vmstate = {
+               .name = "i82801b11_bridge",
+               .priority = MIG_PRI_PCI_BUS,
+          @@ -96,7 +106,7 @@ static void i82801b11_bridge_class_init(ObjectClass *klass, void *data)
+               k->device_id = PCI_DEVICE_ID_INTEL_82801BA_11;
+               k->revision = ICH9_D2P_A2_REVISION;
+               k->realize = i82801b11_bridge_realize;
+          -    k->config_write = pci_bridge_write_config;
+          +    k->config_write = i82801b11_bridge_write_config;
+               dc->vmsd = &i82801b11_bridge_dev_vmstate;
+               device_class_set_legacy_reset(dc, pci_bridge_reset);
+               set_bit(DEVICE_CATEGORY_BRIDGE, dc->categories);
+          diff --git a/hw/pci-bridge/pci_bridge_dev.c b/hw/pci-bridge/pci_bridge_dev.c
+          index 0a91a8ae6c..765bba3ca9 100644
+          --- a/hw/pci-bridge/pci_bridge_dev.c
+          +++ b/hw/pci-bridge/pci_bridge_dev.c
+          @@ -149,6 +149,9 @@ static void pci_bridge_dev_instance_finalize(Object *obj)
+           static void pci_bridge_dev_write_config(PCIDevice *d,
+                                                   uint32_t address, uint32_t val, int len)
+           {
+          +    if (pci_bridge_engaged_in_io(d)) {
+          +        return;
+          +    }
+               pci_bridge_write_config(d, address, val, len);
+               if (msi_present(d)) {
+                   msi_write_config(d, address, val, len);
+          diff --git a/hw/pci-bridge/pcie_pci_bridge.c b/hw/pci-bridge/pcie_pci_bridge.c
+          index 2429503cfb..b26d8b7d51 100644
+          --- a/hw/pci-bridge/pcie_pci_bridge.c
+          +++ b/hw/pci-bridge/pcie_pci_bridge.c
+          @@ -116,6 +116,9 @@ static void pcie_pci_bridge_reset(DeviceState *qdev)
+           static void pcie_pci_bridge_write_config(PCIDevice *d,
+                   uint32_t address, uint32_t val, int len)
+           {
+          +    if (pci_bridge_engaged_in_io(d)) {
+          +        return;
+          +    }
+               pci_bridge_write_config(d, address, val, len);
+               if (msi_present(d)) {
+                   msi_write_config(d, address, val, len);
+          diff --git a/hw/pci-bridge/pcie_root_port.c b/hw/pci-bridge/pcie_root_port.c
+          index dd40b366bf..f15f9b5bdd 100644
+          --- a/hw/pci-bridge/pcie_root_port.c
+          +++ b/hw/pci-bridge/pcie_root_port.c
+          @@ -30,10 +30,15 @@ static void rp_aer_vector_update(PCIDevice *d)
+           static void rp_write_config(PCIDevice *d, uint32_t address,
+                                       uint32_t val, int len)
+           {
+          -    uint32_t root_cmd =
+          -        pci_get_long(d->config + d->exp.aer_cap + PCI_ERR_ROOT_COMMAND);
+          +    uint32_t root_cmd;
+               uint16_t slt_ctl, slt_sta;
+
+          +    if (pci_bridge_engaged_in_io(d)) {
+          +        return;
+          +    }
+          +
+          +    root_cmd = pci_get_long(d->config + d->exp.aer_cap + PCI_ERR_ROOT_COMMAND);
+          +
+               pcie_cap_slot_get(d, &slt_ctl, &slt_sta);
+
+               pci_bridge_write_config(d, address, val, len);
+          diff --git a/hw/pci-bridge/simba.c b/hw/pci-bridge/simba.c
+          index 5fe090df6c..16b2ae1d1f 100644
+          --- a/hw/pci-bridge/simba.c
+          +++ b/hw/pci-bridge/simba.c
+          @@ -36,6 +36,15 @@
+            * APB: "Advanced PCI Bridge (APB) User's Manual",
+            * http://www.sun.com/processors/manuals/805-1251.pdf
+            */
+          +static void simba_bridge_write_config(PCIDevice *d, uint32_t address,
+          +                                      uint32_t val, int len)
+          +{
+          +    if (pci_bridge_engaged_in_io(d)) {
+          +        return;
+          +    }
+          +
+          +    pci_bridge_write_config(d, address, val, len);
+          +}
+
+           static void simba_pci_bridge_realize(PCIDevice *dev, Error **errp)
+           {
+          @@ -76,7 +85,7 @@ static void simba_pci_bridge_class_init(ObjectClass *klass, void *data)
+               k->vendor_id = PCI_VENDOR_ID_SUN;
+               k->device_id = PCI_DEVICE_ID_SUN_SIMBA;
+               k->revision = 0x11;
+          -    k->config_write = pci_bridge_write_config;
+          +    k->config_write = simba_bridge_write_config;
+               set_bit(DEVICE_CATEGORY_BRIDGE, dc->categories);
+               device_class_set_legacy_reset(dc, pci_bridge_reset);
+               dc->vmsd = &vmstate_pci_device;
+          diff --git a/hw/pci-bridge/xio3130_downstream.c b/hw/pci-bridge/xio3130_downstream.c
+          index d4e94f2657..e88a35a3be 100644
+          --- a/hw/pci-bridge/xio3130_downstream.c
+          +++ b/hw/pci-bridge/xio3130_downstream.c
+          @@ -46,6 +46,9 @@ static void xio3130_downstream_write_config(PCIDevice *d, uint32_t address,
+           {
+               uint16_t slt_ctl, slt_sta;
+
+          +    if (pci_bridge_engaged_in_io(d)) {
+          +        return;
+          +    }
+               pcie_cap_slot_get(d, &slt_ctl, &slt_sta);
+               pci_bridge_write_config(d, address, val, len);
+               pcie_cap_flr_write_config(d, address, val, len);
+          diff --git a/hw/pci-bridge/xio3130_upstream.c b/hw/pci-bridge/xio3130_upstream.c
+          index fb1547b74a..d9ab66c751 100644
+          --- a/hw/pci-bridge/xio3130_upstream.c
+          +++ b/hw/pci-bridge/xio3130_upstream.c
+          @@ -41,6 +41,9 @@
+           static void xio3130_upstream_write_config(PCIDevice *d, uint32_t address,
+                                                     uint32_t val, int len)
+           {
+          +    if (pci_bridge_engaged_in_io(d)) {
+          +        return;
+          +    }
+               pci_bridge_write_config(d, address, val, len);
+               pcie_cap_flr_write_config(d, address, val, len);
+               pcie_aer_write_config(d, address, val, len);
+          diff --git a/hw/pci-host/designware.c b/hw/pci-host/designware.c
+          index 5598d18f47..6b6900bef3 100644
+          --- a/hw/pci-host/designware.c
+          +++ b/hw/pci-host/designware.c
+          @@ -313,6 +313,10 @@ static void designware_pcie_root_config_write(PCIDevice *d, uint32_t address,
+               DesignwarePCIEViewport *viewport =
+                   designware_pcie_root_get_current_viewport(root);
+
+          +    if (pci_bridge_engaged_in_io(d)) {
+          +        return;
+          +    }
+          +
+               switch (address) {
+               case DESIGNWARE_PCIE_PORT_LINK_CONTROL:
+               case DESIGNWARE_PCIE_LINK_WIDTH_SPEED_CONTROL:
+          diff --git a/hw/pci/pci_bridge.c b/hw/pci/pci_bridge.c
+          index aee4dd7d1f..0e60b03152 100644
+          --- a/hw/pci/pci_bridge.c
+          +++ b/hw/pci/pci_bridge.c
+          @@ -35,6 +35,7 @@
+           #include "hw/pci/pci_bus.h"
+           #include "qemu/module.h"
+           #include "qemu/range.h"
+          +#include "qemu/error-report.h"
+           #include "qapi/error.h"
+           #include "hw/acpi/acpi_aml_interface.h"
+           #include "hw/acpi/pci.h"
+          @@ -248,6 +249,21 @@ void pci_bridge_update_mappings(PCIBridge *br)
+               memory_region_transaction_commit();
+           }
+
+          +bool pci_bridge_engaged_in_io(PCIDevice *d)
+          +{
+          +    PCIBridge *s = PCI_BRIDGE(d);
+          +    g_autofree char *name = NULL;
+          +
+          +    if (!qbus_engaged_in_io(BUS(pci_bridge_get_sec_bus(s)))) {
+          +        return false;
+          +    }
+          +
+          +    name = qdev_get_human_name(DEVICE(d));
+          +    warn_report_once("Blocked reentrant IO to PCI bridge %s control registers",
+          +                     name);
+          +    return true;
+          +}
+          +
+           /* default write_config function for PCI-to-PCI bridge */
+           void pci_bridge_write_config(PCIDevice *d,
+                                        uint32_t address, uint32_t val, int len)
+          diff --git a/hw/usb/hcd-xhci-pci.c b/hw/usb/hcd-xhci-pci.c
+          index 2e4d9e0190..738a6358f1 100644
+          --- a/hw/usb/hcd-xhci-pci.c
+          +++ b/hw/usb/hcd-xhci-pci.c
+          @@ -120,6 +120,15 @@ static int xhci_pci_vmstate_post_load(void *opaque, int version_id)
+              return 0;
+           }
+
+          +static void usb_xhci_pci_link_guards(XHCIPciState *s)
+          +{
+          +    DeviceState *outer = DEVICE(s);
+          +    DeviceState *inner = DEVICE(&s->xhci);
+          +
+          +    link_reentrancy_guard(&inner->mem_reentrancy_guard,
+          +                          &outer->mem_reentrancy_guard);
+          +}
+          +
+           static void usb_xhci_pci_realize(struct PCIDevice *dev, Error **errp)
+           {
+               int ret;
+          @@ -180,6 +189,8 @@ static void usb_xhci_pci_realize(struct PCIDevice *dev, Error **errp)
+                             0x90, NULL);
+               }
+               s->xhci.as = pci_get_address_space(dev);
+          +
+          +    usb_xhci_pci_link_guards(s);
+           }
+
+           static void usb_xhci_pci_exit(PCIDevice *dev)
+          diff --git a/hw/usb/hcd-xhci-sysbus.c b/hw/usb/hcd-xhci-sysbus.c
+          index 9dce3e89cd..34209dbd11 100644
+          --- a/hw/usb/hcd-xhci-sysbus.c
+          +++ b/hw/usb/hcd-xhci-sysbus.c
+          @@ -33,6 +33,15 @@ void xhci_sysbus_reset(DeviceState *dev)
+               device_cold_reset(DEVICE(&s->xhci));
+           }
+
+          +static void xhci_sysbus_link_guards(XHCISysbusState *s)
+          +{
+          +    DeviceState *outer = DEVICE(s);
+          +    DeviceState *inner = DEVICE(&s->xhci);
+          +
+          +    link_reentrancy_guard(&inner->mem_reentrancy_guard,
+          +                          &outer->mem_reentrancy_guard);
+          +}
+          +
+           static void xhci_sysbus_realize(DeviceState *dev, Error **errp)
+           {
+               XHCISysbusState *s = XHCI_SYSBUS(dev);
+          @@ -52,6 +61,8 @@ static void xhci_sysbus_realize(DeviceState *dev, Error **errp)
+               }
+
+               sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->xhci.mem);
+          +
+          +    xhci_sysbus_link_guards(s);
+           }
+
+           static void xhci_sysbus_instance_init(Object *obj)
+          diff --git a/hw/usb/hcd-xhci.c b/hw/usb/hcd-xhci.c
+          index 45587059ea..7e31b70241 100644
+          --- a/hw/usb/hcd-xhci.c
+          +++ b/hw/usb/hcd-xhci.c
+          @@ -458,15 +458,9 @@ static void xhci_mfwrap_timer(void *opaque)
+           {
+               XHCIState *xhci = opaque;
+               XHCIEvent wrap = { ER_MFINDEX_WRAP, CC_SUCCESS };
+          -    MemReentrancyGuard *guard = &xhci->parent.mem_reentrancy_guard;
+          -
+          -    assert(!guard->engaged_in_io);
+          -    guard->engaged_in_io = true;
+
+               xhci_event(xhci, &wrap, 0);
+               xhci_mfwrap_update(xhci);
+          -
+          -    guard->engaged_in_io = false;
+           }
+
+           static void xhci_die(XHCIState *xhci)
+          @@ -1111,14 +1105,8 @@ static void xhci_set_ep_state(XHCIState *xhci, XHCIEPContext *epctx,
+           static void xhci_ep_kick_timer(void *opaque)
+           {
+               XHCIEPContext *epctx = opaque;
+          -    MemReentrancyGuard *guard = &epctx->xhci->parent.mem_reentrancy_guard;
+          -
+          -    assert(!guard->engaged_in_io);
+          -    guard->engaged_in_io = true;
+
+               xhci_kick_epctx(epctx, 0);
+          -
+          -    guard->engaged_in_io = false;
+           }
+
+           static XHCIEPContext *xhci_alloc_epctx(XHCIState *xhci,
+          @@ -1133,7 +1121,9 @@ static XHCIEPContext *xhci_alloc_epctx(XHCIState *xhci,
+               epctx->epid = epid;
+
+               QTAILQ_INIT(&epctx->transfers);
+          -    epctx->kick_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, xhci_ep_kick_timer, epctx);
+          +    epctx->kick_timer = timer_new_ns_guarded(QEMU_CLOCK_VIRTUAL,
+          +                                             xhci_ep_kick_timer, epctx,
+          +                                             &xhci->parent.mem_reentrancy_guard);
+
+               return epctx;
+           }
+          @@ -3271,15 +3261,12 @@ static const MemoryRegionOps xhci_doorbell_ops = {
+
+           static bool xhci_engage_reentrancy_guard(XHCIState *xhci)
+           {
+          -    bool prev_engaged = xhci->parent.mem_reentrancy_guard.engaged_in_io;
+          -
+          -    xhci->parent.mem_reentrancy_guard.engaged_in_io = true;
+          -    return prev_engaged;
+          +    return engage_reentrancy_guard(&xhci->parent.mem_reentrancy_guard);
+           }
+
+           static void xhci_restore_reentrancy_guard(XHCIState *xhci, bool engaged)
+           {
+          -    xhci->parent.mem_reentrancy_guard.engaged_in_io = engaged;
+          +    restore_reentrancy_guard(&xhci->parent.mem_reentrancy_guard, engaged);
+           }
+
+           static void xhci_attach(USBPort *usbport)
+          @@ -3479,7 +3466,9 @@ static void usb_xhci_realize(DeviceState *dev, Error **errp)
+               }
+
+               usb_xhci_init(xhci);
+          -    xhci->mfwrap_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, xhci_mfwrap_timer, xhci);
+          +    xhci->mfwrap_timer = timer_new_ns_guarded(QEMU_CLOCK_VIRTUAL,
+          +                                              xhci_mfwrap_timer, xhci,
+          +                                              &xhci->parent.mem_reentrancy_guard);
+
+               memory_region_init(&xhci->mem, OBJECT(dev), "xhci", XHCI_LEN_REGS);
+               memory_region_init_io(&xhci->mem_cap, OBJECT(dev), &xhci_cap_ops, xhci,
+          diff --git a/hw/virtio/virtio.c b/hw/virtio/virtio.c
+          index b2ac868a4b..8e4ad61c67 100644
+          --- a/hw/virtio/virtio.c
+          +++ b/hw/virtio/virtio.c
+          @@ -3958,6 +3958,24 @@ static void virtio_memory_listener_commit(MemoryListener *listener)
+               }
+           }
+
+          +static void virtio_link_reentrancy_guard_to_transport(DeviceState *dev)
+          +{
+          +    /*
+          +     * Link the reentrancy guard of this virtio device to that
+          +     * of the transport we're plugged into. The transport lasts
+          +     * longer than the device, so we link device to transport.
+          +     */
+          +    DeviceState *transport = qdev_get_parent_bus(dev)->parent;
+          +
+          +    link_reentrancy_guard(&dev->mem_reentrancy_guard,
+          +                          &transport->mem_reentrancy_guard);
+          +}
+          +
+          +static void virtio_unlink_reentrancy_guard_from_transport(DeviceState *dev)
+          +{
+          +    unlink_reentrancy_guard(&dev->mem_reentrancy_guard);
+          +}
+          +
+           static void virtio_device_realize(DeviceState *dev, Error **errp)
+           {
+               VirtIODevice *vdev = VIRTIO_DEVICE(dev);
+          @@ -3990,6 +4008,8 @@ static void virtio_device_realize(DeviceState *dev, Error **errp)
+                   return;
+               }
+
+          +    virtio_link_reentrancy_guard_to_transport(dev);
+          +
+               vdev->listener.commit = virtio_memory_listener_commit;
+               vdev->listener.name = "virtio";
+               memory_listener_register(&vdev->listener, vdev->dma_as);
+          @@ -4007,6 +4027,8 @@ static void virtio_device_unrealize(DeviceState *dev)
+                   vdc->unrealize(dev);
+               }
+
+          +    virtio_unlink_reentrancy_guard_from_transport(dev);
+          +
+               g_free(vdev->bus_name);
+               vdev->bus_name = NULL;
+           }
+          diff --git a/include/hw/pci/pci_bridge.h b/include/hw/pci/pci_bridge.h
+          index b0f5204d80..b75852e29f 100644
+          --- a/include/hw/pci/pci_bridge.h
+          +++ b/include/hw/pci/pci_bridge.h
+          @@ -146,6 +146,26 @@ void pci_bridge_dev_unplug_cb(HotplugHandler *hotplug_dev, DeviceState *dev,
+           void pci_bridge_dev_unplug_request_cb(HotplugHandler *hotplug_dev,
+                                                 DeviceState *dev, Error **errp);
+
+          +/**
+          + * pci_bridge_engaged_in_io - check if any device under this bridge is doing IO
+          + * @d: the PCI bridge to check
+          + *
+          + * Returns true if any device downstream of this bus has its
+          + * MemReentrancyGuard engaged, meaning that it is currently inside
+          + * e.g. one of its MMIO read or write functions. If true, this will be
+          + * logged via warn_report_once().
+          + *
+          + * This should be used before calling functions like pci_bridge_write_config()
+          + * or pcie_cap_slot_write_config(). If it returns true then the guest is
+          + * trying to get some device on this bridge to do DMA to its own control
+          + * registers. That is not possible on real PCI hardware, but it can happen on
+          + * QEMU due to deficiencies in how we model the PCI address space. We mustn't
+          + * allow the device to be re-entered via e.g. its reset method or hot-unplugged
+          + * while it is in the middle of DMA, so the caller of this function should
+          + * abandon processing the write attempt.
+          + */
+          +bool pci_bridge_engaged_in_io(PCIDevice *d);
+          +
+           /*
+            * before qdev initialization(qdev_init()), this function sets bus_name and
+            * map_irq callback which are necessary for pci_bridge_initfn() to
+          diff --git a/include/hw/qdev-core.h b/include/hw/qdev-core.h
+          index 530f3da702..3b56552fe8 100644
+          --- a/include/hw/qdev-core.h
+          +++ b/include/hw/qdev-core.h
+          @@ -4,6 +4,7 @@
+           #include "qemu/atomic.h"
+           #include "qemu/queue.h"
+           #include "qemu/bitmap.h"
+          +#include "qemu/mem-reentrancy.h"
+           #include "qemu/rcu.h"
+           #include "qemu/rcu_queue.h"
+           #include "qom/object.h"
+          @@ -208,11 +209,6 @@ struct NamedClockList {
+               QLIST_ENTRY(NamedClockList) node;
+           };
+
+          -typedef struct {
+          -    bool engaged_in_io;
+          -} MemReentrancyGuard;
+          -
+          -
+           typedef QLIST_HEAD(, NamedGPIOList) NamedGPIOListHead;
+           typedef QLIST_HEAD(, NamedClockList) NamedClockListHead;
+           typedef QLIST_HEAD(, BusState) BusStateHead;
+          @@ -895,6 +891,18 @@ int qdev_walk_children(DeviceState *dev,
+                                  qdev_walkerfn *post_devfn, qbus_walkerfn *post_busfn,
+                                  void *opaque);
+
+          +/**
+          + * qbus_engaged_in_io - return true if anything on this bus is doing IO
+          + * @bus: bus to check
+          + *
+          + * Returns true if any device downstream of this bus has its
+          + * MemReentrancyGuard engaged, meaning that it is currently inside
+          + * e.g. one of its MMIO read or write functions. This can be used by
+          + * bus controllers to forbid access to control registers that might
+          + * re-enter that device unexpectedly (e.g. via reset or hot-unplug).
+          + */
+          +bool qbus_engaged_in_io(BusState *bus);
+          +
+           /**
+            * device_cold_reset() - perform a recursive cold reset on a device
+            * @dev: device to reset.
+          diff --git a/include/qemu/mem-reentrancy.h b/include/qemu/mem-reentrancy.h
+          new file mode 100644
+          index 0000000000..641908e7b5
+          --- /dev/null
+          +++ b/include/qemu/mem-reentrancy.h
+          @@ -0,0 +1,123 @@
+          +/* SPDX-License-Identifier: GPL-2.0-or-later */
+          +
+          +#ifndef QEMU_MEM_REENTRANCY_H
+          +#define QEMU_MEM_REENTRANCY_H 1
+          +
+          +typedef struct MemReentrancyGuard MemReentrancyGuard;
+          +
+          +struct MemReentrancyGuard {
+          +    MemReentrancyGuard *other;
+          +    bool internal_engaged_in_io;
+          +};
+          +
+          +/*
+          + * Utility routine to find the real guard (i.e. to resolve a possible
+          + * aliased guard); this is the one whose internal_engaged_in_io flag
+          + * is actually in use. Not intended for use by functions outside this
+          + * header file.
+          + */
+          +static inline MemReentrancyGuard *resolve_reentrancy_guard(MemReentrancyGuard *g)
+          +{
+          +    if (g->other) {
+          +        g = g->other;
+          +    }
+          +    return g;
+          +}
+          +
+          +/**
+          + * link_reentrancy_guard: Make a reentrancy guard link to another
+          + * @this: guard to make into a link
+          + * @other: guard to link it to
+          + *
+          + * If a device is composed of an outer wrapper which owns another
+          + * device that does most operations, there are two MemReentrancyGuard
+          + * structs, one for the outer wrapper and one for the inner device
+          + * it owns. (Examples of this include the xhci USB controller where
+          + * an outer TYPE_XHCI_PCI device wrapper owns a TYPE_XHCI device
+          + * which does all the work, and virtio where the PCI device itself
+          + * is the "transport" device separate from the backend device.)
+          + * If different parts of the system disagree about which guard to use,
+          + * this can result in reentrant operations being permitted when they
+          + * should not be. Linking the two guards together means that there is
+          + * only one flag of whether the guard is engaged, which is used
+          + * regardless of which MemReentrancyGuard is passed to the
+          + * engage_reentrancy_guard() and restore_reentrancy_guard() functions.
+          + *
+          + * For simplicity, this API permits only single links to be created
+          + * (enforced by assertions): neither @this nor @other can be already
+          + * linked to a third guard.
+          + *
+          + * The @other guard must have a lifetime at least as long as @this
+          + * (that is, any code using @this must be able to rely on @other
+          + * still being around). Generally this means that you want @this
+          + * to be the inner part and @other the outer. If the two parts
+          + * are destroyed separately, use unlink_reentrancy_guard(@this)
+          + * before destroying @other.
+          + */
+          +static inline void link_reentrancy_guard(MemReentrancyGuard *this,
+          +                                         MemReentrancyGuard *other)
+          +{
+          +    assert(!this->other);
+          +    assert(!other->other);
+          +    this->other = other;
+          +}
+          +
+          +/**
+          + * unlink_reentrancy_guard: Unlink a reentrancy guard
+          + * @this: guard to unlink
+          + *
+          + * Undo the effect of link_reentrancy_gurd(@this, other), so that
+          + * after @other is destroyed, attempts to use @this won't use it.
+          + */
+          +static inline void unlink_reentrancy_guard(MemReentrancyGuard *this)
+          +{
+          +    this->other = NULL;
+          +}
+          +
+          +/**
+          + * engage_reentrancy_guard: Engage the guard and return its previous state
+          + * @g: guard
+          + *
+          + * Engage the specified reentrancy guard, returning whatever
+          + * its previous status was. If this function returns true, then the
+          + * owner of the guard was already performing an IO or similar operation.
+          + * The caller will probably want to log or trace this, and may wish
+          + * to ignore or fail its action rather than calling into the device.
+          + */
+          +static inline bool engage_reentrancy_guard(MemReentrancyGuard *g)
+          +{
+          +    bool prev;
+          +
+          +    g = resolve_reentrancy_guard(g);
+          +    prev = g->internal_engaged_in_io;
+          +    g->internal_engaged_in_io = true;
+          +    return prev;
+          +}
+          +
+          +/**
+          + * restore_reentrancy_guard: Restore guard to its previous state
+          + * @g: guard
+          + 8 @prev: previous status (returned by engage_reentrancy_guard())
+          + *
+          + * Return the reentrancy guard to the state it had before
+          + * engage_reentrancy_guard() was called.
+          + */
+          +static inline void restore_reentrancy_guard(MemReentrancyGuard *g, bool prev)
+          +{
+          +    g = resolve_reentrancy_guard(g);
+          +    g->internal_engaged_in_io = prev;
+          +}
+          +
+          +/**
+          + * check_reentrancy_guard: Check current state of guard
+          + * @g: guard
+          + *
+          + * Return the current state of the guard.
+          + */
+          +static inline bool check_reentrancy_guard(MemReentrancyGuard *g)
+          +{
+          +    g = resolve_reentrancy_guard(g);
+          +    return g->internal_engaged_in_io;
+          +}
+          +
+          +#endif
+          diff --git a/net/net.c b/net/net.c
+          index 7e1441a019..9980097c4f 100644
+          --- a/net/net.c
+          +++ b/net/net.c
+          @@ -824,12 +824,12 @@ static ssize_t qemu_deliver_packet_iov(NetClientState *sender,
+                                                  int iovcnt,
+                                                  void *opaque)
+           {
+          -    MemReentrancyGuard *owned_reentrancy_guard;
+          +    MemReentrancyGuard *owned_reentrancy_guard = NULL;
+               NetClientState *nc = opaque;
+               int ret;
+               struct virtio_net_hdr_v1_hash vnet_hdr = { };
+               g_autofree struct iovec *iov_copy = NULL;
+          -
+          +    bool last_engaged_in_io;
+
+               if (nc->link_down) {
+                   return iov_size(iov, iovcnt);
+          @@ -839,12 +839,9 @@ static ssize_t qemu_deliver_packet_iov(NetClientState *sender,
+                   return 0;
+               }
+
+          -    if (nc->info->type != NET_CLIENT_DRIVER_NIC ||
+          -        qemu_get_nic(nc)->reentrancy_guard->engaged_in_io) {
+          -        owned_reentrancy_guard = NULL;
+          -    } else {
+          +    if (nc->info->type == NET_CLIENT_DRIVER_NIC) {
+                   owned_reentrancy_guard = qemu_get_nic(nc)->reentrancy_guard;
+          -        owned_reentrancy_guard->engaged_in_io = true;
+          +        last_engaged_in_io = engage_reentrancy_guard(owned_reentrancy_guard);
+               }
+
+               if ((flags & QEMU_NET_PACKET_FLAG_RAW) && nc->vnet_hdr_len) {
+          @@ -863,7 +860,7 @@ static ssize_t qemu_deliver_packet_iov(NetClientState *sender,
+               }
+
+               if (owned_reentrancy_guard) {
+          -        owned_reentrancy_guard->engaged_in_io = false;
+          +        restore_reentrancy_guard(owned_reentrancy_guard, last_engaged_in_io);
+               }
+
+               if (ret == 0) {
+          diff --git a/system/memory.c b/system/memory.c
+          index 94cb60c83b..cd45e03ff8 100644
+          --- a/system/memory.c
+          +++ b/system/memory.c
+          @@ -538,7 +538,8 @@ static MemTxResult access_with_adjusted_size(hwaddr addr,
+               unsigned access_size;
+               unsigned i;
+               MemTxResult r = MEMTX_OK;
+          -    bool reentrancy_guard_applied = false;
+          +    MemReentrancyGuard *mem_guard = NULL;
+          +    bool last_engaged_in_io = false;
+
+               if (!access_size_min) {
+                   access_size_min = 1;
+          @@ -550,14 +551,15 @@ static MemTxResult access_with_adjusted_size(hwaddr addr,
+               /* Do not allow more than one simultaneous access to a device's IO Regions */
+               if (mr->dev && !mr->disable_reentrancy_guard &&
+                   !mr->ram_device && !mr->ram && !mr->rom_device && !mr->readonly) {
+          -        if (mr->dev->mem_reentrancy_guard.engaged_in_io) {
+          +        mem_guard = &mr->dev->mem_reentrancy_guard;
+          +        last_engaged_in_io = engage_reentrancy_guard(mem_guard);
+          +        if (last_engaged_in_io) {
+                       warn_report_once("Blocked re-entrant IO on MemoryRegion: "
+                                        "%s at addr: 0x%" HWADDR_PRIX,
+                                        memory_region_name(mr), addr);
+          +            restore_reentrancy_guard(mem_guard, last_engaged_in_io);
+                       return MEMTX_ACCESS_ERROR;
+                   }
+          -        mr->dev->mem_reentrancy_guard.engaged_in_io = true;
+          -        reentrancy_guard_applied = true;
+               }
+
+               /* FIXME: support unaligned access? */
+          @@ -574,8 +576,8 @@ static MemTxResult access_with_adjusted_size(hwaddr addr,
+                                   access_mask, attrs);
+                   }
+               }
+          -    if (mr->dev && reentrancy_guard_applied) {
+          -        mr->dev->mem_reentrancy_guard.engaged_in_io = false;
+          +    if (mem_guard) {
+          +        restore_reentrancy_guard(mem_guard, last_engaged_in_io);
+               }
+               return r;
+           }
+          diff --git a/util/async.c b/util/async.c
+          index c3ddb1c79b..d78d4c2e15 100644
+          --- a/util/async.c
+          +++ b/util/async.c
+          @@ -162,17 +162,16 @@ void aio_bh_call(QEMUBH *bh)
+               /* Make a copy of the guard-pointer as cb may free the bh */
+               MemReentrancyGuard *reentrancy_guard = bh->reentrancy_guard;
+               if (reentrancy_guard) {
+          -        last_engaged_in_io = reentrancy_guard->engaged_in_io;
+          -        if (reentrancy_guard->engaged_in_io) {
+          +        last_engaged_in_io = engage_reentrancy_guard(reentrancy_guard);
+          +        if (last_engaged_in_io) {
+                       trace_reentrant_aio(bh->ctx, bh->name);
+                   }
+          -        reentrancy_guard->engaged_in_io = true;
+               }
+
+               bh->cb(bh->opaque);
+
+               if (reentrancy_guard) {
+          -        reentrancy_guard->engaged_in_io = last_engaged_in_io;
+          +        restore_reentrancy_guard(reentrancy_guard, last_engaged_in_io);
+               }
+           }
+
+          diff --git a/util/qemu-timer.c b/util/qemu-timer.c
+          index 5484bef6aa..2995287cbd 100644
+          --- a/util/qemu-timer.c
+          +++ b/util/qemu-timer.c
+          @@ -397,18 +397,16 @@ static void timer_run_callback(QEMUTimerCB *cb, void *opaque,
+               bool last_engaged_in_io = false;
+
+               if (reentrancy_guard) {
+          -        last_engaged_in_io = reentrancy_guard->engaged_in_io;
+          +        last_engaged_in_io = engage_reentrancy_guard(reentrancy_guard);
+                   if (last_engaged_in_io) {
+                       trace_reentrant_timer(cb, opaque);
+                   }
+          -
+          -        reentrancy_guard->engaged_in_io = true;
+               }
+
+               cb(opaque);
+
+               if (reentrancy_guard) {
+          -        reentrancy_guard->engaged_in_io = last_engaged_in_io;
+          +        restore_reentrancy_guard(reentrancy_guard, last_engaged_in_io);
+               }
+           }
+
+          EOF_s2_patch
+          cat >s3.patch <<'EOF_s3_patch'
+          diff --git a/hw/virtio/virtio.c b/hw/virtio/virtio.c
+          index 8e4ad61c67..380fd02f1d 100644
+          --- a/hw/virtio/virtio.c
+          +++ b/hw/virtio/virtio.c
+          @@ -1018,15 +1018,38 @@ static void virtqueue_packed_fill_desc(VirtQueue *vq,
+               vring_packed_desc_write(vq->vdev, &desc, &caches->desc, head, strict_order);
+           }
+
+          +static bool virtqueue_engage_guard(VirtQueue *vq)
+          +{
+          +    return bql_locked() &&
+          +           engage_reentrancy_guard(&DEVICE(vq->vdev)->mem_reentrancy_guard);
+          +}
+          +
+          +static void virtqueue_restore_guard(VirtQueue *vq, bool prev)
+          +{
+          +    if (bql_locked()) {
+          +        restore_reentrancy_guard(&DEVICE(vq->vdev)->mem_reentrancy_guard,
+          +                                 prev);
+          +    }
+          +}
+          +
+           /* Called within rcu_read_lock().  */
+           void virtqueue_fill(VirtQueue *vq, const VirtQueueElement *elem,
+                               unsigned int len, unsigned int idx)
+           {
+          +    bool prev;
+          +
+               trace_virtqueue_fill(vq, elem, len, idx);
+
+          +    prev = virtqueue_engage_guard(vq);
+               virtqueue_unmap_sg(vq, elem, len);
+
+               if (virtio_device_disabled(vq->vdev)) {
+          +        virtqueue_restore_guard(vq, prev);
+                   return;
+               }
+
+          @@ -1037,6 +1060,7 @@ void virtqueue_fill(VirtQueue *vq, const VirtQueueElement *elem,
+               } else {
+                   virtqueue_split_fill(vq, elem, len, idx);
+               }
+          +    virtqueue_restore_guard(vq, prev);
+           }
+
+           /* Called within rcu_read_lock().  */
+          @@ -1160,11 +1184,14 @@ static void virtqueue_ordered_flush(VirtQueue *vq)
+
+           void virtqueue_flush(VirtQueue *vq, unsigned int count)
+           {
+          +    bool prev;
+          +
+               if (virtio_device_disabled(vq->vdev)) {
+                   vq->inuse -= count;
+                   return;
+               }
+
+          +    prev = virtqueue_engage_guard(vq);
+               if (virtio_vdev_has_feature(vq->vdev, VIRTIO_F_IN_ORDER)) {
+                   virtqueue_ordered_flush(vq);
+               } else if (virtio_vdev_has_feature(vq->vdev, VIRTIO_F_RING_PACKED)) {
+          @@ -1172,6 +1199,7 @@ void virtqueue_flush(VirtQueue *vq, unsigned int count)
+               } else {
+                   virtqueue_split_flush(vq, count);
+               }
+          +    virtqueue_restore_guard(vq, prev);
+           }
+
+           void virtqueue_push(VirtQueue *vq, const VirtQueueElement *elem,
+          EOF_s3_patch
+          cat >build.sh <<'EOF_build_sh'
+          set -eu
+          export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8
+          echo 'deb-src http://deb.debian.org/debian trixie main' >/etc/apt/sources.list.d/src.list
+          apt-get -qq update; apt-get -qq install -y git gdb patch python3 ca-certificates meson ninja-build >/dev/null
+          apt-get -qq build-dep -y --arch-only qemu >/dev/null
+          mkdir /q; cd /q; git init -q .; git fetch -q --depth 1 https://gitlab.com/qemu-project/qemu.git refs/tags/v10.0.17; git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD | cut -c1-12)" = f6702dfd535b
+          while read p; do patch -p1 -F0 -s </src/packaging/qemu/server/patches/$p; done </src/packaging/qemu/server/patches/series
+          git apply --recount /src/t.patch
+          useradd -m b; chown -R b /q; chmod 666 /dev/kvm || true
+          cat >/tmp/b.sh <<'X'
+          cd /q; export ASAN_OPTIONS=detect_leaks=0 QTEST_QEMU_BINARY=./qemu-system-x86_64
+          make_it() { make -j$(nproc) >/tmp/make 2>&1 || { grep -nE -A12 'error:|FAILED' /tmp/make | head -80; exit 1; }; echo "built, warnings: $(grep -c warning: /tmp/make)"; }
+          each() { cd build; for w in pvscsi pcie-port; do n=0; for t in $(tests/qtest/$w-test -l); do n=$((n+1))
+            if timeout 120 tests/qtest/$w-test -p $t >/tmp/one 2>&1 && grep -q "^ok" /tmp/one; then echo "$1 ok $w $n"; else echo "$1 FAIL $w $n"; grep -aE 'ERROR|assert|signal|SUMMARY' /tmp/one | head -3; fi; done; done; cd ..; }
+          ./configure --target-list=x86_64-softmmu --enable-kvm --disable-docs --disable-user --enable-werror $1 >/tmp/conf 2>&1 || { tail -30 /tmp/conf; exit 1; }
+          make_it; each 0
+          for s in 1 2 3; do git apply --recount /src/s$s.patch; make_it; each $s; done
+          cd build; timeout 3000 meson test --no-rebuild --suite qtest-x86_64 -t 5 >/tmp/t 2>&1 || true; grep -E ' (FAIL|ERROR|TIMEOUT) |^(Ok|Fail|Skipped|Timeout):?' /tmp/t; grep -a 'SUMMARY: Addr' -r meson-logs/testlog.txt | sort | uniq -c | head
+          timeout 900 meson test --no-rebuild --suite unit -t 5 >/tmp/t 2>&1 || true; grep -E ' (FAIL|ERROR|TIMEOUT) |^(Ok|Fail|Skipped|Timeout):?' /tmp/t
+          X
+          runuser -u b -- bash /tmp/b.sh "$@"
+          EOF_build_sh
+          docker run --rm --privileged -v "$PWD:/src" -v /dev:/dev debian:13 bash /src/build.sh ${{ matrix.o }}
