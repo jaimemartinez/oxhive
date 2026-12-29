@@ -42,7 +42,7 @@ pub fn state_path(vm_dir: &Path) -> PathBuf {
 /// `None` if it has never been started. swtpm replaces the file in a single step, so this also
 /// works while it runs.
 pub fn read(vm_dir: &Path) -> Result<Option<Vec<u8>>> {
-    match std::fs::read(state_path(vm_dir)) {
+    match crate::manager::read_up_to(&state_path(vm_dir), LARGEST) {
         Ok(b) => Ok(Some(b)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).context("cannot read the state of the TPM"),
@@ -170,7 +170,7 @@ pub async fn start(swtpm: &Path, vm_dir: &Path, confine: Mode) -> Result<Started
         // It writes its PID once it is already listening. Connecting to find out would end it.
         while !std::fs::read_to_string(&pid).is_ok_and(|t| t.trim().parse::<u32>().is_ok()) {
             if child.try_wait()?.is_some() {
-                let text = String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default()).trim().to_string();
+                let text = String::from_utf8_lossy(&crate::manager::end_of(&log)).trim().to_string();
                 let hint = if text.contains("ermission denied") { ". If AppArmor confines swtpm, allow it to use the data folder" } else { "" };
                 bail!("the TPM did not start: {text}{hint}");
             }

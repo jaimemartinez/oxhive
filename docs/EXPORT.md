@@ -33,7 +33,7 @@ and write tools for it. Neither was tried by us.
 3. Everything is measured, because in an archive the size of each file goes before it.
 4. The browser fetches the file, which is made while it is sent. **It is never on the node**, so no space is
    needed for it. Its exact size is said at the start, so a browser knows when something is missing.
-5. At the end, the activity shows the SHA-256 of the whole file.
+5. At the end, its task shows the SHA-256 of the whole file.
 
 A suspended machine is not exported: its memory would stay here, and its disks alone are those of a system that did not
 shut down. It has to be resumed first. While one is being exported it cannot be suspended, nor can a snapshot with memory be
@@ -66,9 +66,9 @@ Several disks without their machine go in one tar file with `SHA256SUMS`, which 
   sums for the disks when they arrived. They are SHA-1, the only ones in this version of the standard. They
   find damage; they are not a signature.
 - The disks are VMDK `streamOptimized`, at most 2 TiB of contents each. A fuller one is refused, and can go as qcow2.
-- Disks go on a SATA controller and the cards are Intel, because those are the ones that everybody has.
+- Disks go on a SATA controller and the cards are Intel, because those are the ones that everybody has. A disk that [came on PVSCSI](BRING.md#the-controller-of-its-disks) goes on it.
 - A file of 8 GiB or more has its size in the way of GNU tar. The standard has no way to write it.
-- What only Oxhive understands (VirtIO, ARM, Windows, Secure Boot and that it had a TPM) goes in a section of our own marked as
+- What only Oxhive understands (VirtIO, the kind of its network card, ARM, Windows, Secure Boot and that it had a TPM) goes in a section of our own marked as
   optional. When it is imported here again it comes back, except what this node cannot give, which is written in its note.
 
 When an OVA is imported, from anybody, the sums of its manifest are checked. What the manifest does not mention is not.

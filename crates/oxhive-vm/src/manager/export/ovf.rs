@@ -1,6 +1,6 @@
 //! The description of a machine in the open format (OVF 1.1, DSP0243), and what it cannot say.
 
-use crate::model::{Arch, Bus, Firmware, Network, System, Vm};
+use crate::model::{Arch, Bus, Card, Firmware, Network, Seat, System, Vm};
 use std::fmt::Write;
 
 /// What only we understand goes under this name, and the others may skip it.
@@ -40,7 +40,7 @@ fn item(out: &mut String, fields: &[(&str, &str)], more: &str) {
 fn network(n: &Network) -> String {
     match n {
         Network::User { .. } => "NAT".into(),
-        Network::Bridge { bridge } => bridge.clone(),
+        Network::Bridge { bridge, .. } => bridge.clone(),
         Network::Named { network, .. } => network.clone(),
     }
 }
@@ -92,24 +92,42 @@ pub fn describe(vm: &Vm, parts: &[Part]) -> String {
     item(&mut o, &[("AllocationUnits", "hertz * 10^6"), ("Description", "Number of virtual CPUs"), ("ElementName", &format!("{cores} virtual CPU(s)")), ("InstanceID", "1"), ("ResourceType", "3"), ("VirtualQuantity", &cores)],
         &format!("        <vmw:CoresPerSocket ovf:required=\"false\">{cores}</vmw:CoresPerSocket>\n"));
     item(&mut o, &[("AllocationUnits", "byte * 2^20"), ("Description", "Memory size"), ("ElementName", &format!("{memory} MB of memory")), ("InstanceID", "2"), ("ResourceType", "4"), ("VirtualQuantity", &memory)], "");
-    // Nobody else has a VirtIO disk that all of them understand.
-    item(&mut o, &[("Address", "0"), ("Description", "SATA controller"), ("ElementName", "SATA controller 0"), ("InstanceID", "3"), ("ResourceSubType", "vmware.sata.ahci"), ("ResourceType", "20")], "");
+    // Nobody else has a VirtIO disk that all of them understand. One with a controller that VMware has goes with it.
+    let kind = |i: usize| vm.disks.get(i).map(|d| d.bus).filter(|b| b.is_scsi()).unwrap_or(Bus::Sata);
+    let mut last = 2;
+    let mut number = || {
+        last += 1;
+        last.to_string()
+    };
+    let mut controllers = vec![];
+    for (bus, name, what) in [(Bus::Sata, "SATA controller", "vmware.sata.ahci"), (Bus::Pvscsi, "PVSCSI controller", "VirtualSCSI")] {
+        // An earlier version of ours looks for the first one, disks or not.
+        if bus == Bus::Sata || (0..parts.len()).any(|i| kind(i) == bus) {
+            let (id, address) = (number(), controllers.iter().filter(|c: &&(Bus, String)| c.0.is_scsi()).count().to_string());
+            item(&mut o, &[("Address", &address), ("Description", name), ("ElementName", &format!("{name} {address}")), ("InstanceID", &id), ("ResourceSubType", what), ("ResourceType", if bus == Bus::Sata { "20" } else { "6" })], "");
+            controllers.push((bus, id));
+        }
+    }
     for i in 0..parts.len() {
-        item(&mut o, &[("AddressOnParent", &i.to_string()), ("ElementName", &format!("Hard disk {}", i + 1)), ("HostResource", &format!("ovf:/disk/disk{}", i + 1)), ("InstanceID", &(4 + i).to_string()), ("Parent", "3"), ("ResourceType", "17")], "");
+        let parent = controllers.iter().find(|c| c.0 == kind(i)).map_or("3", |c| c.1.as_str());
+        let place = (0..i).filter(|k| kind(*k) == kind(i)).count().to_string();
+        item(&mut o, &[("AddressOnParent", &place), ("ElementName", &format!("Hard disk {}", i + 1)), ("HostResource", &format!("ovf:/disk/disk{}", i + 1)), ("InstanceID", &number()), ("Parent", parent), ("ResourceType", "17")], "");
     }
     let card = if windows { "E1000e" } else { "E1000" };
     for (i, n) in cards.iter().enumerate() {
         item(&mut o, &[("AddressOnParent", &(7 + i).to_string()), ("AutomaticAllocation", "true"), ("Connection", n), ("Description", &format!("{card} network card on {n}")), ("ElementName", &format!("Network card {}", i + 1)),
-            ("InstanceID", &(4 + parts.len() + i).to_string()), ("ResourceSubType", card), ("ResourceType", "10")], "");
+            ("InstanceID", &number()), ("ResourceSubType", card), ("ResourceType", "10")], "");
     }
     if s.firmware == Firmware::Uefi {
         o.push_str("      <vmw:Config ovf:required=\"false\" vmw:key=\"firmware\" vmw:value=\"efi\"/>\n");
         let _ = writeln!(o, "      <vmw:Config ovf:required=\"false\" vmw:key=\"bootOptions.efiSecureBootEnabled\" vmw:value=\"{}\"/>", s.secure_boot);
     }
     o.push_str("    </VirtualHardwareSection>\n    <oxhive:MachineSection ovf:required=\"false\">\n      <Info>For another Oxhive</Info>\n");
-    let bus = if vm.disks.iter().any(|d| d.bus == Bus::Sata) { "sata" } else { "virtio" };
-    let arch = if s.arch() == Arch::Aarch64 { "aarch64" } else { "x86_64" };
-    for (k, v) in [("arch", arch), ("bus", bus), ("system", if windows { "windows" } else { "other" }), ("secure_boot", if s.secure_boot { "true" } else { "false" }), ("tpm", if s.tpm { "true" } else { "false" })] {
+    // An earlier version only knows the first one, and only these two words.
+    let bus = if vm.disks.iter().any(|d| d.bus != Bus::Virtio) { "sata" } else { "virtio" };
+    let buses = vm.disks.iter().filter_map(|d| serde_json::to_value(d.bus).ok()?.as_str().map(String::from)).collect::<Vec<_>>().join(" ");
+    let arch = match s.arch() { Arch::X86_64 => "x86_64", Arch::Aarch64 => "aarch64", Arch::Arm => "arm" };
+    for (k, v) in [("arch", arch), ("bus", bus), ("buses", &buses), ("system", if windows { "windows" } else { "other" }), ("secure_boot", if s.secure_boot { "true" } else { "false" }), ("tpm", if s.tpm { "true" } else { "false" }), ("ports", if s.networks.iter().any(|c| Seat::is_port(c.seat)) { "true" } else { "false" }), ("card", s.networks.first().map(Card::kind).unwrap_or_default().device().trim_end_matches("-net-pci")), ("os", s.os.as_deref().unwrap_or_default())].into_iter().filter(|(_, v)| !v.is_empty()) {
         let _ = writeln!(o, "      <oxhive:Setting oxhive:key=\"{k}\" oxhive:value=\"{v}\"/>");
     }
     o.push_str("    </oxhive:MachineSection>\n  </VirtualSystem>\n</Envelope>\n");
@@ -137,6 +155,9 @@ pub fn left_behind(vm: &Vm, running: bool, snapshots: bool) -> (Vec<String>, Vec
     if !vm.detached.is_empty() {
         both.push("Its detached disks are not included: attach them first if they are wanted".into());
     }
+    if s.nested == Some(true) {
+        both.push("That it can run virtual machines inside is not included: turn it on again where it is imported".into());
+    }
     if s.folders.is_some() {
         both.push("The folders of this node that it sees do not travel, nor what is in them. If its system mounts them when it starts, take that out before: some wait for them".into());
     }
@@ -147,7 +168,7 @@ pub fn left_behind(vm: &Vm, running: bool, snapshots: bool) -> (Vec<String>, Vec
     if vm.guest.is_some() {
         both.push("The initial configuration that Oxhive gave to the system is not included. What it already did inside stays".into());
     }
-    if s.arch() == Arch::Aarch64 {
+    if s.arch().is_arm() {
         ova.push("It is for ARM processors. The format does not say so to others, and it only starts where there is one".into());
     }
     if vm.disks.iter().any(|d| d.bus == Bus::Virtio) {
@@ -183,6 +204,21 @@ mod tests {
     pub fn machine() -> Vm {
         serde_json::from_value(json!({ "id": 100, "settings": { "name": "web-1", "cores": 3, "memory_mib": 1022, "firmware": "uefi", "secure_boot": true, "tpm": true, "iso": "x.iso", "system": "windows",
             "networks": [{ "mode": "user" }, { "mode": "named", "network": "lan" }, { "mode": "user" }] }, "disks": [{ "size_gib": 1 }, { "size_gib": 2, "bus": "sata" }] })).unwrap()
+    }
+
+    #[test]
+    fn a_disk_goes_with_the_controller_that_vmware_has() {
+        let mut vm = machine();
+        vm.disks = [Bus::Pvscsi, Bus::Virtio, Bus::Sata, Bus::Pvscsi].map(|bus| crate::model::Disk { size_gib: 1, bus, ..Default::default() }).into();
+        let parts: Vec<Part> = (0..4).map(|i| Part { file: format!("{i}.vmdk"), size: 1, capacity: 1 << 30 }).collect();
+        let xml = describe(&vm, &parts);
+        let doc = Document::parse(&xml).unwrap();
+        let get = |n: Node, k: &str| n.children().find(|c| c.tag_name().name() == k).and_then(|c| c.text()).map(String::from);
+        let items: Vec<_> = doc.descendants().filter(|n| n.tag_name().name() == "Item").collect();
+        let of = |disk: &Node| items.iter().find(|n| get(**n, "InstanceID") == get(*disk, "Parent")).and_then(|n| get(*n, "ResourceSubType")).unwrap();
+        let disks: Vec<_> = items.iter().filter(|n| get(**n, "ResourceType").as_deref() == Some("17")).map(|n| (of(n), get(*n, "AddressOnParent").unwrap())).collect();
+        assert_eq!(disks.iter().map(|d| (d.0.as_str(), d.1.as_str())).collect::<Vec<_>>(), [("VirtualSCSI", "0"), ("vmware.sata.ahci", "0"), ("vmware.sata.ahci", "1"), ("VirtualSCSI", "1")]);
+        assert!(xml.contains("oxhive:key=\"buses\" oxhive:value=\"pvscsi virtio sata pvscsi\"") && xml.contains("oxhive:key=\"bus\" oxhive:value=\"sata\""));
     }
 
     /// What the standard asks for with "shall".
