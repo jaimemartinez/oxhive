@@ -5,7 +5,7 @@
 //! its own always tells it to go on, and a new server asks every guest whether one was left so.
 
 use super::*;
-use crate::agent::{self, Connection, Failure, Info, Line};
+use crate::agent::{self, Connection, Failure, Info, Line, Room};
 use std::collections::HashSet;
 use tokio::sync::{OwnedMutexGuard, oneshot};
 
@@ -14,8 +14,23 @@ const EVERY: Duration = Duration::from_secs(9);
 /// For a guest that may be frozen, and for the first moments of the server.
 const SOON: Duration = Duration::from_secs(2);
 const QUICK: Duration = Duration::from_secs(3);
-/// Freezing writes everything pending first.
-const FREEZE: Duration = Duration::from_secs(10);
+/// How often its file systems are looked at: they do not fill in seconds, and each one is asked to its drive.
+const ROOMS: Duration = Duration::from_secs(60);
+/// The same, for one that did not answer that in time.
+const ROOMS_LATER: Duration = Duration::from_secs(900);
+/// How long a system may take to come to rest, and to go on.
+#[derive(Clone, Copy)]
+struct Patience {
+    freeze: Duration,
+    thaw: Duration,
+    /// How often it is told to go on before leaving it for `look`.
+    times: usize,
+}
+/// Freezing writes everything pending first, and whoever writes waits from the first file system on.
+const PATIENCE: Patience = Patience { freeze: Duration::from_secs(10), thaw: QUICK, times: 3 };
+/// Windows asks each of its programs to prepare, which go on meanwhile, and holds them for 10 seconds at most, whatever
+/// happens to us. So if this server ends in the middle nobody is left waiting, and the next one tells it to go on. It took 20 to 44 seconds, and 15 to 23 to go on (docs/WINDOWS.md). Asked again it only has more to answer.
+const WINDOWS: Patience = Patience { freeze: Duration::from_secs(150), thaw: Duration::from_secs(90), times: 1 };
 /// Longest that a guest is kept frozen.
 const HOLD: Duration = Duration::from_secs(10);
 const TRIM: Duration = Duration::from_secs(600);
@@ -32,6 +47,8 @@ pub(super) struct Guest {
     pub(super) returning: AtomicBool,
     /// Its clock stopped with it, and nobody has seen it right since.
     late: Mutex<Option<Late>>,
+    /// Who waits to pause it, switch it off or restart it: nobody makes them wait for it to come to rest.
+    pub(super) hurried: AtomicUsize,
     #[cfg(test)]
     pub(super) fake: Mutex<Option<Line>>,
 }
@@ -44,6 +61,9 @@ struct Seen {
     info: Info,
     /// When it said it.
     at: Option<Instant>,
+    /// Its file systems, and when they are looked at again.
+    rooms: Option<Vec<Room>>,
+    rooms_next: Option<Instant>,
 }
 
 #[derive(Clone, Serialize)]
@@ -67,6 +87,8 @@ struct Late {
 pub(super) struct Frozen {
     done: Option<oneshot::Sender<()>>,
     result: oneshot::Receiver<bool>,
+    /// How long it took to be at rest.
+    took: Duration,
 }
 
 impl Frozen {
@@ -77,21 +99,40 @@ impl Frozen {
     }
 }
 
-/// How the disks of a running machine were caught: `Err` says why not at rest.
-pub(super) type Rest = std::result::Result<(), String>;
+const NO_AGENT: &str = "there is no guest agent running in it";
+const NO_LINE: &str = "it was started without a connection for the guest agent";
+const HURRIED: &str = "somebody wanted to pause it, switch it off or restart it before it was at rest";
+
+pub(super) struct Hurry<'a>(&'a Entry);
+
+impl<'a> Hurry<'a> {
+    pub(super) fn new(e: &'a Entry) -> Self {
+        e.guest.hurried.fetch_add(1, Ordering::SeqCst);
+        Self(e)
+    }
+}
+
+impl Drop for Hurry<'_> {
+    fn drop(&mut self) {
+        self.0.guest.hurried.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// How the disks of a running machine were caught: how long it took to be at rest, or why it was not.
+pub(super) type Rest = std::result::Result<Duration, String>;
 
 /// For the log of tasks.
 pub(super) fn describe_rest(r: &Rest) -> String {
     match r {
-        Ok(()) => "Taken with the file systems of the guest at rest".into(),
+        Ok(took) => format!("Taken with the file systems of the guest at rest, after {:.1} s", took.as_secs_f64()),
         Err(why) => format!("Consistent as after a power cut: {why}"),
     }
 }
 
 /// Asks until it answers that it goes on. The count of file systems, or nothing if it was not frozen.
-async fn thaw(c: &mut Connection, ep: &Endpoint, frozen: &AtomicBool) -> Option<u64> {
-    for _ in 0..3 {
-        match c.insist(ep, "guest-fsfreeze-thaw", QUICK).await {
+async fn thaw(c: &mut Connection, ep: &Endpoint, frozen: &AtomicBool, p: Patience) -> Option<u64> {
+    for _ in 0..p.times {
+        match c.insist(ep, "guest-fsfreeze-thaw", p.thaw).await {
             Ok(n) => {
                 frozen.store(false, Ordering::SeqCst);
                 return n.as_u64().filter(|n| *n > 0);
@@ -111,6 +152,18 @@ async fn thaw(c: &mut Connection, ep: &Endpoint, frozen: &AtomicBool) -> Option<
 }
 
 impl Entry {
+    fn patience(&self) -> Patience {
+        let said = |s: &Seen| s.info.os.as_deref().is_some_and(|o| o.contains("Windows"));
+        if self.vm().settings.system == crate::model::System::Windows || said(&self.guest.seen.lock().unwrap()) { WINDOWS } else { PATIENCE }
+    }
+
+    /// Ends when somebody wants something of the machine that cannot wait.
+    async fn hurry(&self) {
+        while self.guest.hurried.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     async fn agent_line(&self, dir: &Path) -> Result<Line> {
         #[cfg(test)]
         if let Some(l) = self.guest.fake.lock().unwrap().clone() {
@@ -123,8 +176,8 @@ impl Entry {
     async fn agent(&self, dir: &Path) -> std::result::Result<(Endpoint, OwnedMutexGuard<Connection>), String> {
         let ep = match self.agent_line(dir).await {
             Ok(Line::Open(ep)) => ep,
-            Ok(Line::Closed) => return Err("there is no guest agent running in it".into()),
-            Ok(Line::Missing) => return Err("it was started without a connection for the guest agent".into()),
+            Ok(Line::Closed) => return Err(NO_AGENT.into()),
+            Ok(Line::Missing) => return Err(NO_LINE.into()),
             Err(e) => return Err(e.message),
         };
         let line = tokio::time::timeout(QUICK, self.guest.line.clone().lock_owned()).await;
@@ -160,6 +213,7 @@ impl Entry {
         }
         let mut v = json!(s.info);
         v["state"] = json!(s.state);
+        v["file_systems"] = json!(s.rooms);
         if let Some(l) = self.guest.late.lock().unwrap().as_ref().filter(|l| l.pid == pid && !l.right) {
             v["late"] = json!(l);
         }
@@ -173,18 +227,26 @@ impl Entry {
         s.at.zip(s.info.traffic)
     }
 
+    /// How full its file systems are, if it says so now.
+    pub(super) fn guest_rooms(&self) -> Option<Vec<Room>> {
+        let pid = self.runtime()?.pid;
+        let s = self.guest.seen.lock().unwrap();
+        (s.pid == pid).then(|| s.rooms.clone())?
+    }
+
     /// Puts the file systems of the guest at rest. Do as little as possible until `thaw`.
     async fn freeze(&self, dir: &Path) -> std::result::Result<Frozen, String> {
         let (ep, mut line) = self.agent(dir).await?;
         line.call(&ep, "guest-ping", None, QUICK).await.map_err(|e| e.to_string())?;
-        let frozen = self.guest.frozen.clone();
+        let (frozen, p, begun) = (self.guest.frozen.clone(), self.patience(), Instant::now());
         let ((ready, is_ready), (done, is_done), (tell, result)) = (oneshot::channel(), oneshot::channel(), oneshot::channel());
         // From here on it does not matter what becomes of whoever asked for it.
         tokio::spawn(async move {
             frozen.store(true, Ordering::SeqCst);
-            let r = match line.call(&ep, "guest-fsfreeze-freeze", None, FREEZE).await {
+            let r = match line.call(&ep, "guest-fsfreeze-freeze", None, p.freeze).await {
                 Ok(n) if n.as_u64().is_some_and(|n| n > 0) => Ok(()),
                 Ok(_) => Err("the guest agent found nothing to put at rest".to_string()),
+                Err(Failure::Silent(_)) => Err(format!("its system did not come to rest in {} seconds", p.freeze.as_secs())),
                 Err(e) => Err(e.to_string()),
             };
             let good = r.is_ok();
@@ -192,11 +254,14 @@ impl Entry {
             if ready.send(r).is_ok() && good {
                 in_time = tokio::time::timeout(HOLD, is_done).await.is_ok();
             }
-            let thawed = thaw(&mut line, &ep, &frozen).await.is_some();
+            let thawed = thaw(&mut line, &ep, &frozen, p).await.is_some();
             let _ = tell.send(in_time && thawed);
         });
-        is_ready.await.map_err(|_| "internal failure".to_string())??;
-        Ok(Frozen { done: Some(done), result })
+        tokio::select! {
+            r = is_ready => r.map_err(|_| "internal failure".to_string())??,
+            _ = self.hurry() => return Err(HURRIED.into()),
+        }
+        Ok(Frozen { done: Some(done), result, took: begun.elapsed() })
     }
 }
 
@@ -208,12 +273,51 @@ impl Resting {
         Self(e.freeze(dir).await)
     }
 
-    pub(super) async fn end(self) -> Rest {
-        if self.0?.thaw().await { Ok(()) } else { Err("the guest did not stay at rest long enough".into()) }
+    pub(super) fn unasked() -> Self {
+        Self(Err("nobody asked it to be at rest".into()))
+    }
+
+    pub(super) async fn end(self, e: &Entry) -> Rest {
+        let frozen = self.0?;
+        let took = frozen.took;
+        // What was done to its disks is done: it only has to say that it was at rest until now.
+        tokio::select! {
+            good = frozen.thaw() => if good { Ok(took) } else { Err("the guest did not stay at rest long enough".into()) },
+            _ = e.hurry() => Err(HURRIED.into()),
+        }
     }
 }
 
+/// How many backups in a row have to be as after a power cut for somebody to be told.
+const OFTEN: usize = 3;
+
 impl Manager {
+    /// Machines whose backups are always as after a power cut, although they could be better: there is an agent in it,
+    /// or there was one in time of another backup. From the list of backups, which goes from new to old.
+    pub fn unrested(&self, items: &Value) -> Vec<Value> {
+        let mut all: BTreeMap<u64, Vec<&Value>> = BTreeMap::new();
+        // Those made with it off or suspended say nothing of its agent.
+        for b in items.as_array().into_iter().flatten().filter(|b| b["of"] == "own" && (b["at_rest"] == true || b["not_at_rest"].is_string())) {
+            if let Some(id) = b["vm"].as_u64() {
+                all.entry(id).or_default().push(b);
+            }
+        }
+        let tell = |(id, l): (u64, Vec<&Value>)| {
+            let name = self.entry(id as u32).ok()?.vm().settings.name;
+            let last = l.iter().take_while(|b| b["at_rest"] != true).count();
+            let lacks = |b: &&Value| [NO_AGENT, NO_LINE].iter().any(|w| b["not_at_rest"] == **w);
+            if last < OFTEN || (last == l.len() && l.iter().all(lacks)) {
+                return None;
+            }
+            let why = l[0]["not_at_rest"].as_str().unwrap_or_default();
+            Some(json!({
+                "subject": format!("rest-{id}"), "title": format!("The backups of machine {name} are as after a power cut"),
+                "detail": format!("Its system was not at rest in the last {last}. In the last one, {why}. They can be restored, but its databases may need to repair themselves. Look at its guest agent."),
+            }))
+        };
+        all.into_iter().filter_map(tell).collect()
+    }
+
     // ---- Following every guest ----
 
     /// Looks at one guest. Bounded, whatever is inside.
@@ -240,15 +344,28 @@ impl Manager {
                 if e.guest.frozen.load(Ordering::SeqCst) || status.as_ref().is_ok_and(|v| v == "frozen") {
                     e.guest.frozen.store(true, Ordering::SeqCst);
                     eprintln!("Machine {} was left with its file systems at rest; telling it to go on", vm.id);
-                    thaw(&mut c, &ep, &e.guest.frozen).await;
+                    thaw(&mut c, &ep, &e.guest.frozen, e.patience()).await;
                 }
                 let macs: Vec<_> = vm.settings.networks.iter().map(|c| vm.mac(c)).collect();
                 match agent::describe(&mut c, &ep, &macs).await {
-                    Ok(info) => { (seen.info, seen.at) = (info, Some(Instant::now())); "up" }
+                    Ok(info) => {
+                        (seen.info, seen.at) = (info, Some(Instant::now()));
+                        if seen.rooms_next.is_none_or(|t| t <= Instant::now()) {
+                            let said = c.call(&ep, "guest-get-fsinfo", None, QUICK).await;
+                            // One of its drives may not answer, and then its agent does nothing else: it is left in peace for a while.
+                            seen.rooms_next = Some(Instant::now() + if said.is_ok() { ROOMS } else { ROOMS_LATER });
+                            seen.rooms = said.ok().as_ref().and_then(agent::rooms);
+                        }
+                        "up"
+                    }
                     Err(_) => "quiet",
                 }
             }
         };
+        if seen.state != "up" {
+            // What it said last is not how full they are now.
+            (seen.rooms, seen.rooms_next) = (None, None);
+        }
         if e.runtime().is_some_and(|r| r.pid == rt.pid) {
             *e.guest.seen.lock().unwrap() = seen;
         }
@@ -270,6 +387,7 @@ impl Manager {
                 let (this, looking) = (self.clone(), looking.clone());
                 tokio::spawn(async move {
                     this.look(&e).await;
+                    this.settle_light(&e).await;
                     looking.lock().unwrap().remove(&id);
                 });
             }
@@ -296,15 +414,32 @@ impl Manager {
         c.call(&ep, what, args, QUICK).await.ok()
     }
 
+    /// The same, with why it did not.
+    pub(super) async fn tell_guest(&self, e: &Entry, what: &str, args: Value) -> std::result::Result<Value, String> {
+        let (ep, mut c) = e.agent(&self.vm_dir(e.vm().id)).await?;
+        c.call(&ep, what, Some(args), QUICK).await.map_err(|e| e.to_string())
+    }
+
+    /// What its agent says of its file systems, or why it does not. Nothing if there is no agent.
+    pub(super) async fn file_systems(&self, e: &Entry) -> Option<std::result::Result<Value, String>> {
+        let (ep, mut c) = match e.agent(&self.vm_dir(e.vm().id)).await {
+            Ok(line) => line,
+            Err(why) if [NO_AGENT, NO_LINE].contains(&why.as_str()) => return None,
+            Err(why) => return Some(Err(why)),
+        };
+        Some(c.call(&ep, "guest-get-fsinfo", None, QUICK).await.map_err(|f| f.to_string()))
+    }
+
     // ---- Shutting down ----
 
     /// Asks the guest to shut down: through its agent, which works even if it ignores the power
     /// button, or else with the button. Whether the agent took care of it.
     pub(super) async fn ask_to_leave(&self, e: &Entry) -> Result<bool> {
+        e.require_unheld()?;
         if let Ok((ep, mut c)) = e.agent(&self.vm_dir(e.vm().id)).await {
             // It could not write anything while leaving.
             if c.call(&ep, "guest-fsfreeze-status", None, QUICK).await.is_ok_and(|v| v == "frozen") {
-                thaw(&mut c, &ep, &e.guest.frozen).await;
+                thaw(&mut c, &ep, &e.guest.frozen, e.patience()).await;
             }
             if c.send(&ep, "guest-shutdown", json!({ "mode": "powerdown" })).await.is_ok() {
                 return Ok(true);
@@ -353,22 +488,28 @@ impl Manager {
     /// Shuts the guest down and starts it again, so that it also gets whatever changed in its
     /// machine meanwhile.
     pub async fn reboot(self: &Arc<Self>, id: u32) -> Result<()> {
+        self.reboot_within(id, Duration::from_secs(120)).await
+    }
+
+    pub(super) async fn reboot_within(self: &Arc<Self>, id: u32, limit: Duration) -> Result<()> {
         let e = self.entry(id)?;
         let pid = { let _op = self.turn_of(&e).await?; e.runtime() }.ok_or_else(|| Error::conflict("The machine is not running"))?.pid;
         e.guest.returning.store(true, Ordering::SeqCst);
         e.ha.expect(Some(ha::Off::Ended));
-        let left = self.leave(&e, pid, Duration::from_secs(120)).await;
+        let left = self.leave(&e, pid, limit).await;
         // Somebody started it, or switched it off for good, in the meantime.
         let ours = e.guest.returning.swap(false, Ordering::SeqCst);
         match left {
             // `oxhive-ha` starts it again.
             Ok(true) if e.ha.is_marked() => Ok(()),
             // Deleted while it shut down: its number may be of another one.
-            Ok(true) if ours && self.is_current(&e) => self.power_on(id, false).await,
+            Ok(true) if ours && self.is_current(&e) => self.power_on(id, false, Reader::Nobody).await,
             Ok(true) => Ok(()),
             Ok(false) => {
                 e.ha.expect(None);
-                Err(anyhow::anyhow!("The guest did not shut down within 120 s, so it was not started again; you can reset it").into())
+                // A reset does not give a copy its networks.
+                let way = if e.cards_are_out() { "switch it off and start it" } else { "reset it" };
+                Err(anyhow::anyhow!("The guest did not shut down within {} s, so it was not started again; you can {way}", limit.as_secs()).into())
             }
             Err(e) => Err(e),
         }
@@ -528,6 +669,12 @@ mod tests {
         lab.0.look(&e).await;
         let v = e.guest_view().unwrap();
         assert_eq!((&v["state"], &v["os"], &v["addresses"][0]), (&json!("up"), &json!("Fake Linux1.0"), &json!({ "card": 0, "ip": "192.0.2.5" })));
+        assert_eq!(v["file_systems"], json!([{ "path": "/srv", "used": 3u64 << 30, "total": 4u64 << 30 }]));
+        assert!(lab.0.prometheus(false, |_| true).contains("oxhive_vm_file_system_used_bytes{vm=\"100\",path=\"/srv\"} 3221225472"));
+        // It is not asked each time.
+        let asked = || agent.state.lock().unwrap().commands.iter().filter(|c| *c == "guest-get-fsinfo").count();
+        lab.0.look(&e).await;
+        assert_eq!(asked(), 1);
         for _ in 0..2 {
             let said = lab.0.backup(100, false).await.unwrap().unwrap();
             assert!(said.contains("at rest"), "{said}");
@@ -559,7 +706,7 @@ mod tests {
         let frozen = Resting(e.freeze(&lab.0.vm_dir(100)).await);
         until("thaw", || !agent.frozen()).await;
         assert!((HOLD..HOLD + QUICK).contains(&begun.elapsed()));
-        assert!(frozen.end().await.unwrap_err().contains("long enough"));
+        assert!(frozen.end(&e).await.unwrap_err().contains("long enough"));
         lab.0.stop(100).await.unwrap();
     }
 
@@ -572,14 +719,64 @@ mod tests {
             let said = lab.0.snapshot_create(100, &format!("s{i}")).await.unwrap().unwrap();
             assert!(said.contains("as after a power cut"), "{mood:?}: {said}");
             lab.0.look(&e).await;
-            assert_eq!(e.guest_view().unwrap()["state"], "quiet", "{mood:?}");
+            let v = e.guest_view().unwrap();
+            assert_eq!((&v["state"], &v["file_systems"]), (&json!("quiet"), &Value::Null), "{mood:?}");
             assert!(begun.elapsed() < Duration::from_secs(40), "{mood:?}: {:?}", begun.elapsed());
             assert!(!agent.frozen());
         }
         lab.0.backup(100, false).await.unwrap();
-        assert_eq!(lab.newest().await["at_rest"], false);
+        let last = lab.newest().await;
+        assert!(last["at_rest"] == false && last["not_at_rest"].as_str().unwrap().contains("agent"), "{last}");
         // The power button is still there, and so is the plug.
         assert!(!lab.0.ask_to_leave(&e).await.unwrap());
+        lab.0.stop(100).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_windows_is_given_the_time_that_it_needs() {
+        let (lab, agent, e) = with(Mood::Slow).await;
+        // Whoever writes in a Linux waits all that time.
+        let said = lab.0.snapshot_create(100, "short").await.unwrap().unwrap();
+        assert!(said.contains("did not come to rest in 10 seconds"), "{said}");
+        until("thaw", || !agent.frozen()).await;
+        until("its agent", || e.guest.line.clone().try_lock_owned().is_ok()).await;
+
+        let mut vm = e.vm();
+        vm.settings.system = crate::model::System::Windows;
+        lab.0.save(&e, vm).unwrap();
+        let said = lab.0.backup(100, false).await.unwrap().unwrap();
+        assert!(said.contains("at rest") && !agent.frozen(), "{said}");
+        let last = lab.newest().await;
+        assert!(last["at_rest"] == true && last["not_at_rest"].is_null() && (12..16).contains(&last["rest_seconds"].as_u64().unwrap()), "{last}");
+
+        // Nobody waits for it to be switched off.
+        let m = lab.0.clone();
+        let taken = tokio::spawn(async move { m.snapshot_create(100, "cut").await });
+        until("freezing", || e.guest.frozen.load(Ordering::SeqCst)).await;
+        let begun = Instant::now();
+        lab.0.command(100, "stop").await.unwrap();
+        assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
+        assert!(taken.await.unwrap().unwrap().unwrap().contains("somebody wanted"));
+        until("thaw", || !agent.frozen()).await;
+        lab.0.stop(100).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn it_is_told_when_backups_are_never_at_rest() {
+        let (lab, _agent, _e) = with(Mood::Good).await;
+        let told = |l: &[(&str, &str)]| {
+            let l: Vec<_> = l.iter().map(|(of, why)| json!({ "vm": 100, "of": of, "at_rest": why.is_empty(), "not_at_rest": (!why.is_empty()).then_some(why) })).collect();
+            lab.0.unrested(&json!(l))
+        };
+        let slow = ("own", "its system did not come to rest");
+        assert!(told(&[slow, slow]).is_empty() && told(&[slow, slow, ("own", ""), slow]).is_empty() && told(&[slow, ("other", "x"), slow]).is_empty());
+        let one = told(&[slow, slow, slow]);
+        assert_eq!((one.len(), &one[0]["subject"]), (1, &json!("rest-100")));
+        assert!(one[0]["detail"].as_str().unwrap().contains("last 3. In the last one, its system did not"), "{one:?}");
+        // One that never had an agent is as its owner wants it; one that lost it is not.
+        let none = ("own", NO_AGENT);
+        assert!(told(&[none; 5]).is_empty());
+        assert_eq!(told(&[none, none, none, ("own", "")]).len(), 1);
         lab.0.stop(100).await.unwrap();
     }
 

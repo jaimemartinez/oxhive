@@ -1,101 +1,801 @@
 name: ci
-on:
+'on':
   push:
-    branches: [main, 'test/**']
-  pull_request:
+    branches:
+    - test/**
 permissions:
   contents: read
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-env:
-  CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_TEST_DEBUG: 0
-  RUST: 1.100.1
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
-      - name: The page opens with each permission alone
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
-      - name: What a new machine proposes for each disc
-        run: node crates/oxhive-vm/tests/tools/discs.mjs
-      - name: An action that cannot be used says why
-        run: node crates/oxhive-vm/tests/tools/menus.mjs
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+  iso-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
-    name: linux ${{ matrix.name }}
+        - name: update
+          cases: update --packages target/later
+          trial: trial_node.py
+      max-parallel: 1
+    name: iso-image ${{ matrix.name }}
     steps:
-      - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: Hardware virtualization, if there is
-        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      # Some tests start the programs themselves, which `--lib` alone does not build.
-      - if: matrix.name == 'manager'
-        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
-      - if: matrix.name == 'modules'
-        run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
-        env:
-          OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
-      - name: The first start of a machine, as cloud-init understands it
-        if: matrix.name == 'manager'
-        run: |
-          for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
-            docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
-          done
-      - name: Real network traffic in namespaces
-        if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
-      - name: Machines that the kernel ends for lack of memory
-        if: matrix.name == 'modules'
-        run: sudo CI=true python3 crates/oxhive-vm/tests/real/no_memory.py target/debug/oxhive-vm target/debug/oxhive-node
-  # A Linux that is writing leaves in every format, is cut, comes back, and then the drive gets full.
-  export:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+    - run: python3 packaging/iso/test_install.py
+    - run: sudo python3 packaging/iso/test_mounts.py
+    - name: The package
+      run: 'export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+
+        packaging/debian/build.sh ''cargo build --release --locked && packaging/build-deb.sh''
+
+        '
+    - name: The image
+      run: "docker run --rm --privileged -v \"$PWD:/src\" -w /src debian:13 packaging/iso/build.sh \\\n  --deb \"$(ls target/deb/*.deb)\" --installer target/release/oxhive-installer --out target/iso --day \"$(cat packaging/iso/day)\" \\\n  --home \"$GITHUB_SERVER_URL/$GITHUB_REPOSITORY\"\nmkdir sums\ncp target/iso/*.tsv sums/\n{ echo \"$ImageVersion\"; nproc; grep -m1 'model name' /proc/cpuinfo; } >sums/computer\n{ cat target/iso/SHA256SUMS; (cd target/deb && sha256sum *.deb); } | tee \"sums/$NAME\"\n"
+      env:
+        NAME: ${{ matrix.name }}
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: iso-sums-${{ matrix.name }}
+        path: sums
+        retention-days: 3
+    - run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends qemu-system-x86 ovmf xorriso lvm2 netpbm && df -h / /mnt
+    - if: matrix.name == 'lies'
+      run: packaging/trial/modules.sh dm-flakey || true; sudo python3 packaging/iso/test_lies.py || [ $? = 2 ]
+    - if: matrix.name == 'bios-raid'
+      run: 'docker run --name newer debian:13 sh -c ''apt-get update -q && apt-get install -qy --no-install-recommends qemu-system-x86''
+
+        sudo mkdir /opt/newer && docker export newer | sudo tar -x -C /opt/newer && docker rm newer
+
+        for d in /dev /proc /var/tmp "$PWD"; do sudo mkdir -p "/opt/newer$d"; sudo mount --bind "$d" "/opt/newer$d"; done
+
+        sudo chroot /opt/newer qemu-system-x86_64 --version
+
+        '
+    - if: matrix.name == 'sealed'
+      run: sudo apt-get install -qy --no-install-recommends swtpm
+    - if: matrix.name == 'older'
+      run: 'packaging/iso/older.sh target/older.iso
+
+        [ -e target/older.iso ] || echo "LEFT_OUT=1" >>"$GITHUB_ENV"
+
+        '
+    - if: matrix.name == 'update' || matrix.name == 'older'
+      run: packaging/debian/build.sh 'cargo build --release --locked -p oxhive-update --example sign && packaging/iso/packages.sh target/later'
+    - if: matrix.name == 'move'
+      run: 'rustup toolchain install $RUST --profile minimal
+
+        CARGO_TARGET_DIR=$PWD/target/peer cargo "+$RUST" build --release --locked
+
+        packaging/build-deb.sh --bin-dir target/peer/release --out target/peer/deb
+
+        sudo apt-get install -qy ./target/peer/deb/*.deb
+
+        '
+    - run: echo a-password-of-the-trial | packaging/debian/built.sh hash-password | grep -q argon2
+    - name: The trial
+      if: env.LEFT_OUT != '1'
+      run: sudo python3 packaging/iso/${{ matrix.trial || 'trial.py' }} --image target/iso/*.iso --hash-with packaging/debian/built.sh --work /var/tmp/trial ${{ matrix.cases }}
+    - name: Pictures of the questions
+      if: always() && (matrix.name == 'questions' || matrix.name == 'text')
+      run: mkdir -p shots && for f in /var/tmp/trial/asked-*.ppm; do [ ! -e "$f" ] || sudo cat "$f" | pnmtopng >"shots/$(basename "$f" .ppm).png"; done
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      if: always() && (matrix.name == 'questions' || matrix.name == 'text')
+      with:
+        name: iso-pictures-${{ matrix.name }}
+        path: shots
+        retention-days: 3
+    env:
+      RUST: 1.100.1
+  machines-package:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v5
-      - run: >
-          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends
-          qemu-system-x86 qemu-utils ovmf swtpm busybox-static eject cpio grub-pc-bin grub-common genisoimage
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: KVM
-        run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm
-      - run: cargo build --locked -p oxhive-vm --bin oxhive-vm
-      # The kernel of the runner may have its drives and cards as modules; this one has them inside.
-      - name: The guest
-        run: |
-          set -eux
-          mkdir "$RUNNER_TEMP/kernel" && cd "$RUNNER_TEMP/kernel"
-          name=$(apt-cache depends linux-image-generic | grep -om1 'linux-image-[0-9][^ ]*-generic')
-          apt-get download "$name" && dpkg -x "$name"_*.deb .
-          bash "$GITHUB_WORKSPACE/crates/oxhive-vm/tests/tools/small-guest.sh" boot/vmlinuz-* "$RUNNER_TEMP/guest.iso"
-          ls -l "$RUNNER_TEMP/guest.iso"
-      - name: The trial
-        run: python3 crates/oxhive-vm/tests/real/export.py target/debug/oxhive-vm "$RUNNER_TEMP/guest.iso" "$RUNNER_TEMP/out" --drive
-      - name: How much memory it takes
-        run: python3 crates/oxhive-vm/tests/real/export_memory.py target/debug/oxhive-vm 1024 4096 16
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+    - uses: ./packaging/debian
+    - name: The trials name nothing that does not exist
+      run: 'sudo apt-get update -q && sudo apt-get install -qy pyflakes3 nodejs
+
+        python3 -m compileall -q packaging/trial
+
+        if pyflakes3 packaging/trial/*.py | grep -E ''undefined|before assignment|redefinition''; then exit 1; fi
+
+        for f in packaging/trial/*.mjs; do node --check "$f"; done
+
+        python3 packaging/trial/routes.py packaging/trial/machines.py packaging/trial/windows.py
+
+        '
+    - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+    - run: cargo build --locked --workspace --bins && packaging/build-deb.sh --bin-dir target/debug
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: machines-package
+        path: target/deb/*.deb
+        retention-days: 1
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      RUST: 1.100.1
+      IMAGES: https://cloud-images.ubuntu.com/releases/24.04/release
+      IMAGE: ubuntu-24.04-server-cloudimg-amd64.img
+    defaults:
+      run:
+        shell: python3 packaging/debian/node.py run {0}
+    needs:
+    - iso-image
+    name: machines-package
+    if: ${{ !cancelled() }}
+  machines-rehearse:
+    needs:
+    - machines-package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      RUST: 1.100.1
+      IMAGES: https://cloud-images.ubuntu.com/releases/24.04/release
+      IMAGE: ubuntu-24.04-server-cloudimg-amd64.img
+      TAKE_OUT: /var/tmp/trial/shots
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+        - running
+        - screen
+        - share
+        - copies
+        - imports
+        - folders
+      max-parallel: 1
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+    - uses: ./packaging/debian
+    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      with:
+        node-version: 22
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      with:
+        name: machines-package
+        path: deb
+    - name: The image
+      run: 'mkdir image && cd image
+
+        curl -fsSLO --retry 3 "$IMAGES/$IMAGE" && curl -fsSLO --retry 3 "$IMAGES/SHA256SUMS"
+
+        sha256sum --check --strict --ignore-missing SHA256SUMS
+
+        '
+    - name: The package
+      run: 'sudo apt-get update -q
+
+        sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm swtpm-tools nftables genisoimage dmsetup virtiofsd chromium chromium-driver ./deb/*.deb
+
+        sudo systemctl enable --now oxhive-net
+
+        uname -r; df -h /; free -m
+
+        '
+    - if: ${{ matrix.part == 'imports' }}
+      shell: bash
+      run: 'docker run --name box ubuntu:24.04 sh -c ''apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -qy --no-install-recommends virtualbox'' >/dev/null
+
+        docker export box -o "$RUNNER_TEMP/box.tar" && docker rm box
+
+        '
+    - if: ${{ matrix.part == 'imports' }}
+      run: 'sudo mkdir /opt/box && sudo tar -x -f "$RUNNER_TEMP/box.tar" -C /opt/box && rm "$RUNNER_TEMP/box.tar"
+
+        for at in proc sys dev var/tmp; do sudo mount --rbind "/$at" "/opt/box/$at"; done
+
+        printf ''#!/bin/sh\nexec chroot /opt/box env HOME=/root VBoxManage "$@"\n'' | sudo tee /usr/local/bin/VBoxManage >/dev/null
+
+        sudo chmod 755 /usr/local/bin/VBoxManage && sudo VBoxManage --version
+
+        '
+    - run: 'set -o pipefail
+
+        sudo env "PATH=$PATH" PYTHONUNBUFFERED=1 python3 packaging/trial/machines.py --throwaway --image "image/$IMAGE" --work /var/tmp/trial ${{ github.job == ''machines-rehearse'' && ''--rehearse'' || '''' }} ${{ matrix.part }} 2>&1 | tee ${{ matrix.part }}.log
+
+        '
+    - if: ${{ always() }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: machines-${{ github.job }}-${{ matrix.part }}
+        path: ${{ matrix.part }}.log
+        if-no-files-found: ignore
+    - if: ${{ always() && matrix.part == 'screen' }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: machines-${{ github.job }}-pictures
+        path: /var/tmp/trial/shots
+        if-no-files-found: ignore
+    defaults:
+      run:
+        shell: python3 packaging/debian/node.py run {0}
+    name: machines-rehearse ${{ join(matrix.*, ' ') }}
+    if: ${{ !cancelled() && needs.machines-package.result == 'success' }}
+  balance-package:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: python3 packaging/debian/node.py run {0}
+    timeout-minutes: 120
+    outputs:
+      parts: ${{ steps.which.outputs.parts }}
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+    - uses: ./packaging/debian
+    - id: which
+      env:
+        ASKED: ${{ inputs.parts }}
+        REF: ${{ github.ref_name }}
+      run: "python3 - <<'END' >>\"$GITHUB_OUTPUT\"\nimport json, os, re, sys\nsys.path.insert(0, \"packaging/trial\")\nfrom balance import PARTS\nasked = os.environ[\"ASKED\"].split() or (re.fullmatch(r\"test/balance/(.+)\", os.environ[\"REF\"]) or [\"\", \"\"])[1].split(\"-\")\nasked = [p for p in asked if p] or list(PARTS)\nif wrong := [p for p in asked if p not in PARTS]:\n    sys.exit(f\"there is no part {wrong}: only {', '.join(PARTS)}\")\nprint(\"parts=\" + json.dumps(asked))\nEND\n"
+    - run: 'rustup toolchain install $RUST --profile minimal && rustup default $RUST
+
+        cargo build --release --locked
+
+        packaging/build-deb.sh
+
+        mv target/deb/oxhive_*.deb target/deb/oxhive.deb
+
+        '
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: balance-deb
+        path: target/deb/oxhive.deb
+        retention-days: 3
+    env:
+      RUST: 1.100.1
+    needs:
+    - machines-package
+    - machines-rehearse
+    name: balance-package
+    if: ${{ !cancelled() }}
+  balance-trial:
+    needs:
+    - balance-package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(needs.balance-package.outputs.parts) }}
+      max-parallel: 1
+    name: balance-trial ${{ matrix.part }}
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      with:
+        name: balance-deb
+        path: /var/tmp
+    - run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils genisoimage nftables binutils && { sudo apt-get install -qy "linux-modules-extra-$(uname -r)" || true; } && df -h / && free -m
+    - if: contains(fromJSON('["page", "capacity", "losing"]'), matrix.part)
+      uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      with:
+        node-version: 24
+    - name: The image of Debian
+      run: 'cd /var/tmp
+
+        at=https://cloud.debian.org/images/cloud/trixie/latest
+
+        curl -fsSLO --retry 5 "$at/debian-13-generic-amd64.qcow2"
+
+        curl -fsSL --retry 5 "$at/SHA512SUMS" | grep '' debian-13-generic-amd64.qcow2$'' | sha512sum -c
+
+        '
+    - run: sudo env "PATH=$PATH" python3 packaging/trial/balance.py --throwaway --image /var/tmp/debian-13-generic-amd64.qcow2 --deb /var/tmp/oxhive.deb --part ${{ matrix.part }}
+    - name: What each server said
+      if: failure()
+      run: sudo sh -c 'free -m; dmesg | grep -i "out of memory" ; cd /var/tmp/oxhive-servers && for f in */qemu.log */serial.log */logs/*; do echo "==== $f"; tail -n 80 "$f"; done'
+    - if: always() && contains(fromJSON('["page", "capacity", "losing"]'), matrix.part)
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: balance-pictures-${{ matrix.part }}
+        path: /var/tmp/oxhive-servers/pictures
+        retention-days: 7
+        if-no-files-found: ignore
+    env:
+      RUST: 1.100.1
+    if: ${{ !cancelled() && needs.balance-package.result == 'success' }}
+  servers-package:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: python3 packaging/debian/node.py run {0}
+    timeout-minutes: 120
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+    - uses: ./packaging/debian
+    - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+    - run: 'cargo build --release --locked
+
+        packaging/build-deb.sh
+
+        mv target/deb/oxhive_*.deb target/deb/oxhive.deb
+
+        '
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: servers-package
+        path: target/deb/oxhive.deb
+        retention-days: 1
+    env:
+      RUST: 1.100.1
+    needs:
+    - balance-package
+    - balance-trial
+    name: servers-package
+    if: ${{ !cancelled() }}
+  servers-trial:
+    needs:
+    - servers-package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - name: raise
+          options: ''
+        - name: forgets
+          options: --forgets 0.5
+        - name: product
+          options: --deb target/deb/oxhive.deb
+      max-parallel: 1
+    name: servers-trial ${{ matrix.name }}
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+    - run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils genisoimage nftables binutils && { sudo apt-get install -qy "linux-modules-extra-$(uname -r)" || true; } && df -h / && free -m
+    - name: The image of Debian
+      run: 'cd /var/tmp
+
+        at=https://cloud.debian.org/images/cloud/trixie/latest
+
+        curl -fsSLO --retry 5 "$at/debian-13-generic-amd64.qcow2"
+
+        curl -fsSL --retry 5 "$at/SHA512SUMS" | grep '' debian-13-generic-amd64.qcow2$'' | sha512sum -c
+
+        '
+    - if: matrix.name == 'product'
+      uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+      with:
+        name: servers-package
+        path: target/deb
+    - run: sudo python3 packaging/trial/servers.py --throwaway --image /var/tmp/debian-13-generic-amd64.qcow2 ${{ matrix.options }}
+    - name: What each server said
+      if: failure()
+      run: sudo sh -c 'cd /var/tmp/oxhive-servers && for f in */qemu.log */serial.log */logs/*; do echo "==== $f"; tail -n 60 "$f"; done'
+    env:
+      RUST: 1.100.1
+    if: ${{ !cancelled() && needs.servers-package.result == 'success' }}
+  apart-build:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: python3 packaging/debian/node.py run {0}
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+    - uses: ./packaging/debian
+    - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+    - run: cargo build --locked --workspace --bins
+    - run: 'packaging/build-deb.sh --bin-dir target/debug --out "$PWD/debs"
+
+        mv debs/*.deb now.deb
+
+        packaging/build-deb.sh --bin-dir target/debug --out "$PWD/debs" --version 99.0.0
+
+        mv debs/*.deb newer.deb
+
+        '
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: apart-debs
+        path: '*.deb'
+        if-no-files-found: error
+        retention-days: 1
+        compression-level: 0
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      RUST: 1.100.1
+      UBUNTU: https://cloud-images.ubuntu.com/releases/24.04/release
+      INSIDE: ubuntu-24.04-server-cloudimg-amd64.img
+      DEBIAN: https://cloud.debian.org/images/cloud/trixie/latest
+      SERVER: debian-13-generic-amd64.qcow2
+    name: apart-build
+  apart-trial:
+    needs:
+    - apart-build
+    name: apart-trial ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - name: between servers
+          trial: between.py
+        - name: narrowed rules
+          trial: narrow.py
+      max-parallel: 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+    - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+      with:
+        name: apart-debs
+        path: now-newer
+    - name: The systems, and that they are the ones that are published
+      run: 'curl -fsSLO --proto =https --retry 5 "$UBUNTU/$INSIDE" && curl -fsSLO --proto =https --retry 5 "$UBUNTU/SHA256SUMS"
+
+        sha256sum --check --strict --ignore-missing SHA256SUMS
+
+        curl -fsSLO --proto =https --retry 5 "$DEBIAN/$SERVER" && curl -fsSLO --proto =https --retry 5 "$DEBIAN/SHA512SUMS"
+
+        sha512sum --check --strict --ignore-missing SHA512SUMS
+
+        '
+    - run: 'sudo apt-get update -q
+
+        sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils genisoimage nftables
+
+        ls -l /dev/kvm; grep . /sys/module/kvm_*/parameters/nested; nproc; free -m; df -h /
+
+        '
+    - run: sudo --preserve-env=CHROMEWEBDRIVER python3 -u packaging/trial/${{ matrix.trial }} --throwaway --deb now-newer/now.deb --image "$SERVER" --inside "$INSIDE" --work /var/tmp/trial
+    - name: What each server said
+      if: failure()
+      run: sudo sh -c 'cd /var/tmp/oxhive-servers && for f in */qemu.log */serial.log */logs/*; do echo "==== $f"; tail -n 80 "$f"; done'
+    - if: always()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: apart-pages of ${{ matrix.name }}
+        path: /var/tmp/trial/*.png
+        if-no-files-found: ignore
+        retention-days: 7
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      RUST: 1.100.1
+      UBUNTU: https://cloud-images.ubuntu.com/releases/24.04/release
+      INSIDE: ubuntu-24.04-server-cloudimg-amd64.img
+      DEBIAN: https://cloud.debian.org/images/cloud/trixie/latest
+      SERVER: debian-13-generic-amd64.qcow2
+    if: ${{ !cancelled() && needs.apart-build.result == 'success' }}
+  networks-build:
+    strategy:
+      matrix:
+        which:
+        - now
+        - old
+      max-parallel: 1
+    name: networks-build the package, ${{ matrix.which }}
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: python3 packaging/debian/node.py run {0}
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      with:
+        fetch-depth: 0
+    - uses: ./packaging/debian
+    - if: matrix.which == 'old'
+      run: git checkout "$OLD"
+    - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+    - run: cargo build --locked --workspace --bins
+    - run: packaging/build-deb.sh --bin-dir target/debug --out "$PWD/debs" ${{ matrix.which == 'old' && '--version 0.0.1' || '' }} && mv debs/*.deb ${{ matrix.which }}.deb
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: networks-deb-${{ matrix.which }}
+        path: '*.deb'
+        if-no-files-found: error
+        retention-days: 1
+        compression-level: 0
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      RUST: 1.100.1
+      UBUNTU: https://cloud-images.ubuntu.com/releases/24.04/release
+      INSIDE: ubuntu-24.04-server-cloudimg-amd64.img
+      DEBIAN: https://cloud.debian.org/images/cloud/trixie/latest
+      SERVER: debian-13-generic-amd64.qcow2
+      OLD: 9ebe18d0
+    needs:
+    - apart-build
+    - apart-trial
+    if: ${{ !cancelled() }}
+  networks-trial:
+    needs:
+    - networks-build
+    name: networks-trial ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+        - cables
+        - between
+        - cards
+        - away
+        - old
+        - many
+      max-parallel: 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+    - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+      with:
+        pattern: networks-deb-*
+        merge-multiple: true
+    - name: The systems, and that they are the ones that are published
+      run: 'curl -fsSLO --proto =https --retry 5 "$UBUNTU/$INSIDE" && curl -fsSLO --proto =https --retry 5 "$UBUNTU/SHA256SUMS"
+
+        sha256sum --check --strict --ignore-missing SHA256SUMS
+
+        curl -fsSLO --proto =https --retry 5 "$DEBIAN/$SERVER" && curl -fsSLO --proto =https --retry 5 "$DEBIAN/SHA512SUMS"
+
+        sha512sum --check --strict --ignore-missing SHA512SUMS
+
+        '
+    - run: 'sudo apt-get update -q
+
+        sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils genisoimage nftables
+
+        ls -l /dev/kvm; grep . /sys/module/kvm_*/parameters/nested; nproc; free -m; df -h /
+
+        '
+    - run: sudo python3 -u packaging/trial/networks.py --throwaway --part ${{ matrix.part }} --deb now.deb --old old.deb --image "$SERVER" --inside "$INSIDE" --work /var/tmp/trial
+    - name: What each server said
+      if: failure()
+      run: sudo sh -c 'cd /var/tmp/oxhive-servers && for f in */qemu.log */serial.log */logs/*; do echo "==== $f"; tail -n 80 "$f"; done'
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      RUST: 1.100.1
+      UBUNTU: https://cloud-images.ubuntu.com/releases/24.04/release
+      INSIDE: ubuntu-24.04-server-cloudimg-amd64.img
+      DEBIAN: https://cloud.debian.org/images/cloud/trixie/latest
+      SERVER: debian-13-generic-amd64.qcow2
+      OLD: 9ebe18d0
+    if: ${{ !cancelled() && needs.networks-build.result == 'success' }}
+  packaged-updates:
+    needs:
+    - networks-build
+    - networks-trial
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 150
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+    - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+      with:
+        name: packaged-versions
+        path: versions
+    - run: 'sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils genisoimage
+
+        sudo chmod 666 /dev/kvm
+
+        at=https://cloud.debian.org/images/cloud/trixie/latest
+
+        curl -fsSLO --retry 5 "$at/debian-13-generic-amd64.qcow2"
+
+        curl -fsSL --retry 5 "$at/SHA512SUMS" | grep '' debian-13-generic-amd64.qcow2$'' | sha512sum -c
+
+        '
+    - run: packaging/trial/run.sh --image debian-13-generic-amd64.qcow2 --made versions --work /var/tmp/trial
+    - if: failure()
+      run: tail -n 100 /var/tmp/trial/trial/serial.log
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      RUST: 1.100.1
+    name: packaged-updates
+    if: ${{ !cancelled() }}
+  zfscache-zfs-cache:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+    - uses: ./packaging/debian
+    - run: packaging/debian/zfs.sh
+    - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+    - run: CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --workspace --bins && packaging/build-deb.sh --bin-dir target/debug
+    - name: The image
+      run: 'mkdir image && cd image
+
+        curl -fsSLO --retry 3 "$IMAGES/$IMAGE" && curl -fsSLO --retry 3 "$IMAGES/SHA512SUMS"
+
+        sha512sum --check --strict --ignore-missing SHA512SUMS
+
+        '
+    - name: The package
+      run: 'sudo apt-get update -q
+
+        sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils chromium chromium-driver ./target/deb/*.deb
+
+        lscpu | grep -E ''Model name|^CPU\(s\)|Thread''; free -m; df -h /
+
+        '
+    - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+      with:
+        node-version: 22
+    - run: chromium --version && node --version
+    - run: sudo env "PATH=$PATH" python3 packaging/trial/zfs-cache.py --throwaway --image "image/$IMAGE" --work /var/tmp/trial
+    env:
+      RUST: 1.100.1
+      IMAGES: https://cloud.debian.org/images/cloud/trixie/latest
+      IMAGE: debian-13-generic-amd64.qcow2
+    defaults:
+      run:
+        shell: python3 packaging/debian/node.py run {0}
+    needs:
+    - packaged-updates
+    name: zfscache-zfs-cache
+    if: ${{ !cancelled() }}
+  people-people:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+    - uses: ./packaging/debian
+    - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+      with:
+        node-version: 22
+    - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+    - run: cargo build --locked -p oxhive-vm -p oxhive-net --bins
+    - run: 'sudo apt-get update -q
+
+        sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils ovmf nftables chromium chromium-driver
+
+        sudo chmod 666 /dev/kvm
+
+        '
+    - run: node packaging/trial/two-windows.mjs target/debug
+      env:
+        SHOTS: ${{ github.workspace }}/shots
+    - run: node packaging/trial/people.mjs target/debug
+      if: success() || failure()
+      env:
+        THROWAWAY: '1'
+        SHOTS: ${{ github.workspace }}/shots
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      if: always()
+      with:
+        name: people-people
+        path: shots
+        if-no-files-found: ignore
+        retention-days: 3
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      RUST: 1.100.1
+    defaults:
+      run:
+        shell: python3 packaging/debian/node.py run {0}
+    needs:
+    - zfscache-zfs-cache
+    name: people-people
+    if: ${{ !cancelled() }}
+  repaired-repaired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+    - uses: ./packaging/debian
+    - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+    - name: What the server needs
+      run: 'sudo apt-get update -q
+
+        sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm dmsetup e2fsprogs chromium chromium-driver
+
+        sudo modprobe -a loop dm_mod dm_flakey dm_delay
+
+        chromium --version; chromedriver --version
+
+        '
+    - run: cargo build --locked -p oxhive-vm -p oxhive-far --bins
+    - run: cargo test --locked -p oxhive-backup --test sync
+    - run: cargo test --locked -p oxhive-far
+    - run: 'cargo test --locked -p oxhive-vm --lib -- manager::checks:: manager::mend:: manager::changes:: manager::backup:: manager::retain:: manager::clean_room:: manager::second_copy:: manager::actions::'
+    - run: python3 packaging/trial/repaired.py target/debug "$GITHUB_WORKSPACE/shots"
+    - run: python3 packaging/trial/plan-checks.py target/debug "$GITHUB_WORKSPACE/shots"
+      if: success() || failure()
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      if: always()
+      with:
+        name: repaired-repaired
+        path: shots
+        if-no-files-found: ignore
+        retention-days: 3
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      RUST: 1.100.1
+    defaults:
+      run:
+        shell: python3 packaging/debian/node.py run {0}
+    needs:
+    - people-people
+    name: repaired-repaired
+    if: ${{ !cancelled() }}
+  folders-trial:
+    name: folders-trial ${{ matrix.what }}
+    strategy:
+      fail-fast: false
+      matrix:
+        what:
+        - --load --silent
+        - --drive=btrfs
+        - --drive=nfs
+        - --drive=zfs
+        - --hung
+      max-parallel: 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+    - uses: ./packaging/debian
+    - run: 'sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm virtiofsd strace dmsetup busybox-static eject cpio grub-pc-bin grub-common genisoimage btrfs-progs nfs-kernel-server nfs-common
+
+        '
+    - if: contains(matrix.what, 'zfs')
+      run: packaging/debian/zfs.sh
+    - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+    - name: KVM
+      run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm
+    - run: cargo build --locked -p oxhive-vm -p oxhive-folders --bins
+    - run: packaging/debian/kernel.sh guest "$RUNNER_TEMP/guest.iso" virtiofs
+    - run: TMPDIR=/var/tmp python3 crates/oxhive-vm/tests/real/folders.py target/debug/oxhive-vm target/debug/oxhive-folders "$RUNNER_TEMP/guest.iso" ${{ matrix.what }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      RUST: 1.100.1
+    defaults:
+      run:
+        shell: python3 packaging/debian/node.py run {0}
+    needs:
+    - repaired-repaired
+    if: ${{ !cancelled() }}
+  node-load:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    if: ${{ !cancelled() }}
+    defaults:
+      run:
+        shell: python3 packaging/debian/node.py run {0}
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+    - uses: ./packaging/debian
+    - run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables && sudo chmod 666 /dev/kvm && echo OXHIVE_TEST_ACCEL=kvm >>$GITHUB_ENV
+    - run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
+    - run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples && cargo test --locked -p oxhive-vm --lib --no-run
+    - run: 'set +e; cd crates/oxhive-vm; t=$(ls -t $(find ../../target/debug -type f -name ''oxhive_vm-*'' -perm -u+x ! -name ''*.*'') | head -1); echo "$t"
+
+        p=; for i in $(seq $(($(nproc)*2))); do (while :; do :; done) & p="$p $!"; done; (while :; do dd if=/dev/zero of=/var/tmp/busy bs=1M count=64 conv=fsync status=none; done) & p="$p $!"
+
+        n=0; for i in $(seq 10); do q=; for k in 1 2; do timeout 1500 "$t" an_empty_machine_waits_running an_idle_machine_is_not_stopped_while one_with_replicated_disks_goes disks_that_cannot_be_had --nocapture >out$k 2>&1 & q="$q $k:$!"; done
+
+        for x in $q; do wait ${x#*:}; r=$?; k=${x%:*}; tail -4 out$k; if [ $r != 0 ]; then n=$((n+1)); echo "ROUND $i.$k WENT WRONG"; tail -120 out$k; fi; done; done; kill $p; echo "WRONG $n of 20"; free -m; sudo dmesg | grep -i "out of memory" | tail -5; n=0; for i in 1 2 3 4 5; do timeout 600 "$t" a_machine_whose_memory_is_held a_closed_tap --nocapture >out1 2>&1 || { n=$((n+1)); tail -40 out1; }; grep "without an answer" out1; done; echo "HELD WRONG $n of 5"
+
+        '
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    needs:
+    - servers-trial
+  node-moves:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    needs:
+    - node-load
+    if: ${{ !cancelled() }}
+    defaults:
+      run:
+        shell: python3 packaging/debian/node.py run {0}
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+    - uses: ./packaging/debian
+    - run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables && sudo chmod 666 /dev/kvm && echo OXHIVE_TEST_ACCEL=kvm >>$GITHUB_ENV
+    - run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
+    - run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples && cargo test --locked -p oxhive-vm --lib --no-run
+    - run: 'set +e; cd crates/oxhive-vm; t=$(ls -t $(find ../../target/debug -type f -name ''oxhive_vm-*'' -perm -u+x ! -name ''*.*'') | head -1); echo "$t"
+
+        timeout 5400 "$t" manager::migrate:: manager::storage::replicated:: a_closed_tap; echo "MOVES $?"
+
+        '
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0

@@ -7,16 +7,14 @@
 //!
 //! See docs/CONFINEMENT.md.
 
-use anyhow::Result;
-#[cfg(target_os = "linux")]
-use anyhow::Context;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::{Child, Command};
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 mod options;
 #[cfg(target_os = "linux")]
 pub(crate) use options::Wanted;
@@ -63,11 +61,14 @@ pub struct Report {
     pub landlock: Option<u32>,
     /// What keeps it from being full.
     pub missing: Vec<String>,
+    /// No other machine runs on the other half of a core that it is using.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cores_apart: bool,
 }
 
 impl Report {
     pub fn none(why: &str) -> Self {
-        Self { level: Level::None, landlock: None, missing: vec![why.into()] }
+        Self { level: Level::None, landlock: None, missing: vec![why.into()], cores_apart: false }
     }
 }
 
@@ -92,14 +93,26 @@ pub struct Reach {
     pub cards: Vec<u32>,
 }
 
+/// Chosen for the whole node when the server starts.
+static CORES_APART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// From now on, no machine that starts shares a core with another one at the same moment.
+pub fn keep_cores_apart() {
+    CORES_APART.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Serialize, Deserialize)]
 struct Order {
     required: bool,
+    /// Its threads share a core only among themselves.
+    cores_apart: bool,
     program: PathBuf,
     reach: Reach,
     /// Whether this QEMU has its own filter of system calls; null if it is another program.
     sandbox: Option<bool>,
+    /// What else the program finds open.
+    keep: Vec<i32>,
 }
 
 /// The launcher answers with one line before it becomes the program, and another if it cannot.
@@ -122,6 +135,9 @@ pub struct Program {
     reach: Reach,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     qemu: bool,
+    #[cfg(target_os = "linux")]
+    keep: Vec<std::io::PipeReader>,
+    note: Option<PathBuf>,
 }
 
 impl Program {
@@ -130,7 +146,7 @@ impl Program {
         let cmd = if mode == Mode::Off { Command::new(path) } else { launcher_command() };
         #[cfg(not(target_os = "linux"))]
         let cmd = Command::new(path);
-        let mut p = Self { path: path.into(), args: vec![], cmd, mode, reach, qemu: false };
+        let mut p = Self { path: path.into(), args: vec![], cmd, mode, reach, qemu: false, #[cfg(target_os = "linux")] keep: vec![], note: None };
         p.cmd.stdin(Stdio::null());
         crate::qemu::detach(&mut p.cmd);
         p
@@ -168,6 +184,34 @@ impl Program {
         self
     }
 
+    /// The name of a file with that key, which can be read once. In its arguments anybody would see it.
+    #[cfg(target_os = "linux")]
+    pub fn secret(&mut self, key: &oxhive_keys::DiskKey) -> Result<String> {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let (read, mut write) = std::io::pipe()?;
+        write.write_all(key.reveal().as_bytes())?;
+        let n = read.as_raw_fd();
+        // SAFETY: between `fork` and `exec` it only changes a flag of a file that is already open.
+        unsafe {
+            self.cmd.pre_exec(move || if libc::fcntl(n, libc::F_SETFD, 0) == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+        }
+        self.keep.push(read);
+        Ok(format!("/dev/fd/{n}"))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn secret(&mut self, _: &oxhive_keys::DiskKey) -> Result<String> {
+        anyhow::bail!("Encrypted disks can only be used on Linux")
+    }
+
+    /// Its number is written there before it is told what to run, so that a server that dies next can be
+    /// followed by one that finds it.
+    pub fn note(&mut self, file: PathBuf) -> &mut Self {
+        self.note = Some(file);
+        self
+    }
+
     pub fn stdout(&mut self, s: impl Into<Stdio>) -> &mut Self {
         self.cmd.stdout(s);
         self
@@ -199,7 +243,7 @@ impl Program {
         if self.mode != Mode::Off {
             return self.launch().await;
         }
-        let Self { mut cmd, args, mode, path, .. } = self;
+        let Self { mut cmd, args, mode, path, note, .. } = self;
         let why = if !cfg!(target_os = "linux") {
             "Only available on Linux"
         } else {
@@ -207,14 +251,18 @@ impl Program {
             "Turned off by the administrator of this node"
         };
         let _ = path;
-        Ok((cmd.args(args).spawn()?, Report::none(why)))
+        let child = cmd.args(args).spawn()?;
+        // Without the launcher nobody holds it back: a server that dies right here leaves it without a note.
+        write_down(&child, note.as_deref())?;
+        Ok((child, Report::none(why)))
     }
 
     #[cfg(target_os = "linux")]
     async fn launch(self) -> Result<(Child, Report)> {
-        let Self { path, args, mut cmd, mode, reach, qemu } = self;
+        let Self { path, args, mut cmd, mode, reach, qemu, keep, note } = self;
         let sandbox = if qemu { Some(has_sandbox(&path).await?) } else { None };
-        let order = Order { required: mode == Mode::Required, program: path, reach, sandbox };
+        let cores_apart = qemu && CORES_APART.load(std::sync::atomic::Ordering::Relaxed);
+        let order = Order { required: mode == Mode::Required, cores_apart, program: path, reach, sandbox, keep: keep.iter().map(std::os::fd::AsRawFd::as_raw_fd).collect() };
         // Where they can be seen, so that a server that dies meanwhile is not left without knowing what this is.
         cmd.args(args);
         let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
@@ -222,8 +270,14 @@ impl Program {
         let child = cmd.spawn().context("could not run the launcher")?;
         // It holds the other end.
         drop(cmd);
+        write_down(&child, note.as_deref())?;
         launched(child, ours, &serde_json::to_vec(&order)?).await
     }
+}
+
+fn write_down(child: &Child, note: Option<&Path>) -> Result<()> {
+    let (Some(file), Some(pid)) = (note, child.id()) else { return Ok(()) };
+    std::fs::write(file, pid.to_string()).with_context(|| format!("could not write {}", file.display()))
 }
 
 /// Gives the order to the launcher and waits until it has become the program.
@@ -308,6 +362,8 @@ fn ourselves() -> std::process::Command {
         exe.ancestors().skip(1).map(|d| d.join("oxhive-vm")).find(|p| p.is_file())
     };
     let path = if cfg!(debug_assertions) { tested() } else { None };
+    // The tests do not know how to be a launcher.
+    assert!(path.is_some() || !cfg!(all(test, debug_assertions)), "oxhive-vm is not built: cargo build -p oxhive-vm");
     let mut cmd = std::process::Command::new(path.unwrap_or("/proc/self/exe".into()));
     // Whatever is in the environment of the server concerns nobody else.
     cmd.env_clear().env("PATH", "/usr/bin:/bin");

@@ -11,9 +11,11 @@ const ON = "sudo systemctl enable --now oxhive-node", how = (d) => HEALTH[d.heal
 const titled = (d) => (d.model ? `${d.name}, ${d.model}` : d.name);
 const place = (l) => l ?? "Data folder";
 /** What is on it, as a person knows it: the storage and, if there is none, the folders of the system. */
-const holds = (d) => (d.locations.length ? d.locations.map(place) : d.mounts).join(", ");
+const holds = (d) => (d.locations.length || d.containers ? [...d.locations.map(place), ...(d.containers ? ["Containers"] : [])] : d.mounts).join(", ");
 /** The machines with disks there: what is lost with it. */
 const machines = (N, d) => N.vms.filter((v) => v.disks?.some((x) => d.locations.includes(x.place?.location ?? null))).map((v) => v.settings.name);
+/** The containers there, with their volumes: all of a node are in one place. */
+const boxes = (N, d) => (d.containers && N.containers?.state === "ok" ? N.containers.data.map((c) => c.settings.name) : []);
 const said = (l) => l.map((w) => w[0].toUpperCase() + w.slice(1)).join(". ");
 const some = (l) => (l.length > 5 ? `${l.slice(0, 4).join(", ")} and ${l.length - 4} more` : l.join(", "));
 const years = (n) => (n < 8760 ? plural(Math.round(n / 24), "day") : `${(n / 8760).toLocaleString("en", { maximumFractionDigits: 1 })} years`);
@@ -24,7 +26,7 @@ export async function loadDrives(N) {
   const v = await api(`${N.base}/drives`, { signal: AbortSignal.timeout(20000) }).catch((e) => (N.base && [403, 404].includes(e.status) ? { state: "old" } : { state: "error", message: e.message }));
   const texts = (l) => (Array.isArray(l) ? l.map(String).filter(Boolean) : []);
   N.drives = v.state === "ok" && !Array.isArray(v.data?.drives) ? { state: "error", message: "The answer is not understood" }
-    : v.state !== "ok" ? v : { state: "ok", smartctl: v.data.smartctl, list: v.data.drives.map((d) => ({ ...d, name: String(d.name), why: texts(d.why), notes: texts(d.notes), mounts: texts(d.mounts), locations: Array.isArray(d.locations) ? d.locations : [] })) };
+    : v.state !== "ok" ? v : { state: "ok", smartctl: v.data.smartctl, list: v.data.drives.map((d) => ({ ...d, name: String(d.name), why: texts(d.why), notes: texts(d.notes), mounts: texts(d.mounts), locations: Array.isArray(d.locations) ? d.locations : [], containers: d.containers === true })) };
 }
 
 /** The disks of the machines are moved from here; the rest is up to a person. */
@@ -37,11 +39,11 @@ export function driveSigns(N) {
   const look = { label: "Open drives", href: `${N.link}/drives` };
   return (N.drives?.list ?? []).filter((d) => d.health === "failing" || d.health === "worn").map((d) => ({
     key: `drive:${d.id}`, place: `drive:${d.id}`, level: d.health === "failing" ? "bad" : "warn", path: "/drives", title: `Drive ${titled(d)} is ${d.health === "failing" ? "about to fail" : "wearing out"}`,
-    detail: `${said(d.why)}.${holds(d) ? ` On it: ${holds(d)}.` : ""}${machines(N, d).length ? ` Machines: ${some(machines(N, d))}.` : ""} ${DO[d.health]}`, ...act(N, d, look) }));
+    detail: `${said(d.why)}.${holds(d) ? ` On it: ${holds(d)}.` : ""}${machines(N, d).length ? ` Machines: ${some(machines(N, d))}.` : ""}${boxes(N, d).length ? ` Containers: ${some(boxes(N, d))}.` : ""} ${DO[d.health]}`, ...act(N, d, look) }));
 }
 
 function details(N, d) {
-  const facts = [["State", state(...how(d).slice(0, 2))], ["On it", holds(d) || "Nothing that Oxhive uses"], ["Machines", some(machines(N, d))], ["Folders", d.mounts.join(", ")], ["Kind", KIND[d.kind] ?? d.kind], ["Size", bytes(d.size)], ["Serial number", d.serial],
+  const facts = [["State", state(...how(d).slice(0, 2))], ["On it", holds(d) || "Nothing that Oxhive uses"], ["Machines", some(machines(N, d))], ["Containers", some(boxes(N, d))], ["Folders", d.mounts.join(", ")], ["Kind", KIND[d.kind] ?? d.kind], ["Size", bytes(d.size)], ["Serial number", d.serial],
     ["Temperature", d.celsius != null && `${d.celsius} °C`], ["Life used", d.used != null && `${d.used}%`], ["Written", d.written != null && bytes(d.written)], ["Running for", d.hours != null && years(d.hours)],
     ["Sectors replaced", d.replaced], ["Sectors it cannot read", d.waiting], ["Errors it could not correct", d.errors], ["Read", d.read ? date(d.read) : "Never"]];
   const move = d.locations.length > 0 && N.storage.length > 1;
@@ -51,6 +53,7 @@ function details(N, d) {
     h("dl", { class: "facts" }, facts.filter(([, v]) => v || v === 0).map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, v)))),
     d.notes.map((n) => h("p", { class: "muted" }, `${n}.`)),
     d.locations.length > 0 && !move && DO[d.health] && h("p", { class: "muted" }, "There is no other storage location to move it to. Add one on another drive, in Storage."),
+    boxes(N, d).length > 0 && DO[d.health] && h("p", { class: "muted" }, "Containers and their volumes cannot be moved to another drive from here. Back them up on another drive, and restore them from there."),
     move && DO[d.health] && h("div", { class: "line" }, btn("Move what is on it…", () => { dlg.close(); freeSpace(N, d.locations[0]); })),
   ], "Close", () => {}, { wide: true, only: true });
 }

@@ -126,7 +126,7 @@ export function physicalCards({ now, propose, admin }) {
     update() {
       const all = now().interfaces, free = all.filter((i) => !i.group && !taken(i)).length;
       const text = free > 1 ? "" : `It needs two cards that nothing else uses, and this node has ${free || "none"}`;
-      if (admin && text !== why) { why = text; tool.replaceChildren(btn("Group cards", () => dialog(), "", { why: text || undefined })); }
+      if (admin && text !== why) { why = text; tool.replaceChildren(btn("Group cards…", () => dialog(), "", { why: text || undefined })); }
       list.set(all);
     },
   };

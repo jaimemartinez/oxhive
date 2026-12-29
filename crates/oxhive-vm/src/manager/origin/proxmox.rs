@@ -133,7 +133,7 @@ fn option<'a>(all: &'a [(String, String)], key: &str) -> Option<&'a str> {
 }
 
 /// The definition of one, as qm.conf(5) says.
-fn detail(v: &Value) -> Result<Detail> {
+pub(super) fn detail(v: &Value) -> Result<Detail> {
     let all = v.as_object().context("it does not answer like Proxmox VE")?;
     let number = |key: &str, usual: u64| text(v, key).and_then(|t| parts(&t.replace("current=", "")).0.parse::<u64>().ok()).unwrap_or(usual);
     let mut d = Detail {

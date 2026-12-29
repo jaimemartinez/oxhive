@@ -191,6 +191,8 @@ if (typeof WorkerGlobalScope !== "undefined" && self instanceof WorkerGlobalScop
           s.readyState === WebSocket.OPEN && s.send(new Uint8Array([4, n, n >> 8, n >> 16, n >> 24]));
           tries = 0;
           const now = `${p.w} ${p.h}`;
+          // Safari 18 may leave black a canvas whose first picture came too soon: the same picture is given again.
+          if (first || now !== size) for (const ms of [200, 1500]) setTimeout(() => ctx.drawImage(canvas, 0, 0), ms);
           if (first || now !== size) { first = false; size = now; say("size", { w: p.w, h: p.h }); }
           say("drawn", { bytes: b.length, number: n });
         } else if (b[0] === 2) {
