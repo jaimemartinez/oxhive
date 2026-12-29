@@ -1,16 +1,18 @@
 //! Vote, log and state machine in redb. Every write ends with an fsync before
 //! answering (`Durability::Immediate`, redb's default).
 
-use crate::model::{Data, Outcome, Types};
+use crate::model::{Alone, Command, Data, LogName, Outcome, Peer, Types};
 use crate::clock::{Moment, now};
 use crate::pace::Pace;
+use crate::truth::{self, Watch};
 use futures_util::{Stream, StreamExt};
 use openraft::alias::{EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf};
 use openraft::storage::{EntryResponder, IOFlushed, RaftLogStorage, RaftStateMachine};
+use openraft::vote::RaftLeaderId;
 use openraft::{EntryPayload, LogState, OptionalSend, RaftLogReader, RaftSnapshotBuilder};
 use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
 use std::io;
 use std::ops::{Bound, RangeBounds};
@@ -23,6 +25,8 @@ const VOTE: &str = "vote";
 const PURGED: &str = "purged";
 const MACHINE: &str = "machine";
 const SNAPSHOT: &str = "snapshot";
+/// More than the lost nodes agree in any time that they may be cut off.
+const FAR: u64 = 1_000_000_000;
 
 fn err(e: impl Into<redb::Error>) -> io::Error {
     io::Error::other(e.into())
@@ -40,9 +44,23 @@ fn write_meta<T: Serialize>(tx: &WriteTransaction, key: &str, value: &T) -> io::
     Ok(())
 }
 
+/// In this order: what is written when the database is closed is also heard.
+struct Watched {
+    db: Database,
+    watch: Watch,
+}
+
+impl std::ops::Deref for Watched {
+    type Target = Database;
+
+    fn deref(&self) -> &Database {
+        &self.db
+    }
+}
+
 #[derive(Clone)]
 struct Disk {
-    db: Arc<Database>,
+    db: Arc<Watched>,
     pace: Arc<Pace>,
 }
 
@@ -59,11 +77,35 @@ where
             tx.commit().map_err(err)
         });
         pace.write_ends(id);
+        if let Err(e) = &r && of_the_drive(e) {
+            db.watch.failed(e);
+        }
         r
     })
     .await
     .map_err(io::Error::other)?
 }
+
+fn of_the_drive(e: &io::Error) -> bool {
+    matches!(e.get_ref().and_then(|e| e.downcast_ref()), Some(redb::Error::Io(_) | redb::Error::PreviousIo))
+}
+
+/// With the node off. It reads and writes with the same care as when it runs.
+fn apart<T>(path: &Path, what: impl FnOnce(&Database) -> io::Result<T>) -> io::Result<T> {
+    let watch = truth::check(path)?;
+    let all = Watched { db: Database::open(path).map_err(err)?, watch };
+    let done = what(&all);
+    if let Err(e) = &done && of_the_drive(e) {
+        all.watch.failed(e);
+    }
+    done
+}
+
+const DAMAGED: &str = "the cluster database of this node is damaged, and going back further would forget what this node has \
+promised to the others. Machines without high availability go on running. Protected ones stop here and start on another node if the rest \
+has a majority. If the cluster has other nodes, remove this one on the page of another, then move this folder somewhere else, and join \
+again with an invite: it may have the same name and address. If the other nodes have no majority, see docs/MEMBERS.md. If this node is \
+alone, only a copy of this folder brings back what the cluster knew. Do not put an old copy back if there are other nodes: it could split the cluster";
 
 /// Creates the empty database; fails if it already exists.
 pub fn create(path: &Path) -> io::Result<()> {
@@ -77,10 +119,94 @@ pub fn create(path: &Path) -> io::Result<()> {
     tx.commit().map_err(err)
 }
 
+fn log_id(term: u64, node: u64, index: u64) -> LogIdOf<Types> {
+    let v = VoteOf::<Types>::new(term, node);
+    LogIdOf::<Types>::new(v.leader_id.to_committed(), index)
+}
+
+/// The state of a node that is the only member, as if it had received it from another: any version reads it. The log goes on from there.
+fn only_member(tx: &WriteTransaction, last: LogIdOf<Types>, term: u64, id: u64, peer: Peer, data: Data) -> io::Result<()> {
+    let membership = StoredMembershipOf::<Types>::new(Some(last), BTreeMap::from([(id, peer)]).into());
+    let meta = SnapshotMetaOf::<Types> { last_log_id: Some(last), last_membership: membership.clone() };
+    write_meta(tx, VOTE, &VoteOf::<Types>::new(term, id))?;
+    write_meta(tx, PURGED, &last)?;
+    write_meta(tx, SNAPSHOT, &Stored { meta, data: data.clone() })?;
+    write_meta(tx, MACHINE, &OnDisk { applied: Some(last), membership, data })?;
+    tx.open_table(LOG).map_err(err)?.retain(|_, _| false).map_err(err)
+}
+
+/// The log of a new cluster, whose first number is above `index`.
+pub fn create_above(path: &Path, index: u64, id: u64, peer: Peer) -> io::Result<()> {
+    create(path)?;
+    apart(path, |db| {
+        let tx = db.begin_write().map_err(err)?;
+        only_member(&tx, log_id(1, id, index), 1, id, peer, Data::default())?;
+        tx.commit().map_err(err)
+    })
+}
+
+/// What a node that is off has, with what it does not know whether it was agreed: `applied` and the state.
+pub fn last_known(path: &Path) -> io::Result<(u64, Data)> {
+    let (_, m) = apart(path, |db| tail(&db.begin_read().map_err(err)?))?;
+    Ok((m.applied.map_or(0, |l| l.index), m.data))
+}
+
+fn tail(tx: &ReadTransaction) -> io::Result<(u64, OnDisk)> {
+    let mut m: OnDisk = read_meta(tx, MACHINE)?.unwrap_or_default();
+    let vote: Option<VoteOf<Types>> = read_meta(tx, VOTE)?;
+    let from = m.applied.map_or(0, |l| l.index + 1);
+    for row in tx.open_table(LOG).map_err(err)?.range(from..).map_err(err)? {
+        m.step(&serde_json::from_slice(row.map_err(err)?.1.value())?);
+    }
+    Ok((vote.map_or(0, |v| v.leader_id.term), m))
+}
+
+/// The node of this log is from now on the only member. The others count as removed, and the log goes on above `above` and above
+/// anything they may have written.
+pub fn go_on_alone(path: &Path, id: u64, peer: Peer, above: u64, by: &str, at: u64) -> io::Result<()> {
+    apart(path, |db| {
+        let (term, mut m) = tail(&db.begin_read().map_err(err)?)?;
+        let index = above.max(m.applied.map_or(0, |l| l.index) + FAR);
+        let lost: Vec<u64> = m.data.present().into_keys().filter(|n| *n != id).collect();
+        let voters = BTreeSet::from([id]);
+        if !lost.is_empty() {
+            for node in &lost {
+                m.data.apply(index, &Command::Maintenance { node: *node, active: true }, &voters);
+            }
+            let remove = m.data.remove_all(&lost, by, at).ok_or_else(|| io::Error::other("its list of nodes is damaged"))?;
+            if let Outcome::Rejection(r) = m.data.apply(index, &remove, &voters) {
+                return Err(io::Error::other(r.message));
+            }
+        }
+        let name = m.data.name_log(&LogName::new(Some(Alone { by: by.into(), at })));
+        if let Outcome::Rejection(r) = m.data.apply(index, &name, &voters) {
+            return Err(io::Error::other(r.message));
+        }
+        let tx = db.begin_write().map_err(err)?;
+        only_member(&tx, log_id(term + 1, id, index), term + 1, id, peer, m.data)?;
+        tx.commit().map_err(err)
+    })
+}
+
 /// Opens an existing database. Never creates it: a voter that forgets its vote can split the cluster.
 pub fn open(path: &Path) -> io::Result<(LogStore, StateMachine)> {
-    let disk = Disk { db: Arc::new(Database::open(path).map_err(err)?), pace: Default::default() };
-    let machine: OnDisk = read_meta(&disk.db.begin_read().map_err(err)?, MACHINE)?.unwrap_or_default();
+    let watch = truth::check(path)?;
+    if let Some(c) = &watch.compared {
+        println!("{c}");
+    }
+    // A damaged one may also make redb panic.
+    let read = std::panic::catch_unwind(|| {
+        let db = Database::open(path).map_err(err)?;
+        let machine: OnDisk = read_meta(&db.begin_read().map_err(err)?, MACHINE)?.unwrap_or_default();
+        Ok((db, machine))
+    });
+    let (db, machine) = match read {
+        Ok(Ok(all)) => all,
+        Ok(Err(e)) if of_the_drive(&e) || matches!(e.get_ref().and_then(|e| e.downcast_ref()), Some(redb::Error::DatabaseAlreadyOpen)) => return Err(e),
+        Ok(Err(e)) => return Err(io::Error::other(format!("{DAMAGED} ({e})"))),
+        Err(_) => return Err(io::Error::other(DAMAGED)),
+    };
+    let disk = Disk { db: Arc::new(Watched { db, watch }), pace: Default::default() };
     let mut inner = Inner { disk: machine, seen: HashMap::new() };
     inner.note_seen();
     let view = View(Arc::new(Mutex::new(inner)));
@@ -204,6 +330,23 @@ struct OnDisk {
     data: Data,
 }
 
+impl OnDisk {
+    fn step(&mut self, e: &EntryOf<Types>) -> Outcome {
+        self.applied = Some(e.log_id);
+        match &e.payload {
+            EntryPayload::Blank => Outcome::Done,
+            EntryPayload::Normal(command) => {
+                let voters = self.membership.voter_ids().collect();
+                self.data.apply(e.log_id.index, command, &voters)
+            }
+            EntryPayload::Membership(m) => {
+                self.membership = StoredMembershipOf::<Types>::new(Some(e.log_id), m.clone());
+                Outcome::Done
+            }
+        }
+    }
+}
+
 struct Inner {
     disk: OnDisk,
     /// For each VM, its last renewal and when THIS node saw it. Not stored on disk: after a restart
@@ -303,18 +446,7 @@ impl RaftStateMachine<Types> for StateMachine {
         let mut replies = vec![];
         while let Some(entry) = entries.next().await {
             let (e, responder) = entry?;
-            let outcome = match &e.payload {
-                EntryPayload::Blank => Outcome::Done,
-                EntryPayload::Normal(command) => {
-                    let voters = new_state.membership.voter_ids().collect();
-                    new_state.data.apply(e.log_id.index, command, &voters)
-                }
-                EntryPayload::Membership(m) => {
-                    new_state.membership = StoredMembershipOf::<Types>::new(Some(e.log_id), m.clone());
-                    Outcome::Done
-                }
-            };
-            new_state.applied = Some(e.log_id);
+            let outcome = new_state.step(&e);
             replies.extend(responder.map(|r| (r, outcome)));
         }
         // Disk first, then visible, and only then answer.
@@ -353,7 +485,7 @@ impl RaftStateMachine<Types> for StateMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Capacity, PublicKey, Lease, NodeSpec, NodeInfo, Command};
+    use crate::model::{Capacity, PublicKey, Lease, NodeSpec, NodeInfo};
     use openraft::StorageError;
     use openraft::testing::log::{ApplicationStoreBuilder, ApplicationSuite, StoreBuilder, Suite};
     use openraft::type_config::TypeConfigExt;
@@ -386,6 +518,46 @@ mod tests {
             capacity: Capacity { cpus: 1, memory_mib: 2 },
         };
         NodeInfo { id: 1, data, key: PublicKey([1; 32]), maintenance: false }
+    }
+
+    /// Puts back the pieces of the first copy in the second, except the first one, where it says which commits there are.
+    fn undo(before: &[u8], after: &[u8]) -> Vec<u8> {
+        let mut v = after.to_vec();
+        for at in (4096..v.len()).step_by(4096) {
+            match before.get(at..at + 4096) {
+                Some(old) => v[at..at + 4096].copy_from_slice(old),
+                None => v[at..].fill(0),
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn it_goes_back_to_the_last_one_said_and_no_further() {
+        let d = TempDir::new().unwrap();
+        let (path, copy) = (d.path().join("r"), d.path().join("copy"));
+        create(&path).unwrap();
+        let (log, machine) = open(&path).unwrap();
+        // As a power cut would leave it, with the database open.
+        let mut cuts = vec![];
+        for i in 0..6u64 {
+            let tx = log.disk.db.begin_write().unwrap();
+            write_meta(&tx, VOTE, &i).unwrap();
+            tx.commit().unwrap();
+            cuts.push(std::fs::read(&path).unwrap());
+        }
+        drop((log, machine));
+        let vote = |bytes: &[u8]| {
+            std::fs::write(&copy, bytes).unwrap();
+            let (log, _) = open(&copy)?;
+            read_meta::<u64>(&log.disk.db.begin_read().map_err(err)?, VOTE)
+        };
+        assert_eq!(vote(&cuts[5]).unwrap(), Some(5));
+        // The last one did not reach the drive whole: it was never said.
+        assert_eq!(vote(&undo(&cuts[4], &cuts[5])).unwrap(), Some(4));
+        let e = vote(&undo(&cuts[3], &cuts[5])).unwrap_err().to_string();
+        assert!(e.contains("is damaged") && e.contains("go on running"), "{e}");
+        assert!(vote(&cuts[5][..4096]).is_err());
     }
 
     fn lease(renewed: u64) -> Lease {

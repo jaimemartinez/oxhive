@@ -16,8 +16,19 @@ use tower::ServiceExt;
 
 #[path = "users/access.rs"]
 mod access;
+#[path = "users/destinations.rs"]
+mod destinations;
 #[path = "users/passkeys.rs"]
 mod passkeys;
+#[path = "users/reactions.rs"]
+mod reactions;
+#[path = "users/requests.rs"]
+mod requests;
+#[path = "users/schedule.rs"]
+mod schedule;
+#[cfg(unix)]
+#[path = "users/setup.rs"]
+mod setup;
 
 const PASSWORD: &str = "only for these tests";
 
@@ -168,32 +179,40 @@ async fn each_role_reaches_only_its_routes() {
     // viewer, operator, administrator of one machine, administrator
     let expected = |method: &str, path: &str| match (method, path) {
         (_, p) if p == "/me" || p.starts_with("/account/") => "yyyy",
-        (_, p) if p.starts_with("/users") || p.starts_with("/vpn") || p.starts_with("/shares") || p.starts_with("/access") || p.starts_with("/oidc") || p.starts_with("/directory") || p.starts_with("/audit") || p.starts_with("/https") || p.starts_with("/logs") || p == "/updates" || p == "/downloads" => "nnny",
-        ("GET", "/cluster" | "/ha" | "/modules" | "/drives" | "/alerts" | "/nodes" | "/backups/copy" | "/fleet" | "/node/metrics" | "/networks/shared" | "/networks/talks" | "/advice" | "/advice/costs" | "/advice/report") | (_, "/networks/explain" | "/advice/what-if" | "/at/{node}/{*path}") => "yynn+",
+        (_, p) if p.starts_with("/users") || p.starts_with("/vpn") || p.starts_with("/shares") || p.starts_with("/access") || p == "/sign-in" || p.starts_with("/oidc") || p.starts_with("/directory") || p.starts_with("/audit") || p.starts_with("/https") || p.starts_with("/logs") || p.starts_with("/setup") || p.starts_with("/ups") || p == "/updates" || p == "/downloads" => "nnny",
+        ("GET", "/cluster" | "/ha" | "/balance" | "/modules" | "/drives" | "/alerts" | "/nodes" | "/backups/copy" | "/fleet" | "/node/metrics" | "/networks/shared" | "/storage/replicated" | "/networks/talks" | "/networks/services" | "/advice" | "/advice/costs" | "/advice/report") | (_, "/networks/explain" | "/networks/follow" | "/advice/what-if" | "/at/{node}/{*path}") => "yynn+",
         (_, p) if p.starts_with("/backups/received") || p.starts_with("/sites") || p.starts_with("/origins") || p.starts_with("/plans/") => "nnny",
+        (_, "/alerts/destinations" | "/alerts/destinations/{name}" | "/alerts/destinations/{name}/everyone") => "nnny",
         (_, "/alerts/destinations/{name}/test") => "nnny",
-        (_, "/advice/settings") => "nnny",
+        (_, "/advice/settings" | "/cluster/nodes/{id}/removal") => "nnny",
         (_, p) if p.starts_with("/alerts/") || p.starts_with("/advice/") => "nynn+",
         ("GET", "/containers/status" | "/containers/images" | "/containers/volumes") => "yynn+",
         ("GET", "/containers/systems") => "nnny",
+        ("GET", p) if p.starts_with("/storage/replicated/") => "nnny",
         // The one of a machine does not see that there are containers: it gets a 404, which here is a `y`.
-        (_, "/containers/{id}/copy") => "nnyy",
+        (_, "/containers/{id}/copy" | "/containers/{id}/connect" | "/containers/{id}/tags") => "nnyy",
         ("GET", "/containers/{id}/logs") => "nyyy",
         ("PUT" | "DELETE", "/containers/{id}") => "nnyy",
         (_, p) if p.starts_with("/containers/{id}/") && p != "/containers/{id}/metrics" => "nyyy",
+        (_, "/backups/{backup}/earlier") => "nnny",
         ("GET", "/backups/{backup}/trial/screen") => "nyhy",
         ("GET", p) if p.starts_with("/backups/{backup}/files") => "nyhy",
         ("POST", "/backups/{backup}/put-back") => "nnhy",
         (_, "/vms/{id}/backups/claim") => "nnny",
         (_, "/vms/{id}/looks") => "nyyy",
-        (_, "/vms/{id}/looks/accept" | "/vms/{id}/connect" | "/vms/{id}/restored/keep" | "/vms/{id}/restored/back") => "nnyy",
-        ("GET", "/imports" | "/storage/pools" | "/devices") | ("POST", "/vms/{id}/clone" | "/vms/{id}/migrate" | "/vms/{id}/migrate/check" | "/vms/{id}/migrate/cancel") => "nnny",
+        (_, "/vms/{id}/looks/accept" | "/vms/{id}/had" | "/vms/{id}/connect" | "/vms/{id}/restored/keep" | "/vms/{id}/restored/back") => "nnyy",
+        (_, p) if p.starts_with("/networks/captures") || p.starts_with("/networks/seen") || p.starts_with("/networks/drafts") || p == "/networks/past" => "nnny",
+        ("GET", "/imports" | "/storage/pools" | "/devices") | ("POST", "/vms/{id}/clone" | "/vms/{id}/copies" | "/vms/{id}/copies/separate" | "/vms/{id}/migrate" | "/vms/{id}/migrate/check" | "/vms/{id}/migrate/cancel" | "/vms/{id}/migrate/pause") => "nnny",
         (_, "/vms/{id}/folders") => "nnny",
         (_, p) if p.starts_with("/vms/{id}/export") => "nnyy",
-        (_, "/vms/{id}/clone/cancel" | "/vms/{id}/template" | "/vms/{id}/guest" | "/vms/{id}/security") => "nnyy",
+        (_, "/vms/{id}/encrypt" | "/vms/{id}/clone/cancel" | "/vms/{id}/separate" | "/vms/{id}/template" | "/vms/{id}/guest" | "/vms/{id}/security") => "nnyy",
         ("GET", "/vms/{id}/screen" | "/vms/{id}/console" | "/vms/{id}/serial") | ("POST", "/vms/{id}/trim") => "nyyy",
+        (m, p) if m != "GET" && p.starts_with("/catalogue") => "nnny",
+        (_, "/requests/{request}/approve" | "/requests/{request}/refuse") => "nnyy",
+        (m, p) if m != "GET" && (p.starts_with("/actions") || p.starts_with("/requests")) => "nyyy",
+        ("GET", "/imports/{name}/upload" | "/isos/{name}/upload" | "/encryption") => "nnny",
         ("GET", _) => "yyyy",
-        ("PUT" | "DELETE", "/vms/{id}") | (_, "/vms/{id}/devices" | "/vms/{id}/devices/{slot}" | "/vms/{id}/disks" | "/vms/{id}/disks/{index}/resize" | "/vms/{id}/disks/{index}/move" | "/vms/{id}/disks/{index}/bus" | "/vms/{id}/disks/{index}/detach" | "/vms/{id}/detached/{index}/attach" | "/vms/{id}/detached/{index}" | "/vms/{id}/changes/check" | "/vms/{id}/disc" | "/vms/{id}/move/cancel") => "nnyy",
+        ("PUT" | "DELETE", "/vms/{id}") | (_, "/vms/{id}/devices" | "/vms/{id}/devices/{slot}" | "/vms/{id}/disks" | "/vms/{id}/repair" | "/vms/{id}/disks/{index}/resize" | "/vms/{id}/disks/{index}/move" | "/vms/{id}/disks/{index}/bus" | "/vms/{id}/disks/{index}/detach" | "/vms/{id}/detached/{index}/attach" | "/vms/{id}/detached/{index}" | "/vms/{id}/changes/check" | "/vms/{id}/disc" | "/vms/{id}/move/cancel") => "nnyy",
         (_, p) if p.starts_with("/vms/{id}/snapshot-rule") || p.starts_with("/vms/{id}/backups/policy") || p == "/vms/{id}/replica" || p == "/vms/{id}/start-anyway" => "nnyy",
         (_, p) if p.starts_with("/vms/") => "nyyy",
         ("POST", p) if p == "/backups/{backup}/restore" || p == "/backups/{backup}/run" || p.starts_with("/backups/{backup}/trial") || p.starts_with("/backups/copy") => "nynn+",
@@ -209,7 +228,7 @@ async fn each_role_reaches_only_its_routes() {
             want = format!("{}y", &want[..3]);
         }
         // An unknown power action and an unreadable body keep the machine as it is.
-        let url = path.replace("{id}", if path.starts_with("/containers/") { "1000001" } else { "100" }).replace("{index}", "0").replace("{slot}", "9").replace("{action}", "none").replace("{name}", "none").replace("{token}", "none").replace("{key}", "none").replace("{fingerprint}", "none").replace("{backup}", "none").replace("{volume}", "none");
+        let url = path.replace("{id}", if path.starts_with("/containers/") { "1000001" } else { "100" }).replace("{index}", "0").replace("{slot}", "9").replace("{action}", "none").replace("{rule}", "none").replace("{name}", "none").replace("{token}", "none").replace("{key}", "none").replace("{fingerprint}", "none").replace("{backup}", "none").replace("{volume}", "none");
         if *method == "DELETE" && (*path == "/vms/{id}") {
             continue;
         }
@@ -356,10 +375,36 @@ async fn the_next_machine_with_the_same_id_is_not_inherited() {
     let s = Server::new().await;
     let ana = s.user("ana", "administrator", json!([100])).await;
     s.done(&ana, "DELETE", "/vms/100", None).await;
+    let before = s.get(&s.admin, "/tasks").await;
+    let old: Vec<u64> = before.as_array().unwrap().iter().filter(|t| t["vm"] == 100).map(|t| t["id"].as_u64().unwrap()).collect();
+    assert!(!old.is_empty(), "{before}");
     let settings = json!({ "name": "another", "cores": 1, "memory_mib": 64, "network": { "mode": "none" } });
     s.done(&s.admin, "POST", "/vms", Some(json!({ "id": 100, "settings": settings }))).await;
     assert_eq!(s.status(&ana, "GET", "/vms/100", None).await, 404);
     assert_eq!(s.get(&ana, "/vms").await, json!([]));
+
+    // Whoever is let in now sees what is done to this one, and nothing of what was done to the other.
+    let eva = s.user("eva", "administrator", json!([100])).await;
+    let seen = s.get(&eva, "/tasks").await;
+    assert!(seen.as_array().unwrap().iter().map(|t| &t["action"]).eq(["create"].iter()), "how this one was made: {seen}");
+    s.done(&s.admin, "POST", "/vms/100/disks", Some(json!({ "size_gib": 1 }))).await;
+    // The same after starting Oxhive again.
+    let again = open(&s.data);
+    for app in [&s.app, &again.0] {
+        let enter = async |user: &str, password: &str| send(app, 2, "", "POST", "/login", Some(json!({ "user": user, "password": password, "code": "" }))).await.2;
+        let (eva, admin) = (enter("eva", PASSWORD).await, enter("admin", &s.admin_password).await);
+        let ask = async |who: &str, path: String| send(app, 1, who, "GET", &path, None).await;
+        for id in &old {
+            assert_eq!(ask(&eva, format!("/tasks/{id}")).await.0, 404, "{id}");
+            assert_eq!(ask(&admin, format!("/tasks/{id}")).await.0, 200, "{id}");
+        }
+        let seen = ask(&eva, "/tasks".into()).await.1;
+        let mut seen: Vec<&str> = seen.as_array().unwrap().iter().map(|t| t["action"].as_str().unwrap()).collect();
+        seen.sort();
+        assert_eq!(seen, ["add disk", "create"]);
+        let all = ask(&admin, "/tasks".into()).await.1;
+        assert!(old.iter().all(|id| all.as_array().unwrap().iter().any(|t| t["id"] == *id && t.get("machine").is_none())), "{all}");
+    }
     // Nor can one that does not exist yet be granted by mistake.
     assert_eq!(s.status(&s.admin, "PUT", "/users/ana", change("viewer", json!([500]), false)).await, 400);
 }
@@ -719,4 +764,152 @@ async fn the_use_of_the_others_is_not_told() {
     for bad in ["", "?range=", "?range=century", "?range=day&vm=101"] {
         assert_eq!(s.status(&all, "GET", &format!("/vms/100/metrics{bad}"), None).await, 400, "{bad}");
     }
+}
+
+/// The administrator needs to know where; whoever only has a machine does not.
+#[tokio::test]
+async fn the_folders_of_the_node_are_not_told_to_whoever_has_a_machine() {
+    let s = Server::new().await;
+    let few = s.user("few", "operator", json!([100])).await;
+    s.done(&few, "POST", "/vms/100/backups", None).await;
+    let backup = s.get(&few, "/backups").await["items"][0]["id"].as_str().unwrap().to_string();
+    std::fs::rename(s.data.join("backups"), s.data.join("elsewhere")).unwrap();
+    let place = s.data.to_str().unwrap();
+
+    let (status, body) = s.call(&few, "POST", "/vms/100/backups", None).await;
+    assert_eq!(status, 202, "{body}");
+    let path = format!("/tasks/{}", body["task"]);
+    let since = std::time::Instant::now();
+    while s.get(&few, &path).await["state"] == "running" {
+        assert!(since.elapsed() < Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let said = async |who: &str| {
+        let mut all = vec![s.get(who, &path).await, s.get(who, "/tasks").await, s.get(who, "/vms/100").await];
+        let (status, e) = s.call(who, "GET", &format!("/backups/{backup}/files"), None).await;
+        assert!(!status.is_success(), "{e}");
+        all.push(e);
+        all
+    };
+    let (all, some) = (said(&s.admin).await, said(&few).await);
+    assert!(all[0]["message"].as_str().unwrap().contains(place), "{}", all[0]);
+    assert!(some[0]["message"].as_str().unwrap().contains("a folder of the node"), "{}", some[0]);
+    for v in some {
+        assert!(!v.to_string().contains(place), "{v}");
+    }
+}
+
+/// Somebody who guesses from many networks makes others wait, and not whoever has logged in from there before.
+#[tokio::test]
+async fn a_browser_that_logged_in_before_does_not_wait_for_strangers() {
+    let s = Server::new().await;
+    s.user("ana", "viewer", json!(null)).await;
+    let enter = async |ip: u8, cookie: &str, password: &str| {
+        let r = Request::builder().method("POST").uri("/api/login").header("content-type", "application/json").header("cookie", cookie).header(api::CSRF_HEADER, "1");
+        let r = r.body(Body::from(json!({ "user": "ana", "password": password }).to_string())).unwrap();
+        let res = s.app.clone().layer(MockConnectInfo(SocketAddr::from(([192, 0, 2, ip], 1)))).oneshot(r).await.unwrap();
+        let cookies: Vec<String> = res.headers().get_all("set-cookie").iter().map(|c| c.to_str().unwrap().into()).collect();
+        (res.status().as_u16(), cookies)
+    };
+    let (status, cookies) = enter(5, "", PASSWORD).await;
+    assert!(status == 200 && cookies.len() == 2 && cookies[1].starts_with("oxhive_known_") && cookies[1].contains("; HttpOnly; SameSite=Strict;"), "{cookies:?}");
+    let (session, mine) = (cookies[0].split(';').next().unwrap(), cookies[1].split(';').next().unwrap());
+    for ip in 100..111 {
+        assert_eq!(enter(ip, "", "wrong").await.0, 401);
+    }
+    assert_eq!(enter(200, "", PASSWORD).await.0, 429);
+    assert_eq!(enter(200, mine, PASSWORD).await.0, 200);
+    assert_eq!(s.status(session, "GET", "/me", None).await, 200, "a session that is open goes on");
+    assert_eq!(s.status(mine, "GET", "/me", None).await, 401, "it is no session");
+    // Another person does not wait.
+    assert_eq!(s.try_login(200, "admin", &s.admin_password, "").await.0, 200);
+}
+
+/// Whoever has to have a second factor sets it up when they log in, and does nothing else before.
+#[tokio::test]
+async fn a_second_factor_can_be_required() {
+    let s = Server::new().await;
+    let ana = s.user("ana", "operator", json!(null)).await;
+    let (status, made) = s.token(&ana, PASSWORD, "script", "viewer", json!(null)).await;
+    assert!(status.is_success(), "{made}");
+    let token = made["token"].as_str().unwrap();
+    let rules = |who: &str, code: &str| Some(json!({ "second_factor": who, "idle_minutes": 30, "longest_hours": 8, "proof": { "code": code } }));
+    assert_eq!(s.status(&ana, "GET", "/sign-in", None).await, 403);
+    assert_eq!(s.status(&s.admin, "PUT", "/sign-in", rules("everybody", "")).await, 409, "nobody could turn it off again");
+
+    let set_up = async |who: &str, password: &str| {
+        let (status, begun) = s.call(who, "POST", "/account/totp", Some(json!({ "password": password }))).await;
+        assert_eq!(status, 200, "{begun}");
+        let code = totp::code(begun["secret"].as_str().unwrap(), totp::step(now())).unwrap();
+        let (status, done) = s.call(who, "PUT", "/account/totp", Some(json!({ "code": code }))).await;
+        assert_eq!(status, 200, "{done}");
+        done["recovery"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    let codes = set_up(&s.admin, &s.admin_password).await;
+    assert_eq!(s.status(&s.admin, "PUT", "/sign-in", rules("everybody", "")).await, 403, "a session left open is not enough");
+    assert_eq!(s.status(&s.admin, "PUT", "/sign-in", rules("everybody", &codes[0])).await, 204);
+    assert_eq!(s.get(&s.admin, "/sign-in").await, json!({ "second_factor": "everybody", "idle_minutes": 30, "longest_hours": 8 }));
+
+    for who in [&ana, &s.login("ana", PASSWORD).await] {
+        let me = s.get(who, "/me").await;
+        assert!(me["must_set_up"] == true && me["idle_secs"] == 1800, "{me}");
+        for (method, path) in [("GET", "/vms"), ("GET", "/node"), ("GET", "/account/tokens"), ("POST", "/account/tokens"), ("PUT", "/account/password"), ("POST", "/vms/100/power/start")] {
+            assert_eq!(s.status(who, method, path, None).await, 403, "{method} {path}");
+        }
+    }
+    assert_eq!(s.status(token, "GET", "/vms", None).await, 200, "a program goes on");
+    let ana = s.login("ana", PASSWORD).await;
+    let hers = set_up(&ana, PASSWORD).await;
+    assert_eq!(s.status(&ana, "GET", "/vms", None).await, 200);
+    assert_eq!(s.get(&ana, "/me").await["must_set_up"], false);
+    assert_eq!(s.status(&ana, "DELETE", "/account/totp", Some(json!({ "password": PASSWORD, "code": hers[0] }))).await, 409);
+    // Whoever loses it asks an administrator, and sets up another one.
+    assert_eq!(s.status(&s.admin, "DELETE", "/users/ana/totp", None).await, 204);
+    assert_eq!(s.get(&s.login("ana", PASSWORD).await, "/me").await["must_set_up"], true);
+}
+
+/// A page that only refreshes itself says for how long nobody has touched it.
+#[tokio::test]
+async fn a_page_that_nobody_touches_does_not_use_the_session() {
+    let s = Server::new().await;
+    let ask = async |idle: Option<&str>| {
+        let mut r = Request::builder().uri("/api/me").header("cookie", &s.admin);
+        if let Some(i) = idle {
+            r = r.header("x-oxhive-idle", i);
+        }
+        s.app.clone().layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1)))).oneshot(r.body(Body::empty()).unwrap()).await.unwrap().status().as_u16()
+    };
+    let rules = json!({ "second_factor": "nobody", "idle_minutes": 5, "longest_hours": 12 });
+    assert_eq!(s.status(&s.admin, "PUT", "/sign-in", Some(rules)).await, 204);
+    for idle in [None, Some("0"), Some("299"), Some("99999999999999999999"), Some("-1")] {
+        assert_eq!(ask(idle).await, 200, "{idle:?}");
+    }
+    for bad in [json!({ "second_factor": "nobody", "idle_minutes": 1, "longest_hours": 12 }), json!({ "second_factor": "nobody", "idle_minutes": null, "longest_hours": 48 })] {
+        assert_eq!(s.status(&s.admin, "PUT", "/sign-in", Some(bad)).await, 400);
+    }
+}
+
+/// An upload that is going on ends when whoever sends it may no longer do it.
+#[tokio::test]
+async fn an_upload_stops_when_its_permission_is_taken_away() {
+    let s = Server::new().await;
+    let root = s.user("root2", "administrator", json!(null)).await;
+    let (send, body) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(1);
+    let body = Body::from_stream(futures_util::stream::unfold(body, |mut b| async move { b.recv().await.map(|c| (c, b)) }));
+    let r = Request::builder().method("PUT").uri("/api/isos/slow.iso").header("cookie", &root).header(api::CSRF_HEADER, "1").body(body).unwrap();
+    let going = tokio::spawn(s.app.clone().layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1)))).oneshot(r));
+    for _ in 0..12 {
+        send.send(Ok(vec![0; 4096])).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(!going.is_finished(), "while it may, it goes on");
+    assert_eq!(s.status(&s.admin, "PUT", "/users/root2", change("viewer", json!(null), false)).await, 204);
+    let began = std::time::Instant::now();
+    while began.elapsed() < Duration::from_secs(10) && send.send(Ok(vec![0; 4096])).await.is_ok() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+    let status = going.await.unwrap().unwrap().status();
+    assert!(!status.is_success(), "{status}");
+    assert!(s.get(&s.admin, "/isos").await.to_string().find("slow.iso").is_none(), "nothing is left of it");
 }

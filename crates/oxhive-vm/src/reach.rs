@@ -2,7 +2,7 @@
 //! it: a file that a machine needs and is not here does not exist for it.
 
 use crate::confine::Reach;
-use crate::manager::{apart, backing, normal};
+use crate::manager::{apart, backing, is_replicated, normal, read_up_to};
 use crate::model::{Network, Vm};
 use crate::qemu::{Drive, seed_path, vars_path};
 use anyhow::Context;
@@ -23,13 +23,22 @@ pub fn screen(vm_dir: &Path) -> PathBuf {
     vm_dir.join("screen.png")
 }
 
+/// More than the largest screen takes without compressing.
+const PICTURE: u64 = 128 << 20;
+
+/// What QEMU wrote there, if it is a picture.
+pub fn picture(file: &Path) -> std::io::Result<Vec<u8>> {
+    let bytes = read_up_to(file, PICTURE)?;
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { Ok(bytes) } else { Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "what QEMU drew is not a picture")) }
+}
+
 /// The QEMU of a machine.
 pub fn machine(vm: &Vm, dir: &Path, drives: &[Drive], iso_dir: &Path, uefi_code: Option<&Path>, accel: &[String]) -> std::io::Result<Reach> {
     std::fs::create_dir_all(aside(dir))?;
     // Nothing is asked here of the drives where they are, which may not answer.
     let mut r = Reach {
         read: drives.iter().flat_map(|d| d.bases.clone()).collect(),
-        write: drives.iter().map(|d| d.path.clone()).chain([aside(dir)]).collect(),
+        write: drives.iter().map(|d| d.path.clone()).filter(|p| !is_replicated(p)).chain([aside(dir)]).collect(),
         new: vec![screen(dir)],
         ..Default::default()
     };
@@ -54,6 +63,8 @@ pub async fn images(templates: &Templates, disks: Vec<PathBuf>, write: bool) -> 
 }
 
 fn within(templates: &Templates, disks: &[PathBuf], write: bool) -> Reach {
+    // The replicated ones are not files, and depend on no other.
+    let disks: Vec<PathBuf> = disks.iter().filter(|d| !is_replicated(d)).cloned().collect();
     let bases = disks.iter().flat_map(|d| bases(templates, d)).collect();
     let (read, write) = if write { (bases, disks.to_vec()) } else { ([bases, disks.to_vec()].concat(), vec![]) };
     Reach { read, write, ..Default::default() }
@@ -79,7 +90,7 @@ pub async fn image_tool(templates: &Templates, args: &[impl AsRef<OsStr>]) -> an
 
 fn named(templates: &Templates, args: &[&OsStr]) -> Reach {
     let creates = args.first().is_some_and(|a| *a == "create" || *a == "convert");
-    let only_read = args.first().is_some_and(|a| ["info", "measure", "map", "compare", "check"].iter().any(|r| a == r));
+    let only_read = args.first().is_some_and(|a| ["info", "measure", "map", "compare", "check"].iter().any(|r| a == r)) && !args.iter().any(|a| *a == "-r");
     let mut r = Reach::default();
     let mut add = |read: bool, path: PathBuf| {
         let more = within(templates, &[path], !read);
@@ -89,10 +100,11 @@ fn named(templates: &Templates, args: &[&OsStr]) -> Reach {
     let target = args.iter().rev().map(Path::new).find(|p| p.is_absolute());
     let (mut before, mut new) = (OsStr::new(""), vec![]);
     for a in args {
-        if before == "--image-opts" {
+        // The second one of a comparison does not have that before it.
+        if before == "--image-opts" || a.as_encoded_bytes().starts_with(b"driver=") {
             for o in a.to_string_lossy().replace(",,", "\0").split(',') {
                 if let Some(path) = o.strip_prefix("file.filename=").or(o.strip_prefix("filename=")).or(o.strip_prefix("file.file.filename=")) {
-                    add(true, path.replace('\0', ",").into());
+                    add(only_read || creates, path.replace('\0', ",").into());
                 }
             }
         } else if let Some(o) = a.to_str().and_then(|a| a.strip_prefix("json:")) {
@@ -202,7 +214,7 @@ mod tests {
         let vm: Vm = serde_json::from_value(serde_json::json!({ "id": 100, "disks": [{ "size_gib": 1 }], "settings": {
             "name": "a", "cores": 1, "memory_mib": 64, "iso": "x.iso", "networks": [{ "slot": 0, "mode": "user", "forwards": [{ "host": 2222, "guest": 22 }] }] } })).unwrap();
         // Of a location only its file, never the folder.
-        let drive = Drive { path: "/far/oxhive-disks/me/a.qcow2".into(), direct: true, bases: vec!["/other/oxhive-disks/me/base.qcow2".into()], behind: None };
+        let drive = Drive { path: "/far/oxhive-disks/me/a.qcow2".into(), direct: true, keeps: false, session: None, bases: vec!["/other/oxhive-disks/me/base.qcow2".into()], behind: None, key: None };
         let r = machine(&vm, &dir, std::slice::from_ref(&drive), Path::new("/iso"), Some(Path::new("/code.fd")), &["kvm".into()]).unwrap();
         assert_eq!(r.read, [&drive.bases[0], Path::new("/code.fd"), &Path::new("/iso").join("x.iso")]);
         assert_eq!((r.write, r.new), (vec![drive.path.clone(), aside(&dir), vars_path(&dir)], vec![screen(&dir)]));
@@ -216,17 +228,28 @@ mod tests {
         let image_tool = |args: &[&str]| named(&Templates::new(|f| f == Path::new("/v/100/disk-0.qcow2")), &args.iter().map(OsStr::new).collect::<Vec<_>>());
         let r = image_tool(&["info", "--output=json", "/a/disk-0.qcow2"]);
         assert_eq!((r.read, r.write), (vec!["/a/disk-0.qcow2".into()], vec![]));
+        let r = image_tool(&["snapshot", "-c", "a", "--image-opts", "driver=qcow2,file.driver=file,file.filename=/a/disk-0.qcow2"]);
+        assert!(r.read.is_empty() && r.write == [PathBuf::from("/a/disk-0.qcow2")]);
         let r = image_tool(&["create", "-q", "-f", "qcow2", "-b", "../100/disk-0.qcow2", "-F", "qcow2", "/v/x/disk-0.qcow2"]);
         assert_eq!((r.read, r.write, r.new), (vec!["/v/x/../100/disk-0.qcow2".into()], vec![], vec!["/v/x/disk-0.qcow2".into()]));
         let r = image_tool(&["convert", "-O", "qcow2", "--image-opts", "driver=raw,file.driver=file,file.filename=/i/a,,b.img", "/v/x/disk-0.qcow2"]);
         assert_eq!((r.read, r.write, r.new), (vec!["/i/a,b.img".into()], vec![], vec!["/v/x/disk-0.qcow2".into()]));
+        let r = image_tool(&["compare", "-p", "--image-opts", "driver=raw,file.driver=file,file.filename=/i/a.img", "driver=qcow2,file.driver=file,file.filename=/v/x/disk-0.qcow2"]);
+        assert_eq!((r.read, r.write, r.new), (vec!["/i/a.img".into(), "/v/x/disk-0.qcow2".into()], vec![], vec![]));
         let r = image_tool(&["resize", "-q", "-f", "qcow2", "/v/x/disk-0.qcow2", "9G"]);
         assert_eq!((r.read, r.write, r.new), (vec![], vec!["/v/x/disk-0.qcow2".into()], vec![]), "one that is gone is not made up");
         let r = image_tool(&["map", "-U", "--output=json", r#"json:{"driver":"qcow2","backing":null,"file":{"driver":"file","filename":"/a/disk-0.qcow2"}}"#]);
         assert_eq!((r.read, r.write), (vec!["/a/disk-0.qcow2".into()], vec![]));
+        // An encrypted one, that has to be told everything.
+        let r = image_tool(&["resize", "--object", "secret,id=key,file=/dev/fd/9", "-q", "--image-opts", "driver=qcow2,encrypt.key-secret=key,file.driver=file,file.filename=/v/x/disk-0.qcow2", "9G"]);
+        assert_eq!((r.read, r.write, r.new), (vec![], vec!["/v/x/disk-0.qcow2".into()], vec![]));
         let r = image_tool(&["rebase", "-u", "-f", "qcow2", "-b", "", "/v/x/disk-0.qcow2"]);
         assert_eq!((r.read, r.write, r.new), (vec![], vec!["/v/x/disk-0.qcow2".into()], vec![]), "not the folder either");
         let r = image_tool(&["map", "--output=json", "--image-opts", "driver=nbd,server.type=unix,server.path=/v/nbd.sock,export=disk0"]);
         assert_eq!(r, Reach::default());
+        let r = image_tool(&["map", "-U", r#"json:{"driver":"qcow2","file":{"driver":"file","filename":"/a/disk-0.qcow2"}}"#]);
+        assert_eq!((r.read, r.write), (vec!["/a/disk-0.qcow2".into()], vec![]));
+        let r = image_tool(&["rebase", "-u", "-f", "qcow2", "-b", "", "/a/disk-0.qcow2"]);
+        assert_eq!((r.read, r.write), (vec![], vec!["/a/disk-0.qcow2".into()]));
     }
 }

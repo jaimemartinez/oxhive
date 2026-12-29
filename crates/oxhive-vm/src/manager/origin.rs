@@ -13,10 +13,14 @@ use anyhow::ensure;
 use door::{Door, Seen, Shut, Trust, parse_address};
 
 mod door;
+mod new_image;
 mod proxmox;
+mod vma;
 mod vsphere;
 #[cfg(test)]
 mod tests;
+pub(super) use vma::Kept;
+pub use vma::{BackupLook, is_backup_name};
 
 const FORGET: Duration = Duration::from_secs(30 * 60);
 const MAX_OPEN: usize = 8;
@@ -180,7 +184,7 @@ impl Detail {
         if !self.cards.is_empty() {
             out.push(match self.windows {
                 true => "Its network card will be VirtIO, for which Windows has no driver: install the VirtIO drivers there before, or it will have no network until they are installed here",
-                false => "Its network card will be VirtIO, with another address (MAC) and perhaps another name inside. An address of the network that was fixed for the old card, inside or in the DHCP server, has to be set again",
+                false => "Its network card will be VirtIO, with another address (MAC) and perhaps another name inside. If its network is set for the old card, as cloud-init leaves it, or with a fixed address, it starts without network until somebody enters by its screen and sets it again: have a user and a password for that. What the DHCP server keeps for the old card has to be changed there too",
             });
             out.push("It gets one network card, with NAT. Its other networks are chosen here, in its settings, before starting it");
         }
@@ -395,7 +399,8 @@ impl Manager {
         let files = s.fetch(&o.door, key, &d.disks, &dir.0, &busy).await.map_err(told)?;
         let made = self.import_files(files, facts, import, &busy).await;
         blocking(move || { drop(dir); Ok(()) }).await?;
-        made
+        // What they were made from is still there.
+        made.map(|(id, _)| id)
     }
 }
 

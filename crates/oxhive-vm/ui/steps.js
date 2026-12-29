@@ -22,7 +22,8 @@ export const copyButton = (text, label = "Copy", props = {}) => {
   }, "plain", props);
   return b;
 };
-const code = (text) => h("div", { class: "code" }, h("pre", { tabindex: 0 }, text), copyButton(text));
+/** One line of a command, or a file, with its button. A long path of Windows is cut after its bars, and not in a word. */
+export const code = (text) => h("div", { class: "code" }, h("pre", { tabindex: 0, class: !text.includes("\n") && "one" }, text.split(/(?<=\\)/).flatMap((t, i) => (i ? [h("wbr"), t] : [t]))), copyButton(text));
 /** Each one is [what to do, what to type, what to write in the file that it opens]. */
 export const steps = (list) => h("ol", { class: "guide" }, list.filter(Boolean).map(([text, ...blocks]) => h("li", {}, h("p", {}, text), blocks.filter(Boolean).map(code))));
 

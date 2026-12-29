@@ -2,7 +2,7 @@
 //! container may do, and nothing that comes from outside can loosen it.
 
 use crate::config::{Config, RANGE};
-use crate::proto::{Kind, Origin, Result, Settings, refused};
+use crate::proto::{Kind, Origin, Protocols, Result, Settings, refused};
 use rustix::fs::{Mode, OFlags, ResolveFlags};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -42,14 +42,29 @@ setrlimit setsid setsockopt setuid setxattr shmat shmctl shmdt shmget shutdown s
 tgkill time timer_create timer_delete timer_getoverrun timer_gettime timer_settime timerfd_create timerfd_gettime timerfd_settime times tkill truncate umask uname unlink unlinkat utime utimensat utimes \
 vfork vmsplice wait4 waitid write writev chroot ptrace \
 sync_file_range2 arm_fadvise64_64 cacheflush set_tls";
+/// The same, with the names that they have for a program of 32 bits. `socketcall` is not one of them: how it opens a socket cannot be looked at.
+const SMALL_CALLS: &str = "_llseek _newselect chown32 fadvise64_64 fchown32 fcntl64 fstat64 fstatat64 fstatfs64 ftruncate64 getegid32 geteuid32 getgid32 getgroups32 getresgid32 getresuid32 getuid32 ipc lchown32 lstat64 mmap2 nice \
+recv send sendfile64 setfsgid32 setfsuid32 setgid32 setgroups32 setregid32 setresgid32 setresuid32 setreuid32 setuid32 sgetmask sigaction signal sigpending sigprocmask sigreturn sigsuspend ssetmask stat64 statfs64 truncate64 ugetrlimit waitpid \
+clock_adjtime64 clock_getres_time64 clock_gettime64 clock_nanosleep_time64 futex_time64 io_pgetevents_time64 mq_timedreceive_time64 mq_timedsend_time64 ppoll_time64 pselect6_time64 recvmmsg_time64 rt_sigtimedwait_time64 \
+sched_rr_get_interval_time64 semtimedop_time64 timer_gettime64 timer_settime64 timerfd_gettime64 timerfd_settime64 utimensat_time64";
 const SYSTEM_CALLS: &str = "mount umount2 umount pivot_root sethostname setdomainname fsopen fsconfig fsmount fspick move_mount open_tree mount_setattr setns reboot fanotify_init quotactl_fd syslog";
 
 const NEW_USERS: u64 = libc::CLONE_NEWUSER as u64;
 const NAMESPACES: u64 = (libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWNET | libc::CLONE_NEWPID | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS | libc::CLONE_NEWCGROUP) as u64;
 
-fn calls(kind: Kind) -> Value {
+fn calls(kind: Kind, usual: bool) -> Value {
+    let arches: &[&str] = match std::env::consts::ARCH {
+        // A program of 32 bits opens them all with one call, whose arguments are in its memory and cannot be looked at.
+        "x86_64" if usual => &["SCMP_ARCH_X86_64"],
+        "x86_64" => &["SCMP_ARCH_X86_64", "SCMP_ARCH_X86"],
+        "aarch64" => &["SCMP_ARCH_AARCH64", "SCMP_ARCH_ARM"],
+        _ => &[],
+    };
     let list = |t: &str| t.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
     let mut names = list(CALLS);
+    if arches.len() > 1 {
+        names.extend(list(SMALL_CALLS));
+    }
     // Users of their own inside give a process everything over them, and that is how many errors of the
     // kernel are reached.
     let mut barred = NAMESPACES;
@@ -66,20 +81,30 @@ fn calls(kind: Kind) -> Value {
         json!({ "names": ["clone3"], "action": "SCMP_ACT_ERRNO", "errnoRet": libc::ENOSYS }),
     ];
     // Local, internet and, for the list of cards, netlink. The rest reach parts of the kernel that nobody looks after.
-    for (family, protocol) in [(libc::AF_UNIX, None), (libc::AF_INET, None), (libc::AF_INET6, None), (libc::AF_NETLINK, Some(libc::NETLINK_ROUTE)), (libc::AF_NETLINK, Some(libc::NETLINK_KOBJECT_UEVENT)), (libc::AF_NETLINK, Some(libc::NETLINK_AUDIT))] {
+    let internet = if usual { &[][..] } else { &[(libc::AF_INET, None), (libc::AF_INET6, None)] };
+    for (family, protocol) in internet.iter().copied().chain([(libc::AF_UNIX, None), (libc::AF_NETLINK, Some(libc::NETLINK_ROUTE)), (libc::AF_NETLINK, Some(libc::NETLINK_KOBJECT_UEVENT)), (libc::AF_NETLINK, Some(libc::NETLINK_AUDIT))]) {
         let mut args = vec![json!({ "index": 0, "value": family, "op": "SCMP_CMP_EQ" })];
         args.extend(protocol.map(|p| json!({ "index": 2, "value": p, "op": "SCMP_CMP_EQ" })));
         rules.push(json!({ "names": ["socket"], "action": "SCMP_ACT_ALLOW", "args": args }));
+    }
+    if usual {
+        // TCP, UDP and the question of `ping`, which are what programs use. Each other protocol is one more part of the kernel within reach.
+        let equal = |index: u8, value: i32| json!({ "index": index, "value": value, "op": "SCMP_CMP_EQ" });
+        for (family, ping) in [(libc::AF_INET, libc::IPPROTO_ICMP), (libc::AF_INET6, libc::IPPROTO_ICMPV6)] {
+            for (kind, protocol) in [(libc::SOCK_STREAM, 0), (libc::SOCK_STREAM, libc::IPPROTO_TCP), (libc::SOCK_DGRAM, 0), (libc::SOCK_DGRAM, libc::IPPROTO_UDP), (libc::SOCK_DGRAM, ping)] {
+                // The other bits of the kind only say how it is opened.
+                rules.push(json!({ "names": ["socket"], "action": "SCMP_ACT_ALLOW", "args": [equal(0, family), { "index": 1, "value": 0xf, "valueTwo": kind, "op": "SCMP_CMP_MASKED_EQ" }, equal(2, protocol)] }));
+            }
+            // Whoever tries these first goes on with TCP when the system does not have them, and this is how it says so.
+            for protocol in [libc::IPPROTO_MPTCP, libc::IPPROTO_SCTP] {
+                rules.push(json!({ "names": ["socket"], "action": "SCMP_ACT_ERRNO", "errnoRet": libc::EPROTONOSUPPORT, "args": [equal(0, family), equal(2, protocol)] }));
+            }
+        }
     }
     // To know which kind of system this is, and nothing else.
     for v in [0u64, 8, 0x20000, 0x20008, 0xffff_ffff] {
         rules.push(json!({ "names": ["personality"], "action": "SCMP_ACT_ALLOW", "args": [{ "index": 0, "value": v, "op": "SCMP_CMP_EQ" }] }));
     }
-    let arches = match std::env::consts::ARCH {
-        "x86_64" => json!(["SCMP_ARCH_X86_64", "SCMP_ARCH_X86"]),
-        "aarch64" => json!(["SCMP_ARCH_AARCH64", "SCMP_ARCH_ARM"]),
-        _ => json!([]),
-    };
     json!({ "defaultAction": "SCMP_ACT_ERRNO", "defaultErrnoRet": libc::EPERM, "architectures": arches, "syscalls": rules })
 }
 
@@ -242,7 +267,7 @@ pub fn build(c: &Config, g: &Given) -> Result<Value> {
             "maskedPaths": MASKED,
             "readonlyPaths": READ_ONLY,
             "rootfsPropagation": "private",
-            "seccomp": calls(g.image.kind),
+            "seccomp": calls(g.image.kind, s.protocols == Some(Protocols::Usual)),
         },
     }))
 }
@@ -270,6 +295,33 @@ mod tests {
         let settings: Settings = serde_json::from_value(json!({ "name": "a", "cpu": 150, "memory_mib": 256, "disk_gib": 1, "env": [{ "name": "A", "value": "2" }] })).unwrap();
         let image = Origin { kind, run: Recipe { entrypoint: vec!["/x".into()], env: vec!["A=1".into()], user: "33".into(), ..Default::default() }, ..Default::default() };
         build(&c, &Given { id: FIRST_ID, settings: &settings, image: &image, root: "/nowhere".as_ref(), files: "/f".as_ref(), volumes: &[] }).unwrap()
+    }
+
+    #[test]
+    fn only_what_programs_use_of_the_network() {
+        let allowed = |v: &Value, family: i32, kind: i32, protocol: i32| {
+            v["syscalls"].as_array().unwrap().iter().filter(|r| r["names"] == json!(["socket"]) && r["action"] == "SCMP_ACT_ALLOW").any(|r| r["args"].as_array().unwrap().iter().all(|a| {
+                let has = [family, kind, protocol][a["index"].as_u64().unwrap() as usize];
+                let value = a["value"].as_i64().unwrap() as i32;
+                if a["op"] == "SCMP_CMP_EQ" { has == value } else { has & value == a["valueTwo"].as_i64().unwrap() as i32 }
+            }))
+        };
+        let (usual, any) = (calls(Kind::App, true), calls(Kind::App, false));
+        let how = libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+        for (family, ping) in [(libc::AF_INET, libc::IPPROTO_ICMP), (libc::AF_INET6, libc::IPPROTO_ICMPV6)] {
+            for (kind, protocol) in [(libc::SOCK_STREAM, 0), (libc::SOCK_STREAM, libc::IPPROTO_TCP), (libc::SOCK_DGRAM, 0), (libc::SOCK_DGRAM, libc::IPPROTO_UDP), (libc::SOCK_DGRAM, ping)] {
+                assert!(allowed(&usual, family, kind, protocol) && allowed(&usual, family, kind | how, protocol) && allowed(&any, family, kind, protocol));
+            }
+            for (kind, protocol) in [(libc::SOCK_STREAM, libc::IPPROTO_SCTP), (libc::SOCK_SEQPACKET, libc::IPPROTO_SCTP), (libc::SOCK_SEQPACKET, 0), (libc::SOCK_STREAM, libc::IPPROTO_MPTCP), (libc::SOCK_DGRAM, libc::IPPROTO_UDPLITE), (libc::SOCK_DCCP, libc::IPPROTO_DCCP), (libc::SOCK_RAW, libc::IPPROTO_RAW), (libc::SOCK_RAW, ping), (libc::SOCK_RAW, 0)] {
+                assert!(!allowed(&usual, family, kind, protocol) && allowed(&any, family, kind, protocol), "{family} {kind} {protocol}");
+            }
+        }
+        assert!(allowed(&usual, libc::AF_UNIX, libc::SOCK_SEQPACKET, 0) && allowed(&usual, libc::AF_NETLINK, libc::SOCK_RAW, libc::NETLINK_ROUTE));
+        assert!(!allowed(&any, libc::AF_PACKET, libc::SOCK_RAW, 0) && !allowed(&usual, libc::AF_VSOCK, libc::SOCK_STREAM, 0));
+        assert_eq!((usual["architectures"].to_string().contains("SCMP_ARCH_X86\""), usual["architectures"].as_array().unwrap().is_empty()), (false, false));
+        // Those of a program of 32 bits only with it, and never the one that opens every socket.
+        assert!(any.to_string().contains("\"mmap2\"") && (cfg!(target_arch = "aarch64") || !usual.to_string().contains("\"mmap2\"")));
+        assert!(!any.to_string().contains("socketcall"));
     }
 
     #[test]

@@ -77,7 +77,7 @@ class Node:
             body = json.dumps(body)
         c.request(method, path, body, {"content-type": kind, "x-oxhive": "1", "cookie": self.cookie or ""})
         r = c.getresponse()
-        return r.status, r.read(), dict((k.lower(), v) for k, v in r.getheaders())
+        return r.status, r.read(), {k.lower(): v for k, v in reversed(r.getheaders())}
 
     def get(self, path):
         code, body, _ = self.raw("GET", f"/api{path}")
@@ -201,7 +201,8 @@ class Text:
         # What was said before comes again then: each question has its number.
         Text.asked += 1
         end = f"END-{Text.asked}-"
-        self.send(f"{command}; echo {end}$?-")
+        # What is left running has its end already.
+        self.send(f"{command}{'' if command.endswith('&') else ';'} echo {end}$?-")
         out = self.expect(end.encode() + rb"\d+-[\s\S]*# $", limit)
         out = out.rsplit(f"echo {end}$?-", 1)[-1]
         assert f"{end}0-" in out, (command, out)

@@ -32,6 +32,9 @@ use tower::ServiceExt;
 
 mod common;
 use common::{Frame, Socket, served};
+#[cfg(unix)]
+#[path = "common/keeper.rs"]
+mod keeper;
 
 const PASSWORD: &str = "only for these tests";
 
@@ -175,7 +178,7 @@ async fn two(role: Option<Role>) -> (Node, Node, String) {
 
 fn url(path: &str) -> String {
     // Nothing that exists, but with the shape of the route.
-    path.replace("{id}", if path.starts_with("/containers/") { "1000001" } else { "100" }).replace("{index}", "0").replace("{slot}", "9").replace("{volume}", "0").replace("{action}", "none").replace("{node}", "none").replace("{*path}", "vms").replace(['{', '}'], "")
+    path.replace("{id}", if path.starts_with("/containers/") { "1000001" } else { "100" }).replace("{index}", "0").replace("{slot}", "9").replace("{volume}", "0").replace("{action}", "none").replace("{rule}", "none").replace("{request}", "none").replace("{node}", "none").replace("{*path}", "vms").replace(['{', '}'], "")
 }
 
 /// What each role granted to a node lets through, over the whole table.
@@ -187,22 +190,37 @@ async fn a_node_reaches_only_what_its_role_allows() {
         (_, p) if p.starts_with("/vpn") => "nnn",
         // Never, whatever is granted: users, tokens, the company sign-in, pairing, the keys of the backups, updating several nodes and third nodes.
         (_, p) if p.starts_with("/users") || p.starts_with("/access") || p.starts_with("/projects/") || p.starts_with("/oidc") || p.starts_with("/directory") || p.starts_with("/account/") || p.starts_with("/backups/key/") || p == "/backups/copy/place" || p.starts_with("/backups/received") || p.starts_with("/sites") || p.starts_with("/origins") || p.starts_with("/plans/") || p.starts_with("/at/") || p == "/fleet" || p == "/downloads/inside" => "nnn",
+        // Nor what is asked to sign in there, nor where its audit log goes.
+        (_, "/sign-in") | ("PUT" | "DELETE", "/audit/away") => "nnn",
         ("POST", "/nodes") | (_, "/nodes/listen" | "/nodes/{fingerprint}" | "/nodes/{fingerprint}/manage") => "nnn",
-        (_, "/updates/nodes") => "nnn",
+        (_, "/updates/nodes") | ("DELETE", "/cluster/nodes/{id}") | ("POST", "/cluster/leave") => "nnn",
+        ("GET", "/cluster/nodes/{id}/removal") => "nny",
+        // Nor the keys of its disks.
+        (m, p) if m != "GET" && p.starts_with("/encryption") => "nnn",
         ("GET", "/vms/{id}/screen" | "/vms/{id}/console" | "/vms/{id}/serial" | "/backups/{backup}/trial/screen") => "nyy",
-        ("GET", "/containers/systems") | (_, "/containers/{id}/copy") => "nny",
+        ("GET", "/containers/systems") | (_, "/containers/{id}/copy" | "/containers/{id}/connect" | "/containers/{id}/tags") => "nny",
+        ("GET", p) if p.starts_with("/storage/replicated/") => "nny",
         (_, p) if p.starts_with("/containers/{id}/") && p != "/containers/{id}/metrics" => "nyy",
+        (_, "/backups/{backup}/earlier") => "nny",
         ("GET", p) if p.starts_with("/backups/{backup}/files") => "nyy",
         (_, "/vms/{id}/looks") => "nyy",
-        (_, "/vms/{id}/folders") => "nny",
-        (_, "/vms/{id}/looks/accept" | "/vms/{id}/backups/claim" | "/vms/{id}/connect" | "/backups/{backup}/put-back" | "/vms/{id}/restored/keep" | "/vms/{id}/restored/back") => "nny",
+        (_, "/vms/{id}/folders" | "/vms/{id}/encrypt") => "nny",
+        (_, "/vms/{id}/looks/accept" | "/vms/{id}/had" | "/vms/{id}/backups/claim" | "/vms/{id}/connect" | "/backups/{backup}/put-back" | "/vms/{id}/restored/keep" | "/vms/{id}/restored/back") => "nny",
         (_, p) if p.starts_with("/vms/{id}/export") => "nny",
-        ("GET", "/imports" | "/https" | "/audit" | "/audit/verify" | "/audit/export" | "/storage/pools" | "/logs" | "/logs/report" | "/updates" | "/downloads" | "/devices" | "/shares") => "nny",
-        ("GET", _) | (_, "/networks/explain" | "/advice/what-if") => "yyy",
+        (_, p) if p.starts_with("/networks/captures") || p.starts_with("/networks/seen") || p.starts_with("/networks/drafts") || p == "/networks/past" => "nny",
+        ("GET", "/imports" | "/imports/{name}/upload" | "/isos/{name}/upload" | "/encryption" | "/https" | "/audit" | "/audit/away" | "/audit/verify" | "/audit/export" | "/storage/pools" | "/logs" | "/logs/report" | "/setup" | "/setup/power" | "/ups" | "/updates" | "/downloads" | "/devices" | "/shares") => "nny",
+        // Only a person of this node tries a rule.
+        ("POST", "/actions/{rule}/try") => "nnn",
+        (m, p) if m != "GET" && p.starts_with("/catalogue") => "nnn",
+        // Only people of that node ask and approve, whatever is granted to this one. The price is only read.
+        (m, p) if m != "GET" && p.starts_with("/requests") && p != "/requests/price" => "nnn",
+        (m, p) if m != "GET" && (p.starts_with("/actions") || p == "/requests/price") => "nyy",
+        ("GET", _) | (_, "/networks/explain" | "/networks/follow" | "/advice/what-if") => "yyy",
+        (_, "/alerts/destinations" | "/alerts/destinations/{name}" | "/alerts/destinations/{name}/everyone") => "nnn",
         (_, "/alerts/destinations/{name}/test") => "nny",
         (_, "/advice/settings") => "nny",
         (_, p) if p.starts_with("/alerts/") || p.starts_with("/advice/") => "nyy",
-        (_, "/vms/{id}/clone" | "/vms/{id}/clone/cancel" | "/vms/{id}/template" | "/vms/{id}/guest" | "/vms/{id}/security" | "/vms/{id}/devices" | "/vms/{id}/devices/{slot}" | "/vms/{id}/disks" | "/vms/{id}/disks/{index}/resize" | "/vms/{id}/disks/{index}/move" | "/vms/{id}/disks/{index}/bus" | "/vms/{id}/disks/{index}/detach" | "/vms/{id}/detached/{index}/attach" | "/vms/{id}/detached/{index}" | "/vms/{id}/changes/check" | "/vms/{id}/disc" | "/vms/{id}/move/cancel") => "nny",
+        (_, "/vms/{id}/clone" | "/vms/{id}/clone/cancel" | "/vms/{id}/copies" | "/vms/{id}/copies/separate" | "/vms/{id}/separate" | "/vms/{id}/repair" | "/vms/{id}/template" | "/vms/{id}/guest" | "/vms/{id}/security" | "/vms/{id}/devices" | "/vms/{id}/devices/{slot}" | "/vms/{id}/disks" | "/vms/{id}/disks/{index}/resize" | "/vms/{id}/disks/{index}/move" | "/vms/{id}/disks/{index}/bus" | "/vms/{id}/disks/{index}/detach" | "/vms/{id}/detached/{index}/attach" | "/vms/{id}/detached/{index}" | "/vms/{id}/changes/check" | "/vms/{id}/disc" | "/vms/{id}/move/cancel") => "nny",
         (_, p) if p.starts_with("/vms/{id}/migrate") => "nny",
         (_, p) if p.starts_with("/vms/{id}/snapshot-rule") || p.starts_with("/vms/{id}/backups/policy") || p == "/vms/{id}/replica" || p == "/vms/{id}/start-anyway" => "nny",
         (_, p) if p.starts_with("/vms/{id}/") => "nyy",
@@ -222,7 +240,7 @@ async fn a_node_reaches_only_what_its_role_allows() {
             got.push(if status == 403 { 'n' } else { 'y' });
         }
         assert_eq!(got, expected(method, path), "{method} {path}");
-        if matches!(need, Need::Users | Need::Session | Need::Here(_)) {
+        if matches!(need, Need::Users | Need::Session | Need::Person(_) | Need::Here(_)) {
             assert_eq!(got, "nnn", "{method} {path}");
         }
     }
@@ -920,4 +938,49 @@ async fn a_live_screen_goes_through() {
     assert!(entries.as_array().unwrap().iter().any(|e| e.to_string().contains("admin@")), "{entries:?}");
     b.manager.nodes.remote.grant(a.fingerprint(), None).unwrap();
     assert_eq!(Socket::open(front, &path, &a.admin, "").await.err(), Some(403));
+}
+
+/// The session of whoever is given less by a group goes on. What was open with more does not, also in another node.
+#[tokio::test]
+async fn a_live_screen_lasts_as_long_as_the_role_that_it_takes() {
+    let (a, b, at) = two(Some(Role::Administrator)).await;
+    let bea = a.user("bea", "viewer", json!(null)).await;
+    let ops = async |role: &str| {
+        let group = json!({ "members": ["bea"], "grants": [{ "role": role, "on": { "kind": "all" } }] });
+        a.call(&a.admin, "PUT", "/access/groups/ops", Some(group)).await.0
+    };
+    assert_eq!(ops("operator").await, 204);
+    b.done(&b.admin, "", "POST", "/vms/100/power/start", None).await;
+    let front = served(&a.app).await;
+    let path = format!("/api{at}/vms/100/console");
+    let mut s = Socket::open(front, &path, &bea, "").await.unwrap_or_else(|e| panic!("{e}"));
+    let mut ended = async |limit| tokio::time::timeout(Duration::from_secs(limit), async { while !matches!(s.next().await, Frame::Closed) {} }).await.is_ok();
+    let before = ended(6).await;
+    let less = ops("viewer").await;
+    let after = ended(20).await;
+    let session = a.call(&bea, "GET", "/me", None).await.0;
+    // Before anything can fail, so that nothing is left running.
+    b.done(&b.admin, "", "POST", "/vms/100/power/stop", None).await;
+    assert_eq!((before, less, after, session), (false, 204, true, 200));
+    assert_eq!(Socket::open(front, &path, &bea, "").await.err(), Some(403));
+}
+
+/// The other node does not know the person: their second factor is asked for here, and stays here.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_second_factor_is_asked_for_where_the_person_is() {
+    use oxhive_vm::{tasks::now, users_totp as totp};
+    let (a, b, at) = two(Some(Role::Administrator)).await;
+    let k = keeper::Keeper::start(&b.data.join("k.sock"));
+    b.manager.use_keeper(b.data.join("k.sock"));
+    let bo = a.user("bo", "administrator", json!(null)).await;
+    let (_, started) = a.call(&bo, "POST", "/account/totp", Some(json!({ "password": PASSWORD }))).await;
+    let code = totp::code(started["secret"].as_str().unwrap(), totp::step(now())).unwrap();
+    let (_, on) = a.call(&bo, "PUT", "/account/totp", Some(json!({ "code": code }))).await;
+    let change = |proof: Value| Some(json!({ "thing": "ssh", "points": ["ssh.password"], "sum": "abc", "proof": proof }));
+    assert_eq!(a.call(&bo, "POST", &format!("{at}/setup/make"), change(json!({}))).await.0, 403);
+    assert!(k.did().is_empty());
+    let (status, body) = a.call(&bo, "POST", &format!("{at}/setup/make"), change(json!({ "code": on["recovery"][0] }))).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(k.did(), [("make".into(), "bo@a".to_string())]);
 }
