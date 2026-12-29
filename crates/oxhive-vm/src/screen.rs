@@ -9,10 +9,13 @@ mod flow;
 mod rfb;
 pub mod session;
 mod sound;
+mod port;
+mod phone;
 mod tools;
 
 pub use session::{PING, SILENT, Visit, Watch, same_site, watch};
-pub use tools::CHARDEV as TOOLS;
+pub use port::{Port, place};
+pub use tools::{CHARDEV as TOOLS, off};
 
 use encode::Marks;
 use rfb::{Event, Picture, Shape};
@@ -22,10 +25,12 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
-use tools::{Caps, FileNow, Heard};
+use tools::{Caps, FileNow, Heard, Piece};
 
 /// People looking at one machine. Each one costs a copy of its picture.
 const MAX_SEATS: usize = 8;
+/// Whoever took a picture this short ago is still looking.
+const LATELY: Duration = Duration::from_millis(200);
 /// Somebody may be back at once: the page was reloaded, or the network went for a moment.
 const LINGER: Duration = Duration::from_secs(5);
 /// QEMU looks at the screen less and less often while nothing changes there, down to once every
@@ -46,6 +51,9 @@ const ANSWER: Duration = Duration::from_secs(15);
 
 /// Of 20 ms.
 const MAX_SOUNDS: usize = 15;
+const MAX_FINGERS: u8 = 10;
+/// Typed at once.
+const MAX_WRITTEN: usize = 256;
 const MAX_FILE: u64 = 4 << 30;
 /// What a browser may send of a file before the rest has left.
 const FILE_AHEAD: u64 = 4 * tools::MAX_PIECE as u64;
@@ -77,6 +85,8 @@ pub struct Hub {
     wanted: Notify,
     empty: Notify,
     touched: Mutex<Instant>,
+    /// When somebody last did something to the machine, which its own changes are not.
+    used: Mutex<Option<Instant>>,
 }
 
 /// What goes to the tools inside, and how much of it is of the file that is being sent.
@@ -117,6 +127,10 @@ struct State {
     fetching: Option<u32>,
     sending: Option<Sending>,
     files: u32,
+    /// Who asked for the files of an Android, or for a piece of one.
+    taking: Option<u32>,
+    /// Of an Android, in quarters: its picture comes always from the same side.
+    turned: Option<u8>,
 }
 
 struct Seat {
@@ -124,13 +138,18 @@ struct Seat {
     marks: Marks,
     /// It can be sent another picture now.
     ready: bool,
+    /// When it could last take one.
+    lately: Option<Instant>,
     shape_sent: bool,
     news: bool,
     keys: Vec<u8>,
     buttons: u8,
     at: (u16, u16),
     text: Option<String>,
+    taken: Option<Taken>,
     listens: bool,
+    /// It has fingers on the screen of an Android.
+    touches: bool,
     sounds: VecDeque<Arc<[u8]>>,
     wake: Arc<Notify>,
 }
@@ -142,6 +161,12 @@ pub struct Place {
     pub wake: Arc<Notify>,
 }
 
+/// What an Android gives of its downloads.
+pub enum Taken {
+    Files(Vec<(String, u64)>),
+    Piece(Option<Piece>),
+}
+
 /// What there is to tell to one browser.
 pub struct News {
     pub marks: Option<Marks>,
@@ -149,6 +174,7 @@ pub struct News {
     pub state: Option<Value>,
     /// What was copied inside, because this one asked for it.
     pub text: Option<String>,
+    pub taken: Option<Taken>,
     pub file: Option<Value>,
     pub sounds: Vec<Arc<[u8]>>,
     pub over: Option<String>,
@@ -185,7 +211,7 @@ impl Hub {
         let (r, mut w) = tokio::io::split(wires.screen);
         let mut reader = rfb::begin(tokio::io::BufReader::with_capacity(256 << 10, r), &mut w).await?;
         let (to_qemu, mut from_seats) = mpsc::channel::<Vec<u8>>(512);
-        let (to_tools, from_us) = mpsc::channel(16);
+        let (to_tools, from_us) = mpsc::channel(64);
         let hub = Arc::new(Self {
             picture: RwLock::new(Picture::new(reader.picture.w, reader.picture.h)),
             state: Mutex::new(State { tools: wires.tools.is_some().then_some(None), ..Default::default() }),
@@ -194,6 +220,7 @@ impl Hub {
             wanted: Notify::new(),
             empty: Notify::new(),
             touched: Mutex::new(Instant::now()),
+            used: Mutex::default(),
         });
 
         if let Some(door) = wires.tools {
@@ -207,8 +234,7 @@ impl Hub {
                 let next = tokio::select! {
                     m = from_seats.recv() => m,
                     _ = tokio::time::sleep(pace) => {
-                        let looks = this.state.lock().unwrap().seats.values().any(|s| s.ready);
-                        if looks { Some(NUDGE.to_vec()) } else { continue }
+                        if this.somebody_looks() { Some(NUDGE.to_vec()) } else { continue }
                     }
                 };
                 let Some(mut m) = next else { return };
@@ -349,9 +375,7 @@ impl Hub {
         };
         tokio::select! { _ = hears => {} _ = says => {} _ = over => {} }
         self.filed(|f| f.now = Some(FileNow::Refused("The machine stopped listening")));
-        self.tell(|s| (s.tools, s.copied, s.held, s.fetching) = (s.tools.map(|_| None), 0, None, None));
-        // Even if half of a message was on the way, it is the most that can be done.
-        let _ = tokio::time::timeout(Duration::from_secs(1), w.write_all(&tools::goodbye())).await;
+        self.tell(|s| (s.tools, s.copied, s.held, s.fetching, s.taking, s.turned) = (s.tools.map(|_| None), 0, None, None, None, None));
     }
 
     fn heard(&self, h: Heard) {
@@ -374,6 +398,9 @@ impl Hub {
                     self.to_guest(c.give(held.as_deref().filter(|_| text)));
                 }
             }
+            Heard::Files(all) => self.gives(Taken::Files(all)),
+            Heard::Piece(p) => self.gives(Taken::Piece(p)),
+            Heard::Turned(to) => self.tell(|s| s.turned = Some(to)),
             Heard::File { id, now } => self.filed(|f| if f.id == id { f.now = Some(now) }),
             // Only to whoever asked for it.
             Heard::Text(t) => {
@@ -383,6 +410,15 @@ impl Hub {
                     p.wake.notify_one();
                 }
             }
+        }
+    }
+
+    /// Only to whoever asked for it, and once for each time.
+    fn gives(&self, what: Taken) {
+        let mut s = self.state.lock().unwrap();
+        if let Some(p) = s.taking.take().and_then(|id| s.seats.get_mut(&id)) {
+            p.taken = Some(what);
+            p.wake.notify_one();
         }
     }
 
@@ -439,10 +475,20 @@ impl Hub {
         }
     }
 
+    /// Whether the next picture is wanted. While somebody uses the machine it does not wait until the last one is taken: QEMU looks every 30 ms, and if
+    /// it has not been asked by then it leaves that picture out and takes 80. What changes in between is sent at once with it. Neither does an
+    /// Android that somebody looks at: a phone has films and things that move by themselves.
+    fn somebody_looks(&self) -> bool {
+        let used = self.used.lock().unwrap().is_some_and(|t| t.elapsed() < flow::HURRY);
+        let s = self.state.lock().unwrap();
+        let phone = s.turned.is_some();
+        s.seats.values().any(|p| p.ready || used || phone && p.lately.is_some_and(|t| t.elapsed() < LATELY))
+    }
+
     async fn wait_for_somebody(&self) {
         loop {
             let wanted = self.wanted.notified();
-            if self.state.lock().unwrap().seats.values().any(|p| p.ready) {
+            if self.somebody_looks() {
                 return;
             }
             wanted.await;
@@ -481,7 +527,7 @@ impl Hub {
         s.next += 1;
         let (id, wake) = (s.next, Arc::new(Notify::new()));
         let marks = Marks::all(&self.picture.read().unwrap());
-        s.seats.insert(id, Seat { user: user.into(), marks, ready: false, shape_sent: false, news: true, keys: vec![], buttons: 0, at: (0, 0), text: None, listens: false, sounds: VecDeque::new(), wake: wake.clone() });
+        s.seats.insert(id, Seat { user: user.into(), marks, ready: false, lately: None, shape_sent: false, news: true, keys: vec![], buttons: 0, at: (0, 0), text: None, taken: None, listens: false, touches: false, sounds: VecDeque::new(), wake: wake.clone() });
         s.control.get_or_insert(id);
         drop(s);
         // The others see who has come.
@@ -529,6 +575,9 @@ impl Drop for Place {
         let mut s = self.hub.state.lock().unwrap();
         let mut out = s.let_go(self.id);
         out.extend(s.listen(self.id, false));
+        if s.seats.get(&self.id).is_some_and(|p| p.touches) {
+            self.hub.to_guest(tools::touch(&[0]));
+        }
         s.stop_file(self.id).map(|m| self.hub.to_guest(m));
         s.seats.remove(&self.id);
         if s.asking.is_some_and(|(who, _)| who == self.id) {
@@ -572,17 +621,20 @@ impl Place {
             });
         }
         let shape = s.shape.clone();
-        let Some(p) = s.seats.get_mut(&self.id) else { return News { marks: None, shape: None, state: None, text: None, file: None, sounds: vec![], over: Some(String::new()) } };
+        let Some(p) = s.seats.get_mut(&self.id) else { return News { marks: None, shape: None, state: None, text: None, taken: None, file: None, sounds: vec![], over: Some(String::new()) } };
         let marks = (ready && p.marks.any()).then(|| p.marks.take());
         let shape = (!std::mem::replace(&mut p.shape_sent, true)).then_some(shape);
-        let (told, text) = (std::mem::take(&mut p.news), p.text.take());
+        let (told, text, taken) = (std::mem::take(&mut p.news), p.text.take(), p.taken.take());
         let sounds = p.sounds.drain(..).collect();
+        if ready {
+            p.lately = Some(Instant::now());
+        }
         let was = std::mem::replace(&mut p.ready, ready && marks.is_none());
         let now = p.ready;
         let state = told.then(|| {
             let people: Vec<_> = s.seats.iter().map(|(id, p)| json!({ "id": id, "user": p.user })).collect();
             json!({ "t": "state", "you": self.id, "people": people, "control": s.control, "asking": s.asking.map(|a| a.0), "relative": s.relative, "leds": s.leds, "resizes": s.resizes,
-                "tools": s.tools.map(|t| t.is_some()), "files": s.tools.flatten().is_some_and(|c| c.files), "copied": s.copied })
+                "tools": s.tools.map(|t| t.is_some()), "files": s.tools.flatten().is_some_and(|c| c.files), "copied": s.copied, "turned": s.turned })
         });
         let file = s.sending.as_mut().filter(|f| f.seat == self.id && f.news).map(|f| {
             f.news = false;
@@ -597,7 +649,7 @@ impl Place {
         if now && !was {
             self.hub.wanted.notify_one();
         }
-        News { marks, shape, state, text, file, sounds, over }
+        News { marks, shape, state, text, taken, file, sounds, over }
     }
 
     /// These were taken and in the end not sent.
@@ -617,7 +669,9 @@ impl Place {
         let relative = s.relative;
         let out = s.seats.get_mut(&self.id).and_then(|p| f(p, relative));
         drop(s);
-        *self.hub.touched.lock().unwrap() = Instant::now();
+        let now = Instant::now();
+        (*self.hub.touched.lock().unwrap(), *self.hub.used.lock().unwrap()) = (now, Some(now));
+        self.hub.wanted.notify_one();
         if let Some(m) = out {
             self.hub.send(m);
         }
@@ -640,8 +694,14 @@ impl Place {
     }
 
     pub fn release(&self) {
-        let out = self.hub.state.lock().unwrap().let_go(self.id);
+        let (out, touched) = {
+            let mut s = self.hub.state.lock().unwrap();
+            (s.let_go(self.id), s.seats.get_mut(&self.id).is_some_and(|p| std::mem::take(&mut p.touches)))
+        };
         self.hub.send(out);
+        if touched {
+            self.hub.to_guest(tools::touch(&[0]));
+        }
     }
 
     /// A position from 0 to 65535 on each side, wherever the browser believes the screen to end.
@@ -758,6 +818,63 @@ impl Place {
             s.fetching = Some(self.id);
         }
         self.hub.to_guest(caps.fetch())
+    }
+
+    /// Whether it is an Android whose hands answer.
+    pub fn is_phone(&self) -> bool {
+        self.hub.state.lock().unwrap().turned.is_some()
+    }
+
+    /// Only for an Android, which says how it is turned as soon as it answers.
+    fn phone(&self, m: Vec<u8>) -> bool {
+        let there = self.hub.state.lock().unwrap().turned.is_some();
+        there && self.act(|_, _| None) && self.hub.to_guest(m)
+    }
+
+    pub fn button(&self, code: u32) -> bool {
+        self.phone(tools::button(code))
+    }
+
+    pub fn write(&self, text: &str) -> bool {
+        !text.is_empty() && text.len() <= MAX_WRITTEN && self.phone(tools::write(text))
+    }
+
+    /// `fingers` as `tools::touch` says. False if it is not of that form, or cannot be told now.
+    pub fn touch(&self, fingers: &[u8]) -> bool {
+        let good = fingers.first().is_some_and(|n| *n <= MAX_FINGERS && fingers.len() == 1 + 5 * *n as usize);
+        let done = good && self.phone(tools::touch(fingers));
+        if done {
+            self.seat(|p| p.touches = fingers[0] > 0);
+        }
+        done
+    }
+
+    /// The wheel, there: `right` and `up` in parts of 256 of a notch.
+    pub fn scroll(&self, x: u16, y: u16, right: i16, up: i16) -> bool {
+        self.phone(tools::scroll(x, y, right, up))
+    }
+
+    /// Asks which files an Android has in its downloads.
+    pub fn files(&self) -> bool {
+        self.takes() && self.phone(tools::files())
+    }
+
+    /// And for a piece of one of them.
+    pub fn piece_of(&self, name: &str, at: u64) -> bool {
+        tools::file_name(name).is_some_and(|n| n == name) && self.takes() && self.phone(tools::piece(name, at))
+    }
+
+    fn takes(&self) -> bool {
+        let mut s = self.hub.state.lock().unwrap();
+        let mine = s.control == Some(self.id);
+        if mine {
+            s.taking = Some(self.id);
+        }
+        mine
+    }
+
+    pub fn turn(&self, to: u8) -> bool {
+        self.phone(tools::turn(to))
     }
 
     /// Takes the keyboard if nobody has it, and otherwise asks for it.

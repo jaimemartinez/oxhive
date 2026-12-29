@@ -56,7 +56,7 @@ Each machine is in one and only one of: with problems, on, off, template, not kn
 filters add up to all of them.
 
 Pages that are looked at together are tabs of one entry (`Images`: discs and disk images. `Nodes`: nodes,
-cluster, services. `Users`: users, company account, directory, audit). The bar above has the search, what is going
+placement, cluster, services. `Users`: users, company account, directory, audit). The bar above has the search, what is going
 on and the account.
 
 With several nodes, a page about one node says which one, and has the choice in the same place. Going
@@ -89,15 +89,50 @@ page of a service that is not running: why it matters, what still works, how to 
 
 Name, tags, note and automatic start change at once. For a running machine the dialog says, before
 saving, what else changes now and what waits for its next start, with the reason; its page says what is
-waiting, with "Restart now" and "Forget the change" ([how](RUNNING.md)). Detaching a disk keeps it, in
+waiting, with "Restart now..." and "Forget the change" ([how](RUNNING.md)). Detaching a disk keeps it, in
 "Detached disks"; only "Delete" loses it. Tags give no
 permission; they are to find, sort and group.
+
+**System** says which one a machine carries, and [one table](SYSTEMS.md) says what is recommended for it. In *New machine* it is filled in from
+the disc, and whoever only presses *Create* sees one line with what the machine will have. What a person changed is never replaced; *Back to what is recommended* undoes it.
+In the page of a machine there is one plain line, only if something important is far from it, and its button shows what would change before
+anything does. It is a suggestion: it is not a notice, it is not counted as a problem, and it can be put away.
+
+### Fields, texts and errors
+
+Beside a box goes its unit, a word or two ("GiB", "cores of the node"). What has to be explained of it goes
+below, from side to side, and so does a long explanation in the column of a machine: it is never squeezed
+beside a value. What advances has its text in one line and its bar below. A button without a frame is
+aligned by its text, because the text is all that is seen of it.
+
+An error stays until somebody closes it: whoever was looking elsewhere would not know that something failed.
+Four at most are kept, and the same one is not repeated. Times are written with a clock of 24 hours everywhere.
+
+If the system asks for more contrast, less movement or colours of its own, the page follows it. With colours
+of the system there are no grounds, so what only a ground would say (the entry that is chosen, a bar) has a
+frame.
+
+### Phones, tablets and larger letters
+
+Sizes are in `rem`, and the widths where the page changes its shape in `em` or `rem`: with larger letters set in the browser all of it grows,
+as with a smaller window. Only lines and frames are in points. Safari of an iPhone does not tell the page the size of letters of the system, so
+`closer()` in `ui/app.js` asks for it and brings the page closer by as much, up to twice.
+
+The keyboard of a phone covers the page and does not make it smaller. `--seen` is the height that it leaves, and is what to use instead of
+`100dvh`; `--below` is what it covers, and `--above` how far down Safari left what is seen. Lying down it leaves
+less than a dialog or a screen needs: `.low` then takes away what can wait. A field has letters of 16 px at least for a finger, or Safari enlarges the page when it is touched.
+What a browser does not have, as full screen on an iPhone, is not offered.
+
+`packaging/trial/phones.mjs` opens the page in Safari of an iPhone, an iPad and a Mac and in Firefox, over made-up data, and looks for what
+leaves the window, does not fit, is small for a finger or has no name ([the workflow](../.github/workflows/phones.yml)). With a Chrome at hand:
+`CHROME=... node packaging/trial/phones.mjs chrome FOLDER`.
 
 ### Keyboard
 
 Ctrl+K searches machines, pages and actions. The best answer goes first, what was used last wins among
 equals, and what loses something is always apart, at the end, and never chosen beforehand. Alt+N is a new
-machine and Alt+A the activity. None of them works while the screen of a machine has the keyboard.
+machine and Alt+A the activity. None of them works while the screen of a machine has the keyboard. In a menu,
+the first letters of an entry lead to it.
 
 ## Words
 
@@ -117,7 +152,7 @@ machine and Alt+A the activity. None of them works while the screen of a machine
 | GiB | MiB for memory | MiB only below 1 GiB |
 
 Buttons say what will happen ("Delete 3 disks"), never "OK" or "Yes". An ellipsis means that something
-else is asked before it is done. No exclamation marks, no "please", no "successfully".
+else is asked before it is done, in a button as much as in a menu; the dialog and its own button do not have it. No exclamation marks, no "please", no "successfully".
 
 ## What the common tasks cost
 

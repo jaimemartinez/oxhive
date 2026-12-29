@@ -39,11 +39,28 @@ fn config(dir: &Path) -> Result<ServerConfig> {
     Ok(ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?.with_no_client_auth().with_single_cert(certs, key)?)
 }
 
+/// Until whoever listens stops.
+struct Ticking(tokio::task::JoinHandle<()>);
+
+impl Drop for Ticking {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// `dir` with the certificate, or None to go without HTTPS.
 pub async fn serve(listener: TcpListener, far: Arc<Far>, dir: Option<&Path>) -> Result<()> {
     let tls = dir.map(config).transpose()?.map(|c| TlsAcceptor::from(Arc::new(c)));
+    let ticks = far.clone();
     let app = Router::new().fallback(handle).with_state(far);
     let turns = Arc::new(tokio::sync::Semaphore::new(1024));
+    let _clock = Ticking(tokio::spawn(async move {
+        loop {
+            let far = ticks.clone();
+            let _ = tokio::task::spawn_blocking(move || far.tick()).await;
+            tokio::time::sleep(Duration::from_secs(300)).await;
+        }
+    }));
     loop {
         let turn = turns.clone().acquire_owned().await?;
         let (tcp, _) = match listener.accept().await {

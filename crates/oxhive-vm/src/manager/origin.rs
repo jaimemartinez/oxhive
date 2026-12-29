@@ -8,15 +8,19 @@ use super::backup::{Busy, Job, blocking};
 use super::import::{Facts, NewImport};
 use super::*;
 use crate::audit::note;
-use crate::model::Bus;
+use crate::model::{Bus, CardModel};
 use anyhow::ensure;
 use door::{Door, Seen, Shut, Trust, parse_address};
 
 mod door;
+mod new_image;
 mod proxmox;
+mod vma;
 mod vsphere;
 #[cfg(test)]
 mod tests;
+pub(super) use vma::Kept;
+pub use vma::{BackupLook, is_backup_name};
 
 const FORGET: Duration = Duration::from_secs(30 * 60);
 const MAX_OPEN: usize = 8;
@@ -78,6 +82,9 @@ pub(super) struct Detail {
     secure_boot: bool,
     tpm: bool,
     windows: bool,
+    /// Of `systems`, if it says there one of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    os: Option<String>,
     disks: Vec<Disk>,
     cards: Vec<(u32, Card)>,
     /// What does not come.
@@ -168,8 +175,14 @@ fn enough(at: &Path, more: u64) -> anyhow::Result<()> {
 }
 
 impl Detail {
+    /// The one that it gets here, by the first that it has there.
+    fn card(&self) -> Option<CardModel> {
+        self.cards.first().and_then(|(_, c)| super::import::card_for(c.model.as_deref()?))
+    }
+
     /// What will be different for the system inside, said before.
     fn changes(&self) -> Vec<String> {
+        let own;
         let mut out = vec![];
         let sata = self.disks.iter().any(|d| d.bus != Bus::Virtio);
         if sata && self.windows {
@@ -178,10 +191,17 @@ impl Detail {
             out.push("Its disks will be SATA, and may have another name inside, such as /dev/sda. Most systems find them; one that names them by hand, or keeps only the drivers that it uses for starting, has to be corrected");
         }
         if !self.cards.is_empty() {
-            out.push(match self.windows {
+            let kind = self.card().map(CardModel::name);
+            if let Some(kind) = kind {
+                let as_was = if self.cards[0].1.model.as_deref().is_some_and(|m| super::import::card_for(m) == super::import::card_of(m)) { "as it was there" } else { "which nearly every old system knows" };
+                own = format!("Its network card will be {kind}, {as_was}, with another address (MAC) and perhaps another name inside. If its network is set for the old card, as cloud-init leaves it, or with a fixed address, it starts without network until somebody enters by its screen and sets it again: have a user and a password for that. What the DHCP server keeps for the old card has to be changed there too. If its system has the driver of VirtIO, that one is faster: it is chosen in the settings of the machine");
+                out.push(&own);
+            }
+            out.extend(kind.is_none().then_some(match self.windows {
+                true if self.cards[0].1.model.is_some() => "Its network card will be VirtIO, as it was there, with another address (MAC). A fixed address has to be written again inside",
                 true => "Its network card will be VirtIO, for which Windows has no driver: install the VirtIO drivers there before, or it will have no network until they are installed here",
-                false => "Its network card will be VirtIO, with another address (MAC) and perhaps another name inside. An address of the network that was fixed for the old card, inside or in the DHCP server, has to be set again",
-            });
+                false => "Its network card will be VirtIO, with another address (MAC) and perhaps another name inside. If its network is set for the old card, as cloud-init leaves it, or with a fixed address, it starts without network until somebody enters by its screen and sets it again: have a user and a password for that. What the DHCP server keeps for the old card has to be changed there too",
+            }));
             out.push("It gets one network card, with NAT. Its other networks are chosen here, in its settings, before starting it");
         }
         if self.uefi {
@@ -371,6 +391,8 @@ impl Manager {
             tpm: d.tpm,
             windows: d.windows,
             bus: if d.disks.iter().all(|d| d.bus == Bus::Virtio) { Bus::Virtio } else { Bus::Sata },
+            card: d.card(),
+            os: d.os.clone(),
             sizes: d.disks.iter().map(|d| d.size).collect(),
         };
         let import = NewImport { id: new.id, locations: new.locations, ..Default::default() };
@@ -395,7 +417,8 @@ impl Manager {
         let files = s.fetch(&o.door, key, &d.disks, &dir.0, &busy).await.map_err(told)?;
         let made = self.import_files(files, facts, import, &busy).await;
         blocking(move || { drop(dir); Ok(()) }).await?;
-        made
+        // What they were made from is still there.
+        made.map(|(id, _)| id)
     }
 }
 

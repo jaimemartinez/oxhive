@@ -116,6 +116,22 @@ async fn asks_for_pictures_only_while_somebody_can_take_them() {
     assert!(p.news(true).marks.is_some());
 }
 
+#[tokio::test]
+async fn whoever_uses_it_does_not_wait_for_the_last_picture() {
+    let s = Screen::default();
+    let (ana, mut qemu) = open(&s, "ana").await;
+    ana.news(false);
+    assert!(qemu.take(3).await.is_empty(), "nobody can take any");
+    assert!(ana.key(30, true));
+    assert_eq!(qemu.take(3).await.len(), 1);
+    // And the next one, with that one still here.
+    qemu.dot(1, 1, 9).await;
+    assert_eq!(qemu.take(3).await.len(), 1);
+    qemu.dot(2, 1, 9).await;
+    qemu.take(3).await;
+    assert!(ana.news(true).marks.is_some_and(|m| m.any()));
+}
+
 #[tokio::test(start_paused = true)]
 async fn one_types_and_the_others_look() {
     let s = Screen::default();
@@ -438,4 +454,41 @@ async fn it_sounds_only_for_whoever_listens() {
     assert_eq!((ana.news(false).sounds.len(), ben.news(false).sounds.len()), (0, MAX_SOUNDS), "what is late is left");
     drop(ben);
     assert_eq!(q.take(1).await, [[1, 1]], "QEMU stops telling it");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_hands_of_an_android_only_obey_whoever_has_it() {
+    let s = Screen::default();
+    let (ours, theirs) = tokio::io::duplex(1 << 16);
+    let (port, inside) = tokio::io::duplex(1 << 16);
+    let qemu = tokio::spawn(serve(theirs));
+    let ana = s.enter("ana", async || Ok(Wires { screen: Box::new(ours), tools: Some(door([port])) })).await.unwrap();
+    let _q = qemu.await.unwrap();
+    let ben = join(&s, "ben").await;
+    let soon = || tokio::time::sleep(Duration::from_millis(20));
+    let (mut r, mut w) = tokio::io::split(inside);
+    w.write_all(&tools::tests::here(true, false)).await.unwrap();
+    soon().await;
+    let one = [1, 0, 0, 0x80, 0xff, 0xff];
+    assert!(!ana.button(4) && !ana.touch(&one) && ana.news(false).state.unwrap()["turned"].is_null(), "it is no Android");
+    w.write_all(&tools::tests::turned(3)).await.unwrap();
+    soon().await;
+    assert_eq!(ana.news(false).state.unwrap()["turned"], 3);
+    let mut b = vec![0; 1 << 16];
+    let _ = r.read(&mut b).await.unwrap();
+    assert!(!ben.button(4) && !ben.write("a") && !ben.turn(1) && !ben.touch(&one));
+    assert!(!ana.touch(&[]) && !ana.touch(&[2, 0, 0, 0, 0, 0]) && !ana.touch(&[11; 56]) && !ana.write("") && !ana.write(&"a".repeat(MAX_WRITTEN + 1)));
+    assert!(!ben.files() && !ben.piece_of("a", 0) && !ana.piece_of("../a", 0));
+    assert!(ana.button(4) && ana.write("ñ") && ana.turn(5) && ana.touch(&one) && ana.scroll(1, 2, 0, -256) && ana.files());
+    w.write_all(&[tools::tests::there("3 a.txt\n"), tools::tests::there("4 b.txt\n")].concat()).await.unwrap();
+    soon().await;
+    assert!(ben.news(false).taken.is_none());
+    assert!(matches!(ana.news(false).taken, Some(Taken::Files(f)) if f == [("a.txt".to_string(), 3)]), "what nobody asked for is not taken");
+    assert!(ana.piece_of("a.txt", 0));
+    // Whoever leaves takes the fingers away.
+    drop(ana);
+    let want = [tools::button(4), tools::write("ñ"), tools::turn(1), tools::touch(&one), tools::scroll(1, 2, 0, -256), tools::files(), tools::piece("a.txt", 0), tools::touch(&[0])].concat();
+    let mut got = vec![0; want.len()];
+    tokio::time::timeout(Duration::from_secs(5), r.read_exact(&mut got)).await.unwrap().unwrap();
+    assert_eq!(got, want);
 }
