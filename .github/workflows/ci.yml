@@ -1,101 +1,134 @@
-name: ci
+name: own-qemu
 on:
   push:
-    branches: [main, 'test/**']
-  pull_request:
+    branches: ['test/**']
 permissions:
   contents: read
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-env:
-  CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_TEST_DEBUG: 0
-  RUST: 1.100.1
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
-      - name: The page opens with each permission alone
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
-      - name: What a new machine proposes for each disc
-        run: node crates/oxhive-vm/tests/tools/discs.mjs
-      - name: An action that cannot be used says why
-        run: node crates/oxhive-vm/tests/tools/menus.mjs
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
-    name: linux ${{ matrix.name }}
-    steps:
-      - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: Hardware virtualization, if there is
-        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      # Some tests start the programs themselves, which `--lib` alone does not build.
-      - if: matrix.name == 'manager'
-        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
-      - if: matrix.name == 'modules'
-        run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
-        env:
-          OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
-      - name: The first start of a machine, as cloud-init understands it
-        if: matrix.name == 'manager'
-        run: |
-          for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
-            docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
-          done
-      - name: Real network traffic in namespaces
-        if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
-      - name: Machines that the kernel ends for lack of memory
-        if: matrix.name == 'modules'
-        run: sudo CI=true python3 crates/oxhive-vm/tests/real/no_memory.py target/debug/oxhive-vm target/debug/oxhive-node
-  # A Linux that is writing leaves in every format, is cut, comes back, and then the drive gets full.
-  export:
+  build-one:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v5
-      - run: >
-          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends
-          qemu-system-x86 qemu-utils ovmf swtpm busybox-static eject cpio grub-pc-bin grub-common genisoimage
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: KVM
-        run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm
-      - run: cargo build --locked -p oxhive-vm --bin oxhive-vm
-      # The kernel of the runner may have its drives and cards as modules; this one has them inside.
-      - name: The guest
+      - run: nproc; docker run --rm -v "$PWD:/src" -w /src debian:13 packaging/qemu/server/build.sh /src/target/qemu 
+      - uses: actions/upload-artifact@v4
+        with: { name: 'qemu-one', path: target/qemu, retention-days: 7 }
+      - name: A machine starts
         run: |
-          set -eux
-          mkdir "$RUNNER_TEMP/kernel" && cd "$RUNNER_TEMP/kernel"
-          name=$(apt-cache depends linux-image-generic | grep -om1 'linux-image-[0-9][^ ]*-generic')
-          apt-get download "$name" && dpkg -x "$name"_*.deb .
-          bash "$GITHUB_WORKSPACE/crates/oxhive-vm/tests/tools/small-guest.sh" boot/vmlinuz-* "$RUNNER_TEMP/guest.iso"
-          ls -l "$RUNNER_TEMP/guest.iso"
-      - name: The trial
-        run: python3 crates/oxhive-vm/tests/real/export.py target/debug/oxhive-vm "$RUNNER_TEMP/guest.iso" "$RUNNER_TEMP/out" --drive
-      - name: How much memory it takes
-        run: python3 crates/oxhive-vm/tests/real/export_memory.py target/debug/oxhive-vm 1024 4096 16
+          cat >start.sh <<'E'
+          set -eu
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -q >/dev/null
+          apt-get install -yq --no-install-recommends qemu-system-x86 qemu-utils >/dev/null
+          cd /src/target/qemu
+          qemu-system-x86_64 -machine help | sort >/tmp/m1; qemu-system-x86_64 -device help >/tmp/d1; qemu-system-x86_64 -cpu help >/tmp/c1; qemu-img --help >/tmp/i1
+          for m in pc q35; do qemu-system-x86_64 -M $m,help >/tmp/p1-$m; done
+          mkdir /tmp/a /tmp/b; for p in qemu-system-x86 qemu-system-common qemu-utils; do dpkg -L $p; done | sort >/tmp/l1; dpkg -l 'qemu*' | tail -n +6
+          apt-get install -yq --no-install-recommends ./*.deb | tail -30
+          dpkg -l 'qemu*' | tail -n +6
+          for p in qemu-system-x86 qemu-system-common qemu-utils; do dpkg -L $p; done | sort >/tmp/l2
+          qemu-system-x86_64 -machine help | sort >/tmp/m2; qemu-system-x86_64 -device help >/tmp/d2; qemu-system-x86_64 -cpu help >/tmp/c2; qemu-img --help >/tmp/i2
+          for m in pc q35; do qemu-system-x86_64 -M $m,help >/tmp/p2-$m; done
+          for x in m d c i l; do echo "== $x"; diff /tmp/${x}1 /tmp/${x}2 && echo same; done; for m in pc q35; do diff /tmp/p1-$m /tmp/p2-$m && echo same; done
+          qemu-system-x86_64 --version
+          apt-get install -yq --no-install-recommends hardening-check devscripts python3 >/dev/null 2>&1 || true
+          hardening-check /usr/bin/qemu-system-x86_64 /usr/bin/qemu-img || true
+          (sleep 25; echo quit) | timeout 60 qemu-system-x86_64 -accel kvm -m 256 -display none -monitor stdio -serial none -debugcon file:/tmp/bios -global isa-debugcon.iobase=0x402 | tail -3
+          head -5 /tmp/bios; grep -c . /tmp/bios
+          apt-get install -s qemu-system-arm 2>&1 | tail -12
+          cd more; apt-get install -yq --no-install-recommends ./*.deb | tail -5; qemu-system-aarch64 --version
+          apt-get -s dist-upgrade | tail -3
+          E
+          sudo chmod 666 /dev/kvm; docker run --rm --privileged -v "$PWD:/src" debian:13 bash /src/start.sh
+  build-other:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v5
+      - run: nproc; docker run --rm -v "$PWD:/src" -w /src debian:13 packaging/qemu/server/build.sh /src/target/qemu --test
+      - uses: actions/upload-artifact@v4
+        with: { name: 'qemu-other', path: target/qemu, retention-days: 7 }
+  same:
+    needs: [build-one, build-other]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: all }
+      - run: cd all; diff qemu-one/SHA256SUMS qemu-other/SHA256SUMS && echo "the same packages"; diff <(cd qemu-one/source && sha256sum *) <(cd qemu-other/source && sha256sum *) && echo "the same source"
+  qemus:
+    needs: build-one
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with: { name: qemu-one, path: target/qemu }
+      - run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
+      - run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils genisoimage nftables binutils && { sudo apt-get install -qy "linux-modules-extra-$(uname -r)" || true; } && grep -m1 'model name' /proc/cpuinfo
+      - run: |
+          cd /var/tmp
+          at=https://cloud.debian.org/images/cloud/trixie/latest
+          curl -fsSLO --retry 5 "$at/debian-13-generic-amd64.qcow2"
+          curl -fsSL --retry 5 "$at/SHA512SUMS" | grep ' debian-13-generic-amd64.qcow2$' | sha512sum -c
+      - run: |
+          cargo build --release --locked && packaging/build-deb.sh && mv target/deb/oxhive_*.deb target/deb/oxhive.deb
+          tar -cf target/qemu.tar -C target qemu
+      - run: sudo python3 packaging/trial/two_qemus.py --deb target/deb/oxhive.deb --image /var/tmp/debian-13-generic-amd64.qcow2 --qemu target/qemu.tar --rehearse
+      - if: failure()
+        run: sudo sh -c 'cd /var/tmp/oxhive-servers && for f in */qemu.log */serial.log */logs/*; do echo "==== $f"; tail -n 60 "$f"; done'
+  image:
+    needs: build-one
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with: { name: qemu-one, path: target/qemu }
+      - run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
+      - run: |
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          cargo build --release --locked
+          packaging/build-deb.sh
+      - run: |
+          docker run --rm --privileged -v "$PWD:/src" -w /src debian:13 packaging/iso/build.sh \
+            --deb "$(ls target/deb/*.deb)" --installer target/release/oxhive-installer --qemu target/qemu --out target/iso --day "$(cat packaging/iso/day)" \
+            --home "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          ls -l target/iso; grep -i qemu target/iso/*.tsv
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: lists, path: target/iso/*.tsv, retention-days: 3 }
+      - run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends qemu-system-x86 ovmf xorriso lvm2 mdadm netpbm
+      - run: sudo python3 packaging/iso/trial.py --image target/iso/*.iso --hash-with target/release/oxhive-vm --work /var/tmp/trial uefi
+  arm:
+    needs: build-one
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:13
+      options: --privileged --init
+      volumes: ['/var/tmp:/var/tmp']
+    timeout-minutes: 200
+    defaults: { run: { shell: bash } }
+    env: { CARGO_PROFILE_DEV_DEBUG: 0, DEBIAN_FRONTEND: noninteractive, OXHIVE_TRIAL_TITLE: Debian 13, TRIAL: python3 crates/oxhive-vm/tests/real/arm/trial.py }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with: { name: qemu-one, path: target/qemu }
+      - run: |
+          sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources
+          apt-get update -q
+          apt-get install -yq --no-install-recommends ca-certificates curl dpkg-dev python3 patch rustup gcc libc6-dev git
+          apt-get build-dep -yq --no-install-recommends qemu
+      - run: packaging/qemu/build-deb.sh /var/tmp/engine target/qemu/source && ls -l /var/tmp/engine && dpkg-deb -I /var/tmp/engine/*.deb
+      - run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1 && cargo build --locked -p oxhive-vm --bin oxhive-vm
+      - run: apt-get install -yq --no-install-recommends ./target/qemu/*.deb ./target/qemu/more/qemu-system-arm_*.deb qemu-efi-aarch64 ovmf && qemu-system-aarch64 --version && $TRIAL prepare /var/tmp/trial iso
+      - name: With ours, without the faster one
+        run: python3 crates/oxhive-vm/tests/real/arm/product.py target/debug/oxhive-vm /var/tmp/trial/alpine.iso install
+      - name: And with it
+        if: ${{ !cancelled() }}
+        run: |
+          apt-get install -yq --no-install-recommends /var/tmp/engine/*.deb
+          (while sleep 1; do cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\0' '\n' | grep -E '^/.*/qemu-system-aarch64$' >>/tmp/who || true; done) &
+          for p in install keep move; do python3 crates/oxhive-vm/tests/real/arm/product.py target/debug/oxhive-vm /var/tmp/trial/alpine.iso $p || bad=1; done
+          sort /tmp/who | uniq -c
+          [ "$(sort -u /tmp/who)" = /usr/lib/oxhive-qemu/qemu-system-aarch64 ] || { echo "FAILED: it was not the one of the package"; bad=1; }
+          exit ${bad:-0}

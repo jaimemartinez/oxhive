@@ -76,6 +76,33 @@ pub fn device(what: &What) -> Option<PathBuf> {
     units(what).into_iter().find(|(n, _)| *n == number).map(|(_, d)| d)
 }
 
+/// The server that the kernel is connected to, which may not be the one of the name any more.
+pub fn far(what: &What) -> Option<SocketAddr> {
+    let (address, port) = match what {
+        What::Iscsi { target, .. } => {
+            let id = session(target)?.file_name()?.to_str()?.strip_prefix("session")?.to_string();
+            let wire = names("/sys/class/iscsi_connection").into_iter().find(|(n, _)| n.strip_prefix("connection").and_then(|n| n.split(':').next()) == Some(&id))?.1;
+            (read(wire.join("address"))?, read(wire.join("port"))?)
+        }
+        What::Nvme { nqn, .. } => {
+            let all = read(controllers(nqn).first()?.join("address"))?;
+            let get = |k: &str| all.split(',').find_map(|o| o.trim().strip_prefix(k)).map(String::from);
+            (get("traddr=")?, get("trsvcid=")?)
+        }
+        _ => return None,
+    };
+    Some(SocketAddr::new(address.trim_matches(['[', ']']).parse().ok()?, port.parse().ok()?))
+}
+
+/// What the server told the kernel, that is, whether a flush is sent at all.
+pub fn cache(dev: &Path) -> Option<bool> {
+    match read(Path::new("/sys/class/block").join(dev.file_name()?).join("queue/write_cache"))?.as_str() {
+        "write back" => Some(true),
+        "write through" => Some(false),
+        _ => None,
+    }
+}
+
 /// Opens it for oneself, which the kernel refuses while it is mounted or part of something in any place.
 fn alone(dev: &Path) -> std::io::Result<Option<File>> {
     match File::options().read(true).custom_flags(rustix::fs::OFlags::EXCL.bits() as i32).open(dev) {
@@ -128,6 +155,18 @@ pub fn attach(what: &What, password: Option<&Secret>, theirs: SocketAddr) -> Res
             if controllers(nqn).iter().any(|p| read(p.join("state")).is_none_or(|s| s.starts_with("deleting"))) {
                 return Err(Fault::new(Why::Absent, "the kernel of this node is still closing its connection from before with that server, which can take some minutes. Try again then"));
             }
+            let ways = controllers(nqn);
+            if !ways.is_empty() {
+                // Connected, and without that drive: its server took it away, or gave it another identity, and the kernel looks at what
+                // there is only when it is told.
+                if !ways.iter().any(|p| read(p.join("state")).as_deref() == Some("live")) {
+                    return Err(Fault::new(Why::Absent, "this node still has a connection from before with that server, and it does not answer yet"));
+                }
+                for p in ways {
+                    std::fs::write(p.join("rescan_controller"), "1").map_err(|e| failed(format!("its drives could not be looked at again: {e}")))?;
+                }
+                return appears(what);
+            }
             let line = format!("transport=tcp,traddr={},trsvcid={},nqn={nqn},hostnqn={},hostid={},ctrl_loss_tmo=-1,reconnect_delay=3,keep_alive_tmo=10", theirs.ip(), theirs.port(), host_nqn()?, host_id()?);
             let mut f = File::options().read(true).write(true).open("/dev/nvme-fabrics").map_err(|_| failed(NO_NVME))?;
             f.write_all(line.as_bytes()).map_err(|e| failed(match e.raw_os_error() {
@@ -138,6 +177,10 @@ pub fn attach(what: &What, password: Option<&Secret>, theirs: SocketAddr) -> Res
         }
         _ => return Err(failed("it is not a drive of blocks")),
     }
+    appears(what)
+}
+
+fn appears(what: &What) -> Result<PathBuf> {
     let since = Instant::now();
     loop {
         // Its node in /dev comes a moment later than the device.
@@ -267,9 +310,21 @@ pub fn detach(what: &What) -> Result<()> {
     }
 }
 
+/// The most that the kernel takes to notice that a server of NVMe left: twice the time after which it asks (`keep_alive_tmo`), and some more.
+pub const NOTICE: Duration = Duration::from_secs(25);
+
+/// Deleted while it still takes its server for alive, the kernel waits minutes for the last requests, and once it never ended. Once
+/// it has noticed, it ends at once. One that answers has nothing to notice.
+fn let_notice(ways: &[PathBuf], answers: bool) {
+    let since = Instant::now();
+    while !answers && since.elapsed() < NOTICE && ways.iter().any(|p| read(p.join("state")).as_deref() == Some("live")) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Its server is gone: what waits for it ends with an error. `iscsid` does not close a session while it tries to connect it again,
 /// so without this the file system could never go away.
-pub fn give_up(what: &What) -> Result<()> {
+pub fn give_up(what: &What, answers: bool) -> Result<()> {
     let (stop, gone) = match what {
         What::Iscsi { .. } => match device(what).as_ref().and_then(|d| d.file_name()) {
             Some(n) => (vec![Path::new("/sys/class/block").join(n).join("device/delete")], vec![Path::new("/sys/class/block").join(n)]),
@@ -279,6 +334,7 @@ pub fn give_up(what: &What) -> Result<()> {
         // error for whoever waits. It takes all the drives of that target, so not while another one is in use.
         What::Nvme { nqn, .. } if !others_in_use(what) => {
             let all = controllers(nqn);
+            let_notice(&all, answers);
             (all.iter().map(|p| p.join("delete_controller")).collect(), all)
         }
         _ => return Ok(()),
@@ -370,7 +426,7 @@ pub fn examine(dev: &Path) -> Result<Found> {
             None if empty => Holds::Nothing {},
             None => Holds::Other { what: signature(dev) },
         };
-        Ok(Found { bytes, holds, seal: format!("{:016x}", seal_of(&seen)) })
+        Ok(Found { bytes, holds, cache: cache(dev), seal: format!("{:016x}", seal_of(&seen)) })
     };
     look().map_err(|e| failed(format!("it cannot be read: {e}")))
 }
@@ -422,6 +478,24 @@ pub fn may_mount(dev: &Path, take: bool) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn it_waits_only_for_a_connection_that_takes_its_server_for_alive() {
+        let dir = std::env::temp_dir().join(format!("oxhive-notice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ways, state) = ([dir.clone()], |s: &str| std::fs::write(dir.join("state"), format!("{s}\n")).unwrap());
+        let took = |answers| { let t = Instant::now(); let_notice(&ways, answers); t.elapsed() };
+        state("live");
+        assert!(took(true) < Duration::from_millis(90));
+        std::thread::scope(|s| {
+            s.spawn(|| { std::thread::sleep(Duration::from_millis(400)); state("connecting") });
+            let t = took(false);
+            assert!(t >= Duration::from_millis(300) && t < Duration::from_secs(10), "{t:?}");
+        });
+        assert!(took(false) < Duration::from_millis(90));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(took(false) < Duration::from_millis(90), "it is no longer there");
+    }
 
     #[test]
     fn the_reason_is_not_the_last_line() {
