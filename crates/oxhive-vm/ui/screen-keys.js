@@ -33,6 +33,29 @@ export const COMBINATIONS = [
   ["Ctrl+Alt+F3", ["ControlLeft", "AltLeft", "F3"]],
 ];
 
+const STOPS = "button:not(:disabled), a[href], input:not(:disabled):not([type=hidden]), select:not(:disabled), summary, [tabindex=\"0\"]";
+
+/** Tab goes to the machine, so without a mouse nobody could leave `el`: Ctrl and Alt alone, pressed and released, go on to what comes after it. */
+export function leaves(el) {
+  const down = new Set();
+  let alone = false;
+  el.addEventListener("keydown", (e) => {
+    down.add(e.code);
+    if (!e.repeat) alone = down.size === 2 && down.has("ControlLeft") && down.has("AltLeft");
+  }, true);
+  el.addEventListener("keyup", (e) => {
+    down.delete(e.code);
+    // With Cmd held, macOS never says that the others are released.
+    if (/^Meta/.test(e.code)) down.clear();
+    if (!alone || down.size) return;
+    alone = false;
+    if (document.pointerLockElement) document.exitPointerLock();
+    const next = [...(document.fullscreenElement ?? document).querySelectorAll(STOPS)].find((x) => el.compareDocumentPosition(x) & el.DOCUMENT_POSITION_FOLLOWING && x.getClientRects().length);
+    next ? next.focus() : el.blur();
+  }, true);
+  el.addEventListener("blur", () => { down.clear(); alone = false; });
+}
+
 /** Follows the keys of `el`. `send(code, down)`; `leds()` gives the lights of the machine, if known. */
 export function keyboard(el, send, { leds = () => 0, taken = () => false, platform = navigator.userAgentData?.platform ?? navigator.platform ?? "" } = {}) {
   const held = new Set(), windows = /^win/i.test(platform), mac = /^mac/i.test(platform);

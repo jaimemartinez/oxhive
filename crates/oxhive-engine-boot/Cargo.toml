@@ -1,0 +1,16 @@
+[package]
+name = "oxhive-engine-boot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "How a machine of the engine begins: what its firmware reads, and a Linux kernel started without firmware"
+publish.workspace = true
+
+[features]
+trials = ["oxhive-engine-base/trials"]
+
+[dependencies]
+oxhive-engine-base = { path = "../oxhive-engine-base" }
+
+[dev-dependencies]
+oxhive-engine-base = { path = "../oxhive-engine-base", features = ["trials"] }
