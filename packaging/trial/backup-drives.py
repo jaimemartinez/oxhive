@@ -204,6 +204,30 @@ class Node:
             raise RuntimeError(f"{self.name} cannot have the lock with {how}")
         return p
 
+    def uses(self):
+        """The program has the repository in use, and does nothing: it waits for the one that it copies to. Returns how to let it go on."""
+        to = folder(f"{W}/copy-{self.name}")
+        self.as_me(f"{A.bin}/oxhive-backup", "--repo", to, "init", "--unencrypted")
+        self.as_me(f"{A.bin}/oxhive-backup", "--repo", to, "clean")
+        code = f"import fcntl,time\nf=open({to + '/lock'!r},'r+')\nfcntl.flock(f,fcntl.LOCK_EX)\nprint('held',flush=True)\ntime.sleep(600)"
+        other = subprocess.Popen([*AS_ME, "--clear-groups", sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+        R.undo.append(other.kill)
+        if other.stdout.readline().strip() != "held":
+            raise RuntimeError("the lock of the copy cannot be had")
+        p = subprocess.Popen([*self.enter, *AS_ME, "--clear-groups", f"{A.bin}/oxhive-backup", "--repo", self.repo, "sync", "--to", to, "--newest", "1"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        R.undo.append(p.kill)
+        until("the program uses the repository", lambda: any(n.startswith("use-") for n in self.as_me("ls", f"{self.repo}/locks").split()))
+        time.sleep(1)
+        if p.poll() is not None:
+            raise RuntimeError(f"the program does not wait: {p.stdout.read()}")
+
+        def go_on():
+            other.kill()
+            other.wait()
+            said = p.communicate(timeout=120)[0]
+            return p.returncode == 0 and "copied" in said, said
+        return go_on
+
 
 # ---- What is tried ----
 
@@ -248,12 +272,21 @@ def locks(a, b, server_again):
     check(IN_USE in said, "b does not clean while a uses it:", said)
     b.good("POST", "/vms/150/backups")
     check(True, "and b can back up at the same time")
+    go_on = None
+    if server_again and A.kind == "smb":
+        # Such a server gives no lock back to who does nothing with the file, so this is about the program, which also leaves a file.
+        held.kill()
+        held.wait()
+        go_on = a.uses()
     if server_again:
         server_again()
         # The client asks for its locks again while the server is in its time of grace.
         time.sleep(20)
         said = b.tool("clean", ok=False)
         check(IN_USE in said, "after the server starts again a still has its lock:", said)
+    if go_on:
+        good, said = go_on()
+        check(good, "and then a goes on with what it was doing:", said)
     held.kill()
     held.wait()
     held = b.hold("LOCK_EX", 600)
@@ -401,6 +434,13 @@ if __name__ == "__main__":
     if not A.containers:
         print("NOT TRIED: containers")
     os.chmod(W, 0o755)
+    # The home of whoever builds them may be closed to others, and downloads run as a user without privileges.
+    os.makedirs(f"{W}/bin")
+    for p in ("oxhive-vm", "oxhive-backup", "oxhive-box", "oxhive-shares"):
+        if A.containers or p != "oxhive-box":
+            os.chmod(shutil.copy(f"{A.bin}/{p}", f"{W}/bin/{p}"), 0o755)
+    os.chmod(f"{W}/bin", 0o755)
+    A.bin = f"{W}/bin"
     os.environ["PATH"] += ":/usr/sbin:/sbin"
     try:
         main()
