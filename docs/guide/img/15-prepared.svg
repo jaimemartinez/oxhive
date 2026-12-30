@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 310" width="720" height="310" role="img" aria-labelledby="title desc">
+<title id="title">What a start of Windows costs, prepared and not</title>
+<desc id="desc">Two starts of each. Prepared for Windows, the node used 117 and 127 seconds of processor, and Windows answered after 103 and 109 seconds. Not prepared, it used 433 and 466, and Windows answered after 167 and 185.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<rect class="paper" x=".5" y=".5" width="719" height="309" rx="8"/>
+<rect class="bar" x="210" y="24" width="14" height="14" rx="0"/>
+<text x="232" y="36">Prepared for Windows</text>
+<rect class="was" x="430" y="24" width="14" height="14" rx="0"/>
+<text x="452" y="36">Not prepared</text>
+<path class="axis" d="M210 54v196"/>
+<text class="soft mid" x="210" y="270">0</text>
+<path class="axis" d="M300 54v196"/>
+<text class="soft mid" x="300" y="270">100</text>
+<path class="axis" d="M390 54v196"/>
+<text class="soft mid" x="390" y="270">200</text>
+<path class="axis" d="M480 54v196"/>
+<text class="soft mid" x="480" y="270">300</text>
+<path class="axis" d="M570 54v196"/>
+<text class="soft mid" x="570" y="270">400</text>
+<text class="b" x="24" y="90">Processor time</text>
+<text class="soft" x="24" y="110">of the node</text>
+<rect class="bar" x="210" y="66" width="105.3" height="17" rx="0"/>
+<text class="b" x="323.3" y="79">117</text>
+<rect class="bar" x="210" y="85" width="114.3" height="17" rx="0"/>
+<text class="b" x="332.3" y="98">127</text>
+<rect class="was" x="210" y="104" width="389.7" height="17" rx="0"/>
+<text class="b" x="607.7" y="117">433</text>
+<rect class="was" x="210" y="123" width="419.4" height="17" rx="0"/>
+<text class="b" x="637.4" y="136">466</text>
+<text class="b" x="24" y="184">Time to start</text>
+<text class="soft" x="24" y="204">until its agent answers</text>
+<rect class="bar" x="210" y="160" width="92.7" height="17" rx="0"/>
+<text class="b" x="310.7" y="173">103</text>
+<rect class="bar" x="210" y="179" width="98.1" height="17" rx="0"/>
+<text class="b" x="316.1" y="192">109</text>
+<rect class="was" x="210" y="198" width="150.3" height="17" rx="0"/>
+<text class="b" x="368.3" y="211">167</text>
+<rect class="was" x="210" y="217" width="166.5" height="17" rx="0"/>
+<text class="b" x="384.5" y="230">185</text>
+<text class="soft end" x="696" y="294">Seconds. Two starts of each kind, on a node shared with others</text>
+</svg>
