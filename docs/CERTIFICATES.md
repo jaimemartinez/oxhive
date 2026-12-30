@@ -37,6 +37,8 @@ Nor are addresses instead of names, nor authorities that ask for an account made
   hours, or later if the authority says so. A restart does not begin the count again, because authorities refuse whoever insists;
   a change of these options does.
 - One that is about to expire is warned about in the log.
+- The authority can be on the Internet, in the network or in the node itself. An address that no server has, such as those kept for
+  examples (`192.0.2.1`), is not asked, and the page says which one it was.
 
 In **Nodes, Certificate**, an administrator of the node sees the certificate, its names and its fingerprint; when it is
 renewed; and, if the last try failed, why. **Try now** asks without waiting for the next try, for example after correcting
@@ -53,7 +55,7 @@ The service of the package has no privileges, so it cannot open ports below 1024
 the check, and HTTPS stays where it is, for example on 8443:
 
 ```sh
-sudo systemctl enable --now oxhive-acme.socket
+systemctl enable --now oxhive-acme.socket
 ```
 
 and in the `args` of the module `vm`: `"--https-acme-http", "/run/oxhive/acme.sock"`. Port 80 of the name has to lead to this
