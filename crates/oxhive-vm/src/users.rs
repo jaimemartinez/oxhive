@@ -180,7 +180,10 @@ pub fn load(data: &Path) -> anyhow::Result<Option<Users>> {
             };
             PasswordHash::new(&hash).map_err(|e| anyhow!("admin.hash is damaged: {e}"))?;
             let users = first(hash);
-            save(&file, &users).map_err(|e| anyhow!(e.message))?;
+            // It is done again the next time.
+            if let Err(e) = save(&file, &users) {
+                eprintln!("Warning: users.json could not be written, and admin.hash counts until then: {}", e.message);
+            }
             users
         }
         Err(e) => return Err(e).context("could not read users.json"),
