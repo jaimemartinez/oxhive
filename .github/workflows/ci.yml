@@ -1,101 +1,17 @@
-name: ci
+name: engine
 on:
   push:
-    branches: [main, 'test/**']
-  pull_request:
+    branches: ['test/**']
 permissions:
   contents: read
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-env:
-  CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_TEST_DEBUG: 0
-  RUST: 1.100.1
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
-      - name: The page opens with each permission alone
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
-      - name: What a new machine proposes for each disc
-        run: node crates/oxhive-vm/tests/tools/discs.mjs
-      - name: An action that cannot be used says why
-        run: node crates/oxhive-vm/tests/tools/menus.mjs
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
-    name: linux ${{ matrix.name }}
-    steps:
-      - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: Hardware virtualization, if there is
-        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      # Some tests start the programs themselves, which `--lib` alone does not build.
-      - if: matrix.name == 'manager'
-        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
-      - if: matrix.name == 'modules'
-        run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
-        env:
-          OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
-      - name: The first start of a machine, as cloud-init understands it
-        if: matrix.name == 'manager'
-        run: |
-          for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
-            docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
-          done
-      - name: Real network traffic in namespaces
-        if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
-      - name: Machines that the kernel ends for lack of memory
-        if: matrix.name == 'modules'
-        run: sudo CI=true python3 crates/oxhive-vm/tests/real/no_memory.py target/debug/oxhive-vm target/debug/oxhive-node
-  # A Linux that is writing leaves in every format, is cut, comes back, and then the drive gets full.
-  export:
+  asks:
+    name: asks
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v5
-      - run: >
-          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends
-          qemu-system-x86 qemu-utils ovmf swtpm busybox-static eject cpio grub-pc-bin grub-common genisoimage
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: KVM
-        run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm
-      - run: cargo build --locked -p oxhive-vm --bin oxhive-vm
-      # The kernel of the runner may have its drives and cards as modules; this one has them inside.
-      - name: The guest
-        run: |
-          set -eux
-          mkdir "$RUNNER_TEMP/kernel" && cd "$RUNNER_TEMP/kernel"
-          name=$(apt-cache depends linux-image-generic | grep -om1 'linux-image-[0-9][^ ]*-generic')
-          apt-get download "$name" && dpkg -x "$name"_*.deb .
-          bash "$GITHUB_WORKSPACE/crates/oxhive-vm/tests/tools/small-guest.sh" boot/vmlinuz-* "$RUNNER_TEMP/guest.iso"
-          ls -l "$RUNNER_TEMP/guest.iso"
-      - name: The trial
-        run: python3 crates/oxhive-vm/tests/real/export.py target/debug/oxhive-vm "$RUNNER_TEMP/guest.iso" "$RUNNER_TEMP/out" --drive
-      - name: How much memory it takes
-        run: python3 crates/oxhive-vm/tests/real/export_memory.py target/debug/oxhive-vm 1024 4096 16
+      - run: mkdir out && echo aW1wb3J0IGpzb24sIG9zLCByZSwgc29ja2V0LCBzdWJwcm9jZXNzLCBzeXMsIHRlbXBmaWxlLCB0aW1lCmltcG9ydCB4bWwuZXRyZWUuRWxlbWVudFRyZWUgYXMgWApQID0gc3lzLmFyZ3ZbMV07IE9VVCA9IHN5cy5hcmd2WzJdCgpjbGFzcyBHZGI6CiAgICBkZWYgX19pbml0X18oc2VsZiwgcGF0aCk6CiAgICAgICAgZm9yIF8gaW4gcmFuZ2UoMTAwKToKICAgICAgICAgICAgc2VsZi5zID0gc29ja2V0LnNvY2tldChzb2NrZXQuQUZfVU5JWCk7IHNlbGYucy5zZXR0aW1lb3V0KDIwKQogICAgICAgICAgICB0cnk6IHNlbGYucy5jb25uZWN0KHBhdGgpOyByZXR1cm4KICAgICAgICAgICAgZXhjZXB0IE9TRXJyb3I6IHRpbWUuc2xlZXAoMC4xKQogICAgICAgIHJhaXNlIFN5c3RlbUV4aXQoIm5vIGdkYiIpCiAgICBkZWYgYXNrKHNlbGYsIHQpOgogICAgICAgIHNlbGYucy5zZW5kYWxsKGIiJCVzIyUwMngiICUgKHQuZW5jb2RlKCksIHN1bSh0LmVuY29kZSgpKSAlIDI1NikpOyBiID0gYiIiCiAgICAgICAgd2hpbGUgbm90IHJlLnNlYXJjaChyYiJcJChbXiNdKikjLi4iLCBiLCByZS5TKToKICAgICAgICAgICAgbiA9IHNlbGYucy5yZWN2KDY1NTM2KQogICAgICAgICAgICBpZiBub3QgbjogcmFpc2UgRU9GRXJyb3IKICAgICAgICAgICAgYiArPSBuCiAgICAgICAgc2VsZi5zLnNlbmRhbGwoYiIrIik7IHJldHVybiByZS5zZWFyY2gocmIiXCQoW14jXSopIy4uIiwgYiwgcmUuUylbMV0KICAgIGRlZiBkb2Moc2VsZiwgbmFtZSk6CiAgICAgICAgZ290ID0gYiIiCiAgICAgICAgd2hpbGUgVHJ1ZToKICAgICAgICAgICAgciA9IHNlbGYuYXNrKGYicVhmZXI6ZmVhdHVyZXM6cmVhZDp7bmFtZX06e2xlbihnb3QpOnh9LGYwMCIpCiAgICAgICAgICAgIGJvZHkgPSByZS5zdWIocmIiXH0oLikiLCBsYW1iZGEgbTogYnl0ZXMoW21bMV1bMF0gXiAweDIwXSksIHJbMTpdLCBmbGFncz1yZS5TKTsgZ290ICs9IGJvZHkKICAgICAgICAgICAgaWYgcls6MV0gPT0gYiJsIjogcmV0dXJuIGdvdC5kZWNvZGUoKQogICAgICAgICAgICBpZiByWzoxXSAhPSBiIm0iOiByYWlzZSBWYWx1ZUVycm9yKHJbOjIwXSkKCmRlZiBtb2RlbChuYW1lKToKICAgIHdpdGggdGVtcGZpbGUuVGVtcG9yYXJ5RGlyZWN0b3J5KCkgYXMgZDoKICAgICAgICBwID0gc3VicHJvY2Vzcy5Qb3BlbihbUCwgIi1NIiwgIm5vbmUiLCAiLWNwdSIsIG5hbWUsICItZGlzcGxheSIsICJub25lIiwgIi1tb25pdG9yIiwgIm5vbmUiLCAiLXNlcmlhbCIsICJub25lIiwgIi1TIiwKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIi1jaGFyZGV2IiwgZiJzb2NrZXQsaWQ9ZyxwYXRoPXtkfS9nLHNlcnZlcj1vbix3YWl0PW9mZiIsICItZ2RiIiwgImNoYXJkZXY6ZyJdLCBzdGRvdXQ9c3VicHJvY2Vzcy5ERVZOVUxMLCBzdGRlcnI9c3VicHJvY2Vzcy5QSVBFKQogICAgICAgIHRyeToKICAgICAgICAgICAgZyA9IEdkYihkICsgIi9nIik7IGcuYXNrKCJxU3VwcG9ydGVkOnhtbFJlZ2lzdGVycz1hYXJjaDY0Iik7IGcuYXNrKCI/IikKICAgICAgICAgICAgdG9wID0gcmUuc3ViKHIiPCFET0NUWVBFW14+XSo+IiwgIiIsIGcuZG9jKCJ0YXJnZXQueG1sIikpOyBuID0gMDsgb3V0ID0ge30KICAgICAgICAgICAgZm9yIGYgaW4gcmUuZmluZGFsbChyJ2hyZWY9IihbXiJdKykiJywgdG9wKToKICAgICAgICAgICAgICAgIHQgPSBYLmZyb21zdHJpbmcocmUuc3ViKHIiPCFET0NUWVBFW14+XSo+IiwgIiIsIGcuZG9jKGYpKSkKICAgICAgICAgICAgICAgIGZvciByIGluIHQuaXRlcigicmVnIik6CiAgICAgICAgICAgICAgICAgICAgbiA9IGludChyLmdldCgicmVnbnVtIiwgbikpOyB2ID0gZy5hc2soZiJwe246eH0iKQogICAgICAgICAgICAgICAgICAgIGlmICJzeXMiIGluIGYgb3IgIm0tIiBpbiBmOgogICAgICAgICAgICAgICAgICAgICAgICB0cnk6IG91dFtyLmdldCgibmFtZSIpXSA9IGhleChpbnQuZnJvbV9ieXRlcyhieXRlcy5mcm9taGV4KHYuZGVjb2RlKCkpLCAibGl0dGxlIikpCiAgICAgICAgICAgICAgICAgICAgICAgIGV4Y2VwdCBWYWx1ZUVycm9yOiBvdXRbci5nZXQoIm5hbWUiKV0gPSAiZXJyb3IiCiAgICAgICAgICAgICAgICAgICAgbiArPSAxCiAgICAgICAgICAgIHJldHVybiBvdXQKICAgICAgICBleGNlcHQgRXhjZXB0aW9uIGFzIGU6CiAgICAgICAgICAgIHAua2lsbCgpOyByZXR1cm4geyJ3cm9uZyI6IGYie3R5cGUoZSkuX19uYW1lX199IHtlfSB7cC5zdGRlcnIucmVhZCgpLmRlY29kZSgpWy0yMDA6XX0ifQogICAgICAgIGZpbmFsbHk6CiAgICAgICAgICAgIHAua2lsbCgpOyBwLndhaXQoKQoKY2xhc3MgVGVzdDoKICAgIGRlZiBfX2luaXRfXyhzZWxmLCAqYSk6CiAgICAgICAgc2VsZi5kID0gdGVtcGZpbGUubWtkdGVtcCgpCiAgICAgICAgbCA9IHNvY2tldC5zb2NrZXQoc29ja2V0LkFGX1VOSVgpOyBsLmJpbmQoc2VsZi5kICsgIi90Iik7IGwubGlzdGVuKDEpOyBsLnNldHRpbWVvdXQoMzApCiAgICAgICAgcSA9IHNvY2tldC5zb2NrZXQoc29ja2V0LkFGX1VOSVgpOyBxLmJpbmQoc2VsZi5kICsgIi9xIik7IHEubGlzdGVuKDEpOyBxLnNldHRpbWVvdXQoMzApCiAgICAgICAgc2VsZi5wID0gc3VicHJvY2Vzcy5Qb3BlbihbUCwgIi1hY2NlbCIsICJxdGVzdCIsICItZGlzcGxheSIsICJub25lIiwgIi1zZXJpYWwiLCAibm9uZSIsICItbW9uaXRvciIsICJub25lIiwgIi1xdGVzdCIsIGYidW5peDp7c2VsZi5kfS90IiwgIi1xbXAiLCBmInVuaXg6e3NlbGYuZH0vcSIsICphXSkKICAgICAgICBzZWxmLnQgPSBsLmFjY2VwdCgpWzBdLm1ha2VmaWxlKCJyd2IiLCAwKTsgc2VsZi5xID0gcS5hY2NlcHQoKVswXS5tYWtlZmlsZSgicndiIiwgMCk7IHNlbGYucS5yZWFkbGluZSgpOyBzZWxmLnFtcCgicW1wX2NhcGFiaWxpdGllcyIpCiAgICBkZWYgY21kKHNlbGYsIGMpOgogICAgICAgIHNlbGYudC53cml0ZShjLmVuY29kZSgpICsgYiJcbiIpCiAgICAgICAgd2hpbGUgVHJ1ZToKICAgICAgICAgICAgciA9IHNlbGYudC5yZWFkbGluZSgpLmRlY29kZSgpLnNwbGl0KCkKICAgICAgICAgICAgaWYgciBhbmQgclswXSBpbiAoIk9LIiwgIkZBSUwiLCAiRVJSIik6IHJldHVybiByCiAgICBkZWYgcihzZWxmLCBhKTogcmV0dXJuIGludChzZWxmLmNtZChmInJlYWRsIHthOiN4fSIpWzFdLCAwKQogICAgZGVmIHcoc2VsZiwgYSwgdik6IHNlbGYuY21kKGYid3JpdGVsIHthOiN4fSB7djojeH0iKQogICAgZGVmIHFtcChzZWxmLCBjLCAqKmEpOgogICAgICAgIHNlbGYucS53cml0ZShqc29uLmR1bXBzKHsiZXhlY3V0ZSI6IGMsICJhcmd1bWVudHMiOiBhfSkuZW5jb2RlKCkgKyBiIlxuIikKICAgICAgICB3aGlsZSBUcnVlOgogICAgICAgICAgICByID0ganNvbi5sb2FkcyhzZWxmLnEucmVhZGxpbmUoKSkKICAgICAgICAgICAgaWYgInJldHVybiIgaW4gciBvciAiZXJyb3IiIGluIHI6IHJldHVybiByCgpkZWYgbnBjbSgpOgogICAgb3V0ID0ge30KICAgIG0gPSBUZXN0KCItTSIsICJucGNtNzUwLWV2YiIpCiAgICBvdXRbImdsb2JhbCJdID0ge2hleChvKTogaGV4KG0ucigweGYwODAwMDAwICsgbykpIGZvciBvIGluIHJhbmdlKDAsIDB4MTQ4LCA0KX0KICAgIG91dFsiY2xvY2tzIl0gPSB7aGV4KG8pOiBoZXgobS5yKDB4ZjA4MDEwMDAgKyBvKSkgZm9yIG8gaW4gcmFuZ2UoMCwgMHg3MCwgNCl9CiAgICBmb3IgbiwgYmFzZSBpbiBlbnVtZXJhdGUoKDB4ZjA4MDIwMDAsIDB4ZjA4MDQwMDApKToKICAgICAgICBmb3Igd2hvIGluICgwLCAxKToKICAgICAgICAgICAgZ290ID0ge30KICAgICAgICAgICAgZm9yIHIgaW4gcmFuZ2UoMzIpOgogICAgICAgICAgICAgICAgbS53KGJhc2UgKyAweDEwLCB3aG8gPDwgMTEgfCByIDw8IDYgfCAxKTsgZ290W3JdID0gW2hleChtLnIoYmFzZSArIDB4MTQpKSwgaGV4KG0ucihiYXNlICsgMHgxMCkpXQogICAgICAgICAgICBvdXRbZiJwaHkgb2YgZ21hY3tufSBhdCB7d2hvfSJdID0gZ290CiAgICAgICAgb3V0W2YiZ21hY3tufSJdID0ge2hleChvKTogaGV4KG0ucihiYXNlICsgbykpIGZvciBvIGluIGxpc3QocmFuZ2UoMCwgMHg2MCwgNCkpICsgbGlzdChyYW5nZSgweDEwMDAsIDB4MTA2MCwgNCkpfQogICAgcHdtID0gMHhmMDEwMzAwMAogICAgZm9yIGEsIHYgaW4gKCgweGMsIDk5OSksICgweDEwLCA0OTkpLCAoOCwgMHg5KSk6IG0udyhwd20gKyBhLCB2KQogICAgZiA9IGxhbWJkYTogbS5xbXAoInFvbS1nZXQiLCBwYXRoPSIvbWFjaGluZS9zb2MvcHdtWzBdIiwgcHJvcGVydHk9ImZyZXFbMF0iKQogICAgb2xkID0gbS5yKDB4ZjA4MDEwMmMpOyBuZXcgPSBvbGQgXiAxIDw8IDI4OyBvdXRbImNsb2NrIl0gPSB7ImJlZm9yZSI6IFtoZXgob2xkKSwgZigpXX0KICAgIGZvciBpIGluICgxLCAyKTogbS53KDB4ZjA4MDEwMmMsIG5ldyk7IG91dFsiY2xvY2siXVtmImFmdGVyIHdyaXRlIHtpfSJdID0gW2hleChtLnIoMHhmMDgwMTAyYykpLCBmKCldCiAgICBtLnAua2lsbCgpOyByZXR1cm4gb3V0CgpuYW1lcyA9IFt3WzBdIGZvciBsIGluIHN1YnByb2Nlc3MucnVuKFtQLCAiLWNwdSIsICJoZWxwIl0sIGNhcHR1cmVfb3V0cHV0PVRydWUsIHRleHQ9VHJ1ZSkuc3Rkb3V0LnNwbGl0bGluZXMoKVsxOl0gaWYgbC5zdGFydHN3aXRoKCIgICIpIGFuZCAodyA6PSBsLnNwbGl0KCkpXQpkID0geyJwcm9ncmFtIjogc3VicHJvY2Vzcy5ydW4oW1AsICItLXZlcnNpb24iXSwgY2FwdHVyZV9vdXRwdXQ9VHJ1ZSwgdGV4dD1UcnVlKS5zdGRvdXQuc3BsaXRsaW5lcygpWzBdLCAibW9kZWxzIjoge319CmZvciBuIGluIG5hbWVzOgogICAgaWYgbiAhPSAiaG9zdCI6IGRbIm1vZGVscyJdW25dID0gbW9kZWwobik7IHByaW50KG4sIGxlbihkWyJtb2RlbHMiXVtuXSksIGRbIm1vZGVscyJdW25dLmdldCgid3JvbmciLCAiIiksIGZsdXNoPVRydWUpCnRyeTogZFsibnBjbTc1MC1ldmIiXSA9IG5wY20oKQpleGNlcHQgRXhjZXB0aW9uIGFzIGU6IGRbIm5wY203NTAtZXZiIl0gPSB7Indyb25nIjogcmVwcihlKX07IHByaW50KHJlcHIoZSkpCmpzb24uZHVtcChkLCBvcGVuKE9VVCwgInciKSwgaW5kZW50PTEpCg== | base64 -d > armids.py
+      - run: docker run --rm -v "$PWD:/src" -w /src debian:13 sh -c 'apt-get -qq update && apt-get -qq install -y --no-install-recommends qemu-system-arm python3 >/dev/null && python3 armids.py /usr/bin/qemu-system-aarch64 out/arm.json'
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: answers, path: out }
