@@ -1,0 +1,629 @@
+// Own
+//! Finds the regions, has them written, joins them, and goes in and out of them.
+#![allow(unsafe_code)]
+use crate::ir::{Block, Build, End, INSIDE, To, Why};
+use crate::memory::{CODE, CodeMemory};
+use crate::state::State;
+use crate::x64::{Fixed, Input, Lower, Point, Stubs, stubs};
+use crate::watch::{One, Seen, Watcher, weave};
+use crate::{Guest, Step};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
+/// The memory of the guest, for whoever translates.
+pub trait Code: Send + Sync {
+    /// The bytes from `pc` on that can be executed, up to 16. Their pages were told to [`Code::watch`] before.
+    fn bytes(&self, pc: u64, to: &mut [u8; 16]) -> usize;
+    /// Something is going to be translated from this page (its address, a multiple of 4096): from now on a write to it has to be told with [`Engine::changed`] before it is done.
+    fn watch(&self, page: u64);
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub blocks: usize,
+    pub instructions: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits { blocks: 24, instructions: 160 }
+    }
+}
+
+/// What was done, to know what it costs.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Counts {
+    pub regions: u64,
+    pub instructions: u64,
+    pub bytes: u64,
+    pub time: std::time::Duration,
+    /// How many times the code of the guest was left for a jump that was not known.
+    pub jumps: u64,
+}
+
+/// A region, for when something fails in it.
+struct Piece {
+    host: u32,
+    pc: u64,
+    points: Box<[Small]>,
+    gone: bool,
+}
+
+/// A `Point` in eight bytes.
+#[derive(Clone, Copy)]
+struct Small {
+    host: u32,
+    pc: i32,
+}
+
+struct Link {
+    pc: u64,
+    miss: u64,
+}
+
+struct Inner {
+    known: HashMap<u64, u64>,
+    links: Vec<Link>,
+    /// Who jumps to an address.
+    to: HashMap<u64, Vec<u32>>,
+    pieces: Vec<Piece>,
+    pages: HashMap<u64, Vec<u32>>,
+    /// Where the next one goes, and where the first one went.
+    next: usize,
+    first: usize,
+    /// Those of the threads that there are, with the number that each one has for the kernel.
+    states: Vec<(usize, i32)>,
+    lower: Lower,
+    build: Build,
+    counts: Counts,
+}
+
+pub struct Engine<G: Guest> {
+    guest: G,
+    code: Box<dyn Code>,
+    memory: CodeMemory,
+    pub(crate) stubs: Stubs,
+    inner: Mutex<Inner>,
+    limits: Limits,
+    bmi: bool,
+    watcher: OnceLock<Box<dyn Watcher>>,
+    gate: Gate,
+    halts: Mutex<Halts>,
+}
+
+/// Where a debugger wants to stop.
+#[derive(Default)]
+struct Halts {
+    at: HashSet<u64>,
+    /// Only the instruction of this address is to be done.
+    step: Option<u64>,
+}
+
+/// How all the threads are taken out of the code of the guest, for what cannot be done with somebody in it.
+#[derive(Default)]
+struct Gate {
+    inside: AtomicU32,
+    closed: AtomicBool,
+    alone: Mutex<()>,
+    /// Nobody goes in any more.
+    shut: AtomicBool,
+    /// There is little room left for more code.
+    full: AtomicBool,
+    /// The only state that may go in, or 0.
+    only: AtomicUsize,
+}
+
+/// Where a place of the code is in the guest.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Place {
+    pub pc: u64,
+    pub flags: crate::x64::Flags,
+    pub whole: bool,
+    pub gone: bool,
+}
+
+/// The state of one processor, with the stack of the functions of ours below it.
+pub struct Thread {
+    base: *mut u8,
+    len: usize,
+    state: *mut State,
+}
+
+// SAFETY: it is memory of its own, that goes with whoever has it.
+unsafe impl Send for Thread {}
+
+const STACK: usize = 512 << 10;
+
+impl Thread {
+    pub fn new() -> std::io::Result<Thread> {
+        let len = (STACK + size_of::<State>() + 8191) & !4095;
+        // SAFETY: a new place; its first page is taken away, so that a stack that grows too much fails.
+        unsafe {
+            let base = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0);
+            if base == libc::MAP_FAILED {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::mprotect(base, 4096, libc::PROT_NONE);
+            let state = base.cast::<u8>().add(STACK).cast::<State>();
+            // All zeros is a state; what is not 0 is given here.
+            (*state).least = 0x8000_0000;
+            (*state).flags = 0x200;
+            (*state).round = 0x1f80;
+            (*state).tags[0] = 1;
+            Ok(Thread { base: base.cast(), len, state })
+        }
+    }
+
+    pub fn state(&mut self) -> &mut State {
+        // SAFETY: it is mapped and of this type, and nobody else has it while `self` is lent.
+        unsafe { &mut *self.state }
+    }
+
+    pub fn pointer(&self) -> *mut State {
+        self.state
+    }
+
+    /// The same registers in another one: what a new thread of the guest begins with.
+    pub fn copy_from(&mut self, other: &State) {
+        let s = self.state();
+        s.regs = other.regs;
+        s.vecs = other.vecs;
+        s.flags = other.flags;
+        s.round = other.round;
+        s.pc = other.pc;
+    }
+}
+
+impl Drop for Thread {
+    fn drop(&mut self) {
+        // SAFETY: what `new` mapped.
+        unsafe { libc::munmap(self.base.cast(), self.len) };
+    }
+}
+
+impl<G: Guest> Engine<G> {
+    pub fn new(guest: G, code: Box<dyn Code>, limits: Limits) -> std::io::Result<Engine<G>> {
+        assert!(std::is_x86_feature_detected!("sse4.2") && std::is_x86_feature_detected!("popcnt"), "this processor is too old: SSE4.2 and POPCNT are needed");
+        let memory = CodeMemory::new()?;
+        let mut a = crate::x64::asm::Asm::default();
+        let stubs = stubs(&mut a, G::HOMES);
+        memory.write(0, &a.buf)?;
+        for (word, at) in [(Fixed::Helper, stubs.helper), (Fixed::LeaveLink, stubs.leave_link), (Fixed::LeaveGo, stubs.leave_go), (Fixed::Leave, stubs.leave)] {
+            memory.set_word(word as usize, memory.base() + at as u64);
+        }
+        let bmi = std::is_x86_feature_detected!("bmi1") && std::is_x86_feature_detected!("bmi2") && std::is_x86_feature_detected!("lzcnt");
+        let inner = Inner {
+            known: HashMap::new(),
+            links: Vec::new(),
+            to: HashMap::new(),
+            pieces: Vec::new(),
+            pages: HashMap::new(),
+            next: (a.buf.len() + 63) & !63,
+            first: (a.buf.len() + 63) & !63,
+            states: Vec::new(),
+            lower: Lower::new(G::HOMES),
+            build: Build::default(),
+            counts: Counts::default(),
+        };
+        Ok(Engine { guest, code, memory, stubs, inner: Mutex::new(inner), limits, bmi, watcher: OnceLock::new(), gate: Gate::default(), halts: Mutex::default() })
+    }
+
+    fn inner(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn counts(&self) -> Counts {
+        self.inner().counts
+    }
+
+    /// The descriptor of the file with the code, that nobody else may close.
+    pub fn descriptor(&self) -> i32 {
+        self.memory.descriptor()
+    }
+
+    /// What of our memory is of the generated code.
+    pub fn kept(&self) -> std::ops::Range<u64> {
+        self.memory.whole()
+    }
+
+    pub(crate) fn stub(&self, at: u32) -> u64 {
+        self.memory.base() + at as u64
+    }
+
+    /// Whether this address is of the code that is written, and which one.
+    pub(crate) fn within(&self, ip: u64) -> Option<u32> {
+        self.memory.has(ip).then(|| (ip - self.memory.base()) as u32)
+    }
+
+    /// From now on each block is told to it before it is written. Only once, and before anything is run.
+    pub fn watch(&self, w: Box<dyn Watcher>) {
+        assert!(self.watcher.set(w).is_ok(), "there is somebody looking already");
+    }
+
+    /// The thread that calls begins, and has to be told of what changes.
+    pub fn begins(&self, t: *mut State) {
+        // SAFETY: it only gives a number.
+        let id = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+        self.inner().states.push((t as usize, id));
+    }
+
+    /// The states of the threads that there are, with the number that each one has for the kernel.
+    pub fn states(&self) -> Vec<(usize, i32)> {
+        self.inner().states.clone()
+    }
+
+    /// Where to come out ([`Why::Break`]); with `step`, that only the instruction of that address is done ([`Why::Step`]); and the only state that may run, or 0. Only from [`Engine::alone`].
+    pub fn halt(&self, at: &HashSet<u64>, step: Option<u64>, only: usize) {
+        *self.halts.lock().unwrap_or_else(|e| e.into_inner()) = Halts { at: at.clone(), step };
+        self.gate.only.store(only, Ordering::SeqCst);
+        self.forget();
+    }
+
+    fn go_in(&self, s: *mut State) {
+        let g = &self.gate;
+        let shut = || g.closed.load(Ordering::SeqCst) || ![0, s as usize].contains(&g.only.load(Ordering::SeqCst));
+        loop {
+            // SAFETY: the state is of this thread, and the others only read this word.
+            unsafe { (*s).inside.store(1, Ordering::SeqCst) };
+            g.inside.fetch_add(1, Ordering::SeqCst);
+            if !shut() {
+                return;
+            }
+            self.go_out(s);
+            while shut() {
+                std::thread::sleep(std::time::Duration::from_micros(50));
+            }
+        }
+    }
+
+    fn go_out(&self, s: *mut State) {
+        // SAFETY: as in `go_in`.
+        unsafe { (*s).inside.store(0, Ordering::SeqCst) };
+        self.gate.inside.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Does something while no thread is in the code of the guest. `call(n)` has to make the thread `n` come out of it, as a signal does ([`crate::signal::came`]). Whoever calls is not in [`Engine::run`].
+    pub fn alone<R>(&self, call: impl Fn(i32), what: impl FnOnce() -> R) -> R {
+        let g = &self.gate;
+        let _one = g.alone.lock().unwrap_or_else(|e| e.into_inner());
+        g.closed.store(true, Ordering::SeqCst);
+        while g.inside.load(Ordering::SeqCst) != 0 {
+            let inner = self.inner();
+            for (s, id) in &inner.states {
+                // SAFETY: the threads take themselves out before their state goes away.
+                if unsafe { (*(*s as *const State)).inside.load(Ordering::SeqCst) } != 0 {
+                    call(*id);
+                }
+            }
+            drop(inner);
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+        let r = what();
+        g.closed.store(g.shut.load(Ordering::SeqCst), Ordering::SeqCst);
+        r
+    }
+
+    /// From [`Engine::alone`]: nobody goes in after it.
+    pub fn close(&self) {
+        self.gate.shut.store(true, Ordering::SeqCst);
+    }
+
+    /// Throws away all that was translated. Only from [`Engine::alone`].
+    pub fn forget(&self) {
+        let mut inner = self.inner();
+        assert!(self.gate.closed.load(Ordering::SeqCst), "somebody may be in it");
+        inner.known.clear();
+        inner.links.clear();
+        inner.to.clear();
+        inner.pieces.clear();
+        inner.pages.clear();
+        inner.next = inner.first;
+        self.gate.full.store(false, Ordering::Release);
+        for (s, _) in &inner.states {
+            // SAFETY: as above, and none of them is running.
+            unsafe { (*(*s as *mut State)).forget_all() };
+        }
+    }
+
+    /// There is little room left for more code: nothing is run until it is forgotten.
+    pub fn full(&self) -> bool {
+        self.gate.full.load(Ordering::Acquire)
+    }
+
+    pub fn ends(&self, t: &Thread) {
+        self.inner().states.retain(|s| s.0 != t.state as usize);
+    }
+
+    /// `fork`, by whoever knows how: it says whether this is the child. Nobody translates meanwhile, and the child has its own code after.
+    pub fn fork(&self, how: impl FnOnce() -> i64) -> i64 {
+        let _alone = self.gate.alone.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner();
+        let r = how();
+        if r == 0 {
+            inner.states.clear();
+            self.gate.inside.store(0, Ordering::SeqCst);
+            self.memory.part_ways(inner.next).expect("the child could not have its own code");
+        }
+        r
+    }
+
+    /// Runs from `pc` of the state until something that is not a jump. The lock of nobody is held meanwhile.
+    ///
+    /// # Safety
+    /// The code of the guest does with the memory of this process what it wants: whoever calls has decided that it may. `s` is of this thread.
+    pub unsafe fn run(&self, s: *mut State) -> Why {
+        self.go_in(s);
+        // SAFETY: what whoever calls says.
+        let r = unsafe { self.go(s) };
+        self.go_out(s);
+        r
+    }
+
+    unsafe fn go(&self, s: *mut State) -> Why {
+        // SAFETY: the first stub, with the convention of C, written at the beginning.
+        let enter: unsafe extern "C" fn(*mut State, u64) = unsafe { std::mem::transmute(self.stub(self.stubs.enter) as *const ()) };
+        // SAFETY: `s` is of this thread, and nobody has a reference to it while the code runs.
+        unsafe {
+            let mut pc = (*s).pc;
+            loop {
+                if self.gate.closed.load(Ordering::SeqCst) || self.full() {
+                    (*s).pc = pc;
+                    return Why::Signal;
+                }
+                let host = {
+                    let mut inner = self.inner();
+                    inner.counts.jumps += 1;
+                    let host = match inner.known.get(&pc) {
+                        Some(h) => *h,
+                        None => self.translate(&mut inner, pc),
+                    };
+                    // With the lock, so that what is thrown away is not learnt after.
+                    (*s).learn(pc, G::HOMES.shift, host);
+                    host
+                };
+                (*s).pc = pc;
+                enter(s, host);
+                pc = match (*s).why {
+                    x if x == Why::Link as u32 => {
+                        let n = (*s).link;
+                        let mut inner = self.inner();
+                        let pc = inner.links[n as usize].pc;
+                        if !inner.known.contains_key(&pc) {
+                            self.translate(&mut inner, pc);
+                        }
+                        pc
+                    }
+                    x if x == Why::Go as u32 => (*s).pc,
+                    x if x == Why::Exact as u32 => {
+                        let mut code = [0; 16];
+                        let n = self.code.bytes((*s).pc, &mut code);
+                        if self.guest.exact(&mut *s, &code[..n]) {
+                            self.gate.full.store(true, Ordering::Release);
+                        }
+                        (*s).pc
+                    }
+                    x => return why(x),
+                };
+            }
+        }
+    }
+
+    /// Something of the guest in these addresses is not what it was: what was translated from there is thrown away. Whether something was.
+    pub fn changed(&self, from: u64, len: u64) -> bool {
+        let mut inner = self.inner();
+        let inner = &mut *inner;
+        let (first, last) = (from >> 12, from.saturating_add(len.max(1) - 1) >> 12);
+        let pages: Vec<u64> = if last - first < 64 { (first..=last).filter(|p| inner.pages.contains_key(p)).collect() } else { inner.pages.keys().copied().filter(|p| (first..=last).contains(p)).collect() };
+        for page in &pages {
+            for n in inner.pages.remove(page).unwrap_or_default() {
+                let piece = &mut inner.pieces[n as usize];
+                if std::mem::replace(&mut piece.gone, true) {
+                    continue;
+                }
+                let pc = piece.pc;
+                inner.known.remove(&pc);
+                for l in inner.to.get(&pc).into_iter().flatten() {
+                    self.memory.set_word(Fixed::Count as usize + *l as usize, inner.links[*l as usize].miss);
+                }
+                for (s, _) in &inner.states {
+                    // SAFETY: the threads take themselves out before their state goes away. It is a word that the other one only reads or gives again with this lock.
+                    unsafe { (*(*s as *mut State)).forget(pc, G::HOMES.shift) };
+                }
+            }
+        }
+        !pages.is_empty()
+    }
+
+    /// Which instruction of the guest a place of the code is.
+    pub(crate) fn place(&self, at: u32) -> Option<Place> {
+        let inner = self.inner();
+        let n = inner.pieces.partition_point(|p| p.host <= at).checked_sub(1)?;
+        let piece = &inner.pieces[n];
+        let far = at - piece.host;
+        let k = piece.points.partition_point(|p| p.host >> 3 <= far).checked_sub(1)?;
+        let p = piece.points[k];
+        Some(Place {
+            pc: (piece.pc & !INSIDE).wrapping_add(p.pc as i64 as u64),
+            flags: [crate::x64::Flags::Node, crate::x64::Flags::Slot, crate::x64::Flags::Both, crate::x64::Flags::Lost][(p.host & 3) as usize],
+            whole: p.host & 4 != 0 && p.host >> 3 == far,
+            gone: piece.gone,
+        })
+    }
+
+    // ---------------------------------------------------------------- translating
+
+    fn translate(&self, inner: &mut Inner, pc: u64) -> u64 {
+        let began = std::time::Instant::now();
+        let (mut blocks, tmps, count, pages) = self.region(&mut inner.build, &inner.pages, pc);
+        inner.lower.region(Input { blocks: &mut blocks, tmps: &tmps, bmi: self.bmi });
+        let lower = &mut inner.lower;
+        let at = inner.next;
+        assert!(at + lower.a.buf.len() < CODE && inner.links.len() + lower.links.len() + 64 < self.memory.words(), "there is no more room for translated code");
+        let host = self.memory.base() + at as u64;
+        let first = inner.links.len() as u32;
+        for (at, k) in &lower.numbers {
+            lower.a.buf[*at as usize..*at as usize + 4].copy_from_slice(&(first + k).to_le_bytes());
+        }
+        for (at, word) in &lower.a.words {
+            let word = if *word < Fixed::Count as u32 { *word as usize } else { *word as usize + first as usize };
+            let far = self.memory.word_address(word) as i64 - (host as i64 + *at as i64 + 4);
+            lower.a.buf[*at as usize..*at as usize + 4].copy_from_slice(&(far as i32).to_le_bytes());
+        }
+        self.memory.write(at, &lower.a.buf).expect("the translated code could not be written");
+        inner.known.insert(pc, host);
+        for (k, (to, _)) in lower.links.iter().enumerate() {
+            let n = first + k as u32;
+            let miss = host + lower.misses[k] as u64;
+            inner.links.push(Link { pc: *to, miss });
+            inner.to.entry(*to).or_default().push(n);
+            self.memory.set_word(Fixed::Count as usize + n as usize, inner.known.get(to).copied().unwrap_or(miss));
+        }
+        for n in inner.to.get(&pc).into_iter().flatten() {
+            self.memory.set_word(Fixed::Count as usize + *n as usize, host);
+        }
+        let piece = inner.pieces.len() as u32;
+        let mut points: Vec<Small> = Vec::with_capacity(lower.points.len());
+        for p in &lower.points {
+            points.push(small(p, pc & !INSIDE));
+        }
+        inner.pieces.push(Piece { host: at as u32, pc, points: points.into(), gone: false });
+        for page in pages {
+            inner.pages.entry(page).or_default().push(piece);
+        }
+        inner.next = (at + lower.a.buf.len() + 15) & !15;
+        if inner.next > CODE - (8 << 20) || inner.links.len() > self.memory.words() - (1 << 16) {
+            self.gate.full.store(true, Ordering::Release);
+        }
+        let c = &mut inner.counts;
+        c.regions += 1;
+        c.instructions += count as u64;
+        c.bytes += lower.a.buf.len() as u64;
+        c.time += began.elapsed();
+        host
+    }
+
+    /// All the blocks that are reached from here without a call nor a jump by a register, up to the limit.
+    fn region(&self, build: &mut Build, watched: &HashMap<u64, Vec<u32>>, pc: u64) -> (Vec<Block>, Vec<u32>, usize, Vec<u64>) {
+        let mut pages: Vec<u64> = Vec::new();
+        let mut starts = vec![pc];
+        let mut blocks: Vec<Block> = Vec::new();
+        let mut tmps = Vec::new();
+        let mut count = 0;
+        let mut code = [0; 16];
+        let halts = self.halts.lock().unwrap_or_else(|e| e.into_inner());
+        while blocks.len() < starts.len() {
+            let start = starts[blocks.len()];
+            build.begin();
+            let mut at = start;
+            let mut ones: Vec<One> = Vec::new();
+            loop {
+                if at != start {
+                    if let Some(b) = starts.iter().position(|s| *s == at) {
+                        build.finish(End::Go(To::Block(b as u32)));
+                        break;
+                    }
+                    if count >= self.limits.instructions {
+                        build.finish(End::Go(To::Out(at)));
+                        break;
+                    }
+                }
+                if at & INSIDE == 0 {
+                    let why = match halts.step {
+                        Some(f) if f != at => Some(Why::Step),
+                        None if halts.at.contains(&at) => Some(Why::Break),
+                        _ => None,
+                    };
+                    if let Some(why) = why {
+                        build.at(at);
+                        build.finish(End::Leave { why, pc: at, n: 0 });
+                        break;
+                    }
+                }
+                // Before it is read: what is written after that is told, and waits for this to end.
+                for page in [(at & !INSIDE) >> 12, ((at & !INSIDE) + 15) >> 12] {
+                    if pages.last() != Some(&page) && !pages.contains(&page) {
+                        if !watched.contains_key(&page) {
+                            self.code.watch(page << 12);
+                        }
+                        pages.push(page);
+                    }
+                }
+                let n = self.code.bytes(at & !INSIDE, &mut code);
+                build.at(at & !INSIDE);
+                let did = self.guest.one(build, at, &code[..n]);
+                if let (Some(_), Step::Next(len) | Step::End(len)) = (self.watcher.get(), did) {
+                    ones.push(One { pc: at & !INSIDE, bytes: code[..len as usize].to_vec(), ..One::default() });
+                }
+                match did {
+                    Step::Next(len) => at += len as u64,
+                    Step::End(_) => {
+                        count += 1;
+                        break;
+                    }
+                    Step::Short => {
+                        build.finish(End::Leave { why: Why::NoCode, pc: at & !INSIDE, n: n as u32 });
+                        break;
+                    }
+                }
+                count += 1;
+            }
+            if let Some(w) = self.watcher.get()
+                && !ones.is_empty()
+            {
+                let mut seen = Seen { pc: start & !INSIDE, ones, before: Vec::new() };
+                w.block(&mut seen);
+                weave(build, &seen);
+            }
+            let full = count >= self.limits.instructions;
+            let far = build.far;
+            let mut near = |to: &mut To| {
+                if let To::Out(t) = *to
+                    && !far
+                {
+                    if let Some(b) = starts.iter().position(|s| *s == t) {
+                        *to = To::Block(b as u32);
+                    } else if !full && starts.len() < self.limits.blocks && (t & !INSIDE).abs_diff(pc & !INSIDE) < 1 << 30 {
+                        starts.push(t);
+                        *to = To::Block(starts.len() as u32 - 1);
+                    }
+                }
+            };
+            match &mut build.end {
+                End::Go(to) => near(to),
+                End::If { yes, no, .. } | End::IfBits { yes, no, .. } => {
+                    near(no);
+                    near(yes);
+                }
+                _ => {}
+            }
+            tmps.push(build.tmps);
+            blocks.push(Block { pc: start, ops: std::mem::take(&mut build.ops), end: build.end });
+        }
+        (blocks, tmps, count, pages)
+    }
+}
+
+fn small(p: &Point, pc: u64) -> Small {
+    let flags = p.flags as u32;
+    debug_assert!(p.host < 1 << 29);
+    // What has no instruction (what a jump leaves done) says one that is never looked at.
+    let far = if p.pc == 0 { 0 } else { p.pc.wrapping_sub(pc) as i64 as i32 };
+    Small { host: p.host << 3 | (p.whole as u32) << 2 | flags, pc: far }
+}
+
+fn why(n: u32) -> Why {
+    [Why::Link, Why::Go, Why::System, Why::Unknown, Why::Stop, Why::Fault, Why::Signal, Why::Other, Why::NoCode, Why::Break, Why::Step, Why::Exact][n as usize]
+}
+
+/// Copies between our memory and an address that the guest gave, that may be of nothing: how many bytes could not be copied.
+///
+/// # Safety
+/// The side that is ours has to be good for `len` bytes. The handler of faults of [`crate::signal`] has to be there.
+pub unsafe fn copy<G: Guest>(e: &Engine<G>, to: *mut u8, from: *const u8, len: usize) -> usize {
+    // SAFETY: the stub that copies, with the convention of C.
+    unsafe {
+        let f: unsafe extern "C" fn(*mut u8, *const u8, usize) -> usize = std::mem::transmute(e.stub(e.stubs.copy) as *const ());
+        f(to, from, len)
+    }
+}

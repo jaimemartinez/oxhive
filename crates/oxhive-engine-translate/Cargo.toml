@@ -1,0 +1,10 @@
+[package]
+name = "oxhive-engine-translate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Runs the instructions of another processor: the language in between, what makes it quicker, and what writes it for the processor of the node"
+publish.workspace = true
+
+[dependencies]
+libc = "0.2"
