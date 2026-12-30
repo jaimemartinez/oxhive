@@ -1,0 +1,15 @@
+[package]
+name = "oxhive-blocks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The disks of the engine: formats, copies, snapshots and the tools for them"
+publish.workspace = true
+
+[dependencies]
+# All in Rust, and it can keep the window of 4 KiB that others expect in the compressed clusters.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs", "any_zlib"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+rustix = { version = "1", features = ["fs"] }

@@ -1,0 +1,375 @@
+// Own
+//! Writes, zeros, discards and flushes at random, beside a plain disk in memory, and the same with the power cut in the middle.
+
+use super::*;
+use crate::error::code::ENOTSUP;
+use crate::node::{Preallocation, Zeros};
+use crate::qcow2::create::{Options, create};
+use crate::raw::Raw;
+
+const SIZE: usize = 300 * 1024;
+
+/// What each sector may be after a cut: what it was at the last flush, and all that was asked for since.
+struct Model {
+    now: Vec<u8>,
+    may: Vec<Vec<[u8; 512]>>,
+}
+
+impl Model {
+    fn new(now: Vec<u8>) -> Self {
+        let mut m = Self { may: vec![Vec::new(); now.len() / 512], now };
+        m.flushed();
+        m
+    }
+
+    fn sector(&self, s: usize) -> [u8; 512] {
+        self.now[s * 512..][..512].try_into().unwrap()
+    }
+
+    fn flushed(&mut self) {
+        for s in 0..self.may.len() {
+            self.may[s] = vec![self.sector(s)];
+        }
+    }
+
+    fn put(&mut self, at: usize, bytes: &[u8]) {
+        self.now[at..at + bytes.len()].copy_from_slice(bytes);
+        for s in at / 512..(at + bytes.len()).div_ceil(512) {
+            let new = self.sector(s);
+            self.may[s].push(new);
+        }
+    }
+
+    fn after_cut(&self, disk: &[u8], what: &str) {
+        for (s, may) in self.may.iter().enumerate() {
+            let is: [u8; 512] = disk[s * 512..][..512].try_into().unwrap();
+            // A write of less than a sector may be on top of any of those that were there before.
+            assert!(may.contains(&is), "{what}: sector {s} has {:02x}, and could have {:02x?}", is[0], may.iter().map(|b| b[0]).collect::<Vec<_>>());
+        }
+    }
+}
+
+fn behind(dice: &mut Dice) -> (Arc<dyn Node>, Vec<u8>) {
+    // Shorter than what is in front, and with holes.
+    let mut b = vec![0; SIZE / 2];
+    for s in 0..b.len() / 512 {
+        if dice.n(3) != 0 {
+            b[s * 512..][..512].fill(1 + dice.n(200) as u8);
+        }
+    }
+    let raw: Arc<dyn Node> = Arc::new(Raw::new(Arc::new(Memory::from_vec(&b)), false).unwrap());
+    b.resize(SIZE, 0);
+    (raw, b)
+}
+
+fn open_over(m: &Arc<Memory>, write: bool, base: &Option<Arc<dyn Node>>) -> Result<Image> {
+    let how = Open { write, check: false, cache: 1 << 20, unmap: true };
+    Image::open(m.clone(), how, &|_| Ok(Parts { backing: base.clone(), data: None }))
+}
+
+/// One thing at random. An error is given back only if the file failed.
+fn step(i: &Image, m: &mut Model, dice: &mut Dice, whole: bool) -> Result<()> {
+    let cluster = i.cluster_size().unwrap() as usize;
+    let unit = if whole { 512 } else { 1 };
+    let at = dice.n((SIZE / unit) as u64) as usize * unit;
+    let most = if dice.n(4) == 0 { SIZE / 4 } else { 3 * cluster.min(16384) };
+    let len = ((1 + dice.n((most / unit) as u64) as usize) * unit).min(SIZE - at);
+    match dice.n(20) {
+        0..10 => {
+            let mut b = vec![dice.n(256) as u8; len];
+            b[0] = dice.n(256) as u8;
+            m.put(at, &b);
+            i.write(at as u64, &b)
+        }
+        10..13 => {
+            m.put(at, &vec![0; len]);
+            i.zero(at as u64, len as u64, Zeros { unmap: dice.n(2) == 0, fast: false })
+        }
+        13 | 14 => {
+            let (at, len) = (at & !511, (len & !511).max(512));
+            let mut before = vec![0; len];
+            i.read(at as u64, &mut before)?;
+            assert_eq!(before, m.now[at..at + len], "before a discard at {at:#x}");
+            i.discard(at as u64, len as u64)?;
+            // Each part is as it was, or zeros.
+            let mut after = vec![0; len];
+            i.read(at as u64, &mut after)?;
+            for (a, b) in after.chunks(512).zip(before.chunks(512)) {
+                assert!(a == b || a.iter().all(|&x| x == 0), "a discard shows something else");
+            }
+            m.put(at, &after);
+            Ok(())
+        }
+        15 => {
+            let at = at / cluster * cluster;
+            let len = cluster.min(SIZE - at);
+            let b = vec![dice.n(256) as u8; len];
+            match i.write_compressed(at as u64, &b) {
+                Ok(()) => {
+                    m.put(at, &b);
+                    Ok(())
+                }
+                // It is only for what is not allocated.
+                Err(_) if (at..at + len).step_by(512).any(|a| i.status(a as u64, 1).is_ok_and(|s| s.allocated)) => Ok(()),
+                Err(e) => {
+                    m.put(at, &b);
+                    Err(e)
+                }
+            }
+        }
+        16 | 17 => {
+            i.flush()?;
+            m.flushed();
+            Ok(())
+        }
+        _ => {
+            let mut b = vec![0; len];
+            i.read(at as u64, &mut b)?;
+            assert_eq!(b, m.now[at..at + len], "at {at:#x}");
+            Ok(())
+        }
+    }
+}
+
+fn shapes() -> impl Iterator<Item = Shape> {
+    SHAPES.into_iter().map(|s| Shape { size: SIZE as u64, ..s })
+}
+
+#[test]
+fn as_a_plain_disk() {
+    for (n, shape) in shapes().enumerate() {
+        for seed in 0..12 {
+            let mut dice = Dice::new(seed * 100 + n as u64);
+            let (base, bytes) = if seed % 2 == 0 { (None, vec![0; SIZE]) } else { Some(behind(&mut dice)).map(|(b, v)| (Some(b), v)).unwrap() };
+            let file = Arc::new(Memory::from_vec(&blank(shape)));
+            let mut model = Model::new(bytes);
+            for _ in 0..4 {
+                let i = open_over(&file, true, &base).unwrap();
+                for _ in 0..60 {
+                    step(&i, &mut model, &mut dice, false).unwrap_or_else(|e| panic!("{shape:?} {seed}: {e}"));
+                }
+                assert!(read(&i) == model.now, "{shape:?} {seed}: it reads as something else");
+                i.close().unwrap();
+                clean(&file, &format!("{shape:?} {seed}"));
+                assert!(read(&open_over(&file, false, &base).unwrap()) == model.now, "{shape:?} {seed}: it opens as something else");
+            }
+        }
+    }
+}
+
+#[test]
+fn after_a_power_cut() {
+    for (n, shape) in shapes().enumerate() {
+        for seed in 0..60 {
+            let mut dice = Dice::new(seed * 1000 + n as u64);
+            let (base, bytes) = if seed % 2 == 0 { (None, vec![0; SIZE]) } else { Some(behind(&mut dice)).map(|(b, v)| (Some(b), v)).unwrap() };
+            let file = Arc::new(Memory::from_vec(&blank(shape)));
+            let mut model = Model::new(bytes);
+            let i = open_over(&file, true, &base).unwrap();
+            file.fail_at(file.calls() + dice.n(150));
+            for _ in 0..400 {
+                if step(&i, &mut model, &mut dice, true).is_err() {
+                    break;
+                }
+            }
+            drop(i);
+            for cut in 0..4 {
+                let left = Arc::new(file.cut(seed * 7 + cut));
+                let what = format!("{shape:?} {seed} {cut}");
+                if !shape.lazy {
+                    let (r, said) = check(&left, Fix::No);
+                    let r = r.unwrap_or_else(|e| panic!("{what}: {e}"));
+                    assert!(r.corruptions + r.check_errors == 0, "{what}: {r:?} {said:#?}");
+                }
+                let i = open_over(&left, true, &base).unwrap_or_else(|e| panic!("{what}: {e}"));
+                model.after_cut(&read(&i), &what);
+                i.write(0, &[7; 512]).unwrap();
+                i.close().unwrap();
+                let (r, said) = check(&left, Fix::No);
+                let r = r.unwrap();
+                assert!(r.corruptions + r.check_errors == 0, "{what}, written again: {r:?} {said:#?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn new_ones_are_right() {
+    let modes = [Preallocation::Off, Preallocation::Metadata, Preallocation::Falloc, Preallocation::Full];
+    for (n, preallocation) in modes.into_iter().enumerate() {
+        for cluster_size in [512, 4096, 65536, 2 << 20] {
+            for refcount_bits in [1, 16, 64] {
+                for extended_l2 in [false, true] {
+                    if extended_l2 && cluster_size < 16384 {
+                        continue;
+                    }
+                    for size in [0, 512, 1 << 20, (5 << 20) + 512] {
+                        let o = Options { size, cluster_size, refcount_bits, extended_l2, preallocation, ..Options::default() };
+                        let what = format!("{n} {o:?}");
+                        let file = Arc::new(Memory::new());
+                        create(file.clone(), None, &o).unwrap_or_else(|e| panic!("{what}: {e}"));
+                        clean(&file, &what);
+                        let i = open(&file, true, false).unwrap();
+                        assert_eq!(i.len(), size);
+                        assert!(read(&i).iter().all(|&b| b == 0), "{what}: it is not empty");
+                        if size > 0 {
+                            i.write(size - 512, &[9; 512]).unwrap();
+                        }
+                        i.close().unwrap();
+                        clean(&file, &what);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn many_at_once() {
+    for shape in shapes() {
+        let file = Arc::new(Memory::from_vec(&blank(shape)));
+        let i = open(&file, true, false).unwrap();
+        let (i, parts) = (&i, 8);
+        // Each one has every eighth sector, so they meet in every cluster.
+        std::thread::scope(|s| {
+            for t in 0..parts {
+                s.spawn(move || {
+                    let mut dice = Dice::new(t as u64);
+                    for round in 0..3u8 {
+                        for n in 0..SIZE / 512 / parts {
+                            let at = ((n * parts + t) * 512) as u64;
+                            // Some put zeros beside what the others write.
+                            if (t + n) % 3 == 0 {
+                                i.zero(at, 512, Zeros { unmap: round == 1, fast: false }).unwrap();
+                            } else {
+                                i.write(at, &[t as u8 * 10 + round; 512]).unwrap();
+                            }
+                            if dice.n(50) == 0 {
+                                i.flush().unwrap();
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let all = read(i);
+        for s in 0..SIZE / 512 / parts * parts {
+            let (t, n) = (s % parts, s / parts);
+            let right = if (t + n) % 3 == 0 { 0 } else { t as u8 * 10 + 2 };
+            assert_eq!(all[s * 512], right, "sector {s}");
+        }
+        i.close().unwrap();
+        clean(&file, "many at once");
+        assert_eq!(i.zero(0, 1, Zeros { unmap: false, fast: true }).unwrap_err().code, ENOTSUP);
+    }
+}
+
+/// Each thread has a stretch of its own, and the stretches meet in the middle of a sector, so of a cluster too. What one does must not be seen in another.
+#[test]
+fn many_at_random() {
+    const THREADS: usize = 8;
+    for (n, shape) in shapes().enumerate() {
+        for seed in 0..6u64 {
+            let mut dice = Dice::new(seed * 77 + n as u64);
+            let (base, bytes) = if seed % 2 == 0 { (None, vec![0; SIZE]) } else { Some(behind(&mut dice)).map(|(b, v)| (Some(b), v)).unwrap() };
+            let file = Arc::new(Memory::from_vec(&blank(shape)));
+            let i = open_over(&file, true, &base).unwrap();
+            let mut plain = bytes;
+            let each = SIZE / THREADS;
+            let mut edges: Vec<usize> = (0..=THREADS).map(|t| (t * each + dice.n(2000) as usize).min(SIZE)).collect();
+            (edges[0], edges[THREADS]) = (0, SIZE);
+            std::thread::scope(|s| {
+                let (mut rest, i) = (&mut plain[..], &i);
+                for t in 0..THREADS {
+                    let (mine, others) = rest.split_at_mut(edges[t + 1] - edges[t]);
+                    rest = others;
+                    let from = edges[t];
+                    s.spawn(move || {
+                        let mut dice = Dice::new(seed * 1000 + t as u64);
+                        for _ in 0..80 {
+                            let at = dice.n(mine.len() as u64) as usize;
+                            let most = if dice.n(3) == 0 { mine.len() } else { 3000 };
+                            let len = (1 + dice.n(most as u64) as usize).min(mine.len() - at);
+                            let place = (from + at) as u64;
+                            let part = &mut mine[at..at + len];
+                            match dice.n(8) {
+                                0..3 => {
+                                    part.fill(dice.n(256) as u8);
+                                    i.write(place, part).unwrap();
+                                }
+                                3..5 => {
+                                    part.fill(0);
+                                    i.zero(place, len as u64, Zeros { unmap: dice.n(2) == 0, fast: false }).unwrap();
+                                }
+                                5 => {
+                                    // It may do nothing, or a part of it.
+                                    i.discard(place, len as u64).unwrap();
+                                    let mut now = vec![0; len];
+                                    i.read(place, &mut now).unwrap();
+                                    assert!(now.iter().zip(&*part).all(|(a, b)| a == b || *a == 0), "{shape:?} {seed}: a discard shows something else");
+                                    part.copy_from_slice(&now);
+                                }
+                                6 => i.flush().unwrap(),
+                                _ => {
+                                    let mut now = vec![0; len];
+                                    i.read(place, &mut now).unwrap();
+                                    assert!(now == *part, "{shape:?} {seed}: thread {t} reads something else at {place:#x}");
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            assert!(read(&i) == plain, "{shape:?} {seed}: it reads as something else");
+            i.close().unwrap();
+            clean(&file, &format!("{shape:?} {seed}"));
+            assert!(read(&open_over(&file, false, &base).unwrap()) == plain, "{shape:?} {seed}: it opens as something else");
+        }
+    }
+}
+
+#[test]
+fn another_way_of_keeping_it() {
+    use crate::qcow2::Change;
+    let mut dice = Dice::new(5);
+    let file = Arc::new(Memory::from_vec(&blank(Shape { version: 3, cluster_bits: 12, order: 4, extended: false, lazy: false, size: SIZE as u64 })));
+    let mut model = Model::new(vec![0; SIZE]);
+    let i = open(&file, true, false).unwrap();
+    let changes = [
+        Change { refcount_bits: Some(64), ..Change::default() },
+        Change { refcount_bits: Some(1), ..Change::default() },
+        Change { lazy_refcounts: Some(true), ..Change::default() },
+        Change { refcount_bits: Some(16), version: Some(2), ..Change::default() },
+        Change { version: Some(3), size: Some(SIZE as u64), ..Change::default() },
+    ];
+    for c in changes {
+        for _ in 0..40 {
+            step(&i, &mut model, &mut dice, false).unwrap();
+        }
+        i.amend(&c, &mut |done, all| assert!(done <= all)).unwrap_or_else(|e| panic!("{c:?}: {e}"));
+        assert!(read(&i) == model.now, "{c:?}: it reads as something else");
+        i.flush().unwrap();
+        clean(&file, &format!("{c:?}"));
+    }
+    assert!(i.amend(&Change { refcount_bits: Some(3), ..Change::default() }, &mut |_, _| {}).is_err());
+}
+
+#[test]
+fn the_state_of_a_machine() {
+    for shape in shapes() {
+        let file = Arc::new(Memory::from_vec(&blank(shape)));
+        let i = open(&file, true, false).unwrap();
+        i.write(0, &[1; SIZE]).unwrap();
+        for n in 0..40u64 {
+            i.write_state(n * 5000, &[n as u8 + 1; 5000]).unwrap();
+        }
+        let mut b = vec![0; 41 * 5000];
+        i.read_state(0, &mut b).unwrap();
+        for (n, part) in b.chunks(5000).enumerate() {
+            assert!(part.iter().all(|&x| x == if n < 40 { n as u8 + 1 } else { 0 }), "{shape:?} {n}");
+        }
+        assert!(read(&i).iter().all(|&x| x == 1));
+        i.close().unwrap();
+        clean(&file, "with a state");
+    }
+}
