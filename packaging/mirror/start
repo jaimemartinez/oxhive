@@ -1,0 +1,8 @@
+#!/bin/sh
+# After a change of the kernel or of what it starts with, every drive of the mirror gets it. It never stops an update: the service
+# looks at it again each hour, and says it if it is not right.
+[ -f /etc/oxhive/mirror.json ] && [ -x /usr/lib/oxhive/oxhive-mirror ] || exit 0
+# While the node is being installed, the installer does it at the end.
+[ ! -e /run/oxhive-installing ] || exit 0
+/usr/lib/oxhive/oxhive-mirror start >&2 || echo "oxhive: what the drives start with could not be made the same in all of them. The page says why" >&2
+exit 0
