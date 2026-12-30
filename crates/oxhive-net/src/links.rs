@@ -87,6 +87,11 @@ fn told(messages: &[Vec<u8>]) -> Value {
                     let mode = match number(d(1)) { Some(1) => "active-backup", Some(4) => "802.3ad", _ => "other" };
                     json!({ "mode": mode, "primary": named(number(d(11))) })
                 }
+                // Whether it is among the ones that the kernel has, and whether it is on.
+                "bridge" => match (number(d(46).and_then(|b| b.get(..4))), number(d(46).and_then(|b| b.get(4..8)))) {
+                    (Some(on), Some(there)) if there & 1 != 0 => json!({ "careful": on & 1 != 0 }),
+                    _ => Value::Null,
+                },
                 _ => Value::Null,
             };
             about.insert("info_kind".into(), kind.into());
@@ -130,6 +135,17 @@ mod tests {
             "linkinfo": { "info_kind": "vxlan", "info_data": { "id": 100, "local": "192.0.2.1", "port": 14789 }, "info_slave_data": { "isolated": true } } });
         assert_eq!(of(&plain)[1], want);
         assert_eq!(of(&added)[1], want);
+    }
+
+    #[test]
+    fn a_switch_says_how_it_learns_if_the_kernel_knows() {
+        let of = |data: &[u8]| {
+            let info = [attr(1, b"bridge\0"), attr(2 | NESTED, data)].concat();
+            told(&[link(3, 1, &[attr(3, b"oxb-lan\0"), attr(18 | NESTED, &info)])])[0]["linkinfo"]["info_data"].clone()
+        };
+        let said = |on: u32, there: u32| of(&attr(46, &[on.to_ne_bytes(), there.to_ne_bytes()].concat()));
+        assert_eq!([said(1, 7), said(6, 7), said(0, 6)], [json!({ "careful": true }), json!({ "careful": false }), Value::Null]);
+        assert_eq!([of(&[]), of(&attr(46, &[1]))], [Value::Null, Value::Null]);
     }
 
     #[test]
