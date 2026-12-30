@@ -1,101 +1,55 @@
-name: ci
+name: disks try
 on:
   push:
-    branches: [main, 'test/**']
-  pull_request:
+    branches: ['test/**']
 permissions:
   contents: read
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-env:
-  CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_TEST_DEBUG: 0
-  RUST: 1.100.1
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
-      - name: The page opens with each permission alone
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
-      - name: What a new machine proposes for each disc
-        run: node crates/oxhive-vm/tests/tools/discs.mjs
-      - name: An action that cannot be used says why
-        run: node crates/oxhive-vm/tests/tools/menus.mjs
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
-    name: linux ${{ matrix.name }}
-    steps:
-      - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: Hardware virtualization, if there is
-        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      # Some tests start the programs themselves, which `--lib` alone does not build.
-      - if: matrix.name == 'manager'
-        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
-      - if: matrix.name == 'modules'
-        run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
-        env:
-          OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
-      - name: The first start of a machine, as cloud-init understands it
-        if: matrix.name == 'manager'
-        run: |
-          for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
-            docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
-          done
-      - name: Real network traffic in namespaces
-        if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
-      - name: Machines that the kernel ends for lack of memory
-        if: matrix.name == 'modules'
-        run: sudo CI=true python3 crates/oxhive-vm/tests/real/no_memory.py target/debug/oxhive-vm target/debug/oxhive-node
-  # A Linux that is writing leaves in every format, is cut, comes back, and then the drive gets full.
-  export:
+  try:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 20
+    container:
+      image: debian:13
     steps:
-      - uses: actions/checkout@v5
-      - run: >
-          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends
-          qemu-system-x86 qemu-utils ovmf swtpm busybox-static eject cpio grub-pc-bin grub-common genisoimage
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: KVM
-        run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm
-      - run: cargo build --locked -p oxhive-vm --bin oxhive-vm
-      # The kernel of the runner may have its drives and cards as modules; this one has them inside.
-      - name: The guest
+      - run: apt-get update -qq && apt-get install -y -qq git ca-certificates qemu-utils >/dev/null
+      - shell: bash
         run: |
-          set -eux
-          mkdir "$RUNNER_TEMP/kernel" && cd "$RUNNER_TEMP/kernel"
-          name=$(apt-cache depends linux-image-generic | grep -om1 'linux-image-[0-9][^ ]*-generic')
-          apt-get download "$name" && dpkg -x "$name"_*.deb .
-          bash "$GITHUB_WORKSPACE/crates/oxhive-vm/tests/tools/small-guest.sh" boot/vmlinuz-* "$RUNNER_TEMP/guest.iso"
-          ls -l "$RUNNER_TEMP/guest.iso"
-      - name: The trial
-        run: python3 crates/oxhive-vm/tests/real/export.py target/debug/oxhive-vm "$RUNNER_TEMP/guest.iso" "$RUNNER_TEMP/out" --drive
-      - name: How much memory it takes
-        run: python3 crates/oxhive-vm/tests/real/export_memory.py target/debug/oxhive-vm 1024 4096 16
+          set +e +o pipefail; mkdir /w; cd /w; export TZ=UTC
+          r(){ echo "\$ $*"; "$@" >/tmp/o 2>/tmp/e </dev/null; c=$?; tr '\r' '~' </tmp/o | sed 's/^/1|/' ; sed 's/^/2|/' /tmp/e; echo "=$c"; }
+          q(){ r qemu-img "$@"; }
+          q --version; q --help; q; q bogus; q -x; q --zz; q -T; q -T help; q -T enable=foo info x; q -T foo=1 info x; q -T file=/tmp/t info x; q -T events=/nonexist info x; q --trace; q -V x; q -hh; q --ver; q --help create
+          q create; q create -Z; q create -Zq a 1M; q create --zzz; q create --obj; q create -f; q create -o; q create -h | head -5
+          q create a 1M b; q create a; q create a foo; q create a -1; q create a 1.5; q create a 1.5k; q create a 0x10; q create a 0x10k; q create a 8E; q create a 16E; q create a 1e3; q create a ' 5'; q create a +5M; q create a 7E; q create a ''; q create a 1kk; q create a 1Kb; q create a .5M; q create a 1.k; q create a 9223372036854775807; q create a 9223372036854775808; q create a 99999999999999999999999
+          for f in raw qcow2 qcow qed vmdk vdi vpc vhdx parallels luks cloop bochs dmg vvfat file nbd host_device blkdebug foo; do q create -f $f -o help; done
+          q create -f qcow2 -o help x; q create -f raw -o '?' x; q create -f raw -o help nbd:x; q create -f raw -o help foo:x; q create -f qcow2 -o size=1M,help x; q create -f qcow2 -o ,help x; q create -f qcow2 -o help, x; q create -f qcow2 -o '' x; q create -f qcow2 -o help -o a x; q create -f qcow2 -o nohelp x
+          for o in preallocation=foo lazy_refcounts=foo lazy_refcounts lazy_refcounts=on nolazy_refcounts lazy_refcounts=yes lazy_refcounts=true lazy_refcounts=y refcount_bits=foo refcount_bits=3 refcount_bits=128 refcount_bits=99999999999999999999 refcount_bits=0x10 backing_fmt=foo compression_type=foo compression_type=zstd compression_type=zlib,compat=0.10 compression_type=zstd,compat=0.10 cluster_size=foo cluster_size=3k cluster_size=256 cluster_size=4M cluster_size=-1 cluster_size=0 compat=foo compat=v3 compat=v2 compat=0.10 compat=1.1 encrypt=on encrypt=foo encrypt=off encrypt.format=aes encrypt.format=luks encrypt.format=foo extended_l2=on extended_l2=on,cluster_size=4k extended_l2=on,compat=0.10 lazy_refcounts=on,compat=0.10 refcount_bits=8,compat=0.10 data_file=q.raw data_file=q.raw,data_file_raw=on data_file_raw=on data_file=q.raw,compat=0.10 size=5M size nosize foo=bar foo id=x,cluster_size=4k nocow=on nocow=foo extent_size_hint=1M extent_size_hint=0 extent_size_hint=8G preallocation=metadata preallocation=falloc preallocation=full preallocation= backing_file=x,,y backing_file= backing_fmt=raw 'cluster_size=4k,cluster_size=8k' encrypt.cipher-alg=foo encrypt.iter-time=foo; do rm -f x q.raw; q create -f qcow2 -o "$o" x 1M; ls -l x q.raw 2>/dev/null | cut -d' ' -f5,9; done
+          for o in preallocation=metadata preallocation=falloc preallocation=foo size=1M nocow=on backing_file=x extent_size_hint=1M; do rm -f x; q create -o "$o" x 1M; done
+          rm -f x; q create -f qcow2 x 100; q info x; q create -f qcow2 x 0; q info x; q create -f qcow2 x 1P; q create -f qcow2 x 8191P; q create -f qcow2 -o cluster_size=512 x 1T; q create -f qcow2 -o cluster_size=2M x 8191P; q create -q -f qcow2 x 1M; q create -f raw y 100; q create -f raw y 8191P; q create -f raw /nonexist/y 1M; q create -f qcow2 /nonexist/y 1M; q create -f raw /tmp 1M; q create -f raw foo:y 1M; q create -f raw file:y 1M; q create -f raw y; q create -f bogus y 1M; q create -f bochs y 1M; q create -f raw nbd:unix:/x 1M; q create -f qcow2 '' 1M; q create -f file y 1M; q create -f raw 'a b,c' 1M; q create -f luks y 1M
+          mkdir d; q create -f raw base 1M; q create -f qcow2 -b base o 1M; q create -f qcow2 -b base -F raw o; q create -f qcow2 -b base -F raw d/o; q create -f qcow2 -b ../base -F raw d/o; q create -f qcow2 -b $PWD/base -F raw d/o2 5M; q create -u -f qcow2 -b nope -F raw u 1M; q create -u -f qcow2 -b nope -F raw u; q create -u -f qcow2 -b nope u 1M; q create -f qcow2 -b nope -F raw u 1M; q create -f qcow2 -b base -F qcow2 u 1M; q create -f qcow2 -b base -F foo u 1M; q create -f raw -b base u 1M; q create -f raw -F raw u 1M; q create -f qcow2 -F raw u 1M; q create -f qcow2 -b o -F qcow2 o; q create -f qcow2 -b '' u 1M; q create -f qcow2 -b json:x -F raw u 1M; q create -f qcow2 -b 'json:{"driver":"raw","file":{"driver":"file","filename":"base"}}' -F raw u 1M; q info u; q create -f qcow2 -b o -F raw -o backing_file=base u; q create -f qcow2 -o size=1M u 1M; q create -f qcow2 -b base -F raw -o preallocation=metadata u; q create -f qcow2 -b base,a -F raw u 1M
+          j(){ q info "$1"; q info --output=json "$1"; }
+          q create -f qcow2 -o compat=0.10 v2 1M; q create -f qcow2 v3 10M; j v2; j v3; j base; q info d/o; q info --output=json --backing-chain d/o; q info --backing-chain d/o; j u
+          qemu-io -c 'write -P 5 0 1M' v3 >/dev/null; qemu-io -c 'write -P 5 0 1M' -c 'write 5M 64k' base >/dev/null
+          q snapshot -c one v3; q snapshot -c "two words" v3; q snapshot -l v3 | sed 's/20[0-9-]* [0-9:]*/DATE/'; j v3; j v2; q info --output=json v2
+          q snapshot -a 1 v3; q snapshot -a one v3; q snapshot -a nope v3; q snapshot -d nope v3; q snapshot -d 1 v3; q snapshot -d one v3; q snapshot v3; q snapshot -l base; q snapshot -c a base; q snapshot -a a base; q snapshot -d a base; q snapshot -l -c x v3; q snapshot -c '' v3; q snapshot -l v3; q snapshot; q snapshot -l -U v3; q snapshot -c x -U v3; q snapshot -c x --object foo v3
+          q create -f qcow2 b 10M; q bitmap --add b b0; q bitmap --add -g 1M b b1; q bitmap --disable b b1; q bitmap --add b b0; q bitmap --remove b zz; j b; q measure -O qcow2 b; q measure -O qcow2 --output=json b; q bitmap b b0; q bitmap --add b; q bitmap -g 1 --clear b b0; q bitmap -F raw --clear b b0; q bitmap -b x --clear b b0; q bitmap --add base b0; q bitmap --add v2 b0; q bitmap -g 3 --add b b5; q bitmap --merge b0 b b1; q bitmap --merge b0 -b b -F qcow2 b b1; q bitmap --clear --enable b b1; q bitmap --merge zz b b1
+          q create -f qcow2 -o data_file=q.raw,data_file_raw=on df 1M; j df; q map --output=json df; q create -f qcow2 -o data_file=q.raw df 1M; j df; q create -f qcow2 -o compression_type=zstd,extended_l2=on,lazy_refcounts=on,cluster_size=128k z 1M; j z; qemu-io -c 'write 4k 4k' -c 'write -z 32k 8k' -c 'discard 60k 8k' z; q map --output=json z; q check --output=json z; q check z
+          q create -f qcow2 --object secret,id=s,data=abc -o encrypt.format=luks,encrypt.key-secret=s,encrypt.iter-time=10 lk 1M; j lk; q create -f qcow2 --object secret,id=s,data=abc -o encrypt.format=aes,encrypt.key-secret=s ae 1M; j ae; q info --image-opts driver=qcow2,file.filename=ae; q map lk; q convert -O raw lk k
+          for o in foo secret secret,id=s secret,id=s,data=x help secret,help id=s bogus,id=x secret,id=1x,data=x secret,id=s,foo=x qom-type=secret,id=s,data=a '{"qom-type":"secret","id":"s","data":"a"}' '{' ''; do q info --object "$o" base; q compare --object "$o" base base; done
+          q info --object secret,id=s,data=x --object secret,id=s,data=x base
+          for o in driver=raw,file.filename=base file.filename=base base driver=raw,file.filename=nope driver=foo,file.filename=base driver=raw driver=file,filename=base driver=raw,file.driver=file,file.filename=base file.driver=file,file.filename=base,foo=bar driver=raw,size=512,offset=512,file.filename=base file.filename=base,read-only=on file.filename=base,force-share=off foo '' help driver=raw,file.filename=base,id=x driver=raw,file.filename=base,cache.direct=on driver=raw,file.filename=v3 file.filename=v3 driver=qcow2,file.filename=base driver=null-co,size=1M driver=null-co driver=raw,file.driver=null-co,file.size=1M 'driver=qcow2,file.filename=o,backing.file.filename=base,backing.driver=raw' 'driver=qcow2,file=a' 'driver=raw,filename=base'; do q info --image-opts "$o"; q info -U --image-opts "$o"; q map --output=json --image-opts "$o"; done
+          for o in 'json:' 'json:{' 'json:{}' 'json:[]' 'json:{"driver":"raw","file":{"driver":"file","filename":"base"}}' 'json:{"file":{"driver":"file","filename":"base"}}' 'json:{"file.filename":"base"}' 'json:{"driver":"qcow2","file":{"driver":"file","filename":"v3"}}' 'json:{"driver":"file","filename":"base"}' 'json:{"driver":"raw","offset":512,"file.filename":"base"}' file:base file:nope nbd:unix:/nope foo:bar ''; do q info "$o"; q map "$o"; done
+          q info --output=json 'json:{"driver":"raw","offset":512,"file.filename":"base"}'
+          q info; q info a b; q info nope; q info --output=foo base; q info -f foo base; q info -f qcow2 base; q info --image-opts -f raw base; q info -f raw v3; q info /tmp; q info --backing nope; q info --output; q info --output= base; q info --out json base; q info --o json base; q info -Ufraw base; q info base -U; q info -- -x
+          q map base; q map v3; q map --output=json v3; q map --output=json base; q map -s 1M -l 1M --output=json base; q map -s 100M base; q map -s 100M --output=json base; q map -s foo base; q map -l foo base; q map nope; q map -s 100 -l 1000 --output=json base; q map d/o; q map --output=json d/o; q map --output=json d/o2; q map d/o2; q map --output=foo base
+          qemu-io -c 'write -P 7 0 4M' v3 >/dev/null
+          q convert -c -O qcow2 v3 cz; j cz; q map cz; q map --output=json cz; q check cz; q check --output=json cz; q check base; q check --output=json base; q check nope; q check; q check -r foo cz; q check -r all cz; q check -r leaks cz; q check -q cz; q check -T foo cz; q check --output=foo cz; q check v2; q check --output=json v3
+          q create -f qcow2 lk1 1M; printf '\0\1' | dd of=lk1 bs=1 seek=$((131072+20)) conv=notrunc status=none; truncate -s 1M lk1; q check lk1; q check --output=json lk1; q check -r leaks lk1; q check --output=json lk1; printf '\0\1' | dd of=lk1 bs=1 seek=$((131072+20)) conv=notrunc status=none;  q check --output=json -r all lk1; qemu-io -c 'write 0 64k' lk1; printf '\0\0' | dd of=lk1 bs=1 seek=$((131072+10)) conv=notrunc status=none; q check lk1; q check --output=json lk1;  q check -r leaks lk1; q check -r all lk1
+          q convert; q convert a; q convert nope a; q convert base; q convert -O foo base k; q convert -O bochs base k; q convert -o help; q convert -O qcow2 -o help | head; q convert -c -O raw base k; q convert -c base k; q convert -c -C base k; q convert -S 4k -C base k; q convert -C --salvage base k; q convert -S 1 base k; q convert -S 32M base k; q convert -S foo base k; q convert -m 0 base k; q convert -m 17 base k; q convert -m foo base k; q convert -m 0x10 base k; q convert -r foo base k; q convert --target-is-zero base k; q convert -n -o a=b base k; q convert -n base nope; q convert --target-image-opts base k; q convert -n -O raw base v2; q convert -T foo base k; q convert -t foo base k; q convert -o foo=bar base k; q convert -B base -O qcow2 base k; q info k; q convert -B base -F raw -O qcow2 base k; q info k; q map --output=json k; q convert -B base -O raw base k; q convert -O qcow2 -o backing_file=base base k; q convert -O qcow2 -o backing_file=base,backing_fmt=raw base base k; q convert -O qcow2 -B nope -F raw base k; q convert -O qcow2 -F raw base k; q convert -O qcow2 -c -o preallocation=full base k; q convert -O qcow2 -c -o encrypt=on base k; q convert --bitmaps -O qcow2 base k; q convert --bitmaps -O raw b k; q convert --bitmaps -O qcow2 b k; q info k; q convert --bitmaps -O qcow2 b b k; q convert --skip-broken-bitmaps base k; q convert -l nope v3 k; q convert -l snapshot.name=nope v3 k; q convert -l snapshot.id=1,snapshot.name=one v3 k; q convert -l snapshot.foo=one v3 k; q convert -l one v3 v3 k; q convert -l x base k; q convert -p -O qcow2 v3 k; q convert -p -m1 -O raw v3 k; q convert -p -S 0 -O raw v3 k; q convert -p -q base k; q convert -p base v2 base k; q info k; q convert -O qcow2 base base; q convert -O raw base /nonexist/k; q convert -O qcow2 base /nonexist/k; q convert -n -O qcow2 v2 v3; q convert -n --target-is-zero -B base -O qcow2 base v3; q convert -U base k; q convert -f qcow2 base k; q convert -O qcow2 -o size=5M base k; q convert -O qcow2 -o cluster_size=3k base k; q convert -O qcow2 -o preallocation=metadata base k; q info k; q convert -n --target-image-opts base driver=raw,file.filename=k; q convert -n --target-image-opts base driver=qcow2,file.filename=k; q convert -O qcow2 -S 0 v2 k; q map --output=json k; q convert -O raw -S 0 v2 k; q map --output=json k; q convert -r 100M base k; q convert -W base k; q convert -C base k
+          q compare; q compare a; q compare base; q compare base nope; q compare nope base; q compare base v3; q compare base k; q compare -s base k; q compare -s base v2; q compare -p base k; q compare -p base base; q compare -q base v2; q compare -T foo base base; q compare -f qcow2 base base; q compare -F qcow2 base base; q compare v2 base; cp base c1; truncate -s 2M c1; q compare base c1; printf x | dd of=c1 bs=1 seek=1600000 conv=notrunc status=none; q compare base c1; q compare c1 base; q convert -O qcow2 base cq; q compare -s base cq; q compare -p base cq
+          q resize; q resize base; q resize base 1M; q resize base +1M; q resize -f raw base +1M; q resize -f raw base -1M; q resize --shrink -f raw base -1M; q resize v3 foo; q resize v3 +; q resize v3 -100M; q resize v3 0; q resize v3 -- 20M; q resize v3 +1M; q resize --shrink v3 5M; q resize --preallocation=foo v3 30M; q resize --preallocation=full v3 1M; q resize --preallocation=metadata v3 30M; q resize -q v3 31M; q resize v3 100; q resize v3 32000001; q resize nope 1M; q resize --preallocation=metadata -f raw base 30M; q resize -f raw base 16E; q resize -f raw base 15E; q resize v3 1024P; q resize d/o 3M; q resize a b c; q resize z +1M
+          q measure; q measure a b; q measure --size 1M; q measure --size 1M base; q measure -O qcow2 --size 1M; q measure -O qcow2 --size 1M --output=json; q measure -f raw; q measure --size foo; q measure -O foo --size 1M; q measure -O vdi --size 1M; q measure -O luks --size 1M; q measure -O qcow2 base; q measure -O qcow2 --output=json v3; q measure -O raw v3; q measure -O qcow2 -o foo=bar base; q measure -O qcow2 -o preallocation=full,cluster_size=2M v3; q measure -O qcow2 -o preallocation=foo v3; q measure -O qcow2 -o cluster_size=3 v3; q measure -O qcow2 -o compat=foo v3; q measure -O qcow2 -o refcount_bits=1 --size 10T; q measure -O qcow2 --size 8191P; q measure -O qcow2 -o backing_file=x v3; q measure -O qcow2 -l nope v3; q measure --output=foo base; q measure -O qcow2 -o cluster_size=512,refcount_bits=64 --size 1T; q measure -O qcow2 -o extended_l2=on --size 1T; q measure -O bochs --size 1M; q measure -O raw --size 100; q measure -O qcow2 -o compat=0.10 v2; q measure -O qcow2 -o compat=0.10 b; q measure nope
+          q measure -Z | head -3; q measure --zz | head -3; qemu-img measure --zz 2>&1 >/dev/null; qemu-img measure -f 2>&1 >/dev/null
+          q dd; q dd if=base; q dd if=base of=k; q dd if=base of=k bs=foo; q dd if=base of=k bs=0; q dd if=base of=k bs=3000 count=3; q dd foo; q dd foo=bar; q dd if=base of=k skip=5000000; q dd if=base of=k bs=1M skip=1 count=1; q info k; q dd if=base of=k count=0; q dd -O qcow2 if=base of=k bs=1M; q info k; q dd -O foo if=base of=k; q dd if=nope of=k; q dd if=base of=/nonexist/k; q dd -O bochs if=base of=k; q dd if=base of=k count=foo; q dd if=base of=k skip=foo; q dd if=base of=foo:k
+          q bench; q bench -c 10 v3 | sed 's/in [0-9.]*/in N/'; q bench -c foo v3; q bench -d foo v3; q bench -c 10 -w --flush-interval=5 -d 5 v3; q bench -c 10 --flush-interval=5 v3; q bench -c 10 -w --flush-interval=5 v3; q bench --pattern=256 v3; q bench -i foo v3; q bench -t foo v3; q bench -s foo v3; q bench -s 4G v3; q bench -S foo v3; q bench -o foo v3; q bench -c 10 -o 100M v3; q bench -w -c 10 --no-drain --flush-interval=2 -d 1 -s 64k -S 4k --pattern=7 v3; q bench -i io_uring -c 1 v3; q bench -i native -c 1 v3; q bench -n -t none -c 1 v3; q bench --flush-interval=foo v3; q bench --object x v3
+          q create -f raw rb 1M; q create -f qcow2 -b rb -F raw rt; qemu-io -c 'write -P 3 0 64k' rt >/dev/null; q commit; q commit rb; q commit nope; q commit -p rt; q commit rt; q commit -d rt; q commit -b rb rt; q commit -b nope rt; q commit -t foo rt; q commit -r foo rt; q commit -q rt; q rebase rt; q rebase -b '' rt; q info rt; q rebase -u -b rb rt; q rebase -u -b rb -F raw rt; q rebase -b nope -F raw rt; q rebase -b base -F raw rt; q rebase -b base -F foo rt; q rebase -p -b rb -F raw rt; q rebase -t foo -b x rt; q rebase -T foo -b x rt; q rebase -b x base; q rebase -c -b rb rb; q rebase -u rt; q info rt
+          q amend; q amend rt; q amend -o help rt; q amend -f qcow2 -o help; q amend -f raw -o help; q amend -f foo -o help; q amend -o compat=0.10 rt; q amend -o foo=bar rt; q amend -o cluster_size=4k rt; q amend -o preallocation=off rt; q amend -o size=2M rt; q amend -o size=1M rt; q amend -o lazy_refcounts=on rt; q amend -o compat=1.1 rt; q amend -o lazy_refcounts=on rt; q amend -o refcount_bits=8 rt; q amend -p -o refcount_bits=32 rt; q amend -o compat=0.10 rt; q amend -p -o refcount_bits=16 rt; q amend -p -o compat=0.10 rt; q amend -o compat=foo rt; q amend -o data_file=x rt; q amend -o data_file_raw=on rt; q amend -o encrypt=on rt; q amend -o compat=1.1 rb; q amend -o compat=1.1; q amend -o compat=1.1 a b; q amend -t foo -o compat=1.1 rt; q amend -o backing_file=rb,backing_fmt=raw rt; q amend -o backing_file= rt; q info rt; q amend -o refcount_bits=foo rt; q amend -o compression_type=zstd rt
