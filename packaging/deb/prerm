@@ -8,6 +8,10 @@ if [ "$1" = upgrade ] && [ -s "$units" ]; then
     : >"$units.part"
     while read -r unit before; do
         if dpkg --compare-versions "$2" le "$before"; then
+            # That version cannot put the mirror together when the node starts.
+            if [ "$unit" = oxhive-mirror.service ] && [ -x /usr/lib/oxhive/mirror-hand-over ]; then
+                /usr/lib/oxhive/mirror-hand-over usual
+            fi
             if [ -d /run/systemd/system ]; then
                 # The service of a socket would stay without it.
                 systemctl stop "$unit" "${unit%.*}.service" >/dev/null 2>&1 || true
@@ -25,12 +29,19 @@ if [ "$1" = upgrade ] && [ -s "$units" ]; then
     mv "$units.part" "$units"
 fi
 
+# Before its files go away: the node has to start without them.
+if [ "$1" = remove ] && [ -f /etc/oxhive/mirror.json ]; then
+    /usr/lib/oxhive/mirror-hand-over usual
+    echo "The mirror of the system goes on, but nobody looks after it: a new kernel will not be the one that starts, because nothing"
+    echo "takes it any more to the partition from which each drive starts."
+fi
+
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
     # Without it nobody would look after them. Their disks stay.
     if systemctl is-active --quiet oxhive-box.service; then
         /usr/lib/oxhive/oxhive-box stop-all || true
     fi
-    deb-systemd-invoke stop oxhive.service oxhive-acme.socket oxhive-acme.service oxhive-machines.service oxhive-net.service oxhive-node.service oxhive-devices.socket oxhive-devices.service oxhive-screen.service oxhive-shares.service oxhive-update.service oxhive-volumes.service oxhive-folders.service oxhive-box.service >/dev/null || true
+    deb-systemd-invoke stop oxhive.service oxhive-acme.socket oxhive-acme.service oxhive-front.service oxhive-keeper.service oxhive-machines.service oxhive-mirror.service oxhive-net.service oxhive-node.service oxhive-seal.service oxhive-devices.socket oxhive-devices.service oxhive-screen.service oxhive-shares.service oxhive-trace.socket oxhive-trace.service oxhive-update.service oxhive-volumes.service oxhive-store.service oxhive-folders.service oxhive-box.service >/dev/null || true
     if command -v pgrep >/dev/null; then
         running=$(pgrep -c -u oxhive qemu-system || true)
         if [ "${running:-0}" -gt 0 ]; then

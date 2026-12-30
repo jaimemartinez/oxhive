@@ -8,6 +8,13 @@ The libraries inside Oxhive are under licences that ask for no more than their n
 - [`webpki-roots`](https://github.com/rustls/webpki-roots) 1.0.12, the root certificates that Mozilla trusts, with
   which the servers of the second place are checked, under CDLA-Permissive-2.0.
 
+It also has four certificates of Microsoft for Secure Boot, unchanged (`crates/oxhive-vm/src/certs`): their fingerprints are
+[those that Microsoft publishes](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/windows-secure-boot-key-creation-and-management-guidance).
+
+And 44 lists of registers of GDB (`crates/oxhive-engine-gdb/xml`), of the Free Software Foundation and one of Linaro. Each file has its notice inside, that
+goes with it to the debugger: it may be copied and changed if the notice stays. One is changed, `loongarch-lsx.xml`, where a register was there twice and
+another was missing.
+
 ## The IJG terms of jpeg-encoder
 
 ```text
@@ -146,4 +153,29 @@ agreement.
 5.4. "Results" means any outcome obtained by computational analysis
 of Data, including for example machine learning models and models'
 insights.
+```
+
+## The terms of Berkeley SoftFloat and TestFloat
+
+`oxhive-engine-float` is made after Berkeley SoftFloat 3e, and its tests after Berkeley TestFloat 3e, both by John R. Hauser.
+
+```text
+Copyright 2011, 2012, 2013, 2014, 2015, 2016, 2017, 2018 The Regents of the University of California.  All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+ 1. Redistributions of source code must retain the above copyright notice, this list of conditions, and the following disclaimer.
+
+ 2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions, and the following disclaimer in the
+    documentation and/or other materials provided with the distribution.
+
+ 3. Neither the name of the University nor the names of its contributors may be used to endorse or promote products derived from this software
+    without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS "AS IS", AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE, ARE DISCLAIMED.  IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
+THE POSSIBILITY OF SUCH DAMAGE.
 ```
