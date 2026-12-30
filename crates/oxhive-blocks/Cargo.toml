@@ -1,0 +1,46 @@
+[package]
+name = "oxhive-blocks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The disks of the engine: formats, copies, snapshots and the tools for them"
+publish.workspace = true
+
+[dependencies]
+# All in Rust, and it can keep the window of 4 KiB that others expect in the compressed clusters.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs", "any_zlib"] }
+# For the images with clusters of zstd.
+ruzstd = "0.9.1"
+# The encryption of disks. AES-256-XTS and AES-CBC with what the processor has: the library is in the product already, through `aws-lc-rs`, which does not give
+# those two.
+aws-lc-sys = "0.48"
+# The rest of the ciphers and the hashes that a header of LUKS may name.
+aes = { version = "0.9", features = ["zeroize"] }
+cast5 = { version = "0.12", features = ["zeroize"] }
+cbc = { version = "0.2", default-features = false, features = ["zeroize"] }
+cipher = { version = "0.5", features = ["zeroize"] }
+serpent = { version = "0.6", features = ["zeroize"] }
+twofish = { version = "0.8", features = ["zeroize"] }
+xts-mode = "0.6"
+hmac = { version = "0.13", features = ["zeroize"] }
+md-5 = { version = "0.11", default-features = false, features = ["zeroize"] }
+pbkdf2 = { version = "0.13", default-features = false }
+ripemd = { version = "0.2", default-features = false, features = ["zeroize"] }
+sha1 = { version = "0.11", default-features = false, features = ["zeroize"] }
+sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
+sm3 = { version = "0.5", default-features = false, features = ["zeroize"] }
+base64 = "0.23"
+getrandom = "0.3"
+subtle = "2"
+zeroize = "1"
+
+# TLS for the disks over the net, and the name in a certificate.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+x509-parser = "0.18"
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+rustix = { version = "1", features = ["fs"] }

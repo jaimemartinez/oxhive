@@ -1,7 +1,7 @@
 //! Runs the tools of the system: never through a shell, with nothing of our environment, and with
 //! limits of time and output.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -20,18 +20,33 @@ pub fn find(tools: Option<&Path>, tool: &str) -> Option<PathBuf> {
 /// What it wrote, whatever its exit code: smartctl puts in it bits about the drive. It may take
 /// longer than `limit` if the kernel does not let it end, as with a drive that hangs.
 pub fn run(tool: &Path, args: &[&str], limit: Duration, most: u64) -> Result<Vec<u8>, String> {
+    run_with(tool, args, b"", limit, most).map(|(out, _)| out)
+}
+
+/// The same with something to read, which has to fit in a pipe, and also with what it said as errors.
+pub fn run_with(tool: &Path, args: &[&str], input: &[u8], limit: Duration, most: u64) -> Result<(Vec<u8>, String), String> {
     let name = tool.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let mut child = Command::new(tool)
         .args(args)
         .env_clear()
         .envs([("PATH", "/usr/sbin:/usr/bin:/sbin:/bin"), ("LC_ALL", "C")])
         .current_dir("/")
-        .stdin(Stdio::null())
+        .stdin(if input.is_empty() { Stdio::null() } else { Stdio::piped() })
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(if input.is_empty() { Stdio::null() } else { Stdio::piped() })
         .spawn()
         .map_err(|e| format!("could not run {name}: {e}"))?;
     let out = child.stdout.take().expect("asked for");
+    if let Some(mut to) = child.stdin.take() {
+        // If it ended without reading it, it says why.
+        let _ = to.write_all(input);
+    }
+    let said = child.stderr.take().map(|s| std::thread::spawn(move || {
+        let (mut from, mut out) = (s, vec![]);
+        let _ = from.by_ref().take(4096).read_to_end(&mut out);
+        let _ = std::io::copy(&mut from, &mut std::io::sink());
+        String::from_utf8_lossy(&out).into_owned()
+    }));
     // In a thread of its own, so that a full pipe holds nobody up.
     let reader = std::thread::spawn(move || {
         let (mut from, mut out) = (out, vec![]);
@@ -57,7 +72,8 @@ pub fn run(tool: &Path, args: &[&str], limit: Duration, most: u64) -> Result<Vec
     if late {
         return Err(format!("{name} did not end in {} seconds", limit.as_secs()));
     }
-    reader.join().ok().flatten().ok_or_else(|| format!("{name} wrote too much"))
+    let out = reader.join().ok().flatten().ok_or_else(|| format!("{name} wrote too much"))?;
+    Ok((out, said.and_then(|s| s.join().ok()).unwrap_or_default()))
 }
 
 #[cfg(test)]
