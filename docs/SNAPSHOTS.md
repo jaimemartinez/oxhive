@@ -57,8 +57,8 @@ one per hour.
 |---|---|
 | Moving to another node | Without copying the disks they go along. If the disks are copied it is refused while there are snapshots, as before, so the dialog says so before turning the rule on |
 | High availability | The node that runs the machine makes them, with its own general rule |
-| Rule of one machine | Stays in its node, as the one of its backups does. Where it moves to, the general one counts |
-| Backup, restore, copy, clone | They are of the current disks: snapshots are not in them. Restoring over a machine keeps its identity, so its rule goes on |
+| Rule of one machine | Goes with it, as the one of its backups does: see [PROTECTION.md](PROTECTION.md#a-machine-that-changes-node) |
+| Backup, restore, copy, clone | They are of the current disks: snapshots are not in them. Restoring over a machine keeps its identity, so its rule goes on. A new machine gets the rule of the original: see [PROTECTION.md](PROTECTION.md#what-the-original-had) |
 | Template | It does not run, so it gets none |
 | Disk added later | The earlier snapshots are not of all the disks. They do not count for the rule and are not deleted by it |
 | Containers | Not yet: the rule is for machines |
@@ -97,6 +97,24 @@ The second line lasts as long as QEMU takes to answer, and at most 20 seconds if
 `state.json` only once the guest runs would close it and open a worse one: a power cut after the guest wrote to
 its disks would leave a memory of before them that looks good. Files say when they changed, but that may not have
 got to the drive, and volumes say nothing. A memory that is lost is a power cut; one used twice damages the disks.
+
+The third column was tried by cutting the power of a server, itself a virtual machine with Debian 13 and QEMU 10.0.13, at five moments:
+suspended, its QEMU started, its memory read, `state.json` deleted, and its guest running. Four times each, twice with a drive that lost
+about half of what it had not been told to keep and twice with one that lost all of it. In the first three it was still suspended; in the
+last two it started from its disks. What the guest had saved was there every time. A cut while a machine returns to a snapshot was not tried.
+
+**With Windows inside.** Windows Server 2025 with 3 GiB and the guest agent, on a virtual server whose drive others were using too, so the times are approximate:
+
+| | Suspended 30 s | Suspended 10 minutes, and Oxhive killed and started meanwhile | Snapshot with memory, and back to it |
+|---|---|---|---|
+| Written | 2141 MiB in 5.8 s | 2384 MiB in 5.9 s | 2229 MiB in 6.5 s, stopped for 292 ms |
+| To go on | | 6.5 s | 5.3 s off |
+| What its clock lost, put right afterwards | 42 s | 613 s, and within 0.02 s a minute later | 9 s |
+| A program that writes numbered lines | None missing, one wait of 41.5 s | None missing, one wait of 612.6 s | |
+
+In all of them it was the same start of Windows with the same processes, what a program had only in its memory was there, the network was back and its log had no error of disks.
+The same was seen with [the six Windows installed from their disc](WINDOWS.md#from-their-disc), among them Windows 11 with Secure Boot and a TPM, suspended for one minute.
+Not tried: BitLocker, and going on in another node.
 
 **When its memory is of no use.** If the version of QEMU, the processor or the way of running it are not the
 same. Then it can only start from its disks, as after a power cut, or wait until what changed is put back.
@@ -139,11 +157,11 @@ that is faster than the drive takes it in.
 QEMU has another way, which stops the machine at the beginning and writes each page before it is
 changed. It needs `userfaultfd` for faults of the kernel, and with the usual settings of Ubuntu 24.04 only
 root has it. Giving it to every QEMU makes attacks on the kernel easier, so it is not used. This way
-was tried with 8.2.2 and 11.1.4, and not yet with 10.0.
+was tried with 8.2.2, 10.0.13 and 11.1.4.
 
 Returning turns the machine into a suspended one, with the disks and the memory of the snapshot, and
 starts it. The file of the memory is read whole first, with the machine still running, and if it is damaged
-nothing is changed. Then it is read again to load it, and only that and its disks have the machine off:
+nothing is changed. Nor if a disk is missing, its own or the one of the template to which it is linked. Then it is read again to load it, and only that and its disks have the machine off:
 the task says both times. Reading it once would end the machine before knowing whether it can return. What is
 to be done is noted before touching anything, so after a cut it is finished, and the
 machine stays suspended at that instant until somebody starts it. Restoring only the disks is noted in the
@@ -168,6 +186,52 @@ and another writes numbers in order, each one saved before the next (`crates/oxh
 | At the end | No complaint of the database nor of the kernel, and every table and index right |
 
 The node itself was not restarted there, and the machine was suspended for no longer than those 45 s.
+
+## What its system is told
+
+A system that is put back in time does not know it. It repeats the random numbers that it already used, and a domain controller
+gives again identifiers that others already have. So its machine has a number, in a device of ACPI that Microsoft describes
+(VM Generation ID) and Windows and Linux look at. While the number is the same nothing happened; when it changes, the disks went
+back or are a copy. There is nothing to choose and nothing to ask: Oxhive changes it.
+
+| It keeps its number | It gets another |
+|---|---|
+| Switched off and on, or restarted | Returning to a snapshot of its disks |
+| [Suspended](#suspending-a-machine) and resumed | Returning to a snapshot with memory: it is told while it runs, as soon as it goes on |
+| Its settings change | A backup restored over it, all of it or some disks, and going back to what it had before. Also if it starts while its disks arrive |
+| [Moved](MIGRATION.md) to another node, running or off, with or without its disks | A backup restored as another machine, or started from the backup |
+| Started on another node by [high availability](HA.md) | A [copy](COPIES.md), of a machine that is off or running, whole or linked, and a machine made from a template |
+| Taking a snapshot or a backup: the machine itself only goes on | One imported from a file or brought from another platform |
+| | Its copy in another site, started there to go on or to rehearse |
+| | A backup that is started to check it |
+
+Whoever puts disks back leaves the machine without a number, and it gets a new one before it runs. So after a cut halfway it is told
+once too often, and not once too few. A single disk that is taken out of a machine and put in again later does not change it.
+
+- **Only machines of x86.** QEMU has no such device for ARM.
+- **A machine from an earlier version** gets the device the next time that it starts from zero, and not before: a kept memory
+  only fits in the machine that it was of. If it returns to a memory from before, it goes on without the device until it starts from zero.
+- **In a cluster** it comes when every node has a version that knows it, so that machines can go on moving while they run. One
+  that already has it does not move, while it runs, to a node with an earlier version: it is refused, and switched off it can go, after
+  accepting what is lost.
+- **Returning to an earlier version of Oxhive**: it does not know the device, so a memory kept with it cannot be used there. It is
+  not lost.
+- **Windows** has the driver since Windows 8 and Windows Server 2012. If its [system](SYSTEMS.md) is an earlier one it does not get the
+  device, which it would show as unknown. If nobody chose the system of an old Windows, choose it.
+- **A domain controller older than Windows Server 2012 does not understand it**: do not put one back in time by a snapshot. A newer one
+  keeps the number in its directory. In a first trial, with a snapshot taken as soon as it was a
+  controller and answered, returning to its disks was not noticed, probably because the number was not in its disk yet. So do not count on a
+  snapshot of its first minutes.
+
+Tried once with each, on QEMU 10.0.13:
+
+| | What it did |
+|---|---|
+| Debian 13 (Linux 6.12) | It read its number in its memory. After a new start, a suspension and a snapshot it was the same, and nothing was said. Back to a memory, twice, its kernel said each time that it began its random numbers again, with the same programs running. Back to its disks, copied and restored from a backup, another number |
+| Windows Server 2022 | It has its driver, "Microsoft Hyper-V Generation Counter", and shows nothing without one. The same number after a suspension and a new start, another after each return, to its memory and to its disks |
+| The same, as the only controller of a domain, started again once before its snapshot | After returning to its memory, and to its disks, it changed the identity of its database (`invocationId`) and wrote events 1109 and 2170 in its log |
+
+Not tried: a domain with several controllers, which is where it matters most, nor a controller of any other version.
 
 ## What happens with both
 

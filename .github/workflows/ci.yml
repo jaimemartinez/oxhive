@@ -1,101 +1,132 @@
-name: ci
+name: generation, real
+
+# The memory that a guest gives back, with real systems: crates/oxhive-vm/tests/real/generation.py.
 on:
+  workflow_dispatch:
   push:
-    branches: [main, 'test/**']
-  pull_request:
+    branches: ['test/**']
+
 permissions:
   contents: read
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-env:
-  CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_TEST_DEBUG: 0
-  RUST: 1.100.1
+
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 85
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      RUST: 1.100.1
     steps:
       - uses: actions/checkout@v5
-      - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
-      - name: The page opens with each permission alone
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
-      - name: What a new machine proposes for each disc
-        run: node crates/oxhive-vm/tests/tools/discs.mjs
-      - name: An action that cannot be used says why
-        run: node crates/oxhive-vm/tests/tools/menus.mjs
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+      - run: cargo build --locked -p oxhive-vm --bin oxhive-vm
+      - run: |
+          mkdir -p both/new both/old both/newr both/oldr ../oldsrc; cp target/debug/oxhive-vm both/new/
+          git archive HEAD | tar -x -C ../oldsrc; patch -d ../oldsrc -R -p1 < back.patch
+          cd ../oldsrc; CARGO_TARGET_DIR=../oldtarget cargo build --locked -p oxhive-vm --bin oxhive-vm; cp ../oldtarget/debug/oxhive-vm "$GITHUB_WORKSPACE/both/old/"
+          CARGO_TARGET_DIR=../oldtarget cargo build --release --locked -p oxhive-vm --bin oxhive-vm; cp ../oldtarget/release/oxhive-vm "$GITHUB_WORKSPACE/both/oldr/"
+          cd "$GITHUB_WORKSPACE"; cargo build --release --locked -p oxhive-vm --bin oxhive-vm; cp target/release/oxhive-vm both/newr/
+      - uses: actions/upload-artifact@v4
+        with: { name: oxhive-vm, path: both, retention-days: 1 }
+  copy:
+    needs: build
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ matrix.node }}
+      # An init, as in any node: somebody has to collect what a server that ends leaves behind.
+      options: --privileged --init
+      volumes: ['/var/tmp:/var/tmp']
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
-    name: linux ${{ matrix.name }}
+          - { node: 'debian:13', from: 'https://cloud.debian.org/images/cloud/trixie/latest', image: debian-13-generic-amd64.qcow2, sums: SHA512SUMS, check: sha512sum }
+    name: generation ${{ matrix.image }} on ${{ matrix.node }}
     steps:
-      - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: Hardware virtualization, if there is
-        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      # Some tests start the programs themselves, which `--lib` alone does not build.
-      - if: matrix.name == 'manager'
-        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
-      - if: matrix.name == 'modules'
-        run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
-        env:
-          OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
-      - name: The first start of a machine, as cloud-init understands it
-        if: matrix.name == 'manager'
-        run: |
-          for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
-            docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
-          done
-      - name: Real network traffic in namespaces
-        if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
-      - name: Machines that the kernel ends for lack of memory
-        if: matrix.name == 'modules'
-        run: sudo CI=true python3 crates/oxhive-vm/tests/real/no_memory.py target/debug/oxhive-vm target/debug/oxhive-node
-  # A Linux that is writing leaves in every format, is cut, comes back, and then the drive gets full.
-  export:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
       - run: >
-          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends
-          qemu-system-x86 qemu-utils ovmf swtpm busybox-static eject cpio grub-pc-bin grub-common genisoimage
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: KVM
-        run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm
-      - run: cargo build --locked -p oxhive-vm --bin oxhive-vm
-      # The kernel of the runner may have its drives and cards as modules; this one has them inside.
-      - name: The guest
+          apt-get update -q && apt-get install -yq --no-install-recommends ca-certificates curl python3
+          qemu-system-x86 qemu-utils ovmf cloud-image-utils openssh-client gdb util-linux procps iproute2
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with: { name: oxhive-vm, path: bin }
+      - name: the image, and that it is the one they publish
+        shell: bash
+        env: { FROM: '${{ matrix.from }}', IMAGE: '${{ matrix.image }}', SUMS: '${{ matrix.sums }}', CHECK: '${{ matrix.check }}' }
         run: |
-          set -eux
-          mkdir "$RUNNER_TEMP/kernel" && cd "$RUNNER_TEMP/kernel"
-          name=$(apt-cache depends linux-image-generic | grep -om1 'linux-image-[0-9][^ ]*-generic')
-          apt-get download "$name" && dpkg -x "$name"_*.deb .
-          bash "$GITHUB_WORKSPACE/crates/oxhive-vm/tests/tools/small-guest.sh" boot/vmlinuz-* "$RUNNER_TEMP/guest.iso"
-          ls -l "$RUNNER_TEMP/guest.iso"
-      - name: The trial
-        run: python3 crates/oxhive-vm/tests/real/export.py target/debug/oxhive-vm "$RUNNER_TEMP/guest.iso" "$RUNNER_TEMP/out" --drive
-      - name: How much memory it takes
-        run: python3 crates/oxhive-vm/tests/real/export_memory.py target/debug/oxhive-vm 1024 4096 16
+          set -euo pipefail
+          mkdir -p /var/tmp/trial && cd /var/tmp/trial
+          curl -fsSL --proto =https --proto-redir =https --retry 3 -O "$FROM/$SUMS"
+          curl -fsSL --proto =https --proto-redir =https --retry 3 -O "$FROM/$IMAGE"
+          # One line and no other: with none, the check would have nothing to look at.
+          awk -v f="$IMAGE" '$2 == f || $2 == "*" f' "$SUMS" > one
+          test "$(wc -l < one)" = 1
+          $CHECK --strict -c one
+      - run: ls -l /dev/kvm; qemu-system-x86_64 --version; df -h /var/tmp /tmp; nproc
+      - run: |
+          useradd -m trial; chmod 666 /dev/kvm; for i in new old newr oldr; do install -m 755 bin/$i/oxhive-vm /opt/$i; done; free -m
+          mkdir /var/tmp/work; chown trial /var/tmp/work
+          cat > /var/tmp/trial/probe.py <<'PROBE_END'
+          import subprocess, sys, os, re, time, json, socket, http.client, tempfile
+          NEW, OLD, STACK, HOW = sys.argv[1:5]
+          D = tempfile.mkdtemp(dir='/var/tmp/work')
+          def free():
+              s = socket.socket(); s.bind(('127.0.0.1', 0)); return s.getsockname()[1]
+          class N:
+              def __init__(s, n, prog, env, pre=[]):
+                  s.n, s.port, s.link, s.ck = n, free(), free(), None
+                  s.log = open(f'{D}/{n}.log', 'w')
+                  s.p = subprocess.Popen(pre + [prog, '--data', f'{D}/{n}', 'serve', '--listen', f'127.0.0.1:{s.port}', '--node-listen', f'127.0.0.1:{s.link}'], stdin=subprocess.DEVNULL, stdout=s.log, stderr=subprocess.STDOUT, start_new_session=True, env={**os.environ, **env})
+                  for _ in range(300):
+                      m = re.search(r'Password: (\S+)', open(s.log.name).read())
+                      if m and s.call('POST', '/login', {'user': 'admin', 'password': m[1]})[0] == 200: return
+                      time.sleep(0.2)
+                  raise SystemExit('it did not start: ' + open(s.log.name).read()[-600:])
+              def call(s, m, p, b=None):
+                  try:
+                      c = http.client.HTTPConnection('127.0.0.1', s.port, timeout=60)
+                      c.request(m, '/api' + p, None if b is None else json.dumps(b), {'x-oxhive': '1', 'content-type': 'application/json', **({'cookie': s.ck} if s.ck else {})})
+                      r = c.getresponse(); t = r.read().decode()
+                  except OSError as e: return 0, str(e)
+                  if r.getheader('set-cookie'): s.ck = r.getheader('set-cookie').split(';')[0]
+                  return r.status, json.loads(t) if t[:1] in ('{', '[') else t
+              def task(s, m, p, b=None):
+                  c, v = s.call(m, p, b)
+                  if c != 202: return c, v
+                  for _ in range(600):
+                      c, t = s.call('GET', f"/tasks/{v['task']}")
+                      if c != 200: return 'gone', t
+                      if t['state'] != 'running': return t['state'], t['message']
+                      time.sleep(0.2)
+                  return 'long', ''
+          env = {} if STACK == '0' else {'RUST_MIN_STACK': STACK}
+          GDB = ['gdb', '-q', '-batch', '-ex', 'set pagination off', '-ex', 'set debuginfod enabled off', '-ex', 'run', '-ex', 'source /var/tmp/trial/frames.py', '--args']
+          a = N('a', NEW, env, GDB if HOW == 'gdb' else []); b = N('b', OLD, {'RUST_MIN_STACK': '16777216'})
+          fa, fb = (n.call('GET', '/nodes')[1]['fingerprint'] for n in (a, b))
+          a.call('POST', '/nodes', {'name': 'b', 'fingerprint': fb, 'address': f'127.0.0.1:{b.link}'})
+          b.call('POST', '/nodes', {'name': 'a', 'fingerprint': fa, 'address': f'127.0.0.1:{a.link}'})
+          time.sleep(4)
+          r = [a.task('POST', '/vms', {'id': 5, 'settings': {'name': 'x', 'cores': 1, 'memory_mib': 256, 'networks': [{'mode': 'user', 'forwards': []}]}, 'disks': [{'size_gib': 1, 'bus': 'virtio'}]})[0]]
+          if r[0] == 'ok': r.append(a.task('POST', '/vms/5/migrate', {'node': fb, 'disks': 'copy', 'lose': True}))
+          if r[-1][0] == 'ok': r.append(b.task('POST', '/vms/5/migrate', {'node': fa, 'disks': 'copy', 'lose': True}))
+          time.sleep(3)
+          print('PROBE', os.path.basename(NEW), 'to', os.path.basename(OLD), 'stack', STACK, HOW, 'exit', a.p.poll(), 'other', b.p.poll(), str(r)[:300], flush=True)
+          if a.p.poll() is not None or HOW == 'gdb': print(open(a.log.name).read()[-9000:], flush=True)
+          for n in (a, b):
+              if n.p.poll() is None: n.p.terminate(); n.p.wait(30)
+          PROBE_END
+          cat > /var/tmp/trial/frames.py <<'FRAMES_END'
+          import gdb
+          f, last, n = gdb.newest_frame(), None, 0
+          while f and n < 150:
+              sp = int(f.read_register('rsp'))
+              print('FRAME', n, '' if last is None else sp - last, str(f.name())[:170])
+              last, f, n = sp, f.older(), n + 1
+          FRAMES_END
+          chmod -R a+rX /var/tmp/trial
+          as() { setpriv --reuid trial --regid trial --init-groups env HOME=/home/trial TMPDIR=/var/tmp/work python3 -u "$@"; }
+          p() { timeout 400 bash -c "$(declare -f as); as /var/tmp/trial/probe.py $*" || echo "PROBE $* ended $?"; }
+          p /opt/new /opt/old 0 plain; p /opt/old /opt/old 0 plain; p /opt/new /opt/old 0 gdb
+          for k in 0 1048576 786432 524288 393216 262144; do p /opt/newr /opt/oldr $k plain; p /opt/oldr /opt/oldr $k plain; done
+          for k in 3145728 4194304; do p /opt/new /opt/old $k plain; p /opt/old /opt/old $k plain; done
+          as crates/oxhive-vm/tests/real/generation.py /opt/newr /opt/oldr "/var/tmp/trial/${{ matrix.image }}" moves

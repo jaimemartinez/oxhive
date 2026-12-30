@@ -1,0 +1,1200 @@
+diff --git a/crates/oxhive-vm/src/generation.rs b/crates/oxhive-vm/src/generation.rs
+new file mode 100644
+index 00000000..21b78c4f
+--- /dev/null
++++ b/crates/oxhive-vm/src/generation.rs
+@@ -0,0 +1,119 @@
++//! What tells the system of a machine that it was put back in time or doubled: a number that it sees in a device of ACPI, as Microsoft
++//! describes it (VM Generation ID). It stays while the machine only goes on, and is another one when its disks went back or are a copy.
++//!
++//! Whoever puts disks back or copies them leaves the machine without one, and it gets another before anything of it runs
++//! (`Manager::bring_up`). So whatever is forgotten, or cut halfway, tells its system once too often and never once too few.
++
++use crate::model::Settings;
++use serde::{Deserialize, Deserializer, Serialize, Serializer};
++
++/// The systems that have no driver for it, and show it as a device that they do not know, or ask for its driver.
++const DEAF: [&str; 8] = ["windows-7-32", "windows-7", "windows-vista", "windows-xp", "windows-2000", "windows-98", "windows-server-2008-r2", "windows-server-2003"];
++
++/// This one, and the one that a machine has from its first day (`Vm::uuid`). Read as a number and written by us: it goes in the options of QEMU, and may come from another node.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Guid(u128);
++
++impl Guid {
++    pub fn new() -> anyhow::Result<Self> {
++        let random = u128::from_str_radix(&crate::auth::random_hex(16)?, 16)?;
++        // Of version 4, as any random one.
++        Ok(Self((random & !(0xf << 76) & !(0b11 << 62)) | (4 << 76) | (0b10 << 62)))
++    }
++
++    /// As another platform writes it. Without anything set, or with everything, it is of nobody.
++    pub fn told(text: &str) -> Option<Self> {
++        text.trim().to_ascii_lowercase().parse().ok().filter(|g: &Self| ![0, u128::MAX].contains(&g.0))
++    }
++
++    /// In the order of Windows and of the tables of the firmware: its first three parts from the smallest byte. VMware writes the
++    /// bytes in the order in which its machine has them, so there it is this that has to be said for them to be the same.
++    pub fn swapped(self) -> Self {
++        let mut b = self.0.to_be_bytes();
++        b[..4].reverse();
++        b[4..6].reverse();
++        b[6..8].reverse();
++        Self(u128::from_be_bytes(b))
++    }
++
++    /// Its bytes in the memory of a guest.
++    #[cfg(test)]
++    pub fn inside(self) -> [u8; 16] {
++        self.swapped().0.to_be_bytes()
++    }
++}
++
++impl std::fmt::Display for Guid {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        let n = self.0;
++        write!(f, "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}", n >> 96, n >> 80 & 0xffff, n >> 64 & 0xffff, n >> 48 & 0xffff, n & 0xffff_ffff_ffff)
++    }
++}
++
++impl std::str::FromStr for Guid {
++    type Err = &'static str;
++
++    fn from_str(s: &str) -> Result<Self, Self::Err> {
++        let n = u128::from_str_radix(&s.replace('-', ""), 16).map(Self).map_err(|_| "not a GUID")?;
++        if n.to_string() == s { Ok(n) } else { Err("not a GUID") }
++    }
++}
++
++impl Serialize for Guid {
++    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
++        to.collect_str(self)
++    }
++}
++
++impl<'de> Deserialize<'de> for Guid {
++    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
++        String::deserialize(from)?.parse().map_err(serde::de::Error::custom)
++    }
++}
++
++/// The device. With its shape saying that it has it, it is always there: without it, its memory would not fit.
++pub fn device(g: Option<Guid>) -> String {
++    format!("vmgenid,id=generation,guid={}", g.unwrap_or(Guid(0)))
++}
++
++/// Whether its system does something with it, or at least takes it without a word. QEMU only has it for x86.
++pub fn is_heard(s: &Settings) -> bool {
++    !s.arch().is_arm() && !s.os.as_deref().is_some_and(|os| DEAF.contains(&os))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn each_one_is_another_and_is_read_only_as_it_is_written() {
++        let (a, b) = (Guid::new().unwrap(), Guid::new().unwrap());
++        assert_ne!(a, b);
++        let text = a.to_string();
++        assert_eq!((text.len(), &text[14..15], text.parse()), (36, "4", Ok(a)));
++        assert!("89ab".contains(&text[19..20]), "{text}");
++        assert_eq!(serde_json::from_value::<Guid>(serde_json::json!(a)).unwrap(), a);
++        let fixed = "324e6eaf-d1d1-4bf6-bf41-b9bb6c91fb87";
++        assert_eq!(fixed.parse::<Guid>().unwrap().to_string(), fixed);
++        for bad in ["", "auto", "324e6eafd1d14bf6bf41b9bb6c91fb87", "324E6EAF-d1d1-4bf6-bf41-b9bb6c91fb87", "324e6eaf-d1d1-4bf6-bf41-b9bb6c91fb87,x=y"] {
++            assert!(bad.parse::<Guid>().is_err(), "{bad}");
++        }
++    }
++
++    #[test]
++    fn what_another_platform_says() {
++        let g = Guid::told(" 564D1234-5678-9abc-def0-112233445566 ").unwrap();
++        assert_eq!((g.swapped().to_string().as_str(), g.swapped().swapped()), ("34124d56-7856-bc9a-def0-112233445566", g));
++        for nobody in ["", "no", "00000000-0000-0000-0000-000000000000", "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF"] {
++            assert_eq!(Guid::told(nobody), None, "{nobody}");
++        }
++    }
++
++    #[test]
++    fn the_systems_without_a_driver_are_in_the_list_of_systems() {
++        assert!(DEAF.iter().all(|os| crate::systems::find(os).is_some()));
++        let s = |more: &str| serde_json::from_str::<Settings>(&format!(r#"{{"name":"a","cores":1,"memory_mib":64{more}}}"#)).unwrap();
++        assert!(is_heard(&s("")) && is_heard(&s(r#","os":"windows-server-2012-r2""#)) && is_heard(&s(r#","os":"one of a later version""#)));
++        assert!(!is_heard(&s(r#","os":"windows-7""#)) && !is_heard(&s(r#","arch":"aarch64""#)));
++    }
++}
+diff --git a/crates/oxhive-vm/src/lib.rs b/crates/oxhive-vm/src/lib.rs
+index c3e91b52..3c31bfea 100644
+--- a/crates/oxhive-vm/src/lib.rs
++++ b/crates/oxhive-vm/src/lib.rs
+@@ -30,6 +30,7 @@ pub mod disc;
+ pub mod directory;
+ pub mod directory_api;
+ pub mod error;
++pub mod generation;
+ mod given;
+ mod groups;
+ mod going;
+diff --git a/crates/oxhive-vm/src/manager.rs b/crates/oxhive-vm/src/manager.rs
+index f864a836..2e939843 100644
+--- a/crates/oxhive-vm/src/manager.rs
++++ b/crates/oxhive-vm/src/manager.rs
+@@ -6,6 +6,7 @@
+ use crate::error::{Error, NotNow, Result};
+ use crate::confine::{Level, Program, Reach, Report};
+ use crate::devices::Held;
++use crate::generation::Guid;
+ use crate::model::{Arch, Boot, Bus, Detached, Disk, Firmware, MAX_DISKS, MAX_ID, MIN_ID, Network, NewDisk, Settings, Shape, Vm, is_safe_name};
+ use crate::tasks::now;
+ use crate::nodes::Nodes;
+@@ -108,6 +109,8 @@ mod told;
+ #[cfg(test)]
+ mod tests;
+ mod trial;
++#[cfg(test)]
++mod went_back;
+ pub mod unread;
+ mod vault;
+ use promises::Reader;
+@@ -1442,7 +1445,7 @@ impl Manager {
+                 files.push(self.create_disk(&dir, i, &settings.name, d).await?);
+             }
+             let disks = disks.iter().zip(&files).map(|(d, f)| d.at(f.place.clone())).collect();
+-            let mut vm = Vm { id, identity: None, settings, disks, detached: vec![], shape: None, address_of: None, template: false, guest: None, next: None, isolated: None, devices: vec![], clock: None };
++            let mut vm = Vm { id, identity: None, settings, disks, detached: vec![], shape: None, address_of: None, template: false, guest: None, next: None, isolated: None, devices: vec![], clock: None, generation: None, uuid: Some(Guid::new()?) };
+             self.new_macs(&mut vm);
+             let _addresses = self.hold_addresses();
+             let mut cards = std::mem::take(&mut vm.settings.networks);
+@@ -1785,8 +1788,13 @@ impl Manager {
+         self.check_folders(&vm)?;
+         // The memory only fits in the machine that it was.
+         let shape = if wake.is_some() { vm.shape } else { self.shape_for(&vm) };
+-        if wake.is_none() && (vm.settle_seats() || vm.shape != shape) {
++        // Also one that goes on from the memory of a snapshot: it is told as soon as it has it.
++        let untold = shape.is_some_and(|s| s.tells) && vm.generation.is_none();
++        if wake.is_none() && (vm.settle_seats() || vm.shape != shape) || untold {
+             vm.shape = shape;
++            if untold {
++                vm.generation = Some(Guid::new()?);
++            }
+             self.save(e, vm.clone())?;
+         }
+         if let Err(e) = vm.settings.check_secure_memory(None) {
+diff --git a/crates/oxhive-vm/src/manager/backup.rs b/crates/oxhive-vm/src/manager/backup.rs
+index c993a9e3..07ec4142 100644
+--- a/crates/oxhive-vm/src/manager/backup.rs
++++ b/crates/oxhive-vm/src/manager/backup.rs
+@@ -1204,7 +1204,10 @@ impl Manager {
+         };
+         // One of its own from now on: what is written of it is of nobody else.
+         let identity = Some(crate::auth::random_hex(16)?);
+-        let mut vm = Vm { id, identity, address_of: vm.address_of.filter(|a| *a != id), next: None, devices: vec![], detached: vec![], ..vm };
++        // The same machine that is back, which nobody else is here, or another one.
++        let same = id == original && !fresh && !vm.uuid.is_some_and(|u| self.has_uuid(u));
++        let uuid = if same { vm.uuid } else { Some(Guid::new()?) };
++        let mut vm = Vm { id, identity, address_of: vm.address_of.filter(|a| *a != id), next: None, devices: vec![], detached: vec![], generation: None, uuid, ..vm };
+         if fresh { self.new_macs(&mut vm) } else { self.known_macs(&mut vm) }
+         if id != original {
+             // The machine it was copied from may still be here, and both would start with the node.
+diff --git a/crates/oxhive-vm/src/manager/careful.rs b/crates/oxhive-vm/src/manager/careful.rs
+index 09cc4934..9e530567 100644
+--- a/crates/oxhive-vm/src/manager/careful.rs
++++ b/crates/oxhive-vm/src/manager/careful.rs
+@@ -72,7 +72,8 @@ pub async fn seen<T>(revision: Option<String>, work: impl Future<Output = T>) ->
+ 
+ /// Changes whenever the configuration does; not with the state or the use of the machine.
+ pub(super) fn revision(vm: &Vm) -> String {
+-    mark(vm)
++    // It gets another by itself when it starts, and nobody has it in front.
++    mark(&Vm { generation: None, ..vm.clone() })
+ }
+ 
+ /// The same of anything else.
+diff --git a/crates/oxhive-vm/src/manager/copy_live.rs b/crates/oxhive-vm/src/manager/copy_live.rs
+index cf2bc699..e832321c 100644
+--- a/crates/oxhive-vm/src/manager/copy_live.rs
++++ b/crates/oxhive-vm/src/manager/copy_live.rs
+@@ -425,7 +425,7 @@ impl Manager {
+             d.place = file.place.clone();
+             files.push(file);
+         }
+-        Ok((dir, Vm { settings, guest, disks, ..old.clone() }, files))
++        Ok((dir, Vm { settings, guest, disks, uuid: None, ..old.clone() }, files))
+     }
+ 
+     // ---- Until it is another machine ----
+diff --git a/crates/oxhive-vm/src/manager/given.rs b/crates/oxhive-vm/src/manager/given.rs
+index c8f77cbc..4da11536 100644
+--- a/crates/oxhive-vm/src/manager/given.rs
++++ b/crates/oxhive-vm/src/manager/given.rs
+@@ -205,7 +205,7 @@ mod tests {
+         assert!(has_balloon(m).await && e.vm().settings.gives_back());
+         let names = |l: Vec<Value>| l.iter().map(|v| v["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+         assert_eq!(names(m.held_by(&[])), ["other"], "an earlier version could not move it");
+-        assert!(m.held_by(&["give_back".into()]).is_empty());
++        assert!(m.held_by(&["give_back".into(), "generation".into()]).is_empty());
+         m.stop(100).await.unwrap();
+         assert!(m.held_by(&[]).is_empty());
+         // With a disk where it goes.
+diff --git a/crates/oxhive-vm/src/manager/ha/tests.rs b/crates/oxhive-vm/src/manager/ha/tests.rs
+index 74689e1c..0e44cb30 100644
+--- a/crates/oxhive-vm/src/manager/ha/tests.rs
++++ b/crates/oxhive-vm/src/manager/ha/tests.rs
+@@ -214,6 +214,7 @@ async fn the_other_node_looks_at_the_disks_that_failed_on_the_first_one() {
+     let p = Pair::new("bios").await;
+     let id = p.identity();
+     fails(&p).await;
++    let had = p.a.entry(VM).unwrap().vm().generation;
+     until("it is ended", async || {
+         p.a.renew_failed();
+         is_off(&p.a).await
+@@ -231,6 +232,8 @@ async fn the_other_node_looks_at_the_disks_that_failed_on_the_first_one() {
+     p.b.repair_disks(VM, None, false).await.unwrap();
+     p.b.ha_start(VM, &id, 3, guard::now() + 120_000).await.unwrap();
+     assert!(e.failed.lock().unwrap().is_none());
++    assert!(had.is_some() && e.vm().generation == had, "it goes on from the same disks");
++    assert_eq!(e.qmp("query-vm-generation-id", None).await.unwrap()["guid"], json!(had));
+     // Nor does the next one look at them for nothing.
+     p.b.publish(&e, 3).await.unwrap();
+     p.b.ha_stop(VM, None, 3).await.unwrap();
+diff --git a/crates/oxhive-vm/src/manager/hot.rs b/crates/oxhive-vm/src/manager/hot.rs
+index 2d8b6d9f..fa00915c 100644
+--- a/crates/oxhive-vm/src/manager/hot.rs
++++ b/crates/oxhive-vm/src/manager/hot.rs
+@@ -1025,12 +1025,15 @@ impl Manager {
+ 
+     /// What this machine can grow to while it runs. Not proved on Windows: it stays as it was.
+     pub(super) fn shape_for(&self, vm: &Vm) -> Option<Shape> {
+-        let (s, ports, rooted) = (&vm.settings, vm.ports(), vm.shape.is_some_and(|s| s.rooted));
++        let (s, ports, had) = (&vm.settings, vm.ports(), vm.shape.unwrap_or_default());
++        let rooted = had.rooted;
+         if s.arch().is_arm() {
+             return None;
+         }
++        // Moving while it runs matters more. One that had it keeps it: without it, its system would not hear that it went back.
++        let tells = crate::generation::is_heard(s) && (had.tells || self.all_tell());
+         if !cfg!(target_os = "linux") {
+-            return Some(Shape { rooted, ..Shape::new(ports) });
++            return Some(Shape { rooted, tells, ..Shape::new(ports) });
+         }
+         let cores = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+         let mut sys = self.sys.lock().unwrap();
+@@ -1039,7 +1042,7 @@ impl Manager {
+         let strict = crate::qemu::strict_memory();
+         // Whoever serves the folders has the memory open, and would have to be told of the new one.
+         let fixed = strict || s.folders.is_some();
+-        Some(Shape { rooted, ..Shape::with_room(s, ports, cores, if fixed { 0 } else { sys.total_memory() >> 20 }) })
++        Some(Shape { rooted, tells, ..Shape::with_room(s, ports, cores, if fixed { 0 } else { sys.total_memory() >> 20 }) })
+     }
+ 
+     /// QEMU knows how many it has and how much it was asked for, even if we died before writing it.
+diff --git a/crates/oxhive-vm/src/manager/import.rs b/crates/oxhive-vm/src/manager/import.rs
+index 7fd9432f..86b9971d 100644
+--- a/crates/oxhive-vm/src/manager/import.rs
++++ b/crates/oxhive-vm/src/manager/import.rs
+@@ -102,6 +102,8 @@ struct Own {
+     /// The one that its system knows.
+     card: Option<CardModel>,
+     os: Option<String>,
++    /// The one of its firmware there.
++    uuid: Option<Guid>,
+ }
+ 
+ /// The same card that another platform says that it had, if there is one here. VMware, Proxmox VE, VirtualBox and libvirt have their own words.
+@@ -145,6 +147,9 @@ pub(super) struct Facts {
+     /// Of `systems`, if what it says there is one of them.
+     #[serde(default)]
+     pub os: Option<String>,
++    /// The one that its system saw there.
++    #[serde(default)]
++    pub uuid: Option<Guid>,
+     /// Of each disk there, if it is known.
+     pub sizes: Vec<Option<u64>>,
+ }
+@@ -152,7 +157,7 @@ pub(super) struct Facts {
+ impl Facts {
+     fn machine(&self) -> Machine {
+         let system = self.windows.then_some(crate::model::System::Windows);
+-        let own = Own { arch: None, bus: Some(self.bus), system, secure_boot: self.secure_boot, tpm: self.tpm, ports: false, card: self.card, os: self.os.clone() };
++        let own = Own { arch: None, bus: Some(self.bus), system, secure_boot: self.secure_boot, tpm: self.tpm, ports: false, card: self.card, os: self.os.clone(), uuid: self.uuid };
+         Machine { name: Some(self.name.clone()), cores: Some(self.cores), memory_mib: Some(self.memory_mib), uefi: self.uefi, disks: vec![], lengths: BTreeMap::new(), files: vec![], own }
+     }
+ 
+@@ -850,7 +855,7 @@ impl Manager {
+             files.push(file);
+         }
+         self.promise_far(&dir.0, there, files.iter().map(|f| f.path.clone()).collect()).await?;
+-        let mut vm = Vm { id: 0, identity: None, settings, disks, detached: vec![], shape: None, address_of: None, template: false, guest: None, next: None, isolated: None, devices: vec![], clock: None };
++        let mut vm = Vm { id: 0, identity: None, settings, disks, detached: vec![], shape: None, address_of: None, template: false, guest: None, next: None, isolated: None, devices: vec![], clock: None, generation: None, uuid: facts.uuid };
+         vm.seat_new();
+         vm.shape = self.shape_for(&vm);
+         self.adopt_new(dir, vm, new.id).await
+@@ -969,7 +974,7 @@ impl Manager {
+         for (now, file) in moves.iter().zip(&files).filter(|(now, file)| **now != file.path) {
+             std::fs::rename(now, &file.path)?;
+         }
+-        let mut vm = Vm { id: 0, identity: None, settings, disks, detached: vec![], shape: None, address_of: None, template: false, guest, next: None, isolated: None, devices: vec![], clock: None };
++        let mut vm = Vm { id: 0, identity: None, settings, disks, detached: vec![], shape: None, address_of: None, template: false, guest, next: None, isolated: None, devices: vec![], clock: None, generation: None, uuid: plan.machine.own.uuid };
+         if plan.machine.own.ports { vm.seat_in_ports()? } else { vm.seat_new() }
+         vm.shape = self.shape_for(&vm);
+         self.adopt_new(dir, vm, new.id).await
+@@ -1252,7 +1257,7 @@ mod tests {
+     #[tokio::test(flavor = "multi_thread")]
+     async fn a_machine_of_another_platform_does_not_come_with_a_disk_that_is_cut() {
+         let lab = Images::new().await;
+-        let facts = Facts { name: "there".into(), cores: 1, memory_mib: 64, uefi: false, secure_boot: false, tpm: false, windows: false, bus: Bus::Sata, card: None, os: None, sizes: vec![None, None] };
++        let facts = Facts { name: "there".into(), cores: 1, memory_mib: 64, uefi: false, secure_boot: false, tpm: false, windows: false, bus: Bus::Sata, card: None, os: None, uuid: Some(Guid::new().unwrap()), sizes: vec![None, None] };
+         let (one, two) = (lab.convert(&["-O", "qcow2"], "one.qcow2").await, lab.convert(&["-O", "qcow2"], "two.qcow2").await);
+         let whole = std::fs::read(&two).unwrap();
+         std::fs::write(&two, &whole[..whole.len() / 2]).unwrap();
+@@ -1261,7 +1266,15 @@ mod tests {
+         assert!(e.contains("two.qcow2: ") && e.contains("probably cut"), "{e}");
+         assert!(one.exists() && two.exists(), "they stay, to bring the other one again");
+         std::fs::write(&two, &whole).unwrap();
+-        lab.check(bring().await.unwrap()).await;
++        let id = bring().await.unwrap();
++        lab.check(id).await;
++        assert_eq!(lab.0.0.entry(id).unwrap().vm().uuid, facts.uuid, "its system is in the same computer");
++        // Brought again, there would be two.
++        for name in ["one.qcow2", "two.qcow2"] {
++            lab.convert(&["-O", "qcow2"], name).await;
++        }
++        let again = lab.0.0.entry(bring().await.unwrap()).unwrap().vm().uuid;
++        assert!(again.is_some() && again != facts.uuid);
+     }
+ 
+     #[tokio::test(flavor = "multi_thread")]
+@@ -1324,7 +1337,7 @@ mod tests {
+         // The same with the disks of a machine of another platform, each by itself.
+         let (one, _) = limited("one.qcow2").await;
+         let two = lab.convert(small, "two.qcow2").await;
+-        let facts = Facts { name: "there".into(), cores: 1, memory_mib: 64, uefi: false, secure_boot: false, tpm: false, windows: false, bus: Bus::Sata, card: None, os: None, sizes: vec![None, None] };
++        let facts = Facts { name: "there".into(), cores: 1, memory_mib: 64, uefi: false, secure_boot: false, tpm: false, windows: false, bus: Bus::Sata, card: None, os: None, uuid: None, sizes: vec![None, None] };
+         let id = lab.0.0.clone().import_disks(vec!["one.qcow2".into(), "two.qcow2".into()], facts, serde_json::from_value(json!({})).unwrap(), Default::default()).await.unwrap();
+         assert!(lab.0.0.entry(id).unwrap().vm().settings.note.contains("was not looked at whole"));
+         assert!(one.exists() && !two.exists());
+diff --git a/crates/oxhive-vm/src/manager/memory/moment.rs b/crates/oxhive-vm/src/manager/memory/moment.rs
+index f126f5b8..82df2203 100644
+--- a/crates/oxhive-vm/src/manager/memory/moment.rs
++++ b/crates/oxhive-vm/src/manager/memory/moment.rs
+@@ -369,6 +369,7 @@ impl Manager {
+         }
+         cut(&self.data, "r-off").await;
+         let mut vm = self.roll_back(e, &r.name).await?;
++        vm.generation = None;
+         cut(&self.data, "r-disks").await;
+         if r.memory {
+             let from = self.moment_dir(id, &r.name);
+diff --git a/crates/oxhive-vm/src/manager/migrate.rs b/crates/oxhive-vm/src/manager/migrate.rs
+index 7a42cf56..df767508 100644
+--- a/crates/oxhive-vm/src/manager/migrate.rs
++++ b/crates/oxhive-vm/src/manager/migrate.rs
+@@ -717,6 +717,10 @@ const ROOTED: &str = "rooted";
+ const NESTED: &str = "nested";
+ /// The processor that each machine has (`cpu.rs`).
+ const LEVELS: &str = "levels";
++/// The device that tells a system that it went back in time or is a copy.
++const TELLS: &str = "generation";
++/// `Vm::uuid`.
++const UUID: &str = "uuid";
+ 
+ fn forget_file(file: &Path) -> anyhow::Result<()> {
+     match std::fs::remove_file(file) {
+@@ -733,7 +737,8 @@ fn needs_later(vm: &Vm) -> Vec<(&'static str, &'static str)> {
+     let rooted = vm.shape.is_some_and(|s| s.rooted) && vm.disks.iter().any(|d| matches!(d.seat, Some(crate::model::Seat::Fixed(_))));
+     let bare = all().any(|s| s.nested == Some(false));
+     let level = all().any(|s| s.processor() != cpu::NODE);
+-    [(level, (LEVELS, "the kind of processor of each machine")), (bare, (NESTED, "whether virtual machines can run inside a machine")), (rooted, (ROOTED, "the numbers that disks on the root bus say inside")), (limits, (LIMITS, "limits of disks and of network, nor guarantees")), (gives, (GIVES, "machines that give their free memory back"))].into_iter().filter(|n| n.0).map(|n| n.1).collect()
++    let tells = vm.shape.is_some_and(|s| s.tells);
++    [(vm.uuid.is_some(), (UUID, "the identity (UUID) by which its system knows the computer")), (tells, (TELLS, "how a machine is told that it was put back in time or copied")), (level, (LEVELS, "the kind of processor of each machine")), (bare, (NESTED, "whether virtual machines can run inside a machine")), (rooted, (ROOTED, "the numbers that disks on the root bus say inside")), (limits, (LIMITS, "limits of disks and of network, nor guarantees")), (gives, (GIVES, "machines that give their free memory back"))].into_iter().filter(|n| n.0).map(|n| n.1).collect()
+ }
+ 
+ fn needs_ports(vm: &Vm) -> bool {
+@@ -2085,10 +2090,12 @@ impl Manager {
+         let older = |what: &str| format!("Its Oxhive is older and does not know {what}: update it, or take that from the settings of the machine");
+         // Its memory arrives for a machine with that device, which that node would not make.
+         let runs = offer.live.is_some() && offer.vm.shape.is_some_and(|s| s.gives) && later.iter().any(|(what, _)| *what == GIVES);
++        let tells = offer.live.is_some() && later.iter().any(|(what, _)| *what == TELLS);
+         let alien = level && !knows_levels;
+-        later.retain(|(what, _)| (!runs || *what != GIVES) && (!alien || *what != LEVELS));
++        later.retain(|(what, _)| (!runs || *what != GIVES) && (!alien || *what != LEVELS) && (!tells || *what != TELLS));
+         let runs = [
+             runs.then_some("Its Oxhive is older and cannot go on with a running machine that gives its free memory back: update it first, or switch the machine off to move it"),
++            tells.then_some("Its Oxhive is older and does not have the device that tells this running machine that it was put back in time: update it first, or switch the machine off to move it"),
+             alien.then_some("Its Oxhive is older and does not know which processor this running machine has: update it first, or switch the machine off to move it"),
+         ].into_iter().flatten().map(String::from).collect::<Vec<_>>();
+         let lost = (!later.is_empty()).then(|| {
+@@ -2114,7 +2121,8 @@ impl Manager {
+ 
+     /// The machine leaves this node, and the one where it goes may have an earlier version.
+     fn keep_later(&self, vm: &Vm) -> anyhow::Result<()> {
+-        let (Some(file), later) = (self.later_file(vm), vm.later()) else { return Ok(()) };
++        let (Some(file), mut later) = (self.later_file(vm), vm.later()) else { return Ok(()) };
++        later.uuid = vm.uuid;
+         if later.is_empty() {
+             return forget_file(&file);
+         }
+@@ -2123,9 +2131,15 @@ impl Manager {
+     }
+ 
+     /// It comes back from a node that did not know that. What cannot be read is as if it was not there.
+-    fn recall_later(&self, vm: &mut Vm) -> bool {
++    /// One that `says_all` knows all of it but the identity of the computer, which came later.
++    fn recall_later(&self, vm: &mut Vm, says_all: bool) -> bool {
+         let later = self.later_file(vm).and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice::<crate::model::Later>(&b).ok());
+-        later.map(|l| vm.put_later(l)).is_some()
++        let Some(l) = later else { return false };
++        vm.uuid = vm.uuid.or(l.uuid);
++        if !says_all {
++            vm.put_later(l);
++        }
++        !says_all
+     }
+ 
+     pub(super) async fn ask_about_actions(&self, peer: &Peer, parcel: &actions::Parcel) -> anyhow::Result<actions::Answer> {
+@@ -3504,7 +3518,7 @@ impl Manager {
+             let answer = match q {
+                 #[cfg(test)]
+                 Ask::Knows if tests::is_old(&self.data) => Ok(json!([PORTS])),
+-                Ask::Knows => Ok(json!([PORTS, ACTIONS, FATE, REOPEN, HAND, LIMITS, GIVES, ROOTED, NESTED, LEVELS])),
++                Ask::Knows => Ok(json!([PORTS, ACTIONS, FATE, REOPEN, HAND, LIMITS, GIVES, ROOTED, NESTED, LEVELS, TELLS, UUID])),
+                 // As if it did not answer: "unknown" would mean that it is settled.
+                 Ask::Stream { ref id, .. } | Ask::Go { ref id } | Ask::Run { ref id } | Ask::Back { ref id } | Ask::Abort { ref id } | Ask::Forget { ref id } if self.is_lost(id) => {
+                     Err(anyhow::anyhow!("The record of that migration cannot be read on the other node: a person has to look at it there"))
+@@ -3676,8 +3690,9 @@ impl Manager {
+         #[cfg(test)]
+         if tests::is_old(&self.data) {
+             vm.take_later();
++            (vm.uuid, vm.generation) = (None, None);
+         }
+-        let recalled = !offer.says_all && self.recall_later(&mut vm);
++        let recalled = self.recall_later(&mut vm, offer.says_all);
+         let live = offer.live.clone();
+         let m = Move::new(Record {
+             id: id.clone(), node: peer.fingerprint.clone(), stage: Arriving, vm: vm.clone(),
+@@ -3861,7 +3876,9 @@ impl Manager {
+             #[cfg(test)]
+             if tests::is_old(&self.data) {
+                 vm.take_later();
++                (vm.uuid, vm.generation) = (None, None);
+             }
++            vm.uuid = vm.uuid.or(r.vm.uuid);
+             if r.recalled {
+                 vm.put_later(r.vm.later());
+             }
+diff --git a/crates/oxhive-vm/src/manager/migrate/tests.rs b/crates/oxhive-vm/src/manager/migrate/tests.rs
+index f71f18d2..73c5e8f5 100644
+--- a/crates/oxhive-vm/src/manager/migrate/tests.rs
++++ b/crates/oxhive-vm/src/manager/migrate/tests.rs
+@@ -1759,12 +1759,14 @@ fn what_an_older_node_does_not_know_is_lost_only_there_and_only_if_it_is_accepte
+     let settings = |s: &Side| s.m().entry(VM).unwrap().vm().settings;
+     let later = crate::resources::Resources { cpu_limit: Some(150), network_limit: Some(100), memory_guaranteed: Some(16), ..Default::default() };
+     let known = crate::resources::Resources { cpu_limit: Some(150), ..Default::default() };
++    let uuid = |s: &Side| s.m().entry(VM).unwrap().vm().uuid;
++    let had = uuid(&lab.a);
+     let new = crate::model::Settings { resources: Some(crate::resources::Resources { cpu_limit: None, ..later }), system: Default::default(), give_back: Some(cfg!(target_os = "linux")), ..settings(&lab.a) };
+     lab.a.run(lab.a.m().update(VM, new.clone(), false)).unwrap();
+     let check = |side: &Side, to: &str| side.run(side.m().check_migration(VM, to, None, Some(Disks::Copy))).unwrap();
+     let v = check(&lab.a, &lab.b_print());
+     let loses = v["loses"].as_str().unwrap_or_else(|| panic!("{v}"));
+-    assert!(v["reasons"] == json!([]) && loses.contains("limits of disks and of network, nor guarantees") && loses.contains("when it comes back"), "{v}");
++    assert!(v["reasons"] == json!([]) && loses.contains("limits of disks and of network, nor guarantees") && loses.contains("when it comes back") && loses.contains("identity (UUID)"), "{v}");
+     assert_eq!(loses.contains("free memory back"), cfg!(target_os = "linux"), "{v}");
+     let err = lab.a.run(lab.a.m().migrate(VM, lab.fast_trip())).unwrap_err().message;
+     assert!(err.contains("only moves if that is accepted"), "{err}");
+@@ -1776,7 +1778,8 @@ fn what_an_older_node_does_not_know_is_lost_only_there_and_only_if_it_is_accepte
+     }
+     let (state, text) = lab.result(lab.launch(Trip { lose: true, ..lab.fast_trip() }));
+     assert!(state == State::Ok && text.contains("runs without") && std::ptr::eq(lab.settled(), &lab.b), "{text}");
+-    assert!(settings(&lab.b).resources.is_none() && !settings(&lab.b).gives_back());
++    assert!(settings(&lab.b).resources.is_none() && !settings(&lab.b).gives_back() && had.is_some());
++    assert_eq!(uuid(&lab.b), None);
+     // Somebody gives it there what that version knows.
+     lab.b.run(lab.b.m().update(VM, crate::model::Settings { resources: Some(known), ..settings(&lab.b) }, false)).unwrap();
+     let (address, node) = (Some(format!("127.0.0.1:{}", lab.a.port)), lab.a.m().nodes.fingerprint.clone());
+@@ -1786,9 +1789,54 @@ fn what_an_older_node_does_not_know_is_lost_only_there_and_only_if_it_is_accepte
+     lab.b.run(lab.b.m().migrate(VM, Trip { node, ..lab.fast_trip() })).unwrap();
+     assert_eq!(settings(&lab.a).resources, Some(later), "it has everything again, and what was changed there");
+     assert_eq!(settings(&lab.a).gives_back(), new.gives_back());
++    assert_eq!(uuid(&lab.a), had, "and it is the same computer");
+     OLD.lock().unwrap().retain(|d| *d != lab.b.data);
+ }
+ 
++/// It only goes on somewhere else, so its system is told nothing. And it is never sent to who would make it without the device.
++#[test]
++fn a_machine_that_moves_is_not_told_that_it_went_back() {
++    let lab = Lab::new();
++    let shape = |s: &Side, tells: bool| {
++        let e = s.m().entry(VM).unwrap();
++        let mut vm = e.vm();
++        (vm.shape.as_mut().unwrap().tells, vm.generation) = (tells, None);
++        s.m().save(&e, vm).unwrap();
++    };
++    let told = |s: &Side| s.run(async { s.m().entry(VM).unwrap().qmp("query-vm-generation-id", None).await.ok().map(|v| v["guid"].clone()) });
++    let (address, node) = (Some(format!("127.0.0.1:{}", lab.a.port)), lab.a.m().nodes.fingerprint.clone());
++    lab.b.m().nodes.pair(Peer { name: "a".into(), fingerprint: node.clone(), address }).unwrap();
++    shape(&lab.a, true);
++    lab.start();
++    let had = told(&lab.a);
++    assert!(had.is_some());
++    let written = |s: &Side| s.m().entry(VM).unwrap().vm().generation.map(|g| json!(g));
++    assert_eq!(written(&lab.a), had);
++    OLD.lock().unwrap().push(lab.b.data.clone());
++    let why = reasons(&lab.a, &lab.b_print());
++    assert!(why.contains("tells this running machine that it was put back in time: update it first, or switch the machine off"), "{why}");
++    assert!(lab.a.run(lab.a.m().migrate(VM, lab.fast_trip())).is_err() && lab.a.qemu().is_some());
++    OLD.lock().unwrap().retain(|d| *d != lab.b.data);
++    let n = lab.a.number();
++    let (state, text) = lab.result(lab.launch(lab.fast_trip()));
++    assert!(state == State::Ok && std::ptr::eq(lab.settled(), &lab.b), "{text}");
++    until("it goes on", || lab.b.number() > n);
++    assert_eq!((told(&lab.b), written(&lab.b)), (had.clone(), had.clone()));
++    // Switched off, and started there.
++    lab.b.run(lab.b.m().stop(VM)).unwrap();
++    lab.b.run(lab.b.m().migrate(VM, Trip { node, ..lab.fast_trip() })).unwrap();
++    lab.start();
++    assert_eq!(told(&lab.a), had);
++    // One that runs from before it goes on without it, wherever it goes.
++    lab.a.run(lab.a.m().stop(VM)).unwrap();
++    shape(&lab.a, false);
++    lab.start();
++    assert_eq!(told(&lab.a), None, "the other node has not said that it could receive it");
++    let (state, text) = lab.result(lab.launch(lab.fast_trip()));
++    assert!(state == State::Ok && std::ptr::eq(lab.settled(), &lab.b), "{text}");
++    assert_eq!(told(&lab.b), None);
++}
++
+ #[test]
+ fn can_be_cancelled_and_gives_up_if_it_does_not_converge() {
+     let lab = Lab::new();
+diff --git a/crates/oxhive-vm/src/manager/origin.rs b/crates/oxhive-vm/src/manager/origin.rs
+index 7ba57666..e4f5a2bc 100644
+--- a/crates/oxhive-vm/src/manager/origin.rs
++++ b/crates/oxhive-vm/src/manager/origin.rs
+@@ -115,6 +115,8 @@ pub(super) struct Detail {
+     /// Of `systems`, if it says there one of them.
+     #[serde(skip_serializing_if = "Option::is_none")]
+     os: Option<String>,
++    #[serde(skip)]
++    uuid: Option<crate::generation::Guid>,
+     disks: Vec<Disk>,
+     cards: Vec<(u32, Card)>,
+     /// What does not come.
+@@ -602,6 +604,7 @@ fn facts(f: &Found, d: &Detail, name: Option<&String>) -> Facts {
+         bus: if d.disks.iter().all(|d| d.bus == Bus::Virtio) { Bus::Virtio } else { Bus::Sata },
+         card: d.card(),
+         os: d.os.clone(),
++        uuid: d.uuid,
+         sizes: d.disks.iter().map(|d| d.size).collect(),
+     }
+ }
+diff --git a/crates/oxhive-vm/src/manager/origin/proxmox.rs b/crates/oxhive-vm/src/manager/origin/proxmox.rs
+index 8d381c80..df5517e2 100644
+--- a/crates/oxhive-vm/src/manager/origin/proxmox.rs
++++ b/crates/oxhive-vm/src/manager/origin/proxmox.rs
+@@ -5,6 +5,7 @@
+ 
+ use super::door::Door;
+ use super::{Card, Detail, Disk, Found, size, tidy, url_part};
++use crate::generation::Guid;
+ use crate::model::Bus;
+ use anyhow::{Context, Result, bail, ensure};
+ use axum::http::{Method, StatusCode, header};
+@@ -142,6 +143,7 @@ pub(super) fn detail(v: &Value) -> Result<Detail> {
+         memory_mib: number("memory", 512),
+         uefi: v["bios"] == "ovmf",
+         windows: v["ostype"].as_str().is_some_and(|o| o.starts_with('w')),
++        uuid: text(v, "smbios1").and_then(|t| option(&parts(&t).1, "uuid").and_then(Guid::told)),
+         os: v["ostype"].as_str().and_then(crate::systems::called).map(|r| r.id.clone()),
+         ..Default::default()
+     };
+@@ -213,9 +215,10 @@ mod tests {
+             "scsi0": "local-lvm:vm-100-disk-0,iothread=1,size=32G", "scsi1": "nfs:100/vm-100-disk-1.qcow2,size=528K", "ide2": "local:iso/a.iso,media=cdrom,size=4M",
+             "efidisk0": "local-lvm:vm-100-disk-2,efitype=4m,pre-enrolled-keys=1,size=4M", "tpmstate0": "local-lvm:vm-100-disk-3,size=4M,version=v2.0",
+             "net1": "e1000=BC:24:11:00:00:02,bridge=vmbr1", "net0": "virtio=BC:24:11:00:00:01,bridge=vmbr0,firewall=1", "hostpci0": "0000:01:00.0", "unused0": "local-lvm:vm-100-disk-9", "parent": "before",
+-            "scsihw": "virtio-scsi-single", "scsi": "no", "scsi9999": "no", "virtiox": "no",
++            "scsihw": "virtio-scsi-single", "smbios1": "uuid=9AE9F2A1-5f60-4d0c-8b0e-2f7d0c3b1a55,manufacturer=Zm9v,base64=1", "scsi": "no", "scsi9999": "no", "virtiox": "no",
+         })).unwrap();
+         assert_eq!((d.cores, d.memory_mib, d.uefi, d.secure_boot, d.tpm, d.windows), (4, 4096, true, true, true, true));
++        assert_eq!(d.uuid.unwrap().to_string(), "9ae9f2a1-5f60-4d0c-8b0e-2f7d0c3b1a55");
+         assert_eq!(d.disks.iter().map(|d| (d.name.as_str(), d.size)).collect::<Vec<_>>(), [("scsi1", Some(528 << 10)), ("scsi0", Some(32 << 30))]);
+         assert_eq!(d.cards.iter().map(|c| c.1.network.as_deref().unwrap()).collect::<Vec<_>>(), ["vmbr0", "vmbr1"]);
+         assert_eq!((d.card(), d.cards[1].1.model.as_deref()), (None, Some("e1000")), "by the first one");
+diff --git a/crates/oxhive-vm/src/manager/origin/vma.rs b/crates/oxhive-vm/src/manager/origin/vma.rs
+index 60176aa3..0231ff6f 100644
+--- a/crates/oxhive-vm/src/manager/origin/vma.rs
++++ b/crates/oxhive-vm/src/manager/origin/vma.rs
+@@ -112,6 +112,7 @@ fn understand(head: &Head) -> anyhow::Result<(Kept, Vec<Use>)> {
+         bus: if d.disks.iter().all(|d| d.bus == Bus::Virtio) { Bus::Virtio } else { Bus::Sata },
+         card: d.card(),
+         os: d.os.clone(),
++        uuid: d.uuid,
+         sizes,
+     };
+     Ok((Kept { facts, left: d.left, changes, checked: false }, uses))
+diff --git a/crates/oxhive-vm/src/manager/origin/vsphere.rs b/crates/oxhive-vm/src/manager/origin/vsphere.rs
+index e3b1435e..2ea41505 100644
+--- a/crates/oxhive-vm/src/manager/origin/vsphere.rs
++++ b/crates/oxhive-vm/src/manager/origin/vsphere.rs
+@@ -6,6 +6,7 @@ use super::door::{Door, Line, Trust, parse_address};
+ use super::far::{FarDisk, No, There, piece};
+ use super::{Card, Detail, Disk, Found, enough, tidy, url_part};
+ use crate::manager::backup::Busy;
++use crate::generation::Guid;
+ use crate::model::Bus;
+ use anyhow::{Context, Result, anyhow, bail, ensure};
+ use axum::http::{Method, StatusCode, header};
+@@ -28,9 +29,9 @@ const STEP: u64 = 64 << 20;
+ /// How long a small file may take.
+ const PIECE: Duration = Duration::from_secs(30);
+ 
+-const WANTED: [&str; 11] = [
++const WANTED: [&str; 12] = [
+     "name", "runtime.powerState", "runtime.connectionState", "config.template", "config.guestId", "config.firmware",
+-    "config.hardware.numCPU", "config.hardware.memoryMB", "config.hardware.device", "snapshot", "summary.storage.committed",
++    "config.hardware.numCPU", "config.hardware.memoryMB", "config.hardware.device", "snapshot", "summary.storage.committed", "config.uuid",
+ ];
+ /// Since 6.5. One property that a version does not know, and it answers none of them.
+ const SINCE_65: [&str; 2] = ["config.bootOptions.efiSecureBootEnabled", "config.keyId"];
+@@ -589,6 +590,7 @@ fn machine(o: Node) -> Option<(Found, Detail)> {
+         secure_boot: text("config.bootOptions.efiSecureBootEnabled").as_deref() == Some("true"),
+         windows: text("config.guestId").is_some_and(|g| g.to_ascii_lowercase().starts_with("win")),
+         used: text("summary.storage.committed").and_then(|t| t.parse().ok()),
++        uuid: text("config.uuid").and_then(|t| Guid::told(&t)).map(Guid::swapped),
+         os: text("config.guestId").as_deref().and_then(crate::systems::called).map(|r| r.id.clone()),
+         ..Default::default()
+     };
+@@ -707,7 +709,7 @@ mod tests {
+         let one = r#"<e xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><returnval><token>1</token><objects><obj type="VirtualMachine">vm-1</obj>
+             <propSet><name>name</name><val>web &lt;1&gt;</val></propSet><propSet><name>runtime.powerState</name><val>STATE</val></propSet>
+             <propSet><name>config.hardware.numCPU</name><val>2</val></propSet><propSet><name>config.hardware.memoryMB</name><val>2048</val></propSet>
+-            <propSet><name>config.firmware</name><val>efi</val></propSet><propSet><name>config.guestId</name><val>windows9_64Guest</val></propSet>
++            <propSet><name>config.firmware</name><val>efi</val></propSet><propSet><name>config.uuid</name><val>564d1234-5678-9abc-def0-112233445566</val></propSet><propSet><name>config.guestId</name><val>windows9_64Guest</val></propSet>
+             <propSet><name>config.hardware.device</name><val xsi:type="ArrayOfVirtualDevice">
+               <VirtualDevice xsi:type="VirtualDisk"><deviceInfo><label>Hard disk 2</label></deviceInfo><backing xsi:type="BACKING"><fileName>[ds] a/a_1.vmdk</fileName></backing><controllerKey>1000</controllerKey><unitNumber>1</unitNumber><capacityInKB>1024</capacityInKB></VirtualDevice>
+               <VirtualDevice xsi:type="VirtualDisk"><deviceInfo><label>Hard disk 1</label></deviceInfo><controllerKey>1000</controllerKey><unitNumber>0</unitNumber><capacityInKB>1</capacityInKB><capacityInBytes>4096</capacityInBytes></VirtualDevice>
+@@ -722,6 +724,7 @@ mod tests {
+         assert_eq!((f.key.as_str(), f.name.as_str(), f.running), ("vm-1", "web <1>", false));
+         assert_eq!((d.cores, d.memory_mib, d.uefi, d.tpm, d.windows, d.fetch), (2, 2048, true, true, true, true));
+         assert_eq!(d.os.as_deref(), Some("windows-10"));
++        assert_eq!(d.uuid.unwrap().to_string(), "34124d56-7856-bc9a-def0-112233445566", "the same bytes inside");
+         assert_eq!(d.card(), Some(crate::model::CardModel::Vmxnet3), "its driver came with the tools of there, and Windows has none for VirtIO");
+         assert_eq!(d.disks.iter().map(|d| (d.name.as_str(), d.size)).collect::<Vec<_>>(), [("Hard disk 1", Some(4096)), ("Hard disk 2", Some(1 << 20))]);
+         let (_, d) = read("poweredOn", "VirtualDiskFlatVer2BackingInfo");
+@@ -758,7 +761,7 @@ mod tests {
+ 
+     #[test]
+     fn each_version_is_asked_only_what_it_knows() {
+-        for (version, speech, many) in [("6.7", Speech::V67, 13), ("6.7.3", Speech::V67, 13), ("7.0.0.0", Speech::V67, 13), ("8.0.3.0", Speech::V67, 13), ("10.0", Speech::V67, 13), ("6.5", Speech::V65, 13), ("6.0", Speech::V60, 11), ("5.5", Speech::V60, 11), ("", Speech::V60, 11)] {
++        for (version, speech, many) in [("6.7", Speech::V67, 14), ("6.7.3", Speech::V67, 14), ("7.0.0.0", Speech::V67, 14), ("8.0.3.0", Speech::V67, 14), ("10.0", Speech::V67, 14), ("6.5", Speech::V65, 14), ("6.0", Speech::V60, 12), ("5.5", Speech::V60, 12), ("", Speech::V60, 12)] {
+             assert_eq!((Speech::of(version), speech.wanted().count()), (speech, many), "{version}");
+         }
+         let said = "<e><faultstring></faultstring><detail><InvalidPropertyFault><name>config.keyId</name></InvalidPropertyFault></detail></e>";
+diff --git a/crates/oxhive-vm/src/manager/put_back.rs b/crates/oxhive-vm/src/manager/put_back.rs
+index e1641254..b8989448 100644
+--- a/crates/oxhive-vm/src/manager/put_back.rs
++++ b/crates/oxhive-vm/src/manager/put_back.rs
+@@ -369,6 +369,8 @@ impl Manager {
+ 
+     #[allow(clippy::too_many_arguments)]
+     fn exchange(&self, e: &Entry, from: &Path, aside: &str, files: Vec<String>, before: Vm, after: Vm, about: Option<Restored>) -> Result<()> {
++        // Some or all of its disks are of another time, forwards or backwards.
++        let after = Vm { generation: None, uuid: before.uuid, ..after };
+         let (dir, vms) = (self.vm_dir(before.id), self.data.join("vms"));
+         let from = from.strip_prefix(&vms)?.to_string_lossy().replace('\\', "/");
+         // What is left of one that was cut before it was written down.
+diff --git a/crates/oxhive-vm/src/manager/shared.rs b/crates/oxhive-vm/src/manager/shared.rs
+index d3a6fe90..0102440c 100644
+--- a/crates/oxhive-vm/src/manager/shared.rs
++++ b/crates/oxhive-vm/src/manager/shared.rs
+@@ -27,9 +27,11 @@ const REST: Duration = Duration::from_secs(60);
+ const MAX_NETWORKS: usize = 64;
+ /// What this version can do that others may not. Nothing that another node does not understand may
+ /// be turned on in a network that it is in.
+-const UNDERSTANDS: [&str; 5] = [crate::shared::IPV6, crate::shared::NAMES, EXITS, "newer-networks", RETURNS];
++const UNDERSTANDS: [&str; 6] = [crate::shared::IPV6, crate::shared::NAMES, EXITS, "newer-networks", RETURNS, TELLS];
+ /// It can receive while it runs a machine that gives its free memory back.
+ const RETURNS: &str = "memory-returns";
++/// The same of one that is told when it went back in time.
++const TELLS: &str = "generation";
+ 
+ #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+ struct State {
+@@ -785,8 +787,17 @@ impl Manager {
+     /// The paired nodes that could not receive, while it runs, a machine that gives its free memory back: those with
+     /// an earlier version, and those that have never said which one they have.
+     pub(super) fn without_returns(&self) -> Vec<String> {
++        self.without(RETURNS)
++    }
++
++    /// The same of one with the device that tells its system that it went back in time.
++    pub(super) fn all_tell(&self) -> bool {
++        self.without(TELLS).is_empty()
++    }
++
++    fn without(&self, what: &str) -> Vec<String> {
+         let s = self.shared.state();
+-        let knows = |p: &Peer| s.heard.get(&p.fingerprint).is_some_and(|h| h.understands.contains(RETURNS));
++        let knows = |p: &Peer| s.heard.get(&p.fingerprint).is_some_and(|h| h.understands.contains(what));
+         self.nodes.peers().into_iter().filter(|p| !knows(p)).map(|p| p.name).collect()
+     }
+ 
+@@ -1233,7 +1244,7 @@ mod tests {
+ 
+         // An older node reads what this one says: a field more in the greeting, and none in the rest.
+         let ours = json!(s.hello(ME, OTHER));
+-        assert_eq!(ours["understands"], json!(["ipv6", "memory-returns", "names", "newer-networks", "rules for what leaves"]));
++        assert_eq!(ours["understands"], json!(["generation", "ipv6", "memory-returns", "names", "newer-networks", "rules for what leaves"]));
+         let known: Vec<_> = ours["networks"][0]["definition"].as_object().unwrap().keys().cloned().collect();
+         let today: Vec<_> = json!(definition(1)).as_object().unwrap().keys().cloned().collect();
+         assert_eq!(known, today);
+diff --git a/crates/oxhive-vm/src/manager/template.rs b/crates/oxhive-vm/src/manager/template.rs
+index c383af86..78097a30 100644
+--- a/crates/oxhive-vm/src/manager/template.rs
++++ b/crates/oxhive-vm/src/manager/template.rs
+@@ -322,6 +322,10 @@ impl Manager {
+         }
+     }
+ 
++    pub(super) fn has_uuid(&self, uuid: Guid) -> bool {
++        self.entries().iter().any(|e| e.vm().uuid == Some(uuid))
++    }
++
+     /// Turns what was built into a machine, in a single step.
+     pub(super) async fn adopt_new(self: &Arc<Self>, dir: Building, mut vm: Vm, id: Option<u32>) -> Result<u32> {
+         door::whole_machine(&mut vm)?;
+@@ -331,7 +335,12 @@ impl Manager {
+         });
+         let _guard = self.create.lock().await;
+         let id = self.pick_new_id(id)?;
+-        let mut vm = Vm { id, identity: None, address_of: None, template: false, next: None, devices: vec![], detached: vec![], ..vm };
++        // One that comes from another platform brings its own, unless it is already here.
++        let uuid = Some(match vm.uuid.filter(|u| !self.has_uuid(*u)) {
++            Some(its) => its,
++            None => Guid::new()?,
++        });
++        let mut vm = Vm { id, identity: None, address_of: None, template: false, next: None, devices: vec![], detached: vec![], generation: None, uuid, ..vm };
+         self.new_macs(&mut vm);
+         let _held = self.hold_disks(&vm)?;
+         write_atomic(&dir.0.join("config.json"), &serde_json::to_vec_pretty(&vm)?)?;
+@@ -442,7 +451,7 @@ impl Manager {
+         if !old.template && guest.is_none() && !copy_live::in_nat(&settings) {
+             copy_live::set_apart(&dir.0, &settings)?;
+         }
+-        Ok((self.adopt_new(dir, Vm { settings, guest, disks, ..old }, new.id).await?, dropped))
++        Ok((self.adopt_new(dir, Vm { settings, guest, disks, uuid: None, ..old }, new.id).await?, dropped))
+     }
+ 
+     pub fn cancel_clone(&self, id: u32) -> Result<()> {
+diff --git a/crates/oxhive-vm/src/manager/trial.rs b/crates/oxhive-vm/src/manager/trial.rs
+index a8a0d14f..e55b0a05 100644
+--- a/crates/oxhive-vm/src/manager/trial.rs
++++ b/crates/oxhive-vm/src/manager/trial.rs
+@@ -461,7 +461,8 @@ impl Manager {
+         vm.settings.cores = vm.settings.cores.min(MAX_CORES);
+         vm.settings.validate().map_err(|e| anyhow::anyhow!(e.message))?;
+         let rooted = vm.shape.is_some_and(|s| s.rooted);
+-        vm.shape = (!vm.settings.arch().is_arm()).then(|| Shape { rooted, ..Shape::new(vm.ports()) });
++        vm.shape = (!vm.settings.arch().is_arm()).then(|| Shape { rooted, tells: crate::generation::is_heard(&vm.settings), ..Shape::new(vm.ports()) });
++        vm.generation = Some(Guid::new()?);
+         vm.detached.clear();
+ 
+         // Declared before the machine, so that it is deleted after closing it. If we die, the
+diff --git a/crates/oxhive-vm/src/manager/unread.rs b/crates/oxhive-vm/src/manager/unread.rs
+index e980b4a1..839f64fd 100644
+--- a/crates/oxhive-vm/src/manager/unread.rs
++++ b/crates/oxhive-vm/src/manager/unread.rs
+@@ -155,6 +155,8 @@ pub(super) fn guess(id: u32, dir: &Path, v: Option<&Value>) -> (Vm, bool) {
+         isolated: v["isolated"].as_array().map(|l| l.iter().filter_map(known::<Card>).collect()),
+         devices,
+         clock: known(&v["clock"]),
++        generation: known(&v["generation"]),
++        uuid: known(&v["uuid"]),
+     };
+     if !sure {
+         // Those that are in its folder, at least.
+@@ -412,7 +414,7 @@ impl Manager {
+         let knows = |what: &str| words.iter().any(|w| w == what);
+         self.entries().iter().filter_map(|e| Some((e, e.runtime()?))).filter_map(|(e, rt)| {
+             let vm = e.vm();
+-            (!knows("give_back") && vm.shape.is_some_and(|s| s.gives) || !knows("processor") && rt.level.is_some()).then(|| json!({ "id": vm.id, "name": vm.settings.name }))
++            (!knows("give_back") && vm.shape.is_some_and(|s| s.gives) || !knows("processor") && rt.level.is_some() || !knows(GENERATION) && vm.shape.is_some_and(|s| s.tells)).then(|| json!({ "id": vm.id, "name": vm.settings.name }))
+         }).collect()
+     }
+ }
+@@ -433,6 +435,8 @@ const EXITS: &str = "network-exits";
+ const SUSPENDED: &str = "suspended";
+ /// That a machine may be on the disks of another, or without its networks because it still passes for it.
+ const COPIED: &str = "copied";
++/// That a machine may have the device that tells its system that it went back in time.
++const GENERATION: &str = "generation";
+ 
+ /// The fields of the configuration of a machine that a version refuses if it does not know them, as
+ /// `networks.mode` or `networks.mode=user`.
+@@ -475,7 +479,7 @@ pub fn understood() -> BTreeSet<String> {
+         e.split_once("expected").map(|(_, l)| l.split('`').skip(1).step_by(2).map(String::from).collect()).unwrap_or_default()
+     }
+     let strange = || json!({ "?": 0 });
+-    let mut all: BTreeSet<String> = expected::<Settings>(strange()).into_iter().chain([SUSPENDED, EXITS, SERVICES, COPIED].map(String::from)).collect();
++    let mut all: BTreeSet<String> = expected::<Settings>(strange()).into_iter().chain([SUSPENDED, EXITS, SERVICES, COPIED, GENERATION].map(String::from)).collect();
+     all.extend(crate::access::CATALOGUE.iter().map(|a| format!("permission={}", a.permission.word())));
+     let mut add = |path: &str, sign: char, words: Vec<String>| all.extend(words.into_iter().map(|w| format!("{path}{sign}{w}")));
+     add("autostart", '.', expected::<crate::model::Autostart>(strange()));
+diff --git a/crates/oxhive-vm/src/manager/went_back.rs b/crates/oxhive-vm/src/manager/went_back.rs
+new file mode 100644
+index 00000000..58641b3b
+--- /dev/null
++++ b/crates/oxhive-vm/src/manager/went_back.rs
+@@ -0,0 +1,244 @@
++//! When the system of a machine is told that it was put back in time or is a copy, and when not, in every way that there is.
++//! It is asked of QEMU, and looked for in the memory of the guest, which is where its system reads it.
++
++use super::backup::tests::Lab;
++use super::*;
++use crate::nodes::Peer;
++use std::collections::HashSet;
++
++async fn asked(m: &Manager, id: u32) -> Option<Value> {
++    m.entry(id).unwrap().qmp("query-vm-generation-id", None).await.ok().map(|v| v["guid"].clone())
++}
++
++/// Written over the picture of its screen, the only file besides its disks that its QEMU may write.
++async fn has_inside(m: &Manager, id: u32, g: Guid) -> bool {
++    let (e, file) = (m.entry(id).unwrap(), reach::screen(&m.vm_dir(id)));
++    e.qmp("pmemsave", Some(json!({ "val": 0, "size": e.vm().settings.memory_mib << 20, "filename": file.to_string_lossy() }))).await.unwrap();
++    let all = std::fs::read(&file).unwrap();
++    all.as_chunks::<8>().0.windows(2).any(|w| w.concat() == g.inside())
++}
++
++/// What it is told, once its firmware has put it where its system looks.
++async fn told(m: &Manager, id: u32) -> Guid {
++    let g = m.entry(id).unwrap().vm().generation.expect("it has one");
++    assert_eq!(asked(m, id).await, Some(json!(g)));
++    let begun = Instant::now();
++    while !has_inside(m, id, g).await {
++        assert!(begun.elapsed() < Duration::from_secs(60), "{g} is not in its memory");
++        tokio::time::sleep(Duration::from_millis(200)).await;
++    }
++    g
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn it_is_the_same_while_a_machine_goes_on_and_another_when_it_goes_back() {
++    let lab = Lab::new().await;
++    let m = &lab.0;
++    let again = async || { m.stop(100).await.unwrap(); m.start(100).await.unwrap(); };
++    m.start(100).await.unwrap();
++    let first = told(m, 100).await;
++    again().await;
++    assert_eq!(told(m, 100).await, first, "a start");
++    m.command(100, "system_reset").await.unwrap();
++    assert_eq!(told(m, 100).await, first, "a restart");
++    m.suspend(100).await.unwrap();
++    m.start(100).await.unwrap();
++    assert_eq!(told(m, 100).await, first, "it was suspended");
++    let settings = m.entry(100).unwrap().vm().settings;
++    m.update(100, Settings { name: "other".into(), memory_mib: 96, ..settings }, true).await.unwrap();
++    again().await;
++    assert_eq!((told(m, 100).await, m.entry(100).unwrap().vm().settings.memory_mib), (first, 96), "a change of its settings");
++    m.snapshot_create(100, "disks").await.unwrap();
++    m.snapshot_with_memory(100, "memory").await.unwrap();
++    assert_eq!(told(m, 100).await, first, "whoever has a snapshot taken goes on");
++
++    let mut all = HashSet::from([first.to_string()]);
++    let mut is_new = |g: Guid, what: &str| assert!(all.insert(g.to_string()), "{what}: {g} is of before");
++    for times in ["back to its memory", "and again to the same one"] {
++        m.snapshot_return(100, "memory").await.unwrap();
++        is_new(told(m, 100).await, times);
++        assert!(!has_inside(m, 100, first).await, "nothing is left inside of the one that it had");
++    }
++    let now = told(m, 100).await;
++    m.command(100, "system_reset").await.unwrap();
++    assert_eq!(told(m, 100).await, now, "its firmware gives the same one after a restart");
++    m.stop(100).await.unwrap();
++    m.snapshot_return(100, "memory").await.unwrap();
++    is_new(told(m, 100).await, "from off, back to its memory");
++    m.stop(100).await.unwrap();
++    m.snapshot_rollback(100, "disks").await.unwrap();
++    m.start(100).await.unwrap();
++    let last = told(m, 100).await;
++    is_new(last, "back to its disks");
++    m.stop(100).await.unwrap();
++    m.disconnect().await;
++    let second = Lab::open(&lab.1);
++    second.start(100).await.unwrap();
++    assert_eq!(told(&second, 100).await, last, "another server on the same folder");
++    second.stop(100).await.unwrap();
++}
++
++/// What its firmware tells of the computer.
++async fn computer(m: &Manager, id: u32) -> Value {
++    m.entry(id).unwrap().qmp("query-uuid", None).await.unwrap()["UUID"].clone()
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn a_machine_is_the_same_computer_all_its_life() {
++    let lab = Lab::new().await;
++    let m = &lab.0;
++    let written = |id: u32| m.entry(id).unwrap().vm().uuid;
++    let first = written(100).unwrap();
++    let again = async || { m.stop(100).await.unwrap(); m.start(100).await.unwrap(); };
++    m.start(100).await.unwrap();
++    m.snapshot_with_memory(100, "memory").await.unwrap();
++    again().await;
++    m.snapshot_return(100, "memory").await.unwrap();
++    assert_eq!(computer(m, 100).await, json!(first));
++    m.stop(100).await.unwrap();
++    m.backup(100, true).await.unwrap();
++    let backup = lab.newest().await["id"].as_str().unwrap().to_string();
++    m.put_back(backup.clone(), vec![], false).await.unwrap();
++    assert_eq!(written(100), Some(first));
++    m.keep_restored(100).await.unwrap();
++    // Beside it, another one. When it is not there any more, the same one is back.
++    let other = m.restore_backup(backup.clone(), None, false, vec![]).await.unwrap();
++    let copy = m.clone_vm(100, serde_json::from_value(json!({ "name": "copy" })).unwrap()).await.unwrap();
++    let all: HashSet<_> = [100, other, copy].iter().map(|id| written(*id).unwrap().to_string()).collect();
++    assert_eq!(all.len(), 3);
++    m.start(copy).await.unwrap();
++    assert_eq!(computer(m, copy).await, json!(written(copy)));
++    m.stop(copy).await.unwrap();
++    m.delete(100).await.unwrap();
++    assert_eq!(m.restore_backup(backup.clone(), Some(150), false, vec![]).await.unwrap(), 150);
++    assert_ne!(written(150), Some(first), "under another number it is another machine");
++    assert_eq!(m.restore_backup(backup, None, false, vec![]).await.unwrap(), 100);
++    assert_eq!(written(100), Some(first));
++
++    // One from before goes on as it was, with zeros, and its copies are new machines.
++    let e = m.entry(100).unwrap();
++    m.save(&e, Vm { uuid: None, ..e.vm() }).unwrap();
++    m.start(100).await.unwrap();
++    assert_eq!(computer(m, 100).await, json!("00000000-0000-0000-0000-000000000000"));
++    again().await;
++    m.stop(100).await.unwrap();
++    m.backup(100, true).await.unwrap();
++    let backup = lab.newest().await["id"].as_str().unwrap().to_string();
++    m.put_back(backup, vec![], false).await.unwrap();
++    assert_eq!(written(100), None);
++    let copy = m.clone_vm(100, serde_json::from_value(json!({ "name": "later" })).unwrap()).await.unwrap();
++    assert!(written(copy).is_some());
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn a_copy_and_whatever_comes_from_a_backup_have_another() {
++    let lab = Lab::new().await;
++    let m = &lab.0;
++    fn new<T: serde::de::DeserializeOwned>(v: Value) -> T {
++        serde_json::from_value(v).unwrap()
++    }
++    let mut all = HashSet::new();
++    let mut is_new = |g: Guid, what: &str| assert!(all.insert(g.to_string()), "{what}: {g} is of before");
++    m.start(100).await.unwrap();
++    let first = told(m, 100).await;
++    is_new(first, "the first one");
++    #[cfg(target_os = "linux")]
++    {
++        let made = m.copy_running(100, new(json!({ "name": "live", "count": 2, "start": true })), false).await.unwrap().0;
++        for id in made {
++            is_new(told(m, id).await, "a copy of one that runs");
++            m.stop(id).await.unwrap();
++        }
++        assert_eq!(told(m, 100).await, first, "its original goes on");
++    }
++    m.stop(100).await.unwrap();
++    m.clone_vm(100, new(json!({ "id": 201, "name": "whole" }))).await.unwrap();
++    m.start(201).await.unwrap();
++    is_new(told(m, 201).await, "a copy");
++    m.stop(201).await.unwrap();
++    m.set_template(201, true).await.unwrap();
++    for (id, linked) in [(202, false), (203, true)] {
++        m.clone_vm(201, new(json!({ "id": id, "name": format!("from-{id}"), "linked": linked }))).await.unwrap();
++        m.start(id).await.unwrap();
++        is_new(told(m, id).await, "one from a template");
++        m.stop(id).await.unwrap();
++    }
++    m.backup(100, true).await.unwrap();
++    let backup = lab.newest().await["id"].as_str().unwrap().to_string();
++    let restored = m.restore_backup(backup.clone(), None, false, vec![]).await.unwrap();
++    m.start(restored).await.unwrap();
++    is_new(told(m, restored).await, "a backup restored as another");
++    m.stop(restored).await.unwrap();
++    m.start(100).await.unwrap();
++    assert_eq!(told(m, 100).await, first, "nothing of that is of the original");
++    m.stop(100).await.unwrap();
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn a_restore_over_the_machine_and_regretting_it_are_told_both() {
++    let lab = Lab::new().await;
++    let m = &lab.0;
++    m.start(100).await.unwrap();
++    let mut all = HashSet::from([told(m, 100).await.to_string()]);
++    let mut is_new = |g: Guid, what: &str| assert!(all.insert(g.to_string()), "{what}: {g} is of before");
++    m.stop(100).await.unwrap();
++    m.backup(100, true).await.unwrap();
++    let backup = lab.newest().await["id"].as_str().unwrap().to_string();
++    // All of it, one disk, and started while its disks still arrive.
++    for (disks, start) in [(vec![], false), (vec![1], false), (vec![], true)] {
++        m.put_back(backup.clone(), disks.clone(), start).await.unwrap();
++        if !start {
++            m.start(100).await.unwrap();
++        }
++        is_new(told(m, 100).await, &format!("restored: {disks:?} {start}"));
++        m.stop(100).await.unwrap();
++        m.go_back(100).await.unwrap();
++        m.start(100).await.unwrap();
++        is_new(told(m, 100).await, "what it had before");
++        m.stop(100).await.unwrap();
++    }
++}
++
++/// A memory only fits in the machine that it was, and no node has to update all of them at once.
++#[tokio::test(flavor = "multi_thread")]
++async fn one_from_before_has_the_device_from_the_next_time_that_it_starts_from_zero() {
++    let lab = Lab::new().await;
++    let (m, e, node) = (&lab.0, lab.0.entry(100).unwrap(), "a".repeat(64));
++    m.nodes.pair(Peer { name: "other".into(), fingerprint: node.clone(), address: None }).unwrap();
++    let mut old = e.vm();
++    (old.shape.as_mut().unwrap().tells, old.generation) = (false, None);
++    m.save(&e, old).unwrap();
++    m.start(100).await.unwrap();
++    let without = async |what: &str| assert!(asked(m, 100).await.is_none() && !e.vm().shape.unwrap().tells, "{what}");
++    without("a node of the cluster could not receive it").await;
++    m.snapshot_with_memory(100, "old").await.unwrap();
++    m.suspend(100).await.unwrap();
++    m.shared.heard_as(&node, &["generation"]);
++    m.start(100).await.unwrap();
++    without("it goes on from its memory").await;
++    m.snapshot_return(100, "old").await.unwrap();
++    without("and from the one of a snapshot").await;
++    let again = async || { m.stop(100).await.unwrap(); m.start(100).await.unwrap(); };
++    again().await;
++    let first = told(m, 100).await;
++    m.snapshot_with_memory(100, "new").await.unwrap();
++    m.snapshot_return(100, "old").await.unwrap();
++    without("a memory from before it").await;
++    again().await;
++    let second = told(m, 100).await;
++    assert_ne!(first, second, "it went back, and hears it as soon as it can");
++    m.snapshot_return(100, "new").await.unwrap();
++    assert_ne!(told(m, 100).await, second);
++    // One that has it does not lose it for a node that went back to the version before.
++    m.shared.heard_as(&node, &["names"]);
++    let third = told(m, 100).await;
++    again().await;
++    assert_eq!(told(m, 100).await, third);
++    // A system that would ask for a driver.
++    m.stop(100).await.unwrap();
++    let settings = e.vm().settings;
++    m.update(100, Settings { os: Some("windows-7".into()), ..settings }, false).await.unwrap();
++    m.start(100).await.unwrap();
++    without("Windows 7").await;
++    m.stop(100).await.unwrap();
++}
+diff --git a/crates/oxhive-vm/src/model.rs b/crates/oxhive-vm/src/model.rs
+index 1c6c9009..57f26aca 100644
+--- a/crates/oxhive-vm/src/model.rs
++++ b/crates/oxhive-vm/src/model.rs
+@@ -1,6 +1,7 @@
+ //! Virtual machine configuration and its validation.
+ 
+ use crate::error::{Error, Result};
++use crate::generation::Guid;
+ use crate::resources::Resources;
+ use crate::seed::Guest;
+ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+@@ -144,6 +145,10 @@ pub struct Shape {
+     /// before do not, and it goes on without it: its system would see other disks.
+     #[serde(skip_serializing_if = "std::ops::Not::not")]
+     pub rooted: bool,
++    /// It has the device that tells its system that it went back in time or is a copy. One that runs, or whose memory is kept, from
++    /// before it goes on without it until it starts from zero: that memory does not fit in a machine with one device more.
++    #[serde(skip_serializing_if = "std::ops::Not::not")]
++    pub tells: bool,
+ }
+ 
+ impl Shape {
+@@ -620,6 +625,9 @@ pub struct Later {
+     now: New,
+     #[serde(skip_serializing_if = "New::is_empty")]
+     next: New,
++    /// `Vm::uuid`. Only for a machine that leaves: in its own file it is where it is.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub uuid: Option<Guid>,
+ }
+ 
+ #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+@@ -703,7 +711,7 @@ impl Vm {
+     }
+ 
+     pub fn take_later(&mut self) -> Later {
+-        Later { now: New::take(&mut self.settings), next: self.next.as_mut().map(New::take).unwrap_or_default() }
++        Later { now: New::take(&mut self.settings), next: self.next.as_mut().map(New::take).unwrap_or_default(), uuid: None }
+     }
+ 
+     /// What it has already stays.
+@@ -792,6 +800,13 @@ pub struct Vm {
+     /// How far its system keeps the clock of the computer from UTC, in seconds, once it is known (`manager/clock.rs`).
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub clock: Option<i32>,
++    /// What its system is told that it is. None when its disks went back or are a copy: it gets another when it starts (`generation.rs`).
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub generation: Option<Guid>,
++    /// The one of the tables of its firmware, by which its system knows the computer. None in one made before there was any: its
++    /// system sees zeros, and would take another for a change of computer.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub uuid: Option<Guid>,
+ }
+ 
+ impl Vm {
+@@ -844,7 +859,7 @@ impl Vm {
+ 
+     /// Without what only matters to QEMU, for whoever looks at the machine.
+     pub fn hide_places(&mut self) {
+-        (self.shape, self.clock) = (None, None);
++        (self.shape, self.clock, self.generation) = (None, None, None);
+         self.disks.iter_mut().chain(self.detached.iter_mut().map(|d| &mut d.disk)).for_each(|d| d.seat = None);
+         self.settings.networks.iter_mut().chain(self.next.iter_mut().flat_map(|n| &mut n.networks)).chain(self.isolated.iter_mut().flatten()).for_each(|c| c.seat = None);
+     }
+@@ -1492,12 +1507,14 @@ mod tests {
+             isolated: None,
+             devices: vec![],
+             clock: Some(-28_800),
++            generation: Some(Guid::new().unwrap()),
++            uuid: Some(Guid::new().unwrap()),
+         };
+         let read: published::Vm = serde_json::from_slice(&serde_json::to_vec(&vm).unwrap()).unwrap();
+         assert_eq!((read.settings.name.as_str(), read.settings.networks.len(), read.disks.len(), read.next.is_some()), ("web-1", 3, 2, true));
+         let again: Vm = serde_json::from_slice(&serde_json::to_vec(&vm).unwrap()).unwrap();
+         let seats = |v: &Vm| (v.disks.iter().map(|d| d.seat).collect::<Vec<_>>(), v.all_cards().map(|c| c.seat).collect::<Vec<_>>());
+-        assert_eq!((seats(&again), again.shape, &again.detached), (seats(&vm), vm.shape, &vm.detached));
++        assert_eq!((seats(&again), again.shape, &again.detached, again.generation), (seats(&vm), vm.shape, &vm.detached, vm.generation));
+         assert_eq!((&again.settings, &again.next), (&vm.settings, &vm.next));
+         // The version after that one knew the importance and the processor, and refuses the rest.
+         let mut both = vm.clone();
+@@ -1665,7 +1682,7 @@ mod tests {
+         let mut s = with(r#""networks":[{"mode":"user"},{"mode":"user"},{"mode":"user"}]"#).unwrap();
+         s.number_cards(&[]);
+         s.validate().unwrap();
+-        let mut vm = Vm { id: MAX_ID, identity: None, settings: s, disks: vec![], detached: vec![], shape: None, address_of: None, template: false, guest: None, next: None, isolated: None, devices: vec![], clock: None };
++        let mut vm = Vm { id: MAX_ID, identity: None, settings: s, disks: vec![], detached: vec![], shape: None, address_of: None, template: false, guest: None, next: None, isolated: None, devices: vec![], clock: None, generation: None, uuid: None };
+         let macs = |vm: &Vm| vm.settings.networks.iter().map(|c| vm.mac(c)).collect::<Vec<_>>();
+         let before = macs(&vm);
+         assert_eq!(before, ["52:54:00:0f:42:3f", "52:54:00:1f:42:3f", "52:54:00:2f:42:3f"]);
+diff --git a/crates/oxhive-vm/src/qemu.rs b/crates/oxhive-vm/src/qemu.rs
+index 96436b00..534d9324 100644
+--- a/crates/oxhive-vm/src/qemu.rs
++++ b/crates/oxhive-vm/src/qemu.rs
+@@ -414,6 +414,13 @@ pub fn build_args(
+         // than ending one of its programs.
+         opt("device", format!("virtio-balloon-pci,id={BALLOON},free-page-reporting=on,deflate-on-oom=on,addr={BALLOON_PLACE:#x}"));
+     }
++    if let Some(u) = vm.uuid {
++        opt("uuid", u.to_string());
++    }
++    if shape.tells && !arm {
++        // Without a place among the others: its system finds it in the tables of ACPI.
++        opt("device", crate::generation::device(vm.generation));
++    }
+     opt("display", "none".into());
+     // The live screen. Without a door: the connection is handed to it (`qmp.rs`).
+     let sound = if s.screen.sound {

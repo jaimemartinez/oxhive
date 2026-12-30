@@ -1,0 +1,59 @@
+# Looks after the mirror of the two drives of the system: lets go of a drive that failed, fills a new one, compares both now and
+# then, and keeps the same what each one starts with. It is the only service of Oxhive that writes to the drives of the system by
+# themselves, so it is apart from the one that reads them. It only runs in a node that the image installed.
+# The machines do not need it: without it the mirror goes on, and nobody says how it is.
+[Unit]
+Description=Oxhive mirror of the drives of the system
+Documentation=file:///usr/share/doc/oxhive/README.md
+After=local-fs.target
+ConditionPathExists=/etc/oxhive/mirror.json
+# However many times it fell, or was started again by hand, it is not given up.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/lib/oxhive/oxhive-mirror serve
+Restart=on-failure
+RestartSec=5
+
+StateDirectory=oxhive-mirror
+StateDirectoryMode=0700
+# The second one is where mdadm writes down the names of what it puts together.
+RuntimeDirectory=oxhive-mirror mdadm
+RuntimeDirectoryMode=0755
+# What was decided while the node started is there.
+RuntimeDirectoryPreserve=yes
+UMask=0022
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+# To change the mirror and to open the partitions to start with; to ask a drive how long it tries to read; and to write the entries of
+# the firmware, which the kernel keeps from being changed by mistake.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_RAWIO CAP_LINUX_IMMUTABLE
+NoNewPrivileges=yes
+DevicePolicy=closed
+DeviceAllow=block-blkext rw
+DeviceAllow=block-sd rw
+DeviceAllow=block-virtblk rw
+DeviceAllow=block-mmc rw
+DeviceAllow=block-md rw
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=mnt
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service @mount
+TasksMax=128
+MemoryMax=512M
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=multi-user.target

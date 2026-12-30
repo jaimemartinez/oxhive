@@ -1,6 +1,11 @@
+#[cfg(not(test))]
+#[macro_use]
+#[path = "../../oxhive-supervisor/src/shared/say.rs"]
+mod say;
+
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
-use oxhive_advice::{api, service::Service, source::Source, token, write_private};
+use oxhive_advice::{api, service::Service, source::Source, later, token, write_private};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -68,7 +73,7 @@ async fn main() -> Result<()> {
     let service = Service::open(&dir, data.join("watch"), source);
     let listener = tokio::net::TcpListener::bind(listen).await.with_context(|| format!("cannot listen on {listen}"))?;
     let addr = listener.local_addr()?;
-    write_private(&dir.join("api.addr"), addr.to_string().as_bytes())?;
+    later::write(dir.join("api.addr"), addr.to_string().into(), write_private);
     println!("Looking at the node, on http://{addr}");
     tokio::spawn(service.clone().run());
 
