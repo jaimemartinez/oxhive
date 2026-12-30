@@ -6,6 +6,9 @@ license.workspace = true
 description = "Folders of the node for its machines: starts virtiofsd, confined and as a user of its own"
 publish.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
