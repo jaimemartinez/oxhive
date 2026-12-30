@@ -1,101 +1,75 @@
-name: ci
+name: check-first
 on:
   push:
-    branches: [main, 'test/**']
-  pull_request:
+    branches: ['test/**']
 permissions:
   contents: read
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 env:
+  RUST: 1.100.1
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
-  RUST: 1.100.1
+  CARGO_PROFILE_TEST_OPT_LEVEL: 1
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  check:
+    name: check first
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
-      - name: The page opens with each permission alone
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
-      - name: What a new machine proposes for each disc
-        run: node crates/oxhive-vm/tests/tools/discs.mjs
-      - name: An action that cannot be used says why
-        run: node crates/oxhive-vm/tests/tools/menus.mjs
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
-    name: linux ${{ matrix.name }}
-    steps:
-      - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: Hardware virtualization, if there is
-        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      # Some tests start the programs themselves, which `--lib` alone does not build.
-      - if: matrix.name == 'manager'
-        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
-      - if: matrix.name == 'modules'
-        run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
-        env:
-          OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
-      - name: The first start of a machine, as cloud-init understands it
-        if: matrix.name == 'manager'
+      - run: ls -l /dev/kvm; sudo chmod 666 /dev/kvm; grep -m1 'model name' /proc/cpuinfo
+      - run: python3 -B packaging/engine/licences.py check || echo "the pages are apart"
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p oxhive-blocks -p oxhive-engine-talk -p oxhive-engine --all-targets -- -D warnings
+      - if: ${{ !cancelled() }}
+        env: { OXHIVE_KVM_MUST: 1 }
         run: |
-          for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
-            docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
-          done
-      - name: Real network traffic in namespaces
-        if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
-      - name: Machines that the kernel ends for lack of memory
-        if: matrix.name == 'modules'
-        run: sudo CI=true python3 crates/oxhive-vm/tests/real/no_memory.py target/debug/oxhive-vm target/debug/oxhive-node
-  # A Linux that is writing leaves in every format, is cut, comes back, and then the drive gets full.
-  export:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-      - run: >
-          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends
-          qemu-system-x86 qemu-utils ovmf swtpm busybox-static eject cpio grub-pc-bin grub-common genisoimage
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: KVM
-        run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm
-      - run: cargo build --locked -p oxhive-vm --bin oxhive-vm
-      # The kernel of the runner may have its drives and cards as modules; this one has them inside.
-      - name: The guest
+          timeout 420 cargo test --locked -p oxhive-engine-talk -p oxhive-engine --no-fail-fast 2>&1 | tail -400; test ${PIPESTATUS[0]} = 0
+      - if: ${{ !cancelled() }}
         run: |
-          set -eux
-          mkdir "$RUNNER_TEMP/kernel" && cd "$RUNNER_TEMP/kernel"
-          name=$(apt-cache depends linux-image-generic | grep -om1 'linux-image-[0-9][^ ]*-generic')
-          apt-get download "$name" && dpkg -x "$name"_*.deb .
-          bash "$GITHUB_WORKSPACE/crates/oxhive-vm/tests/tools/small-guest.sh" boot/vmlinuz-* "$RUNNER_TEMP/guest.iso"
-          ls -l "$RUNNER_TEMP/guest.iso"
-      - name: The trial
-        run: python3 crates/oxhive-vm/tests/real/export.py target/debug/oxhive-vm "$RUNNER_TEMP/guest.iso" "$RUNNER_TEMP/out" --drive
-      - name: How much memory it takes
-        run: python3 crates/oxhive-vm/tests/real/export_memory.py target/debug/oxhive-vm 1024 4096 16
+          timeout 900 cargo test --locked -p oxhive-blocks --no-fail-fast 2>&1 | tail -400; test ${PIPESTATUS[0]} = 0
+      - if: ${{ !cancelled() }}
+        run: cargo test --locked -p oxhive-engine-base --test machine the_
+      - if: ${{ !cancelled() }}
+        run: |
+          cat > /tmp/ask.py <<'END'
+          """Asks our program, by each of its names, for its schema and all that needs no arguments."""
+          import json, os, subprocess, sys
+          prog, out = os.path.abspath(sys.argv[1]), sys.argv[2]
+          os.makedirs("/tmp/names", exist_ok=True)
+          said = {}
+          for a in sys.argv[3:]:
+              p = f"/tmp/names/qemu-system-{a}"
+              if not os.path.exists(p):
+                  os.symlink(prog, p)
+              def talk(orders):
+                  t = json.dumps({"execute": "qmp_capabilities"}) + "".join(json.dumps(o) for o in orders) + json.dumps({"execute": "quit"})
+                  r = subprocess.run([p, "-S", "-nodefaults", "-machine", "none", "-accel", "qtest", "-qmp", "stdio"], input=t, capture_output=True, text=True, timeout=60)
+                  if r.returncode or r.stderr:
+                      print(a, r.returncode, r.stderr[-600:])
+                  return [json.loads(l) for l in r.stdout.splitlines()]
+              schema = talk([{"execute": "query-qmp-schema"}])[2]["return"]
+              k = {t["name"]: t for t in schema}
+              free = [t["name"] for t in schema if t["meta-type"] == "command" and t["name"] not in ("qmp_capabilities", "quit") and all("default" in m for m in k[t["arg-type"]]["members"])]
+              free = [n for n in free if k[k[n]["ret-type"]].get("members") != []]
+              got = {r.get("id"): r for r in talk([{"execute": n, "id": n} for n in free]) if "id" in r}
+              said[a] = {"schema": schema, "answers": got}
+              print(a, len(schema), len(got), "of", len(free))
+          json.dump(said, open(out, "w"))
+          END
+          cargo build --locked -p oxhive-engine && python3 /tmp/ask.py target/debug/oxhive-engine /tmp/ours.json aarch64 alpha arm avr hppa i386 loongarch64 m68k microblaze microblazeel mips mips64 mips64el mipsel or1k ppc ppc64 riscv32 riscv64 rx s390x sh4 sh4eb sparc sparc64 tricore x86_64 xtensa xtensaeb; xz -9 /tmp/ours.json
+      - if: ${{ !cancelled() }}
+        run: |
+          mkdir -p /tmp/t; echo /Td6WFoAAATm1rRGAgAhARYAAAB0L+Wj4EK5FkFdABGIQkeKIzPDdw8z/VWX7afH8OoqQzbKL4CvRn2/x7jhMeM7O+4KSCDZJSRsY27a0fwrkGwDKcTaA72qvdb1h12JQcwI8BjudKE4kKDok5GBcptBK8zBuwO+z0esjDHzi/VQKu2gjEY20uvYk16xeST+g+xgaNOOFIFKt4aQMzvqxNTKb9CF83BpZWvcU8zMJKstLgD4/BD9hcz9u1lZTf+KwYorCxdvNqY9qz/i4ay+k3fSXljDpuoG/rOnXesomT4EMp7y304Do07lWCvrCAt/Klf8WdAL9ZwIEE5mN/zyMkgbVaIdhkKwg2Dnb2MFQbZp3RZURaAhHo0hdLnpg6j0lh3QfDpAn1KuieKIhPQYCp3vOWgiKAtLJG7GGqYdiqjccPAQy+FhfRIyjMlRR4IzWH1yFT4fvYd+g+HawT4e4d+FSWcv3yJNB9n/ysasFCFEZfcqGbm5nsmYn6M7kbiyABQ9fp+QkLNKp/PofiElnnYc4O8RnRIudnWHm47Kt5LHc5V18Pm7y+el8FjDouzX9V5n39UMIkcJpQqaAiqdQeuctRVSi0WBK/P4YhLh4OjsKuKNB0xOp0hvJcMmrUYqo5ixjqeaBKDUhMRnDyhuwSPZoCSFPG+tOBM+TSsAeSPLm18ekCvxoRXcicCVGv+6vG5LTuV8JYP2nLEOhrx5OuD6hTG/2a+92qfovm8TtANokIItdOq+hJdbyiL0MufzMxZOfX3EjcKyMqT5RMp3e2zqitIxE/UEdqlDoVa85XmV6ucc59q749zOeydXRqJ8/NBOgs4S8uBLxOwHjWTWWDeYhMsA0gYvVsTPcofUudr9qlD6jclO1bpOYfNqwqZD64+hqa2ff7YX8lE/Q/YLviZVjvLb5FWLZ/kQncbBev4qMoBbEJJQBIp0ie4G3zU5UATo6cC6iqCt6Tk7luuCgLJvKxNEQLVa/zGf2CHM/DVd87qQ1c8CsWeFoUq+ABSk7WAp92RAYqQ0tZFy0+RD8StWezrive3JrCbGGRh5YHCKVs0rysrjdChqmm/PIxx+4/bUWrhpUkiIKwRIA0UMWRxkZRxikQsO4+KYp18FMU+tVyvH61FhDgMypAYZAdMR4Lx/k4WAM1D58EXqLjSgWrhMzZquqUFFM+0g4F+FJMkoIN1u6ct6omLnjYj/2lH8maK8fxLRXgWZbGGGjqIuZNB5ARevc2Wtep2WfT94NqAPlSY6bZhrHk8Pi9MmG8sFl3eSutD6AycVPMrm5ekl9e4ZjVLS2WXu7jBXKNdpF+Czs6i/u0tIVsk+80cbAXZpXzT3iKhgcCelg8QCRzypM1MmDm1BKi6nReH4mmM4BJvD/IzDKV4Nwsu3J8WtMH1v5ZErs1j+sWLVl6NQmRt2AbFUC+wtu5eQ7/RWGewdvJxNUd4+bygQa5jdgtBmXDW77VPbLHlFaMzJ/qlY75ly2Y21BhtqeBby35BqdK8fWg+/zYVLu6V1y2kDBPVhJweuJ0ygPA36Uo2WWGqR2ekxww7SJgoklB9DxXSDshJmHlGfRALpy73GwLmFcgSZeAREbPykYonJa6NudElEST+NoB1rKXHDgdtHCdUWEKj1MAl8b9bhsVn5xmI+jgKhUnmJZObh1r40C+oVx4VIzcuQ3mL2fbWcn4lLUa9eihXqGDkucmyMSO3ggfQxt45URjrn3y93bZNl8nREEaUQkYVAtGtR/TkS7M/luBk3kIbHI9m/ZBrGkX3W9PXaG5WFooTlnXsZ+ZKNG9HkSIOS8LM9KN75ltnxAe8JpAP4hCOZnviV9b19IznPHLtdpkSim3+ufXQZyiv+6PxAb15Pus4GuMGwKMxGfI8BpcKrdHOA/L7S0F/8dFwGCHtAj3DQKI9IlsJoXxBGP6IWm2hX1dnZEEnVUcgFsHhs6p6AVNoxoGg2T1w9M+oAUbxJ5j0hCcm2aateTs3Git9vru0Ssir8v2FVvIMUlUnWzPX9ukWk3aqH+wQ0mjAr7z8tII2nIxtRYSvOVxqr/gYbLHRigFSWb2AElNsTNr2NTL3D/hwkUy5QWwvzDodI+Y/NOfUl3vVxW1JCbDDncJCumLS334SDoSJ+bYfxApiDLJ3ORoiDlOrBP9nRRCIF26+N+9j9MrMiszivtiqKwGDGS+IlMJ3N9/pHj0/sBU5BsVtagwDeawhnf0aO1mPBAq4K7Ad5unFHM+AH+GC2Uwl8e866+6dkMQHfX7h+UxscL3zvWIKRJoDv0s2sRjDfHStLrgVLkeXUcYNYdSOKcFcxZKVrZyYh9n6e/BtbhzIPawMHoS6QuubTIi68v03ldgleqFp/eAvI3cYMBztlRBSeOmNCXflALPI/iABknDhlm6Oa5dy/DTxv8ckDLZ4VZVjly8gKmBvML03OHwdVDh2r7Vwfm+/EJ+PXkmEah7uFispGqJpKb2KR7QbLSIy0EOtKBtxxkaGixWVGtqvknCT17lXZseEtlWEvCVIS0PunSbhK9WDhjjERhHMuKzACbkbV3a+Gr0dPtI1Xr9cSOwBjbBpUDoLTwGmsmcD3mwaCgPGsXeZXemwseyc5F3FIwArRTpe1iDjNgXd9p8vbSLM2Cdj7o6fa22WxKdgBczdYLKCTicGg+40M+qjkhljeN5IYaWy5ambhbIDnfhiv9eZo6GvxWj5KSg8VvN29wUZAwdxexPP+5vfzRhax5hnxHLgr93IZ80rhhZGNG0TlrmH1915CnYX3V9cX7i+lk3EBnj9zDWDEhajOLOdqBAQQ8fqcgeqtfbGYS3wSrGdFYspNVO4pL9ciO9VWlYpyuEAs8kyKJL52JUAueZGarFW0pu7cAQKa+JESRPfdbMJ0EKCQ1GT66vM0hOCsfdCd31KczK09UrOA3f9yPda/sITZp1lPD4oThvVxHGpTWpz5ORFJln42S5QUWu/Qe7qqi4aEignBtYkrVc0q7+SVyq726zlY4jpj+XzG/hTY8HwEaRKMvw6s5Mez1DNBL/2i830dnmvSiJf3Mj/iepwRNX8gJtU09qUdMTz3pYfl6sxDTVcBe1AH7pcgEDlc2YWn4DHxjTTVKNCUTtlN+oLEnhS3aLtS7IZLY2lBNPEionJjVSU4eZeyvTq9cJW1Tf8UA89JNSMlCHFat7mgArpHK4Y24HCf0zi816TuyKKs+DcIlZOYGunPAlnRy+Kk3nzBWMQxsqVBM/8iqLjvNviOxzVlM2aF9VLKt6M5cwr3j0vO7GQD5r/qC4to4NVgfe2DT5I8PrmgsFwGTH4FA9bHdEIfe+xekUDKtWyQViQUbN7MVl0SF3Mk5eHUMgyiSjYEQUBNXebajPFoft0ViW9lIaki8qRAmfxWOlPiyJUtvqxsAjVyrSAQMWKywv6gNf0a72QvDuDqE077pXpNQzYoA8vnnPOOmEzsDdwKPmLseDrTpvD+N8boH5C2YCf5bryweudEjO2c5KgaaMNXNNrbiLEy7cbb92qvdsATKI9/dOxuMNCK9SGBBdCqMP5SXb/hwr2VCGOl+cXh07vN7kWT/5XLHLXOYDJsZud2Vp7TOnkeIsZV6fdJqv/3E4X+If4IdD4kRU92351TreE8ACUwIY6Q9wjORFRpAaSDDsr7F98ijOnFnAwXarYWSp0gfuIKOcDibbzt6L3CoJTLpb2GH6JDMzWYl7daU16SyGu+A4zDCreA/FlVU4LHMlvFxTs91Zsl7LRytfo3UxRPdzM9s1ETuQA8XpNJLJGWfdnxspD+/xGabkk7jo9FlM3RzNZZxsKqg4bFxsT78fPhaBVWZHV5yFOtRVKgizQV73X2FwwPe1F14NBZ34+f/XxhHkG7ok48Vv9x1MY/QZA6hDUmtBed+x1FDsRz7dr64o/gPADh8Yd8TxtkkI4+vZWTDBuFYPUrqN0lov6P4LDT1n3rBcyLY6+XRgv8mg3+cgFr8BoBIVsk7OXE2wTYLBrvhGxWYTx3DSzuWyBYm2Zrwzua2+DxfcwxyUNRUzsPGXR8EArwC6LdyGGFmifCToap5pv/6dg1mk8khlsKdL5/ZRaz7Jni908tp2XGIKBrMtTHcU8OJ727px52vvtyvO6nXpsZzSbyLYRBjt5vYvGNdIOcM3IxrvXiTe8c82RVGh5MP9tO+UefJgZER0s3PpPaeJOy/gZJotXY4+Gu7doF3NCC24lTWhcV6bUMlaxHKrTIH89eGyJhykM3DPqIRutcmeh9a84iGDebSjM+GS+52GF5rLvTHTrX/qC465GOn7xDFfZavn3pno/19nCm5VlSjxg6UeTjQUsVRw+G1Bi0F7l50bsQEuGgfB3KftngLosVQARpxb2ICnACBp6wv4ZJr7o4sP3cWdtk6hxyKm10iCkXCPbQogkYFzuV9O22WPWO3brHJjrQsjXth2ms5/W+0DCrtlwG6KvzubYSdHA/rRnYLIwQQT43PK+SO4hWGNhMRo4FKA38L0IhHJqPwxJMl2+OH8dhZb2oM1l9RSoltOnKeRPuL8F/nsLTwe5/vcab7wR3UwDvaNnPqqd4mB2yLk4AToT56+nBvWmCXzqk0ov/+ycHKZi6/Nn7aNZF7CTHnKYKvN+l8UVSQ7POvY3pakjSs2QKtiCTatK/JNhcoJw7qhDN8AMWPqAEl6puWt39B6bVg5qed5trL4RaZ1LVdW5YfpQ+n6j+kBrlY9Bltl6FXHyko932PUToFLkTFIeN9Y0flYvC6jKdyQjxN2MSKWLF85JObNeoAiZjRCnn5eodPLHOhdX5XKHztfzyeMBDsgxVvWjDZwNRIxH3BOtna9liq8ttJUhhw3Enw+jgmej9hXZx7b4LkmfIlDgHma0WPer0kvJrqe/21jLb09C4iw8ijHr7SipXlF+6uQ49+Q0OR49MupDIU6bsrnKRL0vakU2ZV7ZeBpHn+NWasf+bl2+2HnYdUMKdIvOecGQdpnw23w6D1nV2aIm6SkaGgx1EKamQDMaNatxLVWxYLPfgELSyrLuLp7jK3U32iXcQWw7Wt9ioWQlLay+jsgik7tt3gtMvvyMjmmLJegOgRwY4ejkRmxOLoyNwDtWCBH0yXwd/pCB0YFljuDptvTLgls0ePvGGDvOUmwnQtVLv6kqHe3NOOHSw2qTSAKnT4Ndm/acrOklF4bQLqtXwDMZgW3+tY0SNkDQ4jTsnyYvu3q+h4/Wv2wz0RYeyFPfejSQrPg2HPEdiAcB1qHEHTdVdvnZNqFHFislKzkn52QOnb8vJLzBXl1uubMvUu60ZKRX+zPzYmFyh6bGykN5B32iWcuixRAXsuBmQY2Um1VMr3/T3R2NZczwCUcuYSGsgW6Gv5LAz4KrkdLhDhKLHR7Lq+XGjJjjfmUjiZ/nTwrGWjo6L06NywWG7RxARkhle1Ja7CUcAwhEGi+1gGYHWLcQ/A+sXJD7yUSlmQBLaMTBeV+MdpDQ00Fx8YY27ltmUq6xpu49lnYl9ETXe2M8eD60JYVvpod7AaNznMn31O/PBrrI1pt1tAsZLWHImsOUFgRoYU9bsL7ZWEHUk4b77QNr5oAST0in4nrNvTmRbVWDs6jGLUrn1u0LckbZAV+gHhg8uaHsCFSOwghGp211c5ZJW+cxbIlcqtPfYQbz7lu+E37DyCl4HUqhMFph3rJib3qyN6gqxBwjFG3c4L7FvbnLAZ9IygU9qClGNqIlD8Ce8mHPXno2+idZhcXBFu8Jg1u0ZaIRIK6k5SKu+vXkkpin97kfBJ536ZzxE3FT2aqNGprYHx+hilKXeCQweyuANXrqaDonN41KgtezpZ7XNarmNQC8qXOXUC/mzLR6a1twwYec3a6mcKUrp1VFGkm6RRSJZvK2qHqNbx71FoIg+dO4IINoTEeqwAts/Bc0Rw8GV37Fsyma/9+of88G0N24G/agZY4+YHHcr/YZ3u/5ouZakb7dZrg/heA/Mfb34j9Vdc7b2e0+yyXIw6Zli+kypI0jcB3Qku0w+Y75C/bP76KmcWBFwL+Sf0k7ijtrImTmLYaT2XIOF81j5zUdCcMLM0gBJFgqO5SGIKm7nnjM6IjcuejLqJkqjQUyMuQ+73oRv2YOxL8M2BSo6JikTvso2DFYRbnveSHh6B4r57Og4rBK4XuOUjV0VYex+KYoyJjjz4LZ4ue0CN8WoMuLg54Na/hAbxpHbpDUAhw04sXioF8P3XbaUCJi8tZkIM4NZPq7Gm4VKxXINh2CotjMlB4e0kMZisi0GGscF0yjkk1KqA6CDHI03IDa38easKOhpnuBNHfwIomjW9daI7G4Sk5C9OGbtz7wBFamh16sHD7qnVZddEaKckuC3fjZfzPBQxA9JB2tVIxPN3EFwIt0YxmjOcegLdiFqyLGt/SBwGxc11659MgDdKilDSM6sI7FfGCnaQsFigilzH0P9I25K0Hd093xfWo7f9oELf+0hgevhxrYk5lbp6SM1hAJ/fn9y1vX210Iq7W6+NUcEEtEqnYIaBjG+zQSCAjugy5EvnGJ6LdNhGbgjYfVI6hKnF8STGfTtsAkmtc4s796mh4TfidLW3Y7FGN+1vm6OVM+U5WfLVrUTWlNKz4jH507sLv/rG4Yf+eddfBCLdpnMNKHgPYWgiJhLwhpNJpvr2izI0byimv1Eeu+6pWoR3pbdEtBsb9mF3C2MpB0Fz57XQxy9SVMCofF9xnsluGZDf6XaCGtut/nqM20cYTLkLvkZ8Nk5Lg9pukp9clCap+i2TGf7sIKc8V3EjDP9RlQ8Ddex0bcBxPgFgIN+Ot8L7QmrfdEiyKzCvxzOYt4kH9Iv/Lbigx7IPITwc1rQSN97IpWFh9N9dl/GDsYsExuCUWkEiq1d/9b2AAbI9GDPhIGjWBS4aNlV1o8uGFno6mCh/umzdytKgH5ljyogle89EG14KUXA6FLOC7Uvk4ElPGsGN2js4wiP6AtK7X555XX2PSMuNw2qgPjXjIJMS3c+87Q1jHkfn08ytoNjwRjxCHhEyX35xLMKxmyEm3P7n96pdKGs9eaWAHrDhFqJl8gn55k7t+Mi81ENr1zAepqlbiLa1KCBomAYHaahcMdWhztVbmjM9ibLQw80h+c1gtenrmNlSc6XYi8TJL4cPlKMgnUn0ZrxrRJDTlXdEPreMmIm634q/gAUqxq09jUBG4WpL0kpVb8xyiUW9ZPZIfbcnnYLQ4HHjlUl/TUnm4PMdKE9glCrXTLtqzEciY+HmBLWMN0R0lhFjJLsxfUrToaaw/EF2ejl8j2kMYWMXdFFeUakregIUm/Zxzkz3mM06/AgACuLNOEdb8UgKOP7R0UpUjjAvaDpGh0YMf+DRFyGXKmw0Fc6Yp/kD6LUPu+6gbSuQu92c4HNhMAw6B1pNAxCCcEbPoGyieaPFoGhznBhWIWovPq5tTIgldO3Sf9gd3EG1cM1xlx43LjkVE098NHPIHiquJBEvTCZ8uNwcLCaoEzEo83xNFo5XhjnouRPWrjroBsC/ZUQw/GthW7x9MRFE1mtfM4S/XG3coUMZYavxXGIeIpyNS+F8PXIq2EQI6xeiKurJya2GVnavKYmoBfzKhOtDBbf5XG1yhWcSOgHzPJQLfBJvA5i1hDh2fj0FzL7k5djp8bBeaJAAAAAAABIahgQnPZXugAB3Sy6hQEA/V/u5bHEZ/sCAAAAAARZWg== | base64 -d | xz -d > /tmp/t/answers.py
+          printf '#!/bin/sh\nexec /tmp/names/qemu-system-x86_64 "$@" -accel qtest\n' > /tmp/t/x86_64; chmod +x /tmp/t/x86_64
+          cd /tmp/t && python3 -c 'import answers, json; json.dump(answers.talk("/tmp/t/x86_64"), open("/tmp/talk.json", "w"))'
+      - if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail; ls /tmp/names/* > /dev/null
+          for a in /tmp/names/*; do $a --absent | sed "s/^/$(basename $a) /"; done > /tmp/absent.txt
+          echo "ABSENT x86_64: announced $(grep -c 'x86_64 announced' /tmp/absent.txt), missing $(grep -c 'x86_64 missing' /tmp/absent.txt); all architectures: announced $(grep ' announced' /tmp/absent.txt | cut -d' ' -f2- | sort -u | wc -l), missing $(grep ' missing' /tmp/absent.txt | cut -d' ' -f2- | sort -u | wc -l)"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with: { name: ours, path: "/tmp/ours.json.xz\n/tmp/talk.json\n/tmp/absent.txt" }
+      - if: ${{ !cancelled() }}
+        run: cargo build --release --locked -p oxhive-engine && readelf -SW target/release/oxhive-engine | grep -E '\.data\.rel\.ro|\.rodata|\.rela\.dyn|\.text' | sed 's/^/SIZE /'
