@@ -27,6 +27,8 @@ const FLAGS: u16 = 1 | 4 | 8 | 32 | 64 | 256;
 
 const EIO: u32 = 5;
 const ENOSPC: u32 = 28;
+/// What the readers of backups and of other platforms answer when what they read from does not (`oxhive-backup/src/serve.rs`).
+pub(crate) const ESHUTDOWN: u32 = 108;
 
 fn u16_(r: &mut impl Read) -> io::Result<u16> {
     let mut b = [0; 2];
@@ -173,6 +175,7 @@ pub fn serve<W: Write + Send + 'static>(mut r: impl Read, mut w: W, open: impl F
                 Outcome::Done => 0,
                 Outcome::NoSpace => ENOSPC,
                 Outcome::Lost => EIO,
+                Outcome::Away => ESHUTDOWN,
                 // Without an answer QEMU waits and asks again to whoever is there then.
                 Outcome::Gone => {
                     flying.leave(weight);
@@ -197,15 +200,15 @@ pub fn serve<W: Write + Send + 'static>(mut r: impl Read, mut w: W, open: impl F
 }
 
 fn answer(w: &Mutex<impl Write>, handle: u64, error: u32, data: &[u8], hang: &dyn Fn()) {
+    // Long ones are not copied only to be next to their header.
+    let (data, apart) = if error != 0 { (&[][..], &[][..]) } else if data.len() > 64 << 10 { (&[][..], data) } else { (data, &[][..]) };
     let mut out = Vec::with_capacity(16 + data.len());
     out.extend(ANSWER.to_be_bytes());
     out.extend(error.to_be_bytes());
     out.extend(handle.to_be_bytes());
-    if error == 0 {
-        out.extend(data);
-    }
+    out.extend(data);
     let mut w = w.lock().unwrap_or_else(PoisonError::into_inner);
-    if w.write_all(&out).and_then(|()| w.flush()).is_err() {
+    if w.write_all(&out).and_then(|()| w.write_all(apart)).and_then(|()| w.flush()).is_err() {
         hang();
     }
 }
