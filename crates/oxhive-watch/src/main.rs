@@ -1,6 +1,11 @@
+#[cfg(not(test))]
+#[macro_use]
+#[path = "../../oxhive-supervisor/src/shared/say.rs"]
+mod say;
+
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
-use oxhive_watch::{api, config::Config, engine::Engine, notify::Sender, source, token, write_private};
+use oxhive_watch::{api, config::Config, engine::Engine, notify::Sender, source, later, token, write_private};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -100,15 +105,16 @@ async fn main() -> Result<()> {
         None => None,
     };
     let addr = listener.local_addr()?;
-    write_private(&dir.join("api.addr"), addr.to_string().as_bytes())?;
+    later::write(dir.join("api.addr"), addr.to_string().into(), write_private);
     println!("Watching the node. Metrics at http://{addr}/metrics, with the token in {}", dir.join("metrics.token").display());
 
     let cluster_dir = cluster_dir.unwrap_or_else(|| data.join("cluster"));
     let sources = source::Sources { vm, supervisor, cluster_dir, token: own.clone(), client: source::client()? };
     tokio::spawn(watch.clone().run(sources));
     for (name, sender) in senders {
-        tokio::spawn(watch.clone().deliver(name, sender));
+        watch.attend(&name, sender);
     }
+    watch.attend_added();
     if let Some(l) = remote {
         eprintln!("Metrics also at http://{}/metrics. The token travels without encryption: use a network you trust or an HTTPS proxy.", l.local_addr()?);
         let app = api::metrics_router(watch.clone(), &metrics);

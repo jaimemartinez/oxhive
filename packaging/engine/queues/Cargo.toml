@@ -1,0 +1,17 @@
+# Only for measuring: it is not of the workspace, nor in anything that is given to people.
+[package]
+name = "queues"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "queues"
+path = "main.rs"
+
+[dependencies]
+oxhive-engine-base = { path = "../../../crates/oxhive-engine-base" }
+virtio-queue = "0.18.0"
+vm-memory = { version = "0.18.0", features = ["backend-mmap"] }
+
+[workspace]
