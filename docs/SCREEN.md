@@ -77,7 +77,29 @@ another node while it runs.
   the pace at which the guest writes it, so nothing piles up in the server. The name loses its
   folders and whatever could write another line in the message.
 
-There is no path in the other direction for files: a guest cannot start anything.
+There is no path in the other direction for files: a guest cannot start anything. An Android has one, because it is ours at both ends:
+see below.
+
+## An Android
+
+It has no program of those: a small one of ours (`packaging/phone`) is sent to its shell through the first console each time that it starts, and speaks
+the same protocol, with some words more (`src/screen/phone.rs`).
+
+- **Fingers.** All of them, as fingers, each time that the browser draws, and with the moment in which they moved. Android works out from those moments how fast a list
+  is thrown: with the ones in which the messages arrive, those that were held on the way and came together could throw it to the other side. The moment is never in
+  the future, before the last one, nor older than 2 s, whatever the browser says (`src/screen/pace.rs`). The mouse is one finger, and its other button is Back. Its wheel is a wheel whose notches are
+  told little by little, because most lists jump as much as they are told. In what goes by pages each notch is told whole.
+- **Keys.** What is written goes as text and not as keys, so the layout does not matter. A letter with an accent goes as the accent and the letter, and what no keyboard of
+  Android has goes through its clipboard, which gets back what it had. Escape is Back, Alt+H Home and Alt+S the recent applications. The left Alt
+  is not pressed inside.
+- **Clipboard.** Ctrl+V pastes there what the browser gives to the page with that key, and Ctrl+C there also brings the text here. It is what the person asked for with
+  that key. At any other time nothing travels, as in the other systems.
+- **Files out.** The person asks for the list of its downloads, chooses one, and it comes in pieces of 64 KiB, each one asked for by the page. The machine cannot begin it, nor choose the name
+  under which it is asked for. It ends in the downloads of the browser and is never opened. 2 GiB at most. The audit log has `console.taken`, with the name.
+- **Turned.** The picture always comes from the same side, and the page turns it.
+
+While somebody uses a machine, QEMU is asked for the next picture without waiting for the last one to be taken (1.5 s after each touch), and an Android that is being looked at is always asked so.
+Its films may take 30 pictures each second, and 2 MB/s at 1280 × 720 or 4.5 MB/s at 1920 × 1080 and more, but only when the browser is less than 30 ms away and nothing arrives late.
 
 ## Sound
 
@@ -105,7 +127,8 @@ When the node closes a console it says why, and the page tells it and connects a
 ## The hardware of each system
 
 A new machine gets the card and pointer that suit the system that is chosen: VirtIO for the
-current ones, standard for others, and Cirrus with a PS/2 mouse for those from before 2000. A
+current ones, standard for others, and Cirrus with a PS/2 mouse for those from before 2000. A BSD
+with BIOS gets the standard card, if its disc is known to be of one: with VirtIO the screen of NetBSD stays black there, and that of GhostBSD is cut. A
 machine that already exists keeps what it had until somebody changes it.
 
 What a system lacks is said in one line under its screen. For Windows, the page helps to bring the
@@ -129,7 +152,7 @@ the first of the keys, to change it.
 
 `console.open`, once per visit and with its length, and `console.input` if something was typed or
 clicked, never what. `console.give` when the keyboard changes hands because it was asked for. `console.text`, `console.clipboard` and
-`console.file`, with the name and size of the file.
+`console.file`, with the name and size of the file, and `console.taken`, with the name of one that was taken out of an Android.
 
 ## Pictures now and then
 
@@ -139,8 +162,8 @@ and says why: the machine was started by an older version, or the browser is too
 ## What there is not
 
 - One monitor for each machine: QEMU has more, the page does not show them.
-- Images and files from the machine to the person, on purpose: they are ways out for a guest.
-- Films with all their pictures: about 14 each second, on purpose. With twice as many (8 Mbit/s,
+- Images and files from the machine to the person, on purpose: they are ways out for a guest. Only from an Android, one file that the person asks for.
+- Films with all their pictures, but in an Android: about 14 each second, on purpose. With twice as many (8 Mbit/s,
   only while nobody touched anything) the first key after a while took 78 ms to be seen, and not
   62. Typing comes first.
 - Full screen video: each picture of 1920 x 1080 takes several times longer than one of a window,
