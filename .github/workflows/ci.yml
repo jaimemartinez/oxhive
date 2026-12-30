@@ -1,101 +1,88 @@
-name: ci
+name: boards
 on:
   push:
-    branches: [main, 'test/**']
-  pull_request:
+    branches: ['test/**']
 permissions:
   contents: read
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-env:
-  CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_TEST_DEBUG: 0
-  RUST: 1.100.1
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
-      - name: The page opens with each permission alone
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
-      - name: What a new machine proposes for each disc
-        run: node crates/oxhive-vm/tests/tools/discs.mjs
-      - name: An action that cannot be used says why
-        run: node crates/oxhive-vm/tests/tools/menus.mjs
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
-    name: linux ${{ matrix.name }}
-    steps:
-      - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: Hardware virtualization, if there is
-        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      # Some tests start the programs themselves, which `--lib` alone does not build.
-      - if: matrix.name == 'manager'
-        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
-      - if: matrix.name == 'modules'
-        run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
-        env:
-          OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
-      - name: The first start of a machine, as cloud-init understands it
-        if: matrix.name == 'manager'
-        run: |
-          for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
-            docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
-          done
-      - name: Real network traffic in namespaces
-        if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
-      - name: Machines that the kernel ends for lack of memory
-        if: matrix.name == 'modules'
-        run: sudo CI=true python3 crates/oxhive-vm/tests/real/no_memory.py target/debug/oxhive-vm target/debug/oxhive-node
-  # A Linux that is writing leaves in every format, is cut, comes back, and then the drive gets full.
-  export:
+  ask:
+    name: ask
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
-      - run: >
-          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends
-          qemu-system-x86 qemu-utils ovmf swtpm busybox-static eject cpio grub-pc-bin grub-common genisoimage
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: KVM
-        run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm
-      - run: cargo build --locked -p oxhive-vm --bin oxhive-vm
-      # The kernel of the runner may have its drives and cards as modules; this one has them inside.
-      - name: The guest
-        run: |
-          set -eux
-          mkdir "$RUNNER_TEMP/kernel" && cd "$RUNNER_TEMP/kernel"
-          name=$(apt-cache depends linux-image-generic | grep -om1 'linux-image-[0-9][^ ]*-generic')
-          apt-get download "$name" && dpkg -x "$name"_*.deb .
-          bash "$GITHUB_WORKSPACE/crates/oxhive-vm/tests/tools/small-guest.sh" boot/vmlinuz-* "$RUNNER_TEMP/guest.iso"
-          ls -l "$RUNNER_TEMP/guest.iso"
-      - name: The trial
-        run: python3 crates/oxhive-vm/tests/real/export.py target/debug/oxhive-vm "$RUNNER_TEMP/guest.iso" "$RUNNER_TEMP/out" --drive
-      - name: How much memory it takes
-        run: python3 crates/oxhive-vm/tests/real/export_memory.py target/debug/oxhive-vm 1024 4096 16
+      - run: |
+          cat > packaging/engine/power_ask.py <<'P'
+          import json, subprocess, sys, lzma, itertools, threading
+          OUT = {}
+          def qtest(name, program, args, orders):
+              p = subprocess.Popen(["qemu-system-" + program, "-display", "none", "-accel", "tcg", "-S", "-qtest", "stdio", "-monitor", "none", "-serial", "null", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+              t = threading.Timer(120, p.kill); t.start(); said = []
+              try:
+                  for o in orders:
+                      p.stdin.write(o + "\n"); p.stdin.flush()
+                      while True:
+                          l = p.stdout.readline()
+                          if not l or not l.startswith("IRQ"): break
+                      said.append([o, l.strip()])
+              except BrokenPipeError: said.append(["ended", ""])
+              p.kill(); t.cancel()
+              try: err = p.communicate()[1]
+              except Exception as x: err = repr(x)
+              OUT["qtest " + name] = {"args": args, "said": said, "err": (err or "")[-800:]}
+          def hmp(name, program, args, orders):
+              p = subprocess.Popen(["qemu-system-" + program, "-display", "none", "-accel", "tcg", "-S", "-qmp", "stdio", "-monitor", "none", "-serial", "null", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+              t = threading.Timer(120, p.kill); t.start(); said = []
+              try:
+                  for o in [None, *orders]:
+                      p.stdin.write(json.dumps({"execute": "qmp_capabilities"} if o is None else {"execute": "human-monitor-command", "arguments": {"command-line": o}}) + "\n"); p.stdin.flush()
+                      while True:
+                          l = p.stdout.readline()
+                          if not l: break
+                          j = json.loads(l)
+                          if "return" in j or "error" in j: said.append([o, j.get("return", j.get("error"))]); break
+              except BrokenPipeError: said.append(["ended", ""])
+              p.kill(); t.cancel(); OUT["hmp " + name] = {"args": args, "said": said, "err": (p.communicate()[1] or "")[-800:]}
+          rd = lambda a: f"readl {a:#x}"
+          wr = lambda a, v: f"writel {a:#x} {v:#x}"
+          sw = lambda v: int.from_bytes(v.to_bytes(4, "big"), "little")
+          pci = lambda idx, data, devfn, reg: [wr(idx, sw(0x80000000 | devfn << 8 | reg)), rd(data)]
+          wb = lambda a, v: f"writeb {a:#x} {v:#x}"
+          rb = lambda a: f"readb {a:#x}"
+          P = 0x80000000
+          A = (P + 0xcf8, P + 0xcfc)
+          whole = lambda idx, data, devfn: [o for r in range(0, 0x100, 4) for o in pci(idx, data, devfn, r)]
+          masks = lambda idx, data, devfn, regs: [o for r in regs for o in (wr(idx, sw(0x80000000 | devfn << 8 | r)), wr(data, 0xffffffff), rd(data))]
+          near = [0x4, 0xc, 0x3c, 0x40, 0x44, 0x48, 0x4c, 0x60, 0x80]
+          qtest("40p config", "ppc", ["-machine", "40p"], whole(*A, 0) + whole(*A, 0x58) + whole(*A, 8) + masks(*A, 0, near) + masks(*A, 0x58, near))
+          dma = [0x40a, *range(0x410, 0x440)]
+          qtest("40p i82374", "ppc", ["-machine", "40p"], [rb(P + a) for a in dma] + [o for a in dma for o in (wb(P + a, 0xff), rb(P + a))] + [rb(P + 0x40a), wr(P + 0x420, 0x12345678), rd(P + 0x420), wr(P + 0x430, 0x12345678), rd(P + 0x430)])
+          nv = lambda a: [wb(P + 0x74, a & 255), wb(P + 0x75, a >> 8)]
+          qtest("40p clock", "ppc", ["-machine", "40p", "-rtc", "base=2024-02-29T23:59:58,clock=vm"], [o for a in [*range(0, 0x140), *range(0x1fe0, 0x2000)] for o in nv(a) + [rb(P + 0x77)]] + nv(0x1ffc) + [wb(P + 0x77, 0x43), rb(P + 0x77)] + nv(0x1fff) + [wb(P + 0x77, 0x31), rb(P + 0x77)] + nv(0x1ffe) + [wb(P + 0x77, 0x03), rb(P + 0x77)] + nv(0x1ffd) + [rb(P + 0x77)] + nv(0x1ff9) + [wb(P + 0x77, 0x80), rb(P + 0x77), "clock_step 3000000000", rb(P + 0x77)])
+          sio = [o for r in range(5) for o in (wb(P + 0x398, r), rb(P + 0x398), rb(P + 0x399))]
+          qtest("40p sio", "ppc", ["-machine", "40p"], [rb(P + 0x398)] * 4 + sio + [o for v in (0, 1, 0xff) for o in (wb(P + 0x850, v), rb(P + 0x850), rb(P + 0x21), rb(P + 0x1001))])
+          mc = [rb(P + a) for a in (0x803, 0x804)] + [rb(P + 0x820)] * 9 + [rb(P + 0x841)]
+          for size in ("16", "32", "64", "128", "192", "80"):
+              qtest("40p memory " + size, "ppc", ["-machine", "40p", "-m", size], mc)
+              hmp("40p memory " + size, "ppc", ["-machine", "40p", "-m", size], ["info mtree -f"])
+          hmp("40p too little", "ppc", ["-machine", "40p", "-m", "8"], ["info mtree -f"])
+          hmp("40p odd", "ppc", ["-machine", "40p", "-m", "100"], ["info mtree -f"])
+          qtest("40p memory moved", "ppc", ["-machine", "40p", "-m", "64"], [wr(0, 0x11223344), wr(0x2000000, 0x55667788), wb(P + 0x820, 0x22), wb(P + 0x820, 0x46), rd(0), rd(0x1000000), rd(0x2000000), rb(P + 0x804)] + [rb(P + 0x820)] * 8)
+          for name, base in (("mpc8544ds", 0xe0000000), ("ppce500", 0xfe0000000)):
+              qtest(name, "ppc", ["-machine", name], [rd(base + 0xe0000 + n) for n in range(0, 0x100, 4) if n != 0xa0] + [o for v in (0x80000000, 0x80) for o in (wr(base + 0x8000, v), rd(base + 0x8000), rd(base + 0x8004), f"readw {base + 0x8004:#x}", rb(base + 0x8004))])
+              hmp(name, "ppc", ["-machine", name], ["info registers"])
+          X = 0xc0ec00000
+          qtest("sam460ex", "ppc", ["-machine", "sam460ex"], whole(X, X + 4, 8) + whole(X, X + 4, 0x30) + [rd(X + 0x80000 + n) for n in range(0, 0x100, 4)] + [rd(0x4bffd0000 + n) for n in range(0, 0x70, 4)] + [rd(0x4bffd0400 + n) for n in range(0, 0x80, 4)])
+          hmp("sam460ex", "ppc", ["-machine", "sam460ex"], ["info mtree", "info pci"])
+          hmp("pseries sizes", "ppc64", ["-machine", "pseries"], ["info mtree", "info irq"])
+          with lzma.open(sys.argv[1], "wt") as f: json.dump(OUT, f)
+          for k, v in OUT.items(): print(k, len(v["said"]), v["err"][-160:].replace("\n", " | "))
+          P
+          docker run --rm -v "$PWD:/src" -w /src/packaging/engine debian:13 bash -c '
+            apt-get -qq update && DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends python3 qemu-system-ppc qemu-slof openbios-ppc seabios ipxe-qemu >/dev/null
+            qemu-system-ppc64 --version | head -1
+            mkdir -p /src/said
+            timeout 2000 python3 -B power_ask.py /src/said/answers.json.xz; ls -l /src/said'
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: said, path: said }

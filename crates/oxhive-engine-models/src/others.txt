@@ -1,0 +1,526 @@
+# The models of processor of the architectures that are not x86: their names and their properties, and what is said of each one. What each one does belongs to its translator.
+# Written by packaging/engine/others-data.py from what a QEMU 10.0.16 that runs answers to query-cpu-definitions, query-cpu-model-expansion, qom-list-types and qom-list-properties.
+# @ ARCHITECTURE... | what the name of its type ends in | `told` if query-cpu-definitions is there, and which kinds of query-cpu-model-expansion
+#   Its names, those that can go in a guest that moves as they are; NAME=THE-ONE-THAT-IT-IS, with ! if it is old, * if it is always the same, ~ if it depends on the computer
+# : MODEL... : its properties, NAME/TYPE or NAME/TYPE=WHAT-IT-HAS; `all` are those of every one
+# full or static MODEL : what is said of it, NAME (true), -NAME (false) or NAME=VALUE; `< MODEL`, as that one but for what follows, where ^NAME is one that it does not have
+@ aarch64 | -arm-cpu | told full
+    a64fx arm1026 arm1136 arm1136-r2 arm1176 arm11mpcore arm926 arm946 cortex-a15 cortex-a35 cortex-a53 cortex-a55 cortex-a57 cortex-a7 cortex-a710 cortex-a72 cortex-a76 cortex-a8 cortex-a9 cortex-m0 cortex-m3 cortex-m33
+    cortex-m4 cortex-m55 cortex-m7 cortex-r5 cortex-r52 cortex-r5f max neoverse-n1 neoverse-n2 neoverse-v1 pxa250 pxa255 pxa260 pxa261 pxa262 pxa270 pxa270-a0 pxa270-a1 pxa270-b0 pxa270-b1 pxa270-c0 pxa270-c5 sa1100
+    sa1110 ti925t
+: all : backcompat-cntfrq/bool=false backcompat-pauth-default-use-qarma5/bool=false cfgend/bool=false core-count/int32=-1 midr/uint64=0 mp-affinity/uint64=18446742978476113920 node-id/int32=-1 psci-conduit/uint32
+: a64fx : aarch64/bool cntfrq/uint64=0 has_el2/bool=true has_el3/bool=true neon/bool=true pmu/bool reset-hivecs/bool=false rvbar/uint64 sve/bool sve1024/bool sve1152/bool sve128/bool sve1280/bool sve1408/bool
+    sve1536/bool sve1664/bool sve1792/bool sve1920/bool sve2048/bool sve256/bool sve384/bool sve512/bool sve640/bool sve768/bool sve896/bool vfp/bool=true
+: arm1026 arm1136 arm1136-r2 arm11mpcore : reset-hivecs/bool=false vfp/bool=true
+: arm1176 : has_el3/bool=true reset-hivecs/bool=false vfp/bool=true
+: arm946 : has-mpu/bool=true reset-hivecs/bool=false
+: cortex-a15 cortex-a7 : cntfrq/uint64=0 has_el2/bool=true has_el3/bool=true neon/bool=true pmu/bool reset-cbar/uint64=0 reset-hivecs/bool=false vfp/bool=true vfp-d32/bool=true
+: cortex-a35 cortex-a53 cortex-a55 cortex-a57 cortex-a72 cortex-a76 neoverse-n1 : aarch64/bool cntfrq/uint64=0 has_el2/bool=true has_el3/bool=true neon/bool=true pmu/bool reset-cbar/uint64=0 reset-hivecs/bool=false
+    rvbar/uint64 vfp/bool=true
+: cortex-a710 neoverse-n2 neoverse-v1 : aarch64/bool cntfrq/uint64=0 has_el2/bool=true has_el3/bool=true neon/bool=true pauth/bool=true pauth-impdef/bool=false pauth-qarma3/bool=false pauth-qarma5/bool=false pmu/bool
+    reset-cbar/uint64=0 reset-hivecs/bool=false rvbar/uint64 sve/bool sve1024/bool sve1152/bool sve128/bool sve1280/bool sve1408/bool sve1536/bool sve1664/bool sve1792/bool sve1920/bool sve2048/bool sve256/bool
+    sve384/bool sve512/bool sve640/bool sve768/bool sve896/bool vfp/bool=true
+: cortex-a8 : has_el3/bool=true neon/bool=true pmu/bool reset-hivecs/bool=false vfp/bool=true vfp-d32/bool=true
+: cortex-a9 : has_el3/bool=true neon/bool=true pmu/bool reset-cbar/uint64=0 reset-hivecs/bool=false vfp/bool=true vfp-d32/bool=true
+: cortex-m0 : has-mpu/bool=true init-nsvtor/uint32
+: cortex-m3 : has-mpu/bool=true init-nsvtor/uint32 pmsav7-dregion/uint32
+: cortex-m33 cortex-m55 : dsp/bool=true has-mpu/bool=true init-nsvtor/uint32 init-svtor/uint32 pmsav7-dregion/uint32 rvbar/uint64 vfp/bool=true
+: cortex-m4 cortex-m7 : dsp/bool=true has-mpu/bool=true init-nsvtor/uint32 pmsav7-dregion/uint32 vfp/bool=true
+: cortex-r5 : has-mpu/bool=true pmsav7-dregion/uint32 pmu/bool reset-hivecs/bool=false
+: cortex-r52 : cntfrq/uint64=0 has-mpu/bool=true has_el2/bool=true neon/bool=true pmsav7-dregion/uint32 reset-cbar/uint64=0 reset-hivecs/bool=false rvbar/uint64 vfp/bool=true
+: cortex-r5f : has-mpu/bool=true pmsav7-dregion/uint32 pmu/bool reset-hivecs/bool=false vfp/bool=true
+: max : aarch64/bool cntfrq/uint64=0 has_el2/bool=true has_el3/bool=true lpa2/bool=true neon/bool=true pauth/bool=true pauth-impdef/bool=false pauth-qarma3/bool=false pauth-qarma5/bool=false pmu/bool reset-cbar/uint64=0
+    reset-hivecs/bool=false rvbar/uint64 sme/bool sme1024/bool sme128/bool sme2048/bool sme256/bool sme512/bool sme_fa64/bool sve/bool sve-max-vq/uint32 sve1024/bool sve1152/bool sve128/bool sve1280/bool sve1408/bool
+    sve1536/bool sve1664/bool sve1792/bool sve1920/bool sve2048/bool sve256/bool sve384/bool sve512/bool sve640/bool sve768/bool sve896/bool vfp/bool=true x-l0gptsz/uint32 x-rme/bool
+: pxa250 pxa255 pxa260 pxa261 pxa262 pxa270 pxa270-a0 pxa270-a1 pxa270-b0 pxa270-b1 pxa270-c0 pxa270-c5 sa1100 sa1110 ti925t : reset-hivecs/bool=false
+full a64fx : aarch64 pmu sve -sve1024 -sve1152 sve128 -sve1280 -sve1408 -sve1536 -sve1664 -sve1792 -sve1920 -sve2048 sve256 -sve384 sve512 -sve640 -sve768 -sve896
+full arm1026 :
+full arm1136 :
+full arm1136-r2 :
+full arm1176 :
+full arm11mpcore :
+full arm926 :
+full arm946 :
+full cortex-a15 : pmu
+full cortex-a35 : aarch64 pmu
+full cortex-a53 : aarch64 pmu
+full cortex-a55 : aarch64 pmu
+full cortex-a57 : aarch64 pmu
+full cortex-a7 : pmu
+full cortex-a710 : < a64fx pauth -pauth-impdef -pauth-qarma3 -pauth-qarma5 -sve256 -sve512
+full cortex-a72 : aarch64 pmu
+full cortex-a76 : aarch64 pmu
+full cortex-a8 : pmu
+full cortex-a9 : pmu
+full cortex-m0 :
+full cortex-m3 :
+full cortex-m33 :
+full cortex-m4 :
+full cortex-m55 :
+full cortex-m7 :
+full cortex-r5 : pmu
+full cortex-r52 :
+full cortex-r5f : pmu
+full max : < cortex-a710 sve1024 sve1152 sve1280 sve1408 sve1536 sve1664 sve1792 sve1920 sve2048 sve256 sve384 sve512 sve640 sve768 sve896
+full neoverse-n1 : aarch64 pmu
+full neoverse-n2 : < cortex-a710
+full neoverse-v1 : < cortex-a710 sve256
+full pxa250 :
+full pxa255 :
+full pxa260 :
+full pxa261 :
+full pxa262 :
+full pxa270 :
+full pxa270-a0 :
+full pxa270-a1 :
+full pxa270-b0 :
+full pxa270-b1 :
+full pxa270-c0 :
+full pxa270-c5 :
+full sa1100 :
+full sa1110 :
+full ti925t :
+@ alpha | -alpha-cpu |
+    ev4 ev5 ev56 ev6 ev67 ev68 pca56
+@ arm | -arm-cpu | told full
+    arm1026 arm1136 arm1136-r2 arm1176 arm11mpcore arm926 arm946 cortex-a15 cortex-a7 cortex-a8 cortex-a9 cortex-m0 cortex-m3 cortex-m33 cortex-m4 cortex-m55 cortex-m7 cortex-r5 cortex-r52 cortex-r5f max pxa250 pxa255
+    pxa260 pxa261 pxa262 pxa270 pxa270-a0 pxa270-a1 pxa270-b0 pxa270-b1 pxa270-c0 pxa270-c5 sa1100 sa1110 ti925t
+: all : backcompat-cntfrq/bool=false backcompat-pauth-default-use-qarma5/bool=false cfgend/bool=false core-count/int32=-1 midr/uint64=0 mp-affinity/uint64=18446742978476113920 node-id/int32=-1 psci-conduit/uint32
+: arm1026 arm1136 arm1136-r2 arm11mpcore : reset-hivecs/bool=false vfp/bool=true
+: arm1176 : has_el3/bool=true reset-hivecs/bool=false vfp/bool=true
+: arm946 : has-mpu/bool=true reset-hivecs/bool=false
+: cortex-a15 cortex-a7 : cntfrq/uint64=0 has_el2/bool=true has_el3/bool=true neon/bool=true pmu/bool reset-cbar/uint64=0 reset-hivecs/bool=false vfp/bool=true vfp-d32/bool=true
+: cortex-a8 : has_el3/bool=true neon/bool=true pmu/bool reset-hivecs/bool=false vfp/bool=true vfp-d32/bool=true
+: cortex-a9 : has_el3/bool=true neon/bool=true pmu/bool reset-cbar/uint64=0 reset-hivecs/bool=false vfp/bool=true vfp-d32/bool=true
+: cortex-m0 : has-mpu/bool=true init-nsvtor/uint32
+: cortex-m3 : has-mpu/bool=true init-nsvtor/uint32 pmsav7-dregion/uint32
+: cortex-m33 cortex-m55 : dsp/bool=true has-mpu/bool=true init-nsvtor/uint32 init-svtor/uint32 pmsav7-dregion/uint32 rvbar/uint64 vfp/bool=true
+: cortex-m4 cortex-m7 : dsp/bool=true has-mpu/bool=true init-nsvtor/uint32 pmsav7-dregion/uint32 vfp/bool=true
+: cortex-r5 : has-mpu/bool=true pmsav7-dregion/uint32 pmu/bool reset-hivecs/bool=false
+: cortex-r52 : cntfrq/uint64=0 has-mpu/bool=true has_el2/bool=true neon/bool=true pmsav7-dregion/uint32 reset-cbar/uint64=0 reset-hivecs/bool=false rvbar/uint64 vfp/bool=true
+: cortex-r5f : has-mpu/bool=true pmsav7-dregion/uint32 pmu/bool reset-hivecs/bool=false vfp/bool=true
+: max : cntfrq/uint64=0 has_el2/bool=true has_el3/bool=true neon/bool=true pmu/bool reset-cbar/uint64=0 reset-hivecs/bool=false rvbar/uint64 vfp/bool=true
+: pxa250 pxa255 pxa260 pxa261 pxa262 pxa270 pxa270-a0 pxa270-a1 pxa270-b0 pxa270-b1 pxa270-c0 pxa270-c5 sa1100 sa1110 ti925t : reset-hivecs/bool=false
+full arm1026 :
+full arm1136 :
+full arm1136-r2 :
+full arm1176 :
+full arm11mpcore :
+full arm926 :
+full arm946 :
+full cortex-a15 : pmu
+full cortex-a7 : pmu
+full cortex-a8 : pmu
+full cortex-a9 : pmu
+full cortex-m0 :
+full cortex-m3 :
+full cortex-m33 :
+full cortex-m4 :
+full cortex-m55 :
+full cortex-m7 :
+full cortex-r5 : pmu
+full cortex-r52 :
+full cortex-r5f : pmu
+full max : pmu
+full pxa250 :
+full pxa255 :
+full pxa260 :
+full pxa261 :
+full pxa262 :
+full pxa270 :
+full pxa270-a0 :
+full pxa270-a1 :
+full pxa270-b0 :
+full pxa270-b1 :
+full pxa270-c0 :
+full pxa270-c5 :
+full sa1100 :
+full sa1110 :
+full ti925t :
+@ avr | -avr-cpu |
+    avr5 avr51 avr6
+: all : init-sp/uint32=0
+@ hppa | -cpu |
+    hppa hppa64
+@ loongarch64 | -loongarch-cpu | told static
+    la132 la464 max
+: all : core-id/int32=0 node-id/int32=-1 socket-id/int32=0 thread-id/int32=0
+: la464 max : lasx/bool lsx/bool
+static la132 :
+static la464 : lasx lsx
+static max : lasx lsx
+@ m68k | -m68k-cpu |
+    any cfv4e m5206 m5208 m68000 m68010 m68020 m68030 m68040 m68060
+@ microblaze microblazeel | -cpu |
+    microblaze
+: all : addr-size/uint8=32 base-vectors/uint32=0 dcache-writeback/bool=false div-zero-exception/bool=false dopb-bus-exception/bool=false endianness/bool=false ill-opcode-exception/bool=false iopb-bus-exception/bool=false
+    little-endian/bool=false opcode-0x0-illegal/bool=false pvr-user1/uint8=0 pvr-user2/uint32=0 pvr/uint8=2 unaligned-exceptions/bool=false use-barrel/bool=true use-div/bool=true use-fpu/uint8=2 use-hw-mul/uint8=2
+    use-mmu/bool=true use-msr-instr/bool=true use-non-secure/uint8=0 use-pcmp-instr/bool=true use-stack-protection/bool=false version/str
+@ mips | -mips-cpu | told
+    24KEc 24Kc 24Kf 34Kf 4KEc 4KEcR1 4KEm 4KEmR1 4Kc 4Km 74Kf I7200 M14K M14Kc P5600 XBurstR1 XBurstR2 mips32r6-generic
+: all : big-endian/bool=true
+@ mips64 | -mips64-cpu | told
+    20Kc 24KEc 24Kc 24Kf 34Kf 4KEc 4KEcR1 4KEm 4KEmR1 4Kc 4Km 5KEc 5KEf 5Kc 5Kf 74Kf I6400 I6500 I7200 Loongson-2E Loongson-2F Loongson-3A1000 Loongson-3A4000 M14K M14Kc MIPS64R2-generic Octeon68XX P5600 R4000 VR5432
+    XBurstR1 XBurstR2 mips32r6-generic mips64dspr2
+: all : big-endian/bool=true
+@ mips64el | -mips64-cpu | told
+    20Kc 24KEc 24Kc 24Kf 34Kf 4KEc 4KEcR1 4KEm 4KEmR1 4Kc 4Km 5KEc 5KEf 5Kc 5Kf 74Kf I6400 I6500 I7200 Loongson-2E Loongson-2F Loongson-3A1000 Loongson-3A4000 M14K M14Kc MIPS64R2-generic Octeon68XX P5600 R4000 VR5432
+    XBurstR1 XBurstR2 mips32r6-generic mips64dspr2
+: all : big-endian/bool=false
+@ mipsel | -mips-cpu | told
+    24KEc 24Kc 24Kf 34Kf 4KEc 4KEcR1 4KEm 4KEmR1 4Kc 4Km 74Kf I7200 M14K M14Kc P5600 XBurstR1 XBurstR2 mips32r6-generic
+: all : big-endian/bool=false
+@ or1k | -or1k-cpu |
+    any or1200
+@ ppc | -powerpc-cpu | told
+    405=405d4 405cr=405crc 405cra 405crb 405crc 405d2 405d4 405ep 405ez 405gp=405gpd 405gpa 405gpb 405gpc 405gpd 405gpe=405crc 405gpr 405lp 440-xilinx 440-xilinx-w-dfpu 440ep=440epb 440epa 440epb 440epx 460ex=460exb
+    460exb 603 603e=603e_v4.1 603e7 603e7t 603e7v 603e7v1 603e7v2 603e_v1.1 603e_v1.2 603e_v1.3 603e_v1.4 603e_v2.2 603e_v3 603e_v4 603e_v4.1 603p 603r=603e7t 604 604e=604e_v2.4 604e_v1.0 604e_v2.2 604e_v2.4 604r
+    740=740_v3.1 7400=7400_v2.9 7400_v1.0 7400_v1.1 7400_v2.0 7400_v2.1 7400_v2.2 7400_v2.6 7400_v2.7 7400_v2.8 7400_v2.9 740_v1.0 740_v2.0 740_v2.1 740_v2.2 740_v3.0 740_v3.1 740e 740p 7410=7410_v1.4 7410_v1.0 7410_v1.1
+    7410_v1.2 7410_v1.3 7410_v1.4 7441=7441_v2.3 7441_v2.1 7441_v2.10 7441_v2.3 7445=7445_v3.2 7445_v1.0 7445_v2.1 7445_v3.2 7445_v3.3 7445_v3.4 7447=7447_v1.1 7447_v1.0 7447_v1.1 7447a=7447a_v1.2 7447a_v1.0 7447a_v1.1
+    7447a_v1.2 7448=7448_v2.1 7448_v1.0 7448_v1.1 7448_v2.0 7448_v2.1 745=745_v2.8 7450=7450_v2.1 7450_v1.0 7450_v1.1 7450_v1.2 7450_v2.0 7450_v2.1 7451=7451_v2.3 7451_v2.10 7451_v2.3 7455=7455_v3.2 7455_v1.0 7455_v2.1
+    7455_v3.2 7455_v3.3 7455_v3.4 7457=7457_v1.2 7457_v1.0 7457_v1.1 7457_v1.2 7457a=7457a_v1.2 7457a_v1.0 7457a_v1.1 7457a_v1.2 745_v1.0 745_v1.1 745_v2.0 745_v2.1 745_v2.2 745_v2.3 745_v2.4 745_v2.5 745_v2.6 745_v2.7
+    745_v2.8 750=750_v3.1 750_v1.0 750_v2.0 750_v2.1 750_v2.2 750_v3.0 750_v3.1 750cl=750cl_v2.0 750cl_v1.0 750cl_v2.0 750cx=750cx_v2.2 750cx_v1.0 750cx_v2.0 750cx_v2.1 750cx_v2.2 750cxe=750cxe_v3.1b 750cxe_v2.1
+    750cxe_v2.2 750cxe_v2.3 750cxe_v2.4 750cxe_v2.4b 750cxe_v3.0 750cxe_v3.1 750cxe_v3.1b 750cxr 750e 750fl 750fx=750fx_v2.3 750fx_v1.0 750fx_v2.0 750fx_v2.1 750fx_v2.2 750fx_v2.3 750gl 750gx=750gx_v1.2 750gx_v1.0
+    750gx_v1.1 750gx_v1.2 750l=750l_v3.2 750l_v2.0 750l_v2.1 750l_v2.2 750l_v3.0 750l_v3.2 750p 755=755_v2.8 755_v1.0 755_v1.1 755_v2.0 755_v2.1 755_v2.2 755_v2.3 755_v2.4 755_v2.5 755_v2.6 755_v2.7 755_v2.8
+    apollo6=7455_v3.2 apollo7=7457_v1.2 apollo7pm=7457a_v1.0 arthur=740_v3.1 conan/doyle=750p e200=e200z6 e200z5 e200z6 e300=e300c3 e300c1 e300c2 e300c3 e300c4 e500=e500v2_v22 e500_v10 e500_v20 e500mc e500v1=e500_v20
+    e500v2=e500v2_v22 e500v2_v10 e500v2_v20 e500v2_v21 e500v2_v22 e500v2_v30 e600 g2 g2gp g2h4 g2hip3 g2hip4 g2le g2legp g2legp1 g2legp3 g2lels g2ls g3=750_v3.1 g4=7400_v2.9 goldeneye=603e7t goldfinger=755_v2.8
+    lonestar=750l_v3.2 mach5=604r mpc5200=mpc5200_v12 mpc5200_v10 mpc5200_v11 mpc5200_v12 mpc5200b=mpc5200b_v21 mpc5200b_v20 mpc5200b_v21 mpc52xx=mpc5200_v12 mpc603 mpc8240=603 mpc8241=g2hip4 mpc8245=g2hip4
+    mpc8247=g2legp3 mpc8248=g2legp3 mpc8250=g2hip4 mpc8250_hip3=g2hip3 mpc8250_hip4=g2hip4 mpc8255=g2hip4 mpc8255_hip3=g2hip3 mpc8255_hip4=g2hip4 mpc8260=g2hip4 mpc8260_hip3=g2hip3 mpc8260_hip4=g2hip4 mpc8264=g2hip4
+    mpc8264_hip3=g2hip3 mpc8264_hip4=g2hip4 mpc8265=g2hip4 mpc8265_hip3=g2hip3 mpc8265_hip4=g2hip4 mpc8266=g2hip4 mpc8266_hip3=g2hip3 mpc8266_hip4=g2hip4 mpc8270=g2legp3 mpc8271=g2legp3 mpc8272=g2legp3 mpc8275=g2legp3
+    mpc8280=g2legp3 mpc82xx=g2legp3 mpc8343 mpc8343a mpc8343e mpc8343ea mpc8347=mpc8347t mpc8347a=mpc8347at mpc8347ap mpc8347at mpc8347e=mpc8347et mpc8347ea=mpc8347eat mpc8347eap mpc8347eat mpc8347ep mpc8347et mpc8347p
+    mpc8347t mpc8349 mpc8349a mpc8349e mpc8349ea mpc8377 mpc8377e mpc8378 mpc8378e mpc8379 mpc8379e mpc8533=mpc8533_v11 mpc8533_v10 mpc8533_v11 mpc8533e=mpc8533e_v11 mpc8533e_v10 mpc8533e_v11 mpc8540=mpc8540_v21
+    mpc8540_v10 mpc8540_v20 mpc8540_v21 mpc8541=mpc8541_v11 mpc8541_v10 mpc8541_v11 mpc8541e=mpc8541e_v11 mpc8541e_v10 mpc8541e_v11 mpc8543=mpc8543_v21 mpc8543_v10 mpc8543_v11 mpc8543_v20 mpc8543_v21
+    mpc8543e=mpc8543e_v21 mpc8543e_v10 mpc8543e_v11 mpc8543e_v20 mpc8543e_v21 mpc8544=mpc8544_v11 mpc8544_v10 mpc8544_v11 mpc8544e=mpc8544e_v11 mpc8544e_v10 mpc8544e_v11 mpc8545=mpc8545_v21 mpc8545_v20 mpc8545_v21
+    mpc8545e=mpc8545e_v21 mpc8545e_v20 mpc8545e_v21 mpc8547e=mpc8547e_v21 mpc8547e_v20 mpc8547e_v21 mpc8548=mpc8548_v21 mpc8548_v10 mpc8548_v11 mpc8548_v20 mpc8548_v21 mpc8548e=mpc8548e_v21 mpc8548e_v10 mpc8548e_v11
+    mpc8548e_v20 mpc8548e_v21 mpc8555=mpc8555_v11 mpc8555_v10 mpc8555_v11 mpc8555e=mpc8555e_v11 mpc8555e_v10 mpc8555e_v11 mpc8560=mpc8560_v21 mpc8560_v10 mpc8560_v20 mpc8560_v21 mpc8567 mpc8567e mpc8568 mpc8568e mpc8572
+    mpc8572e mpc8610 mpc8641 mpc8641d nitro=7410_v1.4 npe405h npe405h2 npe405l npe4gs3 powerquicc-ii=g2legp3 ppc=604 ppc32=604 sirocco=604e_v2.4 stb03 stb04 stb25 stretch=603e_v4.1 typhoon=750_v3.1 vaillant=603e7v
+    vanilla=603 vger=7450_v2.1 x2vp20 x2vp4 x2vp50=x2vp20 x2vp7=x2vp4
+@ ppc64 | -powerpc64-cpu | told
+    405=405d4 405cr=405crc 405cra 405crb 405crc 405d2 405d4 405ep 405ez 405gp=405gpd 405gpa 405gpb 405gpc 405gpd 405gpe=405crc 405gpr 405lp 440-xilinx 440-xilinx-w-dfpu 440ep=440epb 440epa 440epb 440epx 460ex=460exb
+    460exb 603 603e=603e_v4.1 603e7 603e7t 603e7v 603e7v1 603e7v2 603e_v1.1 603e_v1.2 603e_v1.3 603e_v1.4 603e_v2.2 603e_v3 603e_v4 603e_v4.1 603p 603r=603e7t 604 604e=604e_v2.4 604e_v1.0 604e_v2.2 604e_v2.4 604r
+    740=740_v3.1 7400=7400_v2.9 7400_v1.0 7400_v1.1 7400_v2.0 7400_v2.1 7400_v2.2 7400_v2.6 7400_v2.7 7400_v2.8 7400_v2.9 740_v1.0 740_v2.0 740_v2.1 740_v2.2 740_v3.0 740_v3.1 740e 740p 7410=7410_v1.4 7410_v1.0 7410_v1.1
+    7410_v1.2 7410_v1.3 7410_v1.4 7441=7441_v2.3 7441_v2.1 7441_v2.10 7441_v2.3 7445=7445_v3.2 7445_v1.0 7445_v2.1 7445_v3.2 7445_v3.3 7445_v3.4 7447=7447_v1.1 7447_v1.0 7447_v1.1 7447a=7447a_v1.2 7447a_v1.0 7447a_v1.1
+    7447a_v1.2 7448=7448_v2.1 7448_v1.0 7448_v1.1 7448_v2.0 7448_v2.1 745=745_v2.8 7450=7450_v2.1 7450_v1.0 7450_v1.1 7450_v1.2 7450_v2.0 7450_v2.1 7451=7451_v2.3 7451_v2.10 7451_v2.3 7455=7455_v3.2 7455_v1.0 7455_v2.1
+    7455_v3.2 7455_v3.3 7455_v3.4 7457=7457_v1.2 7457_v1.0 7457_v1.1 7457_v1.2 7457a=7457a_v1.2 7457a_v1.0 7457a_v1.1 7457a_v1.2 745_v1.0 745_v1.1 745_v2.0 745_v2.1 745_v2.2 745_v2.3 745_v2.4 745_v2.5 745_v2.6 745_v2.7
+    745_v2.8 750=750_v3.1 750_v1.0 750_v2.0 750_v2.1 750_v2.2 750_v3.0 750_v3.1 750cl=750cl_v2.0 750cl_v1.0 750cl_v2.0 750cx=750cx_v2.2 750cx_v1.0 750cx_v2.0 750cx_v2.1 750cx_v2.2 750cxe=750cxe_v3.1b 750cxe_v2.1
+    750cxe_v2.2 750cxe_v2.3 750cxe_v2.4 750cxe_v2.4b 750cxe_v3.0 750cxe_v3.1 750cxe_v3.1b 750cxr 750e 750fl 750fx=750fx_v2.3 750fx_v1.0 750fx_v2.0 750fx_v2.1 750fx_v2.2 750fx_v2.3 750gl 750gx=750gx_v1.2 750gx_v1.0
+    750gx_v1.1 750gx_v1.2 750l=750l_v3.2 750l_v2.0 750l_v2.1 750l_v2.2 750l_v3.0 750l_v3.2 750p 755=755_v2.8 755_v1.0 755_v1.1 755_v2.0 755_v2.1 755_v2.2 755_v2.3 755_v2.4 755_v2.5 755_v2.6 755_v2.7 755_v2.8 970=970_v2.2
+    970_v2.2 970fx=970fx_v3.1 970fx_v1.0 970fx_v2.0 970fx_v2.1 970fx_v3.0 970fx_v3.1 970mp=970mp_v1.1 970mp_v1.0 970mp_v1.1 apollo6=7455_v3.2 apollo7=7457_v1.2 apollo7pm=7457a_v1.0 arthur=740_v3.1 conan/doyle=750p
+    e200=e200z6 e200z5 e200z6 e300=e300c3 e300c1 e300c2 e300c3 e300c4 e500=e500v2_v22 e500_v10 e500_v20 e500mc e500v1=e500_v20 e500v2=e500v2_v22 e500v2_v10 e500v2_v20 e500v2_v21 e500v2_v22 e500v2_v30 e5500 e600 e6500 g2
+    g2gp g2h4 g2hip3 g2hip4 g2le g2legp g2legp1 g2legp3 g2lels g2ls g3=750_v3.1 g4=7400_v2.9 goldeneye=603e7t goldfinger=755_v2.8 lonestar=750l_v3.2 mach5=604r mpc5200=mpc5200_v12 mpc5200_v10 mpc5200_v11 mpc5200_v12
+    mpc5200b=mpc5200b_v21 mpc5200b_v20 mpc5200b_v21 mpc52xx=mpc5200_v12 mpc603 mpc8240=603 mpc8241=g2hip4 mpc8245=g2hip4 mpc8247=g2legp3 mpc8248=g2legp3 mpc8250=g2hip4 mpc8250_hip3=g2hip3 mpc8250_hip4=g2hip4
+    mpc8255=g2hip4 mpc8255_hip3=g2hip3 mpc8255_hip4=g2hip4 mpc8260=g2hip4 mpc8260_hip3=g2hip3 mpc8260_hip4=g2hip4 mpc8264=g2hip4 mpc8264_hip3=g2hip3 mpc8264_hip4=g2hip4 mpc8265=g2hip4 mpc8265_hip3=g2hip3
+    mpc8265_hip4=g2hip4 mpc8266=g2hip4 mpc8266_hip3=g2hip3 mpc8266_hip4=g2hip4 mpc8270=g2legp3 mpc8271=g2legp3 mpc8272=g2legp3 mpc8275=g2legp3 mpc8280=g2legp3 mpc82xx=g2legp3 mpc8343 mpc8343a mpc8343e mpc8343ea
+    mpc8347=mpc8347t mpc8347a=mpc8347at mpc8347ap mpc8347at mpc8347e=mpc8347et mpc8347ea=mpc8347eat mpc8347eap mpc8347eat mpc8347ep mpc8347et mpc8347p mpc8347t mpc8349 mpc8349a mpc8349e mpc8349ea mpc8377 mpc8377e mpc8378
+    mpc8378e mpc8379 mpc8379e mpc8533=mpc8533_v11 mpc8533_v10 mpc8533_v11 mpc8533e=mpc8533e_v11 mpc8533e_v10 mpc8533e_v11 mpc8540=mpc8540_v21 mpc8540_v10 mpc8540_v20 mpc8540_v21 mpc8541=mpc8541_v11 mpc8541_v10
+    mpc8541_v11 mpc8541e=mpc8541e_v11 mpc8541e_v10 mpc8541e_v11 mpc8543=mpc8543_v21 mpc8543_v10 mpc8543_v11 mpc8543_v20 mpc8543_v21 mpc8543e=mpc8543e_v21 mpc8543e_v10 mpc8543e_v11 mpc8543e_v20 mpc8543e_v21
+    mpc8544=mpc8544_v11 mpc8544_v10 mpc8544_v11 mpc8544e=mpc8544e_v11 mpc8544e_v10 mpc8544e_v11 mpc8545=mpc8545_v21 mpc8545_v20 mpc8545_v21 mpc8545e=mpc8545e_v21 mpc8545e_v20 mpc8545e_v21 mpc8547e=mpc8547e_v21
+    mpc8547e_v20 mpc8547e_v21 mpc8548=mpc8548_v21 mpc8548_v10 mpc8548_v11 mpc8548_v20 mpc8548_v21 mpc8548e=mpc8548e_v21 mpc8548e_v10 mpc8548e_v11 mpc8548e_v20 mpc8548e_v21 mpc8555=mpc8555_v11 mpc8555_v10 mpc8555_v11
+    mpc8555e=mpc8555e_v11 mpc8555e_v10 mpc8555e_v11 mpc8560=mpc8560_v21 mpc8560_v10 mpc8560_v20 mpc8560_v21 mpc8567 mpc8567e mpc8568 mpc8568e mpc8572 mpc8572e mpc8610 mpc8641 mpc8641d nitro=7410_v1.4 npe405h npe405h2
+    npe405l npe4gs3 power10=power10_v2.0 power10_v2.0 power11=power11_v2.0 power11_v2.0 power5+=power5p_v2.1 power5+_v2.1=power5p_v2.1 power5gs=power5p_v2.1 power5p_v2.1 power7=power7_v2.3 power7+=power7p_v2.1
+    power7+_v2.1=power7p_v2.1 power7_v2.3 power7p_v2.1 power8=power8_v2.0 power8_v2.0 power8e=power8e_v2.1 power8e_v2.1 power8nvl=power8nvl_v1.0 power8nvl_v1.0 power9=power9_v2.2 power9_v2.0 power9_v2.2
+    powerquicc-ii=g2legp3 ppc=604 ppc32=604 ppc64=970fx_v3.1 sirocco=604e_v2.4 stb03 stb04 stb25 stretch=603e_v4.1 typhoon=750_v3.1 vaillant=603e7v vanilla=603 vger=7450_v2.1 x2vp20 x2vp4 x2vp50=x2vp20 x2vp7=x2vp4
+@ riscv32 | -riscv-cpu | told full
+    lowrisc-ibex* max rv32 rv32e* rv32i* sifive-e31* sifive-e34* sifive-u34*
+: all : Zawrs/bool Zfa/bool Zfh/bool Zfhmin/bool Zicsr/bool Zifencei/bool Zihintntl/bool Zihintpause/bool Zve32f/bool Zve64d/bool Zve64f/bool a/bool b/bool c/bool cbom_blocksize/uint16 cbop_blocksize/uint16
+    cboz_blocksize/uint16 d/bool debug/bool=true e/bool elen/uint16 f/bool g/bool h/bool i/bool m/bool marchid/uint64 mimpid/uint64 mmu/bool mvendorid/uint32 pmp/bool pmu-mask/int8 pmu-num/int8 priv_spec/str
+    resetvec/uint64=4096 rnmi-exception-vector/uint64=0 rnmi-interrupt-vector/uint64=0 rva22s64/bool rva22u64/bool rva23s64/bool rva23u64/bool rvv_ma_all_1s/bool=false rvv_ta_all_1s/bool=false rvv_vl_half_avl/bool=false
+    s/bool short-isa-string/bool=false smaia/bool smcdeleg/bool smcntrpmf/bool smcsrind/bool smctr/bool smdbltrp/bool smepmp/bool smmpm/bool smnpm/bool smrnmi/bool smstateen/bool ssaia/bool ssccfg/bool sscofpmf/bool
+    sscsrind/bool ssctr/bool ssdbltrp/bool ssnpm/bool sspm/bool sstc/bool supm/bool sv32/bool svade/bool svadu/bool svinval/bool svnapot/bool svpbmt/bool svvptc/bool u/bool v/bool vext_spec/str vlen/uint16
+    x-misa-w/bool=false x-svukte/bool xtheadba/bool xtheadbb/bool xtheadbs/bool xtheadcmo/bool xtheadcondmov/bool xtheadfmemidx/bool xtheadfmv/bool xtheadmac/bool xtheadmemidx/bool xtheadmempair/bool xtheadsync/bool
+    xventanacondops/bool zaamo/bool zabha/bool zacas/bool zalrsc/bool zama16b/bool zawrs/bool zba/bool zbb/bool zbc/bool zbkb/bool zbkc/bool zbkx/bool zbs/bool zca/bool zcb/bool zcd/bool zce/bool zcf/bool zcmop/bool
+    zcmp/bool zcmt/bool zdinx/bool zfa/bool zfbfmin/bool zfh/bool zfhmin/bool zfinx/bool zhinx/bool zhinxmin/bool zicbom/bool zicbop/bool zicboz/bool zicfilp/bool zicfiss/bool zicntr/bool zicond/bool zicsr/bool
+    zifencei/bool zihintntl/bool zihintpause/bool zihpm/bool zimop/bool zk/bool zkn/bool zknd/bool zkne/bool zknh/bool zkr/bool zks/bool zksed/bool zksh/bool zkt/bool zmmul/bool ztso/bool zvbb/bool zvbc/bool zve32f/bool
+    zve32x/bool zve64d/bool zve64f/bool zve64x/bool zvfbfmin/bool zvfbfwma/bool zvfh/bool zvfhmin/bool zvkb/bool zvkg/bool zvkn/bool zvknc/bool zvkned/bool zvkng/bool zvknha/bool zvknhb/bool zvks/bool zvksc/bool
+    zvksed/bool zvksg/bool zvksh/bool zvkt/bool
+full lowrisc-ibex : -mmu pmp -rva22s64 -rva22u64 -rva23s64 -rva23u64 -sha -smaia -smcdeleg -smcntrpmf -smcsrind -smctr -smdbltrp smepmp -smmpm -smnpm -smrnmi -smstateen -ssaia -ssccfg -sscofpmf -sscsrind -ssctr -ssdbltrp
+    -ssnpm -sspm -ssstateen -sstc -supm -svade -svadu -svinval -svnapot -svpbmt -svvptc -x-svukte -xtheadba -xtheadbb -xtheadbs -xtheadcmo -xtheadcondmov -xtheadfmemidx -xtheadfmv -xtheadmac -xtheadmemidx -xtheadmempair
+    -xtheadsync -xventanacondops -zaamo -zabha -zacas -zalrsc -zama16b -zawrs zba zbb zbc -zbkb -zbkc -zbkx zbs zca -zcb -zcd -zce -zcf -zcmop -zcmp -zcmt -zdinx -zfa -zfbfmin -zfh -zfhmin -zfinx -zhinx -zhinxmin zic64b
+    -zicbom -zicbop -zicboz ziccrse -zicfilp -zicfiss zicntr -zicond zicsr zifencei -zihintntl -zihintpause zihpm -zimop -zk -zkn -zknd -zkne -zknh -zkr -zks -zksed -zksh -zkt -zmmul -ztso -zvbb -zvbc -zve32f -zve32x
+    -zve64d -zve64f -zve64x -zvfbfmin -zvfbfwma -zvfh -zvfhmin -zvkb -zvkg -zvkn -zvknc -zvkned -zvkng -zvknha -zvknhb -zvks -zvksc -zvksed -zvksg -zvksh -zvkt
+full max : < lowrisc-ibex mmu rva22u64 rva23u64 sha smaia smcdeleg smcntrpmf smcsrind smctr smmpm smnpm smstateen ssaia ssccfg sscofpmf sscsrind ssctr ssdbltrp ssnpm sspm ssstateen sstc supm svadu svinval svnapot svpbmt
+    svvptc zaamo zabha zacas zalrsc zama16b zawrs zbkb zbkc zbkx zcb zcd zcf zcmop zfa zfbfmin zfh zfhmin zicbom zicbop zicboz zicfilp zicfiss zicond zihintntl zihintpause zimop zk zkn zknd zkne zknh zkr zks zksed zksh
+    zkt zmmul ztso zvbb zvbc zve32f zve32x zve64d zve64f zve64x zvfbfmin zvfbfwma zvfh zvfhmin zvkb zvkg zvkn zvknc zvkned zvkng zvknha zvknhb zvks zvksc zvksed zvksg zvksh zvkt
+full rv32 : < lowrisc-ibex mmu -smepmp sstc svadu svvptc zawrs zcd zcf zfa zicbom zicbop zicboz zihintntl zihintpause
+full rv32e : < lowrisc-ibex -pmp -smepmp -zba -zbb -zbc -zbs -zca -zic64b -ziccrse -zicntr -zicsr -zifencei -zihpm
+full rv32i : < rv32e
+full sifive-e31 : < rv32e pmp zicntr zicsr zifencei zihpm
+full sifive-e34 : < sifive-e31
+full sifive-u34 : < sifive-e31 mmu
+@ riscv64 | -riscv-cpu | told full
+    lowrisc-ibex* max max32 rv32 rv32e* rv32i* rv64 rv64e* rv64i* rva22s64* rva22u64* rva23s64* rva23u64* shakti-c* sifive-e31* sifive-e34* sifive-e51* sifive-u34* sifive-u54* thead-c906* tt-ascalon* veyron-v1* x-rv128
+    xiangshan-nanhu*
+: all : Zawrs/bool Zfa/bool Zfh/bool Zfhmin/bool Zicsr/bool Zifencei/bool Zihintntl/bool Zihintpause/bool Zve32f/bool Zve64d/bool Zve64f/bool a/bool b/bool c/bool cbom_blocksize/uint16 cbop_blocksize/uint16
+    cboz_blocksize/uint16 d/bool debug/bool=true e/bool elen/uint16 f/bool g/bool h/bool i/bool m/bool marchid/uint64 mimpid/uint64 mmu/bool mvendorid/uint32 pmp/bool pmu-mask/int8 pmu-num/int8 priv_spec/str
+    resetvec/uint64=4096 rnmi-exception-vector/uint64=0 rnmi-interrupt-vector/uint64=0 rva22s64/bool rva22u64/bool rva23s64/bool rva23u64/bool rvv_ma_all_1s/bool=false rvv_ta_all_1s/bool=false rvv_vl_half_avl/bool=false
+    s/bool short-isa-string/bool=false smaia/bool smcdeleg/bool smcntrpmf/bool smcsrind/bool smctr/bool smdbltrp/bool smepmp/bool smmpm/bool smnpm/bool smrnmi/bool smstateen/bool ssaia/bool ssccfg/bool sscofpmf/bool
+    sscsrind/bool ssctr/bool ssdbltrp/bool ssnpm/bool sspm/bool sstc/bool supm/bool svade/bool svadu/bool svinval/bool svnapot/bool svpbmt/bool svvptc/bool u/bool v/bool vext_spec/str vlen/uint16 x-misa-w/bool=false
+    x-svukte/bool xtheadba/bool xtheadbb/bool xtheadbs/bool xtheadcmo/bool xtheadcondmov/bool xtheadfmemidx/bool xtheadfmv/bool xtheadmac/bool xtheadmemidx/bool xtheadmempair/bool xtheadsync/bool xventanacondops/bool
+    zaamo/bool zabha/bool zacas/bool zalrsc/bool zama16b/bool zawrs/bool zba/bool zbb/bool zbc/bool zbkb/bool zbkc/bool zbkx/bool zbs/bool zca/bool zcb/bool zcd/bool zce/bool zcf/bool zcmop/bool zcmp/bool zcmt/bool
+    zdinx/bool zfa/bool zfbfmin/bool zfh/bool zfhmin/bool zfinx/bool zhinx/bool zhinxmin/bool zicbom/bool zicbop/bool zicboz/bool zicfilp/bool zicfiss/bool zicntr/bool zicond/bool zicsr/bool zifencei/bool zihintntl/bool
+    zihintpause/bool zihpm/bool zimop/bool zk/bool zkn/bool zknd/bool zkne/bool zknh/bool zkr/bool zks/bool zksed/bool zksh/bool zkt/bool zmmul/bool ztso/bool zvbb/bool zvbc/bool zve32f/bool zve32x/bool zve64d/bool
+    zve64f/bool zve64x/bool zvfbfmin/bool zvfbfwma/bool zvfh/bool zvfhmin/bool zvkb/bool zvkg/bool zvkn/bool zvknc/bool zvkned/bool zvkng/bool zvknha/bool zvknhb/bool zvks/bool zvksc/bool zvksed/bool zvksg/bool
+    zvksh/bool zvkt/bool
+: lowrisc-ibex max32 rv32 rv32e rv32i sifive-e31 sifive-e34 sifive-u34 : sv32/bool
+: max rv64 rv64e rv64i rva22s64 rva22u64 rva23s64 rva23u64 shakti-c sifive-e51 sifive-u54 thead-c906 tt-ascalon veyron-v1 x-rv128 xiangshan-nanhu : sv39/bool sv48/bool sv57/bool sv64/bool
+full lowrisc-ibex : -mmu pmp -rva22s64 -rva22u64 -rva23s64 -rva23u64 -sha -smaia -smcdeleg -smcntrpmf -smcsrind -smctr -smdbltrp smepmp -smmpm -smnpm -smrnmi -smstateen -ssaia -ssccfg -sscofpmf -sscsrind -ssctr -ssdbltrp
+    -ssnpm -sspm -ssstateen -sstc -supm -svade -svadu -svinval -svnapot -svpbmt -svvptc -x-svukte -xtheadba -xtheadbb -xtheadbs -xtheadcmo -xtheadcondmov -xtheadfmemidx -xtheadfmv -xtheadmac -xtheadmemidx -xtheadmempair
+    -xtheadsync -xventanacondops -zaamo -zabha -zacas -zalrsc -zama16b -zawrs zba zbb zbc -zbkb -zbkc -zbkx zbs zca -zcb -zcd -zce -zcf -zcmop -zcmp -zcmt -zdinx -zfa -zfbfmin -zfh -zfhmin -zfinx -zhinx -zhinxmin zic64b
+    -zicbom -zicbop -zicboz ziccrse -zicfilp -zicfiss zicntr -zicond zicsr zifencei -zihintntl -zihintpause zihpm -zimop -zk -zkn -zknd -zkne -zknh -zkr -zks -zksed -zksh -zkt -zmmul -ztso -zvbb -zvbc -zve32f -zve32x
+    -zve64d -zve64f -zve64x -zvfbfmin -zvfbfwma -zvfh -zvfhmin -zvkb -zvkg -zvkn -zvknc -zvkned -zvkng -zvknha -zvknhb -zvks -zvksc -zvksed -zvksg -zvksh -zvkt
+full max : < lowrisc-ibex mmu rva22u64 rva23u64 sha smaia smcdeleg smcntrpmf smcsrind smctr smmpm smnpm smstateen ssaia ssccfg sscofpmf sscsrind ssctr ssdbltrp ssnpm sspm ssstateen sstc supm svadu svinval svnapot svpbmt
+    svvptc zaamo zabha zacas zalrsc zama16b zawrs zbkb zbkc zbkx zcb zcd zcmop zfa zfbfmin zfh zfhmin zicbom zicbop zicboz zicfilp zicfiss zicond zihintntl zihintpause zimop zk zkn zknd zkne zknh zkr zks zksed zksh zkt
+    zmmul ztso zvbb zvbc zve32f zve32x zve64d zve64f zve64x zvfbfmin zvfbfwma zvfh zvfhmin zvkb zvkg zvkn zvknc zvkned zvkng zvknha zvknhb zvks zvksc zvksed zvksg zvksh zvkt
+full max32 : < lowrisc-ibex mmu -smepmp sstc svadu svvptc zawrs zcd zcf zfa zicbom zicbop zicboz zihintntl zihintpause
+full rv32 : < max32
+full rv32e : < lowrisc-ibex -pmp -smepmp -zba -zbb -zbc -zbs -zca -zic64b -ziccrse -zicntr -zicsr -zifencei -zihpm
+full rv32i : < rv32e
+full rv64i : < rv32e
+full rva22u64 : < lowrisc-ibex -pmp rva22u64 -smepmp -zbc zcd zfhmin zicbom zicbop zicboz -zifencei zihintpause zkt
+full rva23u64 : < rva22u64 rva23u64 smnpm ssnpm supm zaamo zalrsc zawrs zcb zcmop zfa zicond zihintntl zimop zmmul zvbb zve32f zve32x zve64d zve64f zve64x zvfhmin zvkb zvkt
+full shakti-c : < rv32e mmu pmp zicntr zicsr zifencei zihpm
+full sifive-e31 : < shakti-c -mmu
+full sifive-e34 : < sifive-e31
+full sifive-e51 : < sifive-e31
+full sifive-u34 : < shakti-c
+full sifive-u54 : < shakti-c
+full thead-c906 : < shakti-c xtheadba xtheadbb xtheadbs xtheadcmo xtheadcondmov xtheadfmemidx xtheadmac xtheadmemidx xtheadmempair xtheadsync zfh ziccrse
+full veyron-v1 : < lowrisc-ibex mmu sha smaia -smepmp smstateen ssaia sscofpmf ssstateen sstc svinval svnapot svpbmt xventanacondops zicbom zicboz
+full x-rv128 : < max32 -zcf
+full xiangshan-nanhu : < lowrisc-ibex mmu -smepmp svinval zbkb zbkc zbkx zknd zkne zknh zksed zksh
+@ rx | -rx-cpu |
+    rx62n
+@ s390x | -s390x-cpu | told full static
+    gen15a gen15a-base* gen15b gen15b-base* gen16a gen16a-base* gen16b gen16b-base* gen17a gen17a-base* gen17b gen17b-base* max~ qemu z10BC z10BC-base* z10BC.2 z10BC.2-base* z10EC z10EC-base* z10EC.2 z10EC.2-base*
+    z10EC.3 z10EC.3-base* z114 z114-base* z13 z13-base* z13.2 z13.2-base* z13s z13s-base* z14 z14-base* z14.2 z14.2-base* z14ZR1 z14ZR1-base* z196 z196-base* z196.2 z196.2-base* z800 z800-base* z890 z890-base* z890.2
+    z890.2-base* z890.3 z890.3-base* z900 z900-base* z900.2 z900.2-base* z900.3 z900.3-base* z990 z990-base* z990.2 z990.2-base* z990.3 z990.3-base* z990.4 z990.4-base* z990.5 z990.5-base* z9BC z9BC-base* z9BC.2
+    z9BC.2-base* z9EC z9EC-base* z9EC.2 z9EC.2-base* z9EC.3 z9EC.3-base* zBC12 zBC12-base* zEC12 zEC12-base* zEC12.2 zEC12.2-base*
+: all : 64bscao/bool aefsi/bool aen/bool ais/bool ap/bool apft/bool appv/bool appvi/bool apqci/bool apqi/bool asnlxr/bool beareh/bool book-id/int32=-1 bpb/bool ccf-base/bool ccf/bool cei/bool cmm/bool cmma/bool
+    cmmnt/bool cmpsceh/bool core-id/uint32=0 csske/bool csst/bool csst2/bool cte/bool ctop/bool dateh/bool dateh2/bool dedicated/bool=false deflate-base/bool deflate/bool dfltcc-cmpr/bool dfltcc-f0/bool dfltcc-gdht/bool
+    dfltcc-xpnd/bool dfp/bool dfphp/bool dfppc/bool dfpzc/bool diag318/bool drawer-id/int32=-1 ectg/bool edat/bool edat2/bool eec/bool eimm/bool els/bool emon/bool entitlement/S390CpuEntitlement=auto esan3/bool esop/bool
+    esort-base/bool esort/bool etf2/bool etf2eh/bool etf3/bool etf3eh/bool etoken/bool exrl/bool fpe/bool fpseh/bool gen13ptff/bool gen17ptff/bool ginste/bool gpereh/bool gs/bool gsls/bool hfpm/bool hfpue/bool hpma2/bool
+    iacc2/bool ib/bool ibs/bool idter/bool idtes/bool iep/bool ineff_nc_tx/bool ipter/bool irbm/bool kdsa-ecdsa-sign-p256/bool kdsa-ecdsa-sign-p384/bool kdsa-ecdsa-sign-p521/bool kdsa-ecdsa-verify-p256/bool
+    kdsa-ecdsa-verify-p384/bool kdsa-ecdsa-verify-p521/bool kdsa-eddsa-sign-ed25519/bool kdsa-eddsa-sign-ed448/bool kdsa-eddsa-verify-ed25519/bool kdsa-eddsa-verify-ed448/bool kdsa-eecdsa-sign-p256/bool
+    kdsa-eecdsa-sign-p384/bool kdsa-eecdsa-sign-p521/bool kdsa-eeddsa-sign-ed25519/bool kdsa-eeddsa-sign-ed448/bool kdsa-qai/bool kimd-ghash/bool kimd-qai/bool kimd-sha-1/bool kimd-sha-256/bool kimd-sha-512/bool
+    kimd-sha3-224/bool kimd-sha3-256/bool kimd-sha3-384/bool kimd-sha3-512/bool kimd-shake-128/bool kimd-shake-256/bool klmd-qai/bool klmd-sha-1/bool klmd-sha-256/bool klmd-sha-512/bool klmd-sha3-224/bool
+    klmd-sha3-256/bool klmd-sha3-384/bool klmd-sha3-512/bool klmd-shake-128/bool klmd-shake-256/bool km-aes-128/bool km-aes-192/bool km-aes-256/bool km-dea/bool km-eaes-128/bool km-eaes-192/bool km-eaes-256/bool
+    km-edea/bool km-etdea-128/bool km-etdea-192/bool km-full-xts-aes-128/bool km-full-xts-aes-256/bool km-full-xts-eaes-128/bool km-full-xts-eaes-256/bool km-qai/bool km-tdea-128/bool km-tdea-192/bool km-xts-aes-128/bool
+    km-xts-aes-256/bool km-xts-eaes-128/bool km-xts-eaes-256/bool kma-gcm-aes-128/bool kma-gcm-aes-192/bool kma-gcm-aes-256/bool kma-gcm-eaes-128/bool kma-gcm-eaes-192/bool kma-gcm-eaes-256/bool kma-qai/bool
+    kmac-aes-128/bool kmac-aes-192/bool kmac-aes-256/bool kmac-dea/bool kmac-eaes-128/bool kmac-eaes-192/bool kmac-eaes-256/bool kmac-edea/bool kmac-etdea-128/bool kmac-etdea-192/bool kmac-hmac-esha-224/bool
+    kmac-hmac-esha-246/bool kmac-hmac-esha-384/bool kmac-hmac-esha-512/bool kmac-hmac-sha-224/bool kmac-hmac-sha-246/bool kmac-hmac-sha-384/bool kmac-hmac-sha-512/bool kmac-qai/bool kmac-tdea-128/bool kmac-tdea-192/bool
+    kmc-aes-128/bool kmc-aes-192/bool kmc-aes-256/bool kmc-dea/bool kmc-eaes-128/bool kmc-eaes-192/bool kmc-eaes-256/bool kmc-edea/bool kmc-etdea-128/bool kmc-etdea-192/bool kmc-prng/bool kmc-tdea-128/bool
+    kmc-tdea-192/bool kmctr-aes-128/bool kmctr-aes-192/bool kmctr-aes-256/bool kmctr-dea/bool kmctr-eaes-128/bool kmctr-eaes-192/bool kmctr-eaes-256/bool kmctr-edea/bool kmctr-etdea-128/bool kmctr-etdea-192/bool
+    kmctr-qai/bool kmctr-tdea-128/bool kmctr-tdea-192/bool kmf-aes-128/bool kmf-aes-192/bool kmf-aes-256/bool kmf-dea/bool kmf-eaes-128/bool kmf-eaes-192/bool kmf-eaes-256/bool kmf-edea/bool kmf-etdea-128/bool
+    kmf-etdea-192/bool kmf-qai/bool kmf-tdea-128/bool kmf-tdea-192/bool kmo-aes-128/bool kmo-aes-192/bool kmo-aes-256/bool kmo-dea/bool kmo-eaes-128/bool kmo-eaes-192/bool kmo-eaes-256/bool kmo-edea/bool
+    kmo-etdea-128/bool kmo-etdea-192/bool kmo-qai/bool kmo-tdea-128/bool kmo-tdea-192/bool kss/bool ldisp/bool ldisphp/bool ltlbc/bool mepoch/bool mepochptff/bool minste2/bool minste3/bool minste4/bool msa-base/bool
+    msa/bool msa1/bool msa10/bool msa10_pckmo/bool msa11/bool msa11_pckmo/bool msa12-base/bool msa12/bool msa13/bool msa13_pckmo/bool msa2/bool msa3-base/bool msa3/bool msa4-base/bool msa4/bool msa5-base/bool msa5/bool
+    msa6/bool msa7/bool msa8-base/bool msa8/bool msa9-base/bool msa9/bool msa9_pckmo/bool mvcos/bool nnpa/bool nonqks/bool opc/bool pai/bool paie/bool parseh/bool pcc-cmac-aes-128/bool pcc-cmac-aes-192/bool
+    pcc-cmac-aes-256/bool pcc-cmac-dea/bool pcc-cmac-eaes-128/bool pcc-cmac-eaes-192/bool pcc-cmac-eaes-256/bool pcc-cmac-edea/bool pcc-cmac-etdea-128/bool pcc-cmac-etdea-192/bool pcc-cmac-tdea-128/bool
+    pcc-cmac-tdea-192/bool pcc-qai/bool pcc-scalar-mult-ed25519/bool pcc-scalar-mult-ed448/bool pcc-scalar-mult-p256/bool pcc-scalar-mult-p384/bool pcc-scalar-mult-p521/bool pcc-scalar-mult-x25519/bool
+    pcc-scalar-mult-x448/bool pcc-xts-aes-128/bool pcc-xts-aes-256/bool pcc-xts-eaes-128/bool pcc-xts-eaes-256/bool pckmo-aes-128/bool pckmo-aes-192/bool pckmo-aes-256/bool pckmo-aes-xts-128-dk/bool
+    pckmo-aes-xts-256-dk/bool pckmo-ecc-ed25519/bool pckmo-ecc-ed448/bool pckmo-ecc-p256/bool pckmo-ecc-p384/bool pckmo-ecc-p521/bool pckmo-edea/bool pckmo-etdea-128/bool pckmo-etdea-192/bool pckmo-hmac-1024/bool
+    pckmo-hmac-512/bool pckmo-qai/bool pfcr-csdst/bool pfcr-csdstg/bool pfcr-cstst/bool pfcr-cststg/bool pfcr-qaf/bool pfmfi/bool pfpo/bool plo-cl/bool plo-clg/bool plo-clgr/bool plo-clo/bool plo-clx/bool plo-cs/bool
+    plo-csdst/bool plo-csdstg/bool plo-csdstgr/bool plo-csdsto/bool plo-csdstx/bool plo-csg/bool plo-csgr/bool plo-cso/bool plo-csst/bool plo-csstg/bool plo-csstgr/bool plo-cssto/bool plo-csstx/bool plo-cstst/bool
+    plo-cststg/bool plo-cststgr/bool plo-cststo/bool plo-cststx/bool plo-csx/bool plo-dcs/bool plo-dcsg/bool plo-dcsgr/bool plo-dcso/bool plo-dcsx/bool plo-dlo/bool plo-dlx/bool plo-dst/bool plo-dstg/bool plo-dsto/bool
+    plo-dstx/bool plo-ext/bool plo-lo/bool plo-qcs/bool plo-qcsg/bool plo-qcso/bool plo-qcsx/bool plo-ql/bool plo-qlg/bool plo-qlo/bool plo-qlx/bool plo-qst/bool plo-qstg/bool plo-qsto/bool plo-qstx/bool plo-sto/bool
+    plo-tcs/bool plo-tcsg/bool plo-tcso/bool plo-tcsx/bool plo-tl/bool plo-tlg/bool plo-tlo/bool plo-tlx/bool plo-tst/bool plo-tstg/bool plo-tsto/bool plo-tstx/bool plo/bool plo_ext/bool ppa15/bool ppno-sha-512-drng/bool
+    prno-qai/bool prno-trng-qrtcr/bool prno-trng/bool ptff-qpc/bool ptff-qsi/bool ptff-qsie/bool ptff-qto/bool ptff-qtou/bool ptff-qtoue/bool ptff-qtse/bool ptff-qui/bool ptff-sto/bool ptff-stoe/bool ptff-stou/bool
+    ptff-stoue/bool rdp/bool ri/bool sea_esop2/bool sema/bool sief2/bool sif/bool sigpif/bool siif/bool skey/bool socket-id/int32=-1 sortl-128/bool sortl-32/bool sortl-f0/bool sortl-sflr/bool sortl-svlr/bool sprogp/bool
+    srs/bool stckf/bool stfle/bool stfle45/bool stfle49/bool stfle53/bool sthyi/bool te/bool tods-base/bool tods/bool tpei/bool tsi/bool unpack/bool vx/bool vxeh/bool vxeh2/bool vxeh3/bool vxpd/bool vxpdeh/bool
+    vxpdeh2/bool vxpdeh3/bool zarch/bool zpci/bool
+full gen15a : *=gen15a-base -64bscao aefsi aen -ais -ap -apft -appv -appvi -apqci -apqi asnlxr -beareh -bpb -ccf -cei cmm -cmma -cmmnt cmpsceh -csske csst csst2 cte -ctop dateh dateh2 deflate dfp dfphp dfppc dfpzc
+    -diag318 ectg edat edat2 eec eimm -els emon esan3 esop -esort etf2 etf2eh etf3 etf3eh etoken exrl fpe fpseh gen13ptff -gen17ptff ginste -gpereh gs -gsls hfpm hfpue -hpma2 iacc2 -ib -ibs -idter idtes iep -ineff_nc_tx
+    ipter -irbm -kss ldisp ldisphp ltlbc mepoch mepochptff minste2 minste3 -minste4 msa msa1 -msa10 -msa10_pckmo -msa11 -msa11_pckmo -msa12 -msa13 -msa13_pckmo msa2 msa3 msa4 msa5 msa6 msa7 msa8 msa9 msa9_pckmo mvcos
+    -nnpa nonqks opc -pai -paie parseh -pfmfi pfpo plo -plo_ext ppa15 -rdp ri sea_esop2 sema -sief2 -sif -sigpif -siif -skey sprogp srs stckf stfle stfle45 stfle49 stfle53 sthyi te tods -tpei tsi -unpack vx vxeh vxeh2
+    -vxeh3 vxpd vxpdeh -vxpdeh2 -vxpdeh3 zarch zpci
+full gen15a-base : < gen15a -aefsi -aen -cmm -cte -deflate -edat -edat2 -esop -etoken -gs -iep -ipter -mepoch -mepochptff -msa1 -msa2 -msa3 -msa4 -msa5 -msa6 -msa7 -msa8 -msa9 -msa9_pckmo -ppa15 -ri -sea_esop2 -sthyi -te
+    -vx -vxeh -vxeh2 -vxpd -vxpdeh -zpci ^*
+full gen15b : < gen15a *=gen15b-base
+full gen15b-base : < gen15a-base
+full gen16a : < gen15a *=gen16a-base beareh nnpa pai paie rdp vxpdeh2
+full gen16a-base : < gen15a-base
+full gen16b : < gen16a *=gen16b-base
+full gen16b-base : < gen15a-base
+full gen17a : < gen16a *=gen17a-base minste4 msa10 msa10_pckmo msa11 msa11_pckmo msa12 msa13 msa13_pckmo plo_ext sif vxeh3 vxpdeh3
+full gen17a-base : < gen15a-base minste4 msa12 plo_ext sif
+full gen17b : < gen17a *=gen17b-base
+full gen17b-base : < gen17a-base
+full max : < gen15a-base *=gen15a-base aefsi aen ais -asnlxr -cmpsceh -dateh2 -dfp -dfphp -dfppc -dfpzc -eec -emon esop -gen13ptff -hfpm -hfpue iep -kimd-ghash -kimd-sha-1 kimd-sha-512 -klmd-sha-1 klmd-sha-512
+    -km-aes-192 -km-aes-256 -km-dea -km-eaes-128 -km-eaes-192 -km-eaes-256 -km-edea -km-etdea-128 -km-etdea-192 -km-tdea-128 -km-tdea-192 -km-xts-aes-128 -km-xts-aes-256 -km-xts-eaes-128 -km-xts-eaes-256 -kma-gcm-aes-128
+    -kma-gcm-aes-192 -kma-gcm-aes-256 -kma-gcm-eaes-128 -kma-gcm-eaes-192 -kma-gcm-eaes-256 -kmac-aes-128 -kmac-aes-192 -kmac-aes-256 -kmac-dea -kmac-eaes-128 -kmac-eaes-192 -kmac-eaes-256 -kmac-edea -kmac-etdea-128
+    -kmac-etdea-192 -kmac-tdea-128 -kmac-tdea-192 -kmc-aes-192 -kmc-aes-256 -kmc-dea -kmc-eaes-128 -kmc-eaes-192 -kmc-eaes-256 -kmc-edea -kmc-etdea-128 -kmc-etdea-192 -kmc-prng -kmc-tdea-128 -kmc-tdea-192 -kmctr-aes-128
+    -kmctr-aes-192 -kmctr-aes-256 -kmctr-dea -kmctr-eaes-128 -kmctr-eaes-192 -kmctr-eaes-256 -kmctr-edea -kmctr-etdea-128 -kmctr-etdea-192 -kmctr-tdea-128 -kmctr-tdea-192 -kmf-aes-128 -kmf-aes-192 -kmf-aes-256 -kmf-dea
+    -kmf-eaes-128 -kmf-eaes-192 -kmf-eaes-256 -kmf-edea -kmf-etdea-128 -kmf-etdea-192 -kmf-tdea-128 -kmf-tdea-192 -kmo-aes-128 -kmo-aes-192 -kmo-aes-256 -kmo-dea -kmo-eaes-128 -kmo-eaes-192 -kmo-eaes-256 -kmo-edea
+    -kmo-etdea-128 -kmo-etdea-192 -kmo-tdea-128 -kmo-tdea-192 msa-base msa3-base msa4-base msa5-base msa8-base -nonqks -opc -parseh -pcc-cmac-aes-128 -pcc-cmac-aes-192 -pcc-cmac-aes-256 -pcc-cmac-dea -pcc-cmac-eaes-128
+    -pcc-cmac-eaes-192 -pcc-cmac-eaes-256 -pcc-cmac-edea -pcc-cmac-etdea-128 -pcc-cmac-etdea-192 -pcc-cmac-tdea-128 -pcc-cmac-tdea-192 -pcc-xts-aes-128 -pcc-xts-aes-256 -pcc-xts-eaes-128 -pcc-xts-eaes-256 -pckmo-aes-128
+    -pckmo-aes-192 -pckmo-aes-256 -pckmo-edea -pckmo-etdea-128 -pckmo-etdea-192 -pfpo -ppno-sha-512-drng prno-trng -prno-trng-qrtcr sea_esop2 -sema -tods -tsi vx vxeh vxeh2 zpci ^msa ^msa2 ^msa3 ^msa4 ^msa5 ^msa7 ^msa8
+full qemu : < max
+full z10BC : < gen15a-base *=z10BC-base cmm -cmpsceh csske -dfppc -dfpzc edat -eec -emon -fpe -gen13ptff -iacc2 -ltlbc -minste2 -minste3 msa1 msa2 -nonqks -opc -sema -sprogp -stfle45 -stfle49 -stfle53 sthyi -tsi
+full z10BC-base : < z10BC -cmm -edat -msa1 -msa2 -sthyi ^*
+full z10BC.2 : < z10BC *=z10BC.2-base
+full z10BC.2-base : < z10BC-base
+full z10EC : < z10BC *=z10EC-base
+full z10EC-base : < z10BC-base
+full z10EC.2 : < z10BC *=z10EC.2-base
+full z10EC.2-base : < z10BC-base
+full z10EC.3 : < z10BC *=z10EC.3-base
+full z10EC.3-base : < z10BC-base
+full z114 : < z10BC *=z114-base aefsi bpb cmpsceh emon fpe iacc2 ipter msa3 msa4 nonqks ppa15 sprogp stfle45
+full z114-base : < z10BC-base cmpsceh emon fpe iacc2 nonqks sprogp stfle45
+full z13 : < z114 *=z13-base aen cte dfppc dfpzc edat2 esop gen13ptff ltlbc msa5 ri sea_esop2 stfle49 stfle53 te vx zpci
+full z13-base : < z114-base dfppc dfpzc gen13ptff ltlbc stfle49 stfle53
+full z13.2 : < z13 *=z13.2-base
+full z13.2-base : < z13-base
+full z13s : < z13 *=z13s-base
+full z13s-base : < z13-base
+full z14 : < gen15a *=z14-base bpb csske -deflate -etoken -minste3 -msa9 -msa9_pckmo -vxeh2 -vxpdeh
+full z14-base : < gen15a-base csske -minste3
+full z14.2 : < z14 *=z14.2-base
+full z14.2-base : < z14-base
+full z14ZR1 : < z14 *=z14ZR1-base
+full z14ZR1-base : < z14-base
+full z196 : < z114 *=z196-base
+full z196-base : < z114-base
+full z196.2 : < z114 *=z196.2-base
+full z196.2-base : < z114-base
+full z800 : < z10BC-base *=z800-base -asnlxr -csske -csst -csst2 -dateh -dateh2 -dfp -dfphp -ectg -eimm -etf2 -etf2eh -etf3 -etf3eh -exrl -fpseh -ginste -hfpm -hfpue -idtes -ldisp -ldisphp -msa -mvcos -parseh -pfpo -srs
+    -stckf -stfle -tods
+full z800-base : < z800 ^*
+full z890 : < z800 *=z890-base dateh etf2 hfpm ldisp ldisphp msa
+full z890-base : < z890 ^*
+full z890.2 : < z890 *=z890.2-base
+full z890.2-base : < z890-base
+full z890.3 : < z890 *=z890.3-base
+full z890.3-base : < z890-base
+full z900 : < z800 *=z900-base
+full z900-base : < z800-base
+full z900.2 : < z800 *=z900.2-base
+full z900.2-base : < z800-base
+full z900.3 : < z800 *=z900.3-base
+full z900.3-base : < z800-base
+full z990 : < z890 *=z990-base
+full z990-base : < z890-base
+full z990.2 : < z890 *=z990.2-base
+full z990.2-base : < z890-base
+full z990.3 : < z890 *=z990.3-base
+full z990.3-base : < z890-base
+full z990.4 : < z890 *=z990.4-base
+full z990.4-base : < z890-base
+full z990.5 : < z890 *=z990.5-base
+full z990.5-base : < z890-base
+full z9BC : < z10BC *=z9BC-base -csske -csst -csst2 -dfp -dfphp -ectg -edat -exrl -fpseh -ginste -msa2 -mvcos -parseh -pfpo
+full z9BC-base : < z9BC -cmm -msa1 -sthyi ^*
+full z9BC.2 : < z9BC *=z9BC.2-base
+full z9BC.2-base : < z9BC-base
+full z9EC : < z9BC *=z9EC-base
+full z9EC-base : < z9BC-base
+full z9EC.2 : < z9BC *=z9EC.2-base
+full z9EC.2-base : < z9BC-base
+full z9EC.3 : < z9BC *=z9EC.3-base
+full z9EC.3-base : < z9BC-base
+full zBC12 : < z13 *=zBC12-base -dfppc -gen13ptff -msa5 -stfle53 -vx
+full zBC12-base : < z114-base dfpzc ltlbc stfle49
+full zEC12 : < zBC12 *=zEC12-base
+full zEC12-base : < zBC12-base
+full zEC12.2 : < zBC12 *=zEC12.2-base
+full zEC12.2-base : < zBC12-base
+static gen15a : *=gen15a-base aefsi aen cmm cte deflate edat edat2 esop etoken gs iep ipter mepoch mepochptff msa1 msa2 msa3 msa4 msa5 msa6 msa7 msa8 msa9 msa9_pckmo ppa15 ri sea_esop2 sthyi te vx vxeh vxeh2 vxpd vxpdeh
+    zpci
+static gen15a-base :
+static gen15b : < gen15a *=gen15b-base
+static gen15b-base :
+static gen16a : < gen15a *=gen16a-base beareh nnpa pai paie rdp vxpdeh2
+static gen16a-base :
+static gen16b : < gen16a *=gen16b-base
+static gen16b-base :
+static gen17a : < gen16a *=gen17a-base msa10 msa10_pckmo msa11 msa11_pckmo msa13 msa13_pckmo vxeh3 vxpdeh3
+static gen17a-base :
+static gen17b : < gen17a *=gen17b-base
+static gen17b-base :
+static max : *=gen15a-base aefsi aen ais -asnlxr -cmpsceh -dateh2 -dfp -dfphp -dfppc -dfpzc -eec -emon esop -gen13ptff -hfpm -hfpue iep -kimd-sha-1 kimd-sha-512 -klmd-sha-1 klmd-sha-512 -km-dea -km-tdea-128 -km-tdea-192
+    -kmac-dea -kmac-tdea-128 -kmac-tdea-192 -kmc-dea -kmc-tdea-128 -kmc-tdea-192 msa3-base msa4-base msa5-base msa8-base -nonqks -opc -parseh -pfpo prno-trng sea_esop2 -sema -tods -tsi vx vxeh vxeh2 zpci
+static qemu : < max
+static z10BC : *=z10BC-base cmm edat msa1 msa2 sthyi
+static z10BC-base :
+static z10BC.2 : < z10BC *=z10BC.2-base
+static z10BC.2-base :
+static z10EC : < z10BC *=z10EC-base
+static z10EC-base :
+static z10EC.2 : < z10BC *=z10EC.2-base
+static z10EC.2-base :
+static z10EC.3 : < z10BC *=z10EC.3-base
+static z10EC.3-base :
+static z114 : < z10BC *=z114-base aefsi bpb ipter msa3 msa4 ppa15
+static z114-base :
+static z13 : < z114 *=z13-base aen cte edat2 esop msa5 ri sea_esop2 te vx zpci
+static z13-base :
+static z13.2 : < z13 *=z13.2-base
+static z13.2-base :
+static z13s : < z13 *=z13s-base
+static z13s-base :
+static z14 : < gen15a *=z14-base bpb ^deflate ^etoken ^msa9 ^msa9_pckmo ^vxeh2 ^vxpdeh
+static z14-base :
+static z14.2 : < z14 *=z14.2-base
+static z14.2-base :
+static z14ZR1 : < z14 *=z14ZR1-base
+static z14ZR1-base :
+static z196 : < z114 *=z196-base
+static z196-base :
+static z196.2 : < z114 *=z196.2-base
+static z196.2-base :
+static z800 : *=z800-base
+static z800-base :
+static z890 : *=z890-base
+static z890-base :
+static z890.2 : *=z890.2-base
+static z890.2-base :
+static z890.3 : *=z890.3-base
+static z890.3-base :
+static z900 : *=z900-base
+static z900-base :
+static z900.2 : *=z900.2-base
+static z900.2-base :
+static z900.3 : *=z900.3-base
+static z900.3-base :
+static z990 : *=z990-base
+static z990-base :
+static z990.2 : *=z990.2-base
+static z990.2-base :
+static z990.3 : *=z990.3-base
+static z990.3-base :
+static z990.4 : *=z990.4-base
+static z990.4-base :
+static z990.5 : *=z990.5-base
+static z990.5-base :
+static z9BC : *=z9BC-base cmm msa1 sthyi
+static z9BC-base :
+static z9BC.2 : < z9BC *=z9BC.2-base
+static z9BC.2-base :
+static z9EC : < z9BC *=z9EC-base
+static z9EC-base :
+static z9EC.2 : < z9BC *=z9EC.2-base
+static z9EC.2-base :
+static z9EC.3 : < z9BC *=z9EC.3-base
+static z9EC.3-base :
+static zBC12 : < z13 *=zBC12-base ^msa5 ^vx
+static zBC12-base :
+static zEC12 : < zBC12 *=zEC12-base
+static zEC12-base :
+static zEC12.2 : < zBC12 *=zEC12.2-base
+static zEC12.2-base :
+@ sh4 sh4eb | -superh-cpu |
+    sh7750r sh7751r sh7785
+@ sparc | -sparc-cpu |
+    Fujitsu-MB86904 Fujitsu-MB86907 LEON2 LEON3 TI-MicroSparc-I TI-MicroSparc-II TI-MicroSparc-IIep TI-SuperSparc-40 TI-SuperSparc-50 TI-SuperSparc-51 TI-SuperSparc-60 TI-SuperSparc-61 TI-SuperSparc-II
+: all : div/bool=false float128/bool=false fpu-version/uint32=0 fsmuld/bool=false iu-version/uint64=0 mmu-version/uint32=0 mul/bool=false nwindows/int
+@ sparc64 | -sparc64-cpu |
+    Fujitsu-Sparc64 Fujitsu-Sparc64-III Fujitsu-Sparc64-IV Fujitsu-Sparc64-V NEC-UltraSparc-I Sun-UltraSparc-III Sun-UltraSparc-III-Cu Sun-UltraSparc-IIIi Sun-UltraSparc-IIIi-plus Sun-UltraSparc-IV Sun-UltraSparc-IV-plus
+    Sun-UltraSparc-T1 Sun-UltraSparc-T2 TI-UltraSparc-I TI-UltraSparc-II TI-UltraSparc-IIe TI-UltraSparc-IIi
+: all : cmt/bool=false float128/bool=false fmaf/bool=false fpu-version/uint32=0 gl/bool=false hypv/bool=false ima/bool=false iu-version/uint64=0 mmu-version/uint32=0 nwindows/int vis1/bool=false vis2/bool=false
+    vis3/bool=false vis4/bool=false
+@ tricore | -tricore-cpu |
+    tc1796 tc1797 tc27x tc37x
+@ xtensa | -xtensa-cpu |
+    dc232b dc233c de212 de233_fpu dsp3400 lx106 sample_controller test_mmuhifi_c3
+@ xtensaeb | -xtensa-cpu |
+    fsf test_kc705_be
