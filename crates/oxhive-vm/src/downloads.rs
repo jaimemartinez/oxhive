@@ -3,12 +3,13 @@
 //! What is being downloaded has another name, in the same folder, until it is whole and checked. What
 //! is known of it is written down in `downloads.json`, so that it goes on after a cut or a restart.
 
+use crate::manager::careful::{mark, still};
 use crate::api::{Accepted, App};
 use crate::audit::note;
 use crate::error::{Error, Result};
-use crate::manager::{Manager, check_image_name, free_space, looks_whole, sync_folder, write_atomic};
+use crate::manager::{Manager, check_image_name, disc_cut, free_space, looks_whole, sync_folder, write_atomic};
 use crate::model::check_iso_name;
-use crate::tasks::{Tasks, now};
+use crate::tasks::{self, Progress, Tasks, now};
 use crate::users_api::me;
 use axum::extract::{Path as At, State as Has};
 use axum::http::{StatusCode, header};
@@ -21,14 +22,15 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use sums::Sum;
+pub(crate) use sums::{Sum, of_file as sum_of};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use url::Url;
 
 mod net;
 mod sums;
+mod unzip;
 #[cfg(test)]
 mod tests;
 
@@ -106,6 +108,9 @@ struct Item {
     /// To know whether the file is still the same one on its server.
     #[serde(default)]
     version: Option<String>,
+    /// It is a zip, and the image is the file of it with this name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inside: Option<String>,
     /// What is on the drive for sure.
     #[serde(default)]
     safe: u64,
@@ -128,12 +133,45 @@ struct Book {
     inside: BTreeSet<String>,
 }
 
+/// One that this version knows, with its sum: nobody has to say anything of it.
+pub(crate) struct Ours {
+    pub name: &'static str,
+    pub url: &'static str,
+    /// Of the zip where it comes.
+    pub sum: &'static str,
+    /// Its name there, without the folders. Empty if it is no zip, and is kept as it comes.
+    pub inside: &'static str,
+}
+
 /// One that is under way.
 #[derive(Default)]
 struct Going {
     done: AtomicU64,
     stop: AtomicBool,
     told: tokio::sync::Notify,
+}
+
+/// What a task says of a download, its own or one that it waits for.
+struct Fetching {
+    of: Weak<Manager>,
+    name: String,
+    /// It is not that of the task.
+    whose: bool,
+}
+
+impl tasks::Count for Fetching {
+    fn told(&self) -> Option<Progress> {
+        let m = self.of.upgrade()?;
+        let (step, total, problem) = m.downloads.book.lock().unwrap().items.get(&self.name).map(|i| (i.step, i.size, i.problem.clone()))?;
+        let going = m.downloads.going.lock().unwrap().get(&self.name).cloned()?;
+        let doing = match step {
+            Step::Queued => Some("Waiting for other downloads to end".into()),
+            Step::Waiting => Some(format!("It will be tried again. {}", problem.unwrap_or_default())),
+            Step::Checking => Some("Checking it against its sum".into()),
+            _ => self.whose.then(|| format!("Downloading {} first", self.name)),
+        };
+        Some(Progress { done: going.done.load(Ordering::Relaxed), total: total.unwrap_or(0), doing, waiting: matches!(step, Step::Queued | Step::Waiting), stopping: going.stop.load(Ordering::Relaxed) })
+    }
 }
 
 pub struct Downloads {
@@ -324,7 +362,98 @@ impl Manager {
     fn fetch_in(self: &Arc<Self>, tasks: &Arc<Tasks>, name: String, user: &str) -> u64 {
         let (m, going) = (self.clone(), Arc::new(Going::default()));
         self.downloads.going.lock().unwrap().insert(name.clone(), going.clone());
-        tasks.spawn(&format!("download {name}"), None, user, async move { m.fetch(&name, going).await })
+        tasks.spawn(&format!("download {name}"), None, user, async move {
+            let host = m.downloads.item(&name).ok().and_then(|i| Some(Url::parse(&i.url).ok()?.host_str()?.to_string()));
+            if let Some(host) = host {
+                tasks::place(&format!("From {host}"));
+            }
+            let _told = m.follow_download(&name, Some(format!("DELETE /downloads/{name}")));
+            m.fetch(&name, going).await
+        })
+    }
+
+    /// While what it gives exists, the task that runs this says how far that download is.
+    fn follow_download(self: &Arc<Self>, name: &str, cancel: Option<String>) -> Arc<Fetching> {
+        let one = Arc::new(Fetching { of: Arc::downgrade(self), name: name.into(), whose: cancel.is_none() });
+        tasks::follow(&one, cancel);
+        one
+    }
+
+    /// An image that Oxhive itself asks for, checked against the list that its authors publish. The one of another time serves too.
+    pub(crate) async fn official_image(self: &Arc<Self>, tasks: &Arc<Tasks>, name: &str, url: &str, list: &str, user: &str) -> Result<()> {
+        let (d, file) = (&self.downloads, folder(self, name).join(name));
+        if file.exists() {
+            return Ok(());
+        }
+        let known = d.book.lock().unwrap().items.get(name).map(|i| i.step);
+        // One that stopped begins again: the image of today may have another sum.
+        if known.is_none_or(|s| matches!(s, Step::Stopped | Step::Ready)) {
+            let (url, list) = (check_url(url).map_err(Error::bad)?, check_url(list).map_err(Error::bad)?);
+            let sum = sums::read(d.client().await?, &d.limits(true), &list, &sums::last_part(&url)).await.map_err(|e| Error::conflict(format!("The image of the system cannot be downloaded. {}", e.text())))?;
+            let _ = std::fs::remove_file(partial(self, name));
+            let item = Item { url: url.into(), sum: Some(sum), sums: Some(list.into()), size: None, version: None, inside: None, safe: 0, joined: false, step: Step::Queued, problem: None, started: now(), ended: None };
+            let mine = d.change(|b| {
+                // Somebody else may have asked for it meanwhile.
+                let free = b.items.get(name).is_none_or(|i| matches!(i.step, Step::Stopped | Step::Ready));
+                if free {
+                    b.items.insert(name.into(), item);
+                }
+                Ok(free)
+            })?;
+            if mine {
+                self.fetch_in(tasks, name.into(), user);
+            }
+        }
+        let _told = self.follow_download(name, None);
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let now = d.book.lock().unwrap().items.get(name).map(|i| (i.step, i.problem.clone()));
+            match now {
+                Some((Step::Ready, _)) if file.exists() => return Ok(()),
+                None | Some((Step::Ready, _)) => return Err(Error::conflict("The download of the image of the system was cancelled")),
+                Some((Step::Stopped, why)) => return Err(Error::conflict(format!("The image of the system could not be downloaded. {}", why.unwrap_or_default()))),
+                Some(_) => {}
+            }
+        }
+    }
+
+    /// Waits for one of ours, that somebody may be downloading already. If it stopped, it goes on.
+    pub(crate) async fn fetch_ours(self: &Arc<Self>, tasks: &Arc<Tasks>, o: &Ours, user: &str) -> Result<()> {
+        let (d, dest) = (&self.downloads, self.import_dir().join(o.name));
+        let mut begun = false;
+        let _told = self.follow_download(o.name, None);
+        loop {
+            if dest.exists() {
+                return Ok(());
+            }
+            let now_at = d.book.lock().unwrap().items.get(o.name).map(|i| (i.step, i.problem.clone()));
+            match now_at {
+                Some((Step::Stopped, why)) if begun => return Err(Error::conflict(format!("{} could not be downloaded. {}", o.name, why.unwrap_or_default()))),
+                None if begun => return Err(Error::conflict("Download cancelled")),
+                None | Some((Step::Ready | Step::Stopped, _)) => {
+                    let fresh = Item {
+                        url: o.url.into(), sum: Some(Sum::parse(o.sum).map_err(Error::bad)?), sums: None, size: None, version: None, inside: Some(o.inside.into()),
+                        safe: 0, joined: false, step: Step::Queued, problem: None, started: now(), ended: None,
+                    };
+                    let ours = d.change(|b| {
+                        let i = b.items.entry(o.name.into()).or_insert_with(|| fresh.clone());
+                        // Somebody else may have begun meanwhile.
+                        let ours = i.step == Step::Queued && i.started == fresh.started || matches!(i.step, Step::Ready | Step::Stopped);
+                        if i.step == Step::Ready || i.url != fresh.url {
+                            *i = fresh.clone();
+                        }
+                        (i.step, i.problem, i.ended) = (if ours { Step::Queued } else { i.step }, None, None);
+                        Ok(ours)
+                    })?;
+                    if ours && !d.going.lock().unwrap().contains_key(o.name) {
+                        self.fetch_in(tasks, o.name.into(), user);
+                    }
+                }
+                Some(_) => {}
+            }
+            begun = true;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
     }
 
     async fn fetch(self: Arc<Self>, name: &str, going: Arc<Going>) -> Result<String> {
@@ -460,7 +589,7 @@ impl Manager {
                 Ok(None) => break Ok(()),
                 Err(e) => break Err(e),
                 Ok(Some(b)) => {
-                    if at == 0 {
+                    if at == 0 && item.inside.is_none() {
                         // A page that says no, before all of it.
                         kind(&b)?;
                     }
@@ -493,9 +622,33 @@ impl Manager {
         let item = d.item(name)?;
         d.show(name, Step::Checking, None);
         let (file, want, go, called) = (path.clone(), item.sum.clone(), going.clone(), name.to_string());
+        // One that is used as it comes, and only by us, is known by its sum.
+        let ours = item.inside.as_deref() == Some("");
+        let out = item.inside.as_ref().filter(|i| !i.is_empty()).map(|i| (i.clone(), folder(self, name).join(format!("{name}.part"))));
         let work = tokio::task::spawn_blocking(move || {
             let same = sums::of_file(&file, &want, &go.done, &go.stop)?;
-            Ok::<_, Fail>((same, same != Some(true) || !is_disc(&called) || is_image(&file)?, if same == Some(true) && !is_disc(&called) { looks_whole(&file, &called).err() } else { None }))
+            if let (Some(true), Some((inside, out))) = (same, &out) {
+                let _ = std::fs::remove_file(out);
+                let step = |_| if go.stop.load(Ordering::Relaxed) { Err(anyhow::anyhow!("it was cancelled")) } else { Ok(()) };
+                let done = unzip::list(&file).and_then(|l| {
+                    let one = l.iter().find(|i| i.name.rsplit('/').next() == Some(inside)).ok_or_else(|| anyhow::anyhow!("it does not have {inside}"))?;
+                    enough(out.parent().unwrap_or(out), one.size).map_err(|e| anyhow::anyhow!(e.text()))?;
+                    unzip::unpack(&file, one, out, &step)
+                });
+                if let Err(e) = done {
+                    let _ = std::fs::remove_file(out);
+                    return Ok((same, true, Some(e)));
+                }
+                // From here on it is as any other.
+                std::fs::rename(out, &file)?;
+            }
+            let disc = is_disc(&called);
+            let wrong = match same {
+                Some(true) if !disc && !ours => looks_whole(&file, &called, want.is_none()).err(),
+                Some(true) if want.is_none() => disc_cut(&file)?.map(|(_, why)| anyhow::anyhow!(why)),
+                _ => None,
+            };
+            Ok::<_, Fail>((same, same != Some(true) || !disc || is_image(&file)?, wrong))
         });
         let (same, disc, wrong) = work.await.map_err(|e| Final(format!("It could not be checked: {e}")))??;
         let why = match same {
@@ -556,7 +709,7 @@ async fn list(Has(app): Has<App>) -> Json<Value> {
         let done = going.get(n).map_or(i.safe, |g| g.done.load(Ordering::Relaxed));
         json!({ "name": n, "url": i.url, "sum": i.sum, "sums": i.sums, "size": i.size, "done": done, "state": i.step, "problem": i.problem, "started": i.started, "ended": i.ended })
     }).collect();
-    Json(json!({ "items": items, "inside": book.inside }))
+    Json(json!({ "items": items, "inside": book.inside, "revision": mark(&book.inside) }))
 }
 
 #[derive(Deserialize)]
@@ -636,7 +789,7 @@ async fn begin(Has(app): Has<App>, Json(b): Json<NewDownload>) -> Result<Accepte
         note("from", h);
     }
     note("checked", sum.is_some());
-    let item = Item { url: url.into(), sum, sums, size: None, version: None, safe: 0, joined: false, step: Step::Queued, problem: None, started: now(), ended: None };
+    let item = Item { url: url.into(), sum, sums, size: None, version: None, inside: None, safe: 0, joined: false, step: Step::Queued, problem: None, started: now(), ended: None };
     let dir = folder(m, &b.name);
     d.change(|book| {
         // A file that somebody deleted leaves its line behind.
@@ -712,6 +865,7 @@ async fn allow(Has(app): Has<App>, Json(b): Json<Inside>) -> Result<StatusCode> 
         }
     }
     app.manager.downloads.change(|book| {
+        still(&book.inside)?;
         book.inside = b.places;
         Ok(())
     })?;
