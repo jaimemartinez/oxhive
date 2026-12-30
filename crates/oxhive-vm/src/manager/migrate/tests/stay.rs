@@ -3,13 +3,13 @@
 
 use super::*;
 
-struct Shared {
-    lab: Lab,
+pub(super) struct Shared {
+    pub(super) lab: Lab,
     folder: PathBuf,
 }
 
 impl Shared {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let lab = Lab::new();
         let folder = lab.a.data.with_extension("shared");
         std::fs::create_dir(&folder).unwrap();
@@ -22,7 +22,7 @@ impl Shared {
         Self { lab, folder }
     }
 
-    fn trip(&self) -> Trip {
+    pub(super) fn trip(&self) -> Trip {
         Trip { disks: Some(Disks::Stay), ..self.lab.trip() }
     }
 
@@ -82,6 +82,106 @@ fn a_running_machine_moves_and_its_disks_stay() {
     // It is of that node in everything, also to delete it.
     s.lab.b.run(s.lab.b.m().delete(VM)).unwrap();
     until("its disks are gone", || { s.lab.b.run(s.lab.b.m().clean_leftovers()); s.files().is_empty() });
+}
+
+/// Of 4 GiB, 64 MiB of it full, at 100 MiB/s, with drives that take 1.5 s in both nodes. Nothing is checked, it is to be read.
+#[test]
+#[ignore = "a measurement"]
+fn what_a_large_idle_machine_waits_for() {
+    for (slow, when) in [(false, None), (true, Some(When::LastSecond)), (true, None)] {
+        let lab = Lab::new();
+        let copied = idle_move(&lab, Trip { limit_mib: Some(100), ..lab.trip() }, NOISE, 4096, (slow, slow), when).0;
+        let s = Shared::new();
+        let shared = idle_move(&s.lab, Trip { limit_mib: Some(100), ..s.trip() }, NOISE, 4096, (slow, slow), when).0;
+        println!("4 GiB, slow drives {slow}, recorded {when:?}: copied {copied} ms, shared {shared} ms");
+    }
+}
+
+/// How long a loss of power in both nodes would leave to a person, with 1 Gbit/s, copied disks and 1424 of 1536 MiB full.
+#[test]
+#[ignore = "a measurement"]
+fn how_long_a_move_stays_promised() {
+    let mut full = NOISE.to_vec();
+    full[0x2b..0x2f].copy_from_slice(&[0, 0, 0, 0x16]);
+    for _ in 0..3 {
+        let lab = Lab::new();
+        idle_move(&lab, Trip { limit_mib: Some(118), ..lab.trip() }, &full, 1536, (false, false), None);
+    }
+}
+
+#[test]
+fn the_worst_of_the_last_moves_there_is_what_counts() {
+    use super::super::stay::Reopened;
+    let (mut r, day) = (Reopened::default(), 86_400);
+    r.add("n nas".into(), 0, 5000.0);
+    r.add("n nas".into(), 20 * day, 1355.0);
+    r.add("n nas".into(), 20 * day, 390.0);
+    r.add("m nas".into(), 20 * day, 47.0);
+    assert_eq!((r.worst("n nas", 20 * day), r.worst("n nas", 31 * day), r.worst("m nas", 31 * day), r.worst("x nas", day)), (5000.0, 1355.0, 47.0, 0.0));
+    (0..10).for_each(|_| r.add("n nas".into(), 31 * day, 80.0));
+    assert_eq!(r.worst("n nas", 31 * day), 80.0, "after ten good ones the bad one is forgotten");
+}
+
+#[test]
+fn what_the_disks_took_to_open_is_told_before_the_next_move() {
+    let s = Shared::new();
+    s.lab.start();
+    let (m, to) = (s.lab.a.m().clone(), s.lab.b_print());
+    let vm = m.entry(VM).unwrap().vm();
+    let ask = || s.lab.a.run(m.check_migration(VM, &to, None, Some(Disks::Stay))).unwrap();
+    assert!(ask()["reopen_ms"].as_u64().unwrap() < 1355, "{}", ask());
+    s.lab.a.run(m.note_reopening(&to, &vm, Duration::from_millis(1355)));
+    assert!(ask()["reopen_ms"].as_u64().unwrap() >= 1355, "{}", ask());
+    let (state, text) = s.lab.result(s.lab.launch(Trip { pause_ms: Some(300), ..s.trip() }));
+    assert!(state == State::Error && text.contains("by the last moves there"), "{text}");
+    // Who asks for nothing goes all the same, and what it really took is noted too.
+    let file = s.lab.a.data.join("reopened.json");
+    let noted = || std::fs::read_to_string(&file).unwrap().matches('[').count();
+    let had = noted();
+    let (state, text) = s.lab.result(s.lab.launch(s.trip()));
+    assert_eq!(state, State::Ok, "{text}");
+    assert_eq!(noted(), had + 1);
+}
+
+/// A pipe that nobody reads holds whoever writes in it, as a server that says "later" does.
+#[cfg(unix)]
+#[test]
+fn a_move_waits_for_a_drive_that_is_late() {
+    let s = Shared::new();
+    s.lab.start();
+    let m = s.lab.a.m();
+    let e = m.entry(VM).unwrap();
+    let mark = m.storage.site(Some("nas")).unwrap().mark().to_string();
+    let dir = crate::manager::shared_copy::folder(&m.storage.site(Some("nas")).unwrap(), VM, e.vm().identity.as_deref().unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    m.ha.change(VM, e.vm().identity.as_deref(), |r| r.shared = Some(mark.clone())).unwrap();
+    let pipe = dir.join(format!(".look-{}", m.storage.server()));
+    let hold = || assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    let phase = || e.migration(m).map(|v| v["phase"].as_str().unwrap().to_string()).unwrap_or_default();
+    hold();
+    let ran = s.lab.a.number();
+    let going = s.lab.launch(s.trip());
+    until("it says that it waits", || phase() == "waiting");
+    let v = e.migration(m).unwrap();
+    assert!(v["note"].as_str().unwrap().starts_with("Waiting for location nas") && v["stage"] == "copying" && v["decide"] == false, "{v}");
+    // Nothing of the machine is held meanwhile, and another move of it is not begun.
+    assert!(e.op.try_lock().is_ok());
+    assert!(s.lab.a.run(m.migrate(VM, s.trip())).unwrap_err().message.contains("already being moved"));
+    until("the guest goes on", || s.lab.a.number() > ran + 20);
+    m.cancel_migration(VM).unwrap();
+    let (state, text) = s.lab.result(going);
+    assert!(state == State::Error && text == "Migration cancelled" && phase().is_empty(), "{text}");
+    assert!(m.cancel_migration(VM).is_err());
+    // It has an end, and it says for what it waited.
+    let (state, text) = s.lab.result(s.lab.launch(s.trip()));
+    assert!(state == State::Error && text.contains("Location nas does not answer, and it was waited for") && s.lab.running() == 1, "{text}");
+    // Once the drive goes on, the move does too, with nobody asking again.
+    let going = s.lab.launch(s.trip());
+    until("it waits again", || phase() == "waiting");
+    std::fs::read(&pipe).unwrap();
+    let (state, text) = s.lab.result(going);
+    assert_eq!(state, State::Ok, "{text}");
+    assert!(std::ptr::eq(s.lab.settled(), &s.lab.b));
 }
 
 #[test]
@@ -163,30 +263,158 @@ fn nodes_without_power_need_nobody_to_decide() {
     }
 }
 
-/// QEMU does not open again a disk that failed it once, but accepts the next `cont`.
+#[test]
+fn what_the_drive_takes_to_open_the_disks_is_part_of_the_pause() {
+    let s = Shared::new();
+    s.lab.start();
+    let look = || s.lab.a.run(s.lab.a.m().check_migration(VM, &s.lab.b_print(), None, Some(Disks::Stay))).unwrap();
+    let r = look();
+    assert!(r["reasons"] == json!([]) && r["reopen_ms"].as_u64().is_some_and(|ms| ms < 200), "{r}");
+    LAG.lock().unwrap().push((s.lab.b.data.clone(), 20.0));
+    assert_eq!(look()["reopen_ms"], 640, "two disks");
+    let err = s.lab.a.run(s.lab.a.m().migrate(VM, Trip { pause_ms: Some(700), ..s.trip() })).unwrap_err().message;
+    assert!(err.contains("640 ms to open its disks") && err.contains("Allow at least 820"), "{err}");
+    assert!(s.lab.a.m().entry(VM).unwrap().require_here().is_ok());
+    // Nobody chose how long.
+    let (state, text) = s.lab.result(s.lab.launch(Trip { pause_ms: None, ..s.trip() }));
+    LAG.lock().unwrap().retain(|(d, _)| *d != s.lab.b.data);
+    assert_eq!(state, State::Ok, "{text}");
+    s.lab.settled();
+    until("what it was measured with is gone", || {
+        let servers = std::fs::read_dir(s.folder.join("oxhive-disks")).unwrap().flatten();
+        servers.flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten()).all(|f| !f.file_name().to_string_lossy().starts_with("move-"))
+    });
+}
+
+const GOOD: &[u8] = b"QFI\xfb";
+const BAD: &[u8] = b"XXXX";
+
+/// Its header, which is what QEMU looks at when it opens it.
+fn head(file: &Path, what: &[u8]) {
+    use std::io::Write;
+    let mut f = std::fs::File::options().write(true).open(file).unwrap();
+    f.write_all(what).unwrap();
+    f.sync_all().unwrap();
+}
+
+/// Takes a move to where the machine is already of the target, and spoils some of its disks. Also what they all had.
+fn spoiled(s: &Shared, which: &[usize], point: &'static str) -> (u64, Vec<PathBuf>, Vec<Vec<u8>>, Gate) {
+    let gate = s.lab.b.gate("target owned");
+    let id = s.lab.launch(s.trip());
+    s.lab.reaches(&gate, id);
+    let files: Vec<_> = s.files().into_iter().map(|f| f.0).collect();
+    let had = files.iter().map(|f| std::fs::read(f).unwrap()).collect();
+    which.iter().for_each(|i| head(&files[*i], BAD));
+    let next = s.lab.b.gate(point);
+    gate.open.send_replace(true);
+    s.lab.reaches(&next, id);
+    assert_eq!(s.lab.running(), 0, "it runs without a disk");
+    which.iter().for_each(|i| head(&files[*i], GOOD));
+    (id, files, had, next)
+}
+
+/// Also the disks that its QEMU had opened well before the bad one are as they were, byte by byte.
+#[test]
+fn a_machine_that_loses_a_disk_on_arrival_goes_on_at_the_source_with_its_memory() {
+    for which in [&[1][..], &[0], &[0, 1]] {
+        let s = Shared::new();
+        s.lab.start();
+        let before = s.lab.a.number();
+        let old = s.lab.a.qemu().unwrap().pid;
+        let (id, files, had, gate) = spoiled(&s, which, "target refused");
+        assert!(s.lab.b.qemu().is_none(), "its QEMU is still there");
+        assert!(files.iter().zip(&had).all(|(f, b)| std::fs::read(f).unwrap() == *b), "{which:?}: the target changed a disk");
+        gate.open.send_replace(true);
+        let (state, told) = s.lab.result(id);
+        assert!(state == State::Error && told.contains("The other node could not start the machine: QEMU could not open disk ") && told.contains("goes on at this node"), "{told}");
+        assert!(std::ptr::eq(s.lab.settled(), &s.lab.a));
+        assert_eq!(s.lab.a.qemu().map(|q| q.pid), Some(old), "it is not the same one, with its memory");
+        s.lab.check_clean(&s.lab.a);
+        s.lab.check_numbers(&s.lab.a, before);
+    }
+}
+
+/// The record is on the disk before anybody is told: without it, the target would believe that the machine is its own.
+#[test]
+fn a_target_that_gave_it_back_does_not_forget_it_without_power() {
+    let mut s = Shared::new();
+    s.lab.start();
+    let before = s.lab.a.number();
+    let (id, .., gate) = spoiled(&s, &[1], "target refused");
+    s.lab.b.lose_power();
+    gate.open.send_replace(true);
+    s.lab.b.open();
+    s.lab.result(id);
+    assert!(std::ptr::eq(s.lab.settled(), &s.lab.a));
+    until("it goes on", || s.lab.running() == 1);
+    s.lab.check_numbers(&s.lab.a, before);
+}
+
+/// Until it is written down nobody knows that it did not run, so it counts as if it had.
+#[test]
+fn a_target_that_forgets_that_it_did_not_run_keeps_it_off() {
+    for power in [false, true] {
+        let mut s = Shared::new();
+        s.lab.start();
+        let before = s.lab.a.number();
+        let (id, .., gate) = spoiled(&s, &[1], "target failed");
+        if power { s.lab.b.lose_power() } else { s.lab.b.kill() }
+        gate.open.send_replace(true);
+        s.lab.b.open();
+        s.lab.result(id);
+        assert!(std::ptr::eq(s.lab.settled(), &s.lab.b), "power {power}");
+        assert_eq!(s.lab.running(), 0, "power {power}");
+        s.lab.check_disk(&s.lab.b, before);
+    }
+}
+
+/// The source would lose the disk as the target did, and with it the only memory that is left.
+#[test]
+fn the_source_waits_with_its_memory_for_a_disk_that_cannot_be_read() {
+    let s = Shared::new();
+    s.lab.start();
+    let before = s.lab.a.number();
+    let (id, files, _, gate) = spoiled(&s, &[1], "target refused");
+    head(&files[1], BAD);
+    gate.open.send_replace(true);
+    let (state, told) = s.lab.result(id);
+    assert!(state == State::Error && told.contains("cannot be read") && told.contains("Go on here"), "{told}");
+    let a = &s.lab.a;
+    let view = || a.m().nodes_view()["moves"][0].clone();
+    assert!(view()["decide"] == true && view()["stage"] == "kept", "{}", view());
+    let (old, mid) = (a.qemu().unwrap().pid, view()["id"].as_str().unwrap().to_string());
+    // It tries by itself meanwhile, and a person too.
+    std::thread::sleep(RETRY * 3);
+    assert!(a.run(a.m().decide(&mid, true)).is_err_and(|e| e.message.contains("cannot be read")));
+    assert_eq!((a.qemu().map(|q| q.pid), s.lab.running()), (Some(old), 0));
+    head(&files[1], GOOD);
+    until("it goes on by itself", || s.lab.running() == 1);
+    assert_eq!(a.qemu().map(|q| q.pid), Some(old));
+    assert!(std::ptr::eq(s.lab.settled(), a));
+    s.lab.check_numbers(a, before);
+}
+
+/// QEMU does not open again a disk that failed it once, but accepts the next `cont`. Here the server of the target
+/// is another one since it asked, and does not know what the first answer was.
 #[test]
 fn a_machine_that_lost_a_disk_on_arrival_does_not_run_without_it() {
-    use std::io::{Seek, Write};
-    let s = Shared::new();
+    let mut s = Shared::new();
     s.lab.start();
     let (gate, before) = (s.lab.b.gate("target owned"), s.lab.a.number());
     let id = s.lab.launch(s.trip());
     s.lab.reaches(&gate, id);
     let all: Vec<_> = s.files().into_iter().map(|f| f.0).collect();
-    let write = |head: &[u8]| for f in &all {
-        let mut f = std::fs::File::options().write(true).open(f).unwrap();
-        f.rewind().unwrap();
-        f.write_all(head).unwrap();
-        f.sync_all().unwrap();
-    };
-    write(b"XXXX");
+    let write = |what: &[u8]| all.iter().for_each(|f| head(f, what));
+    s.lab.b.kill();
+    write(BAD);
     gate.open.send_replace(true);
+    s.lab.b.open();
     let lost = || s.lab.b.m().view(VM).ok().and_then(|v| v.lost);
     until("it is known that it lost a disk", || { assert_ne!(s.lab.b.run(s.lab.b.status()).as_deref(), Some("running")); lost().is_some() });
     let (state, told) = s.lab.result(id);
     assert!(state == State::Error && told.contains("It moved, but it is off at b: QEMU could not open disk "), "{told}");
     // The drive is well again.
-    write(b"QFI\xfb");
+    write(GOOD);
     assert!(std::ptr::eq(s.lab.settled(), &s.lab.b));
     assert_eq!(s.lab.running(), 0);
     let why = lost().unwrap();
@@ -347,6 +575,11 @@ fn two_nodes_that_an_nfs_server_takes_for_one_do_not_share_disks() {
     assert!(v["stay"].is_null() && v["reasons"] == json!([]) && v["why_copied"].as_str().is_some_and(|w| w.contains("both are called one")), "{v}");
     let v = ask(&name("one"), &name("one"), Some(Disks::Stay));
     assert!(v["reasons"].to_string().contains("both are called one"), "{v}");
+    // Maintenance asks this.
+    let m = s.lab.a.m();
+    let peer = m.nodes.peer(&s.lab.b_print()).unwrap().name;
+    let v = s.lab.a.run(m.ha_can_move(VM, &peer));
+    assert!(v["yes"] == false && v["why"].as_str().unwrap().contains("both are called one"), "{v}");
     // Nor if nobody looked before.
     s.lab.start();
     let e = s.lab.a.run(s.lab.a.m().migrate(VM, s.trip())).unwrap_err();
@@ -463,4 +696,182 @@ fn a_fault_while_it_is_off_leaves_one_owner() {
     for (p, f) in [("source handed", PowerSource), ("source handed*", KillSource), ("source handed*", Cut), ("target owned", PowerTarget), ("target owned*", KillTarget), ("target started", PowerBoth), ("source moved", PowerSource), ("source gone*", KillSource)] {
         fault_while_off(p, f, true);
     }
+}
+
+/// On adding it, with a server that keeps no locks and with one that does.
+#[cfg(unix)]
+#[test]
+fn a_folder_where_the_lock_of_the_other_node_is_not_seen_is_refused() {
+    let s = Shared::new();
+    let (a, b) = (&s.lab.a, &s.lab.b);
+    let place = s.folder.to_str().unwrap();
+    // The one that adds it has to be able to ask the other one.
+    b.m().nodes.pair(Peer { name: "a".into(), fingerprint: a.m().nodes.fingerprint.clone(), address: Some(format!("127.0.0.1:{}", a.port)) }).unwrap();
+    let warnings = |side: &Side| side.run(side.m().storage()).iter().map(|l| l["warnings"].to_string()).collect::<String>();
+    // The first one holds its lock, and the second one saw it.
+    b.run(b.m().prove_all_locks());
+    assert!(!warnings(b).contains("lock"), "{}", warnings(b));
+    b.run(b.m().remove_location("store")).unwrap();
+
+    // What the first one holds is no longer what has its name, so here it is as if it were not held.
+    let lock = s.folder.join("oxhive-disks").join(a.m().storage.server_id()).join("lock");
+    let own = s.folder.join("oxhive-disks").join(b.m().storage.server_id());
+    let away = lock.with_file_name("lock-away");
+    std::fs::rename(&lock, &away).unwrap();
+    std::fs::write(&lock, "").unwrap();
+    let e = b.run(b.m().add_location("store", place)).unwrap_err().message;
+    assert!(e.contains("does not see the lock that") && e.contains("nolock"), "{e}");
+    assert_eq!(b.run(b.m().storage()).len(), 1, "it was not added");
+    std::fs::rename(&away, &lock).unwrap();
+    b.run(b.m().add_location("store", place)).unwrap();
+    assert!(own.is_dir());
+
+    // It stops being seen later: it is said, and its machines do not move there until it is.
+    std::fs::rename(&lock, &away).unwrap();
+    std::fs::write(&lock, "").unwrap();
+    b.m().forget_proofs();
+    b.run(b.m().prove_all_locks());
+    // However many times each one looks: that lock was not lost, so nobody takes it again.
+    for _ in 0..3 {
+        a.run(a.m().prove_all_locks());
+        b.run(b.m().prove_all_locks());
+        assert!(warnings(b).contains("does not see the lock that"), "{}", warnings(b));
+    }
+    std::fs::rename(&away, &lock).unwrap();
+    b.run(b.m().prove_all_locks());
+    assert!(!warnings(b).contains("lock"), "{}", warnings(b));
+
+    // The first one was alone when it added it, so it is proved again when there is somebody else.
+    let theirs = own.join("lock");
+    std::fs::rename(&theirs, own.join("lock-away")).unwrap();
+    std::fs::write(&theirs, "").unwrap();
+    // Nor does a machine start there before it is looked at, if nobody has yet.
+    a.m().forget_proofs();
+    s.lab.start();
+    assert!(warnings(a).contains("does not see the lock that b holds"), "{}", warnings(a));
+}
+
+/// As an NFS server that did not hear a node for longer than its lease.
+#[cfg(unix)]
+#[test]
+fn locks_that_the_server_forgot_are_taken_again_and_its_machines_wait_until_theirs_are_seen() {
+    let s = Shared::new();
+    let (a, b) = (&s.lab.a, &s.lab.b);
+    b.m().nodes.pair(Peer { name: "a".into(), fingerprint: a.m().nodes.fingerprint.clone(), address: Some(format!("127.0.0.1:{}", a.port)) }).unwrap();
+    let hook = |name: &str| s.folder.join(name);
+    let mark = a.m().storage.site(Some("nas")).unwrap().mark().to_string();
+    let held = || a.run(a.m().held_here(&mark, None)).held;
+    let warnings = |side: &Side| side.run(side.m().storage()).iter().map(|l| l["warnings"].to_string()).collect::<String>();
+    let doubt = || a.m().view(VM).unwrap().unlocked_in;
+    s.lab.start();
+    b.run(b.m().prove_all_locks());
+    assert_eq!((held(), doubt()), (Some(true), None));
+
+    // The other node asks before this one has noticed. It is not told that all is well until the machines are looked at.
+    std::fs::write(hook("no-disk-locks"), "").unwrap();
+    std::fs::write(hook("forgets-locks"), "").unwrap();
+    assert_eq!(held(), None);
+    assert!(!hook("forgets-locks").exists(), "it was taken again");
+    assert_eq!(doubt().as_deref(), Some("nas"));
+    a.run(a.m().settle_lapses());
+    assert_eq!(held(), Some(true));
+    // The folder is fine for both, and only that machine is held back.
+    b.m().forget_proofs();
+    b.run(b.m().prove_all_locks());
+    assert!(!warnings(b).contains("lock"), "{}", warnings(b));
+    assert!(warnings(a).contains("may have none now: ") && warnings(a).contains(&format!("({VM}). Until each one is stopped by force")), "{}", warnings(a));
+    let vm = a.m().entry(VM).unwrap().vm();
+    let no = a.run(a.m().common_places(&vm)).unwrap_err();
+    assert!(no.contains("forgot the locks of this node"), "{no}");
+    let (state, text) = s.lab.result(s.lab.launch(s.trip()));
+    assert!(state != State::Ok && text.contains("forgot the locks of this node"), "{text}");
+    assert_eq!(doubt().as_deref(), Some("nas"), "it is asked again, and the answer is the same");
+
+    // Another node sees the locks that its QEMU has, which are real here.
+    std::fs::remove_file(hook("no-disk-locks")).unwrap();
+    a.run(a.m().settle_lapses());
+    assert_eq!(doubt(), None);
+    assert!(!warnings(a).contains("lock"), "{}", warnings(a));
+
+    // Whoever starts again has its disks open again, although nobody can be asked.
+    std::fs::write(hook("no-disk-locks"), "").unwrap();
+    std::fs::write(hook("forgets-locks"), "").unwrap();
+    a.run(a.m().look_at_storage());
+    a.run(a.m().settle_lapses());
+    assert_eq!(doubt().as_deref(), Some("nas"));
+    a.kill_qemu();
+    until("it is off", || a.run(async { let e = a.m().entry(VM).unwrap(); a.m().refresh(&e).await; e.runtime().is_none() }));
+    a.run(a.m().start(VM)).unwrap();
+    assert_eq!(doubt(), None);
+    a.run(a.m().settle_lapses());
+    a.run(a.m().common_places(&vm)).unwrap();
+    let (state, text) = s.lab.result(s.lab.launch(s.trip()));
+    assert_eq!(state, State::Ok, "{text}");
+}
+
+/// As who restores a server of storage from its copy.
+#[cfg(unix)]
+#[test]
+fn a_copy_of_a_folder_takes_its_place_once_the_original_is_gone() {
+    let s = Shared::new();
+    let (a, b) = (&s.lab.a, &s.lab.b);
+    b.m().nodes.pair(Peer { name: "a".into(), fingerprint: a.m().nodes.fingerprint.clone(), address: Some(format!("127.0.0.1:{}", a.port)) }).unwrap();
+    let (copy, away) = (s.folder.with_extension("copy"), s.folder.with_extension("away"));
+    assert!(std::process::Command::new("cp").arg("-r").args([&s.folder, &copy]).status().unwrap().success());
+    let files = || walk(&copy);
+    fn walk(d: &Path) -> Vec<PathBuf> {
+        let mut all: Vec<_> = std::fs::read_dir(d).unwrap().flatten().flat_map(|f| if f.path().is_dir() { walk(&f.path()) } else { vec![f.path()] }).collect();
+        all.sort();
+        all
+    }
+    b.run(b.m().remove_location("store")).unwrap();
+    let before = files();
+    let add = || b.run(b.m().add_location("store", copy.to_str().unwrap()));
+    let warnings = || b.run(b.m().storage()).iter().map(|l| l["warnings"].to_string()).collect::<String>();
+    let e = add().unwrap_err().message;
+    assert!(e.contains("is a copy of the one that a is using") && e.contains("Do not delete anything"), "{e}");
+    assert_eq!(files(), before);
+
+    std::fs::rename(&s.folder, &away).unwrap();
+    add().unwrap();
+    assert!(!warnings().contains("copy"), "{}", warnings());
+    // It comes back, and there are two.
+    std::fs::rename(&away, &s.folder).unwrap();
+    b.run(b.m().prove_all_locks());
+    assert!(warnings().contains("one is a copy of the other"), "{}", warnings());
+    std::fs::rename(&s.folder, &away).unwrap();
+    b.run(b.m().prove_all_locks());
+    assert!(!warnings().contains("copy"), "{}", warnings());
+    std::fs::rename(&away, &s.folder).unwrap();
+
+    // Both stay, each one with its mark.
+    b.run(b.m().remove_location("store")).unwrap();
+    std::fs::rename(copy.join("oxhive-location.json"), copy.join("old-mark.json")).unwrap();
+    add().unwrap();
+    b.run(b.m().prove_all_locks());
+    assert!(!warnings().contains("copy"), "{}", warnings());
+    b.run(b.m().remove_location("store")).unwrap();
+    std::fs::remove_dir_all(&copy).unwrap();
+}
+
+/// High availability lets it go before moving it, so by then it is not protected: how its QEMU ends is noted all the same.
+#[test]
+fn how_it_ends_while_high_availability_moves_it_is_noted() {
+    let s = Shared::new();
+    let lab = &s.lab;
+    lab.start();
+    let gate = lab.a.gate("source promised");
+    lab.a.run(lab.a.m().ha_migrate(&lab.a.tasks, VM, None, 2, "b")).unwrap();
+    until("it is on its way", || *gate.here.borrow());
+    let pid = lab.a.m().entry(VM).unwrap().runtime().unwrap().pid;
+    // SAFETY: no pointers; a QEMU of this test.
+    unsafe { libc::kill(pid as i32, libc::SIGABRT) };
+    until("it is known to be off", || lab.a.m().entry(VM).unwrap().runtime().is_none());
+    gate.open();
+    assert!(std::ptr::eq(lab.settled(), &lab.a));
+    let told = || lab.a.m().ha_list()["machines"][0].clone();
+    until("it is off here", || told()["state"] == "off");
+    let v = told();
+    assert!(v["why"] == "crashed" && v["note"].as_str().unwrap().contains("QEMU ended (signal: 6"), "{v}");
+    assert_eq!(lab.a.m().crashes(VM), 1);
 }

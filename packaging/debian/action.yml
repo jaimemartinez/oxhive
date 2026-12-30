@@ -1,0 +1,36 @@
+name: A node with Debian 13
+description: Starts the node where the steps of this job run. README.md, beside this file, says how to use it.
+inputs:
+  memory:
+    description: Its memory, in MiB. All that the computer has but 3 GiB, if it is not said.
+    default: ''
+  shallow:
+    description: "`true`: only to measure times. A container with Debian 13 over the kernel of the computer, so that what it starts is one level less deep."
+    default: ''
+runs:
+  using: composite
+  steps:
+    - id: base
+      shell: bash
+      run: |
+        cd packaging && files=(debian/base.sh debian/inside.py debian/trial.service iso/day iso/system.sh iso/left-out.cfg iso/thin.py iso/updates.conf iso/names.conf)
+        echo "key=node-$(cat iso/day)-$(cat "${files[@]}" | sha256sum | cut -c1-16)" >>"$GITHUB_OUTPUT"
+    - id: kept
+      if: inputs.shallow != 'true'
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      with: { path: ~/trial-base, key: "${{ steps.base.outputs.key }}" }
+    - if: inputs.shallow != 'true' && steps.kept.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        began=$SECONDS
+        docker run --rm --privileged -v "$PWD:/src:ro" -v "$HOME/trial-base:/out" -w /src debian:13 packaging/debian/base.sh /out "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+        sudo chown -R "$USER" "$HOME/trial-base"
+        echo "the system of the node was made in $((SECONDS - began)) s"
+    - if: inputs.shallow != 'true' && steps.kept.outputs.cache-hit != 'true'
+      uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      with: { path: ~/trial-base, key: "${{ steps.base.outputs.key }}" }
+    - shell: bash
+      run: python3 packaging/debian/node.py up ${SHALLOW:+--shallow} "$HOME/trial-base" ${MEMORY:+--memory "$MEMORY"}
+      env:
+        MEMORY: ${{ inputs.memory }}
+        SHALLOW: ${{ inputs.shallow == 'true' && '1' || '' }}
