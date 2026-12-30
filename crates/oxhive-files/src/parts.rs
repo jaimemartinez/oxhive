@@ -322,7 +322,11 @@ impl Bytes for Striped {
 /// What it is, whether it can be read or not.
 fn recognise(place: String, area: Area) -> Option<Volume> {
     let size = area.len();
-    let head = take(&*area, 0, size.min(72 << 10) as usize).ok()?;
+    let head = match take(&*area, 0, size.min(72 << 10) as usize) {
+        Ok(h) => h,
+        // One that is not there for whoever looks would seem empty.
+        Err(e) => return Some(Volume { place, size, kind: "Unknown".into(), label: String::new(), problem: Some(format!("its beginning cannot be read: {e:#}")), fs: None }),
+    };
     let has = |at: usize, what: &[u8]| head.get(at..at + what.len()) == Some(what);
     let done = |kind: &str, opened: Result<(Box<dyn Fs>, String)>| {
         let (fs, label, problem) = match opened {
