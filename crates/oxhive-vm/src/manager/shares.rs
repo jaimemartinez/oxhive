@@ -114,7 +114,7 @@ impl Manager {
         let Err(mut e) = added else { return safe.map_or(Ok(()), |s| self.set_safe_writes(name, s)) };
         // Nothing half done: it was only connected for this.
         if old.is_none() {
-            let _ = self.ask_shares::<Option<String>>(Ask::Disconnect { name: name.into(), force: false }, CHANGE).await;
+            let _ = self.ask_shares::<Option<String>>(Ask::Disconnect { name: name.into(), force: false, keeps: true }, CHANGE).await;
         }
         if e.message.starts_with("Nothing can be written") {
             e.message = match what {
@@ -127,7 +127,7 @@ impl Manager {
     }
 
     /// Forgets the location, if no machine has disks there, and disconnects the drive. What is in it stays.
-    async fn disconnect_share(&self, name: &str, force: bool) -> Result<()> {
+    async fn disconnect_share(self: &Arc<Self>, name: &str, force: bool) -> Result<()> {
         // It undoes by itself what it had done.
         if let Some(quit) = self.drives.1.lock().unwrap().get(name) {
             quit.notify_one();
@@ -136,10 +136,13 @@ impl Manager {
         let now: Shares = self.ask_shares(Ask::Look {}, LOOK).await.map_err(told)?;
         let share = now.shares.iter().find(|s| s.name == name).ok_or_else(|| Error::not_found(format!("There is no network drive called {}", name.escape_debug())))?;
         let location = self.storage.site(Some(name)).ok().filter(|l| l.root() == share.folder);
+        // With the location goes its answer.
+        let keeps = self.safe_writes(name) == SafeWrites::Yes;
+        let open = self.open_copies_in(name);
         if location.is_some() {
             self.remove_location(name).await?;
         }
-        let ask = || Ask::Disconnect { name: name.into(), force };
+        let ask = || Ask::Disconnect { name: name.into(), force, keeps };
         let mut done = self.ask_shares::<Option<String>>(ask(), CHANGE).await;
         // The file that was just closed may need a moment.
         for _ in 0..10 {
@@ -152,6 +155,7 @@ impl Manager {
         if let (Err(_), Some(l)) = (&done, location) {
             // Otherwise it would go on connected and be nowhere.
             self.return_location(l)?;
+            self.return_open_copies(open)?;
         }
         if done.as_ref().is_err_and(|e| e.why == Why::Busy) {
             // What has it open may be this program, that cannot close a file of a server that does not answer.
@@ -167,6 +171,32 @@ impl Manager {
         }
     }
 
+    /// When the server of a location went away and came back the last time. Nothing if it is not a drive connected from here.
+    pub(super) async fn when_it_broke(&self, site: &storage::Site) -> Result<Option<u64>> {
+        let now: Shares = match self.ask_shares(Ask::Look {}, LOOK).await {
+            Ok(n) => n,
+            // The folder of a test, without the service.
+            #[cfg(test)]
+            Err(_) => return Ok(None),
+            #[cfg(not(test))]
+            Err(e) => return Err(told(e)),
+        };
+        Ok(now.shares.iter().find(|s| Some(s.name.as_str()) == site.name()).and_then(|s| s.broke))
+    }
+
+    /// Only where it was tried: with SMB there is no way to ask it for each write of a disk.
+    pub async fn write_safely(self: &Arc<Self>, name: &str, on: bool) -> Result<()> {
+        let site = self.storage.site(Some(name)).map_err(|e| Error::not_found(e.message))?;
+        if on {
+            let now: Shares = self.ask_shares(Ask::Look {}, LOOK).await.map_err(told)?;
+            if !now.shares.iter().any(|s| s.name == name && s.folder == site.root() && s.what.is_blocks()) {
+                return Err(Error::conflict(format!("{name} is not a drive of iSCSI or NVMe connected from here, and with others it cannot be done")));
+            }
+        }
+        self.keep_each_write(&site, on).await?;
+        if on { self.write_disks_safely(Some(name), None).await } else { Ok(()) }
+    }
+
     /// Which locations are network drives connected from here, and why one is not connected.
     pub(super) async fn name_shares(&self, all: &mut [Value]) {
         let Ok(now) = self.ask_shares::<Shares>(Ask::Look {}, LOOK).await else { return };
@@ -175,8 +205,38 @@ impl Manager {
             if let Some(why) = s.problem.as_ref().filter(|_| s.state == State::Waiting) {
                 l["problem"] = json!(format!("{} is not connected: {why}. It is tried again by itself", s.name));
             }
+            // The one of NFS was already said, and one that says that it has no cache has nothing to ask.
+            if matches!(s.what, What::Nfs { .. }) || s.cache == Some(false) {
+                continue;
+            }
+            let answer = self.safe_writes(&s.name);
+            l["safe_writes"] = json!(answer);
+            if s.what.is_blocks() && l["safely"].is_null() {
+                l["safely"] = json!({ "since": null, "left": [] });
+            }
+            if let Some(since) = l["safely"]["since"].as_u64() {
+                let left: Vec<String> = l["safely"]["left"].as_array().into_iter().flatten()
+                    .map(|d| format!("disk {} of {} ({})", d["disk"], d["name"].as_str().unwrap_or_default(), d["why"].as_str().unwrap_or_default())).collect();
+                // All of them keep each write, and did when it went away.
+                if left.is_empty() && s.broke.is_none_or(|b| b > since) {
+                    continue;
+                }
+                if !left.is_empty() && let Some(all) = l["warnings"].as_array_mut() {
+                    all.push(json!(format!("It writes safely, but not in all its disks. These can still lose what was saved just before a power cut of its server: {}", left.join(", "))));
+                }
+            }
+            if let (Some(always), Some(all)) = (answer.warning_of_a_cache(), l["warnings"].as_array_mut()) {
+                all.extend(s.broke.map(|at| json!(format!("Its server went away and came back, the last time at {}. If it lost its power, what machines had saved just before can be missing. Look at what they were doing then", utc(at)))));
+                all.push(always.into());
+            }
         }
     }
+}
+
+/// The server of a drive may be in any place of the world, and this is not only for the page.
+fn utc(at: u64) -> String {
+    let t = time::OffsetDateTime::from_unix_timestamp(at as i64).unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+    format!("{:04}-{:02}-{:02} {:02}:{:02} UTC", t.year(), t.month() as u8, t.day(), t.hour(), t.minute())
 }
 
 /// To be merged with the routes that need a session.
@@ -232,7 +292,7 @@ struct NewShare {
     domain: Option<String>,
     #[serde(default)]
     password: Option<String>,
-    /// Whether its server confirms a write only when it is on its drive.
+    /// Whether its server keeps in a power cut what it confirms: it does not say it until it is on its drive, or a battery protects its memory.
     #[serde(default)]
     safe_writes: Option<SafeWrites>,
     /// Everything in this drive of blocks is lost: the `seal` of what was seen when it was examined.
@@ -324,7 +384,7 @@ mod tests {
                         let folder = root.join("far").join(&name);
                         std::fs::create_dir_all(&folder).unwrap();
                         f.shares.retain(|s| s.name != name);
-                        f.shares.push(Share { name, what, folder: folder.clone(), state: State::Connected, problem: None });
+                        f.shares.push(Share { name, what, folder: folder.clone(), state: State::Connected, problem: None, broke: None, cache: None });
                         f.passwords.push(password);
                         Ok(json!(folder))
                     }
@@ -421,6 +481,19 @@ mod tests {
         assert!(!std::fs::read_to_string(d.lab.1.join("locations.json")).unwrap().contains("hunter2"));
         assert!(std::fs::read_to_string(d.lab.1.join("locations.json")).unwrap().contains(r#""safe_writes": "no""#));
 
+        // What can be lost without anybody noticing is said, and more once it may have happened.
+        let warnings = async || place().await["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert!(warnings().await.iter().any(|w| w.contains("only in its memory")));
+        fake.lock().unwrap().shares[0].broke = Some(1_766_694_660);
+        assert!(warnings().await.iter().any(|w| w.contains("came back, the last time at 2025-12-25 20:31 UTC")));
+        for (answer, cache, many) in [(SafeWrites::Unknown, None, 2), (SafeWrites::No, Some(true), 2), (SafeWrites::Yes, Some(true), 0), (SafeWrites::No, Some(false), 0)] {
+            m.set_safe_writes("nas", answer).unwrap();
+            fake.lock().unwrap().shares[0].cache = cache;
+            assert_eq!(warnings().await.iter().filter(|w| w.contains("saved")).count(), many, "{answer:?} {cache:?}");
+        }
+        assert_eq!(place().await["safe_writes"], json!(null), "it says that it has no cache");
+        fake.lock().unwrap().shares[0].cache = None;
+
         // Its password changes, with disks in it, and it is the same location.
         let id = d.machine("one", &[Some("nas")]).await;
         let mark = m.storage.site(Some("nas")).unwrap().mark().to_string();
@@ -447,5 +520,62 @@ mod tests {
         assert!(said.contains("nas was disconnected, but its server did not confirm everything"), "{said}");
         assert!(m.storage.site(Some("nas")).is_err() && fake.lock().unwrap().shares.is_empty());
         assert!(d.root.0.join("far/nas/oxhive-location.json").exists(), "what is in it stays");
+    }
+
+    /// What an encrypted machine was before stays in a drive that does not answer, and the drive does not leave.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drive_that_does_not_leave_goes_on_telling_its_open_copies() {
+        for comes_back in [true, false] {
+            let d = Drives::new().await;
+            let m = d.lab.0.clone();
+            let (socket, fake) = begin(d.root.0.clone());
+            m.use_shares(socket);
+            super::super::keys::tests::begin(&m).await;
+            m.connect_share("nas", smb(), Some(Secret("x".into())), Some(SafeWrites::Yes), Yes::default()).await.unwrap();
+            let id = d.machine("one", &[Some("nas")]).await;
+            let vm = m.entry(id).unwrap().vm();
+            let old = m.disk_file(&vm, 0).unwrap();
+            let held = m.hold(Manager::spots_of(&vm).collect()).unwrap();
+            assert!(message(m.encrypt_disks(id)).await.contains("could not be deleted yet"));
+            m.move_disk(id, 0, Some("b".into())).await.unwrap();
+            let told = vec![(id, Some("nas".to_string()), old.clone())];
+            assert_eq!(m.open_copies(), told);
+
+            // It answers, and what is there cannot be deleted: nothing is even asked.
+            let aside = d.root.0.join("aside");
+            std::fs::rename(&old, &aside).unwrap();
+            std::fs::create_dir(&old).unwrap();
+            drop(held);
+            assert!(message(m.disconnect_share("nas", false)).await.contains("could not be deleted"));
+            assert!(m.storage.site(Some("nas")).is_ok() && fake.lock().unwrap().shares.len() == 1);
+
+            let (nas, away) = (d.root.0.join("far/nas"), d.root.0.join("away"));
+            std::fs::rename(&nas, &away).unwrap();
+            let there = away.join(old.strip_prefix(&nas).unwrap());
+            std::fs::remove_dir(&there).unwrap();
+            std::fs::rename(&aside, &there).unwrap();
+            fake.lock().unwrap().fails = Some(Fault::new(Why::Absent, "its server does not answer"));
+            assert!(message(m.disconnect_share("nas", false)).await.contains("does not answer"));
+            assert!(m.storage.site(Some("nas")).is_ok());
+            // What nobody has to delete any more is forgotten here.
+            m.clean_leftovers().await;
+            assert_eq!(m.open_copies(), told);
+            let name = old.file_name().unwrap().to_str().unwrap();
+            for list in ["leftovers.json", "open-copies.json"] {
+                assert!(std::fs::read_to_string(d.lab.1.join(list)).unwrap().contains(name), "{list}, for the next server");
+            }
+
+            if comes_back {
+                std::fs::rename(&away, &nas).unwrap();
+                m.clean_leftovers().await;
+                assert!(!old.exists() && m.open_copies().is_empty(), "deleted as soon as it can be");
+                m.disconnect_share("nas", false).await.unwrap();
+            } else {
+                m.disconnect_share("nas", true).await.unwrap();
+                m.clean_leftovers().await;
+                assert!(there.exists() && m.open_copies().is_empty(), "it was said before removing it");
+            }
+            assert!(m.storage.site(Some("nas")).is_err() && fake.lock().unwrap().shares.is_empty());
+        }
     }
 }
