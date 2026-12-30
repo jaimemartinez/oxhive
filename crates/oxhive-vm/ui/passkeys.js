@@ -28,7 +28,7 @@ export async function usePasskey(o) {
   return { id: text(c.rawId), client_data: text(r.clientDataJSON), authenticator_data: text(r.authenticatorData), signature: text(r.signature), user_handle: r.userHandle?.byteLength ? text(r.userHandle) : null };
 }
 
-async function newPasskey(o, name) {
+export async function newPasskey(o, name) {
   let c;
   try {
     c = await navigator.credentials.create({ publicKey: {
@@ -69,25 +69,42 @@ export function passkeySecond(options, send, error) {
   return go;
 }
 
+/** What a dialog asks of whoever has a second factor, before something that a session left open is not enough for. */
+export const secondStep = (who) => ({
+  fields: who.second_factor ? [field("Code", "code", { required: !possible(), autocomplete: "one-time-code", maxlength: 24, title: "From your authenticator, or a recovery code" }), possible() && h("p", { class: "muted" }, "Leave the code empty to use one of your passkeys.")] : [],
+  async prove(f) {
+    const code = (f.get("code") ?? "").trim();
+    if (!who.second_factor || code) return { code };
+    const options = await api("/account/second-factor", { method: "POST" });
+    if (!options) throw new Error("You have no passkey for this address: write a code");
+    return { passkey: await usePasskey(options) };
+  },
+});
+
 // ---- My account ----
 
 const password = () => field("Current password", "password", { type: "password", autocomplete: "current-password" });
 
-export function passkeysPanel(me, reload) {
-  let mine = { possible: false, items: [] };
-  const here = () => (possible() && mine.possible ? mine.items.filter((k) => k.here) : []);
+/** Of those that `/account/passkeys` gives. */
+export const usableHere = (mine) => (possible() && mine.possible ? mine.items.filter((k) => k.here) : []);
 
-  /** What a dialog asks besides the password when there is a second factor, and what is sent. */
-  const proof = () => {
+/** What a dialog asks besides the password when there is a second factor, and what is sent. */
+export const proving = (me, here) => ({
+  proof() {
     if (!me().second_factor) return [];
     const any = here().length > 0;
     return [field("Code", "code", { required: !any, autocomplete: "one-time-code", maxlength: 24, title: "From your authenticator, or a recovery code" }),
       any && h("p", { class: "muted" }, "Leave the code empty to use one of your passkeys.")];
-  };
-  const prove = async (f) => {
+  },
+  async prove(f) {
     const out = { password: f.get("password"), code: f.get("code") ?? "" };
     return me().second_factor && !out.code.trim() && here().length ? { ...out, passkey: await usePasskey(await api("/account/second-factor", { method: "POST" })) } : out;
-  };
+  },
+});
+
+export function passkeysPanel(me, reload) {
+  let mine = { possible: false, items: [] };
+  const here = () => usableHere(mine), { proof, prove } = proving(me, here);
   /** Makes them the second factor. One has to be used now, so that nobody is left out by one that does not work. */
   const require = async (f) => (await api("/account/second-factor", { method: "PUT", body: { password: f.get("password"), passkey: await usePasskey(await api("/account/second-factor", { method: "POST" })) } })).recovery;
 
@@ -112,11 +129,11 @@ export function passkeysPanel(me, reload) {
       { id: "name", label: "Name", value: (k) => k.name, sig: (k) => `${k.name} ${k.at} ${k.here}`, cell: (k) => [k.name, !k.here && h("small", {}, `Only at ${k.at}`)] },
       { id: "created", label: "Added", hide: "narrow", value: (k) => k.created, cell: (k) => date(k.created) },
       { id: "used", label: "Last used", value: (k) => k.used ?? 0, cell: (k) => (k.used ? date(k.used) : "Never") },
-      { id: "act", label: "", value: () => 0, cell: (k) => btn("Remove", () => remove(k), "plain") },
+      { id: "act", label: "", value: () => 0, cell: (k) => btn("Remove…", () => remove(k), "plain") },
     ],
     empty: () => h("p", {}, possible() && mine.possible ? "Log in with your fingerprint, your face or a security key. A page that copies this one gets nothing from it." : WHERE),
   });
-  const plus = btn("Add passkey", add);
+  const plus = btn("Add passkey…", add);
   return {
     el: h("section", {}, h("div", { class: "bar" }, h("h2", {}, "Passkeys"), h("span", { class: "grow" }), plus), list.el),
     here, proof, prove, require,
