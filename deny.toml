@@ -1,0 +1,28 @@
+# What `cargo deny check advisories bans sources` asks of the libraries, in .github/workflows/libraries.yml.
+# Their licences are asked by packaging/licenses.py, which has the only list of the accepted ones.
+
+[graph]
+all-features = true
+
+[advisories]
+# Also those that come through another library.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+# One that is no longer needed is taken away from here.
+unused-ignored-advisory = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser is no longer maintained and no version replaces it. It comes with fontdue, which only opens the fonts that Oxhive itself has" },
+]
+
+[bans]
+multiple-versions = "allow"
+# A library whose version anybody could choose later.
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
