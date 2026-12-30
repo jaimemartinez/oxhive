@@ -5,9 +5,12 @@
 # What the trial says has a serial port of its own: when the login of the console starts, it hangs up whoever writes there.
 # Needs KVM, genisoimage and Internet, from where the server installs what the package asks for.
 #
-#   packaging/trial/exhaust.sh --image CLOUD_IMAGE --deb FILE --guest SMALL_GUEST.iso --work DIR [--measure | --compare]
+#   packaging/trial/exhaust.sh --image CLOUD_IMAGE --deb FILE --guest SMALL_GUEST.iso --work DIR [--measure | --compare | --short | --oomd | --usual]
 #
 # With --compare it runs out six times, to see how long the page goes without answering with its program kept in memory or not.
+# With --short only systemd-oomd, once with a machine and once with Oxhive itself, and then the kernel without groups: the rehearsal of the whole one.
+# With --oomd only systemd-oomd ending a machine, three times, with a limit that is easy to reach.
+# With --usual only systemd-oomd as the system installs it: the machine is ended by it or by the kernel, whoever comes first.
 # With --measure nothing runs out: it says how much memory Oxhive itself takes with more and more machines.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -16,6 +19,9 @@ while [ $# -gt 0 ]; do
     case $1 in
         --measure) what=--measure memory=12000; shift; continue ;;
         --compare) what=--compare; shift; continue ;;
+        --short) what=--short; shift; continue ;;
+        --oomd) what=--oomd; shift; continue ;;
+        --usual) what=--usual; shift; continue ;;
         --image) image=$(realpath "$2") ;;
         --deb) deb=$(realpath "$2") ;;
         --guest) guest=$(realpath "$2") ;;
