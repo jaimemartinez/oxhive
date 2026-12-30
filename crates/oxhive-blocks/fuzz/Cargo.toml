@@ -1,0 +1,36 @@
+[package]
+name = "oxhive-blocks-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# It is built by itself, with a compiler of its own.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+oxhive-blocks = { path = ".." }
+
+[[bin]]
+name = "exerciser"
+path = "fuzz_targets/exerciser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "options"
+path = "fuzz_targets/options.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "qcow2"
+path = "fuzz_targets/qcow2.rs"
+test = false
+doc = false
+bench = false
