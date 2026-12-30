@@ -9,6 +9,10 @@
 //! If the disks are the same for both (`stay.rs`), what the target did is in them whoever has the
 //! machine, so nothing is lost if it goes back. But then the memory that the source still has is
 //! older than its disks, and it must never go on with it: it starts from them.
+//!
+//! A target that broke its seal and then could not start the machine gives it back whole, with its memory, only if it
+//! *knows* that it did not run: its QEMU answered with an error, and has ended. It knows it until its server
+//! restarts, and nothing says it on disk before `Refused` does. Not having an answer is not knowing it.
 
 use super::Stage::{self, *};
 
@@ -88,6 +92,12 @@ pub fn may_have_written(did: Did, stays: bool) -> bool {
     stays && did != Did::No
 }
 
+/// What the source can do with a machine that the target gives back. `failed`: the QEMU of the target answered the first
+/// order to run with an error. `alive`: that QEMU is still there.
+pub fn never_ran(failed: bool, alive: bool) -> bool {
+    failed && !alive
+}
+
 /// Of a disk that is slow to grow files: breaking the seal is one write over what is already there.
 pub fn new_seal(path: &std::path::Path) -> anyhow::Result<()> {
     std::fs::write(path, [b'-'; SEAL])?;
@@ -153,11 +163,29 @@ mod tests {
         qemu: bool,
         running: bool,
         stale: bool,
+        /// Only in memory, at the target: it was taken here, and nobody has told its QEMU to run yet.
+        fresh: bool,
+        /// Only in memory, at the target: its QEMU answered that it cannot run.
+        failed: bool,
+    }
+
+    /// Faults put in on purpose, which have to be noticed.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum Wrong {
+        Nothing,
+        /// `Refused` is written with the QEMU still there.
+        EarlyRecord,
+        /// No answer to the order to run is taken as if it had failed.
+        SilenceIsNo,
+        /// The answer goes out before the record is safe on the disk.
+        EarlyAnswer,
+        /// The server believes after a restart that it did not run.
+        Remembers,
     }
 
     impl Side {
         fn new(stage: Stage, running: bool) -> Self {
-            Side { up: true, stage, disk: stage, broken: false, broken_on_disk: false, same_boot: true, qemu: true, running, stale: false }
+            Side { up: true, stage, disk: stage, broken: false, broken_on_disk: false, same_boot: true, qemu: true, running, stale: false, fresh: false, failed: false }
         }
         fn did(&self) -> Did {
             did(self.broken, self.same_boot)
@@ -168,6 +196,7 @@ mod tests {
         fn power_cut(&mut self) {
             (self.up, self.qemu, self.running, self.same_boot) = (false, false, false, false);
             self.broken = self.broken_on_disk;
+            (self.fresh, self.failed) = (false, false);
         }
     }
 
@@ -185,6 +214,7 @@ mod tests {
         cuts: u8,
         /// The disks are the same for both.
         stays: bool,
+        wrong: Wrong,
     }
 
     impl World {
@@ -202,7 +232,9 @@ mod tests {
         }
 
         fn refuse(&mut self) {
-            self.b.stale |= self.stays && matches!(self.b.stage, Owned | Started) || may_have_written(self.b.did(), self.stays);
+            let ran = !never_ran(self.b.failed, self.b.qemu);
+            self.b.stale |= ran && self.stays && matches!(self.b.stage, Owned | Started) || ran && may_have_written(self.b.did(), self.stays);
+            self.b.failed = false;
             (self.b.qemu, self.b.running) = (false, false);
             self.b.record(Refused);
         }
@@ -227,6 +259,8 @@ mod tests {
             assert!(!(self.a.running && self.b.running), "both run: {self:?}");
             // With the same disks, it woke up with a memory that is older than them.
             assert!(!(self.ran && self.a.running), "what it did at the target is lost: {self:?}");
+            // It was told to run, and may still write.
+            assert!(!(self.a.running && self.b.qemu && self.b.broken), "the source goes on and the QEMU of the target is there: {self:?}");
             assert!(!(self.b.running && matches!(self.a.stage, Copying | Kept)), "the source has it too: {self:?}");
             assert!(self.complete || !matches!(self.b.stage, Owned | Started), "the target takes half a copy: {self:?}");
             // Whoever deletes its copy knows that the other one is good.
@@ -248,8 +282,19 @@ mod tests {
             if a.up {
                 match a.stage {
                     Copying if a.running => {
-                        // It stops the machine and copies the rest, or gives up.
-                        to(&|w| w.a.running = false);
+                        // First the target records that it may be told, and then the source that it may tell it.
+                        if b.up && b.stage == Arriving {
+                            to(&|w| w.b.record(Armed));
+                        }
+                        if a.disk == Copying && b.stage == Armed {
+                            to(&|w| w.a.disk = Promised);
+                        }
+                        // Only then it stops the machine and copies the rest.
+                        if a.disk == Promised {
+                            to(&|w| w.a.running = false);
+                        }
+                        // Or it gives up, also with the promise on disk, and without having stopped it.
+                        to(&|w| w.a.record(Kept));
                     }
                     Copying => {
                         to(&|w| w.a.record(Kept));
@@ -310,8 +355,16 @@ mod tests {
             }
             if b.up {
                 let take = |w: &mut World| {
+                    w.b.fresh = w.b.qemu && w.b.did() == Did::No;
                     (w.b.stage, w.b.broken) = (Owned, true);
                 };
+                // Its connection ended, or the source gave up: it deletes what arrived.
+                if b.stage == Arriving && (!a.up || a.stage != Copying) {
+                    to(&|w| {
+                        w.b.qemu = false;
+                        w.b.record(Refused);
+                    });
+                }
                 if b.stage == Armed {
                     let mut act = |m: Msg, act: Act| {
                         if self.has(m) {
@@ -329,17 +382,36 @@ mod tests {
                     }
                 }
                 if b.stage == Owned {
-                    if b.qemu {
-                        to(&|w| (w.b.running, w.ran) = (true, true));
+                    if b.qemu && !b.failed {
+                        to(&|w| (w.b.running, w.b.fresh, w.ran) = (true, false, true));
                     }
-                    if b.running || !b.qemu {
+                    // A disk that cannot be opened. If it is not known that nothing ran before, it is a QEMU that ended.
+                    if b.qemu && b.fresh {
+                        to(&|w| (w.b.fresh, w.b.failed) = (false, true));
+                    }
+                    if b.failed && b.qemu {
+                        to(&|w| w.b.qemu = false);
+                    }
+                    if b.failed && (!b.qemu || self.wrong == Wrong::EarlyRecord) {
+                        if self.wrong == Wrong::EarlyAnswer {
+                            to(&|w| (w.b.stage, w.b.failed) = (Refused, false));
+                        } else if self.wrong == Wrong::EarlyRecord {
+                            to(&|w| w.b.record(Refused));
+                        } else {
+                            to(&|w| w.refuse());
+                        }
+                    }
+                    if self.wrong == Wrong::SilenceIsNo && b.running {
+                        to(&|w| (w.b.qemu, w.b.running, w.b.failed) = (false, false, true));
+                    }
+                    if b.running || !b.qemu && !b.failed {
                         to(&|w| w.b.record(Started));
                     }
                     if self.has(Msg::Back) {
                         to(&|w| *w = w.send(Msg::Owned));
                     }
                 }
-                if self.stays && matches!(b.stage, Owned | Started) && !b.qemu {
+                if self.stays && matches!(b.stage, Owned | Started) && !b.qemu && !b.failed {
                     if self.has(Msg::Abort) {
                         to(&|w| w.refuse());
                     }
@@ -363,7 +435,13 @@ mod tests {
             } else {
                 to(&|w| {
                     w.b.up = true;
-                    w.b.stage = if w.b.disk == Armed { target_returns(w.b.did(), w.b.qemu) } else { w.b.disk };
+                    w.b.failed = w.wrong == Wrong::Remembers && w.b.disk == Owned && !w.b.qemu;
+                    w.b.stage = match w.b.disk {
+                        Armed => target_returns(w.b.did(), w.b.qemu),
+                        // It deletes what arrived, and knows nothing of it.
+                        Arriving => Refused,
+                        s => s,
+                    };
                     w.b.disk = w.b.stage;
                 });
             }
@@ -379,7 +457,7 @@ mod tests {
             };
             // The server alone, its QEMU alone, and the whole node.
             to(&|w| w.a.up = false);
-            to(&|w| w.b.up = false);
+            to(&|w| (w.b.up, w.b.fresh, w.b.failed) = (false, false, false));
             to(&|w| (w.a.qemu, w.a.running) = (false, false));
             to(&|w| (w.b.qemu, w.b.running) = (false, false));
             to(&|w| {
@@ -401,17 +479,30 @@ mod tests {
     /// Every order of messages, crashes, power cuts and restarts.
     #[test]
     fn never_two_never_lost_and_always_an_end() {
-        assert!(explore(false) > 0, "without a common disk, sometimes a person has to decide");
+        assert!(explore(false, Wrong::Nothing) > 0, "without a common disk, sometimes a person has to decide");
     }
 
     #[test]
     fn with_the_same_disks_nobody_has_to_decide() {
-        assert_eq!(explore(true), 0);
+        assert_eq!(explore(true, Wrong::Nothing), 0);
+    }
+
+    /// What gives the machine back to the source rests on these: without any of them, it would be noticed.
+    #[test]
+    fn giving_it_back_after_a_failed_start_has_to_be_done_in_order() {
+        for (wrong, says) in [(Wrong::EarlyRecord, "the QEMU of the target is there"), (Wrong::SilenceIsNo, "is lost"), (Wrong::EarlyAnswer, ""), (Wrong::Remembers, "")] {
+            let found: Vec<String> = [false, true].into_iter().filter_map(|stays| {
+                let e = std::panic::catch_unwind(|| explore(stays, wrong)).err()?;
+                Some(e.downcast_ref::<String>().cloned().unwrap_or_default())
+            }).collect();
+            println!("{wrong:?}: {found:?}");
+            assert!(found.iter().any(|f| f.contains(says)), "{wrong:?} is not noticed: {found:?}");
+        }
     }
 
     /// Returns in how many states only a person can go on.
-    fn explore(stays: bool) -> usize {
-        let start = World { a: Side { disk: Promised, ..Side::new(Copying, true) }, b: Side::new(Armed, false), net: 0, complete: false, ran: false, cuts: 0, stays };
+    fn explore(stays: bool, wrong: Wrong) -> usize {
+        let start = World { a: Side::new(Copying, true), b: Side::new(Arriving, false), net: 0, complete: false, ran: false, cuts: 0, stays, wrong };
         let (mut seen, mut next) = (HashSet::from([start]), VecDeque::from([start]));
         while let Some(w) = next.pop_front() {
             w.check();
@@ -433,7 +524,9 @@ mod tests {
         }
         let stuck: Vec<_> = seen.iter().filter(|w| !good.contains(w)).collect();
         println!("{} states, {} settled, {} for a person", seen.len(), seen.iter().filter(|w| w.settled()).count(), stuck.len());
+        assert!(seen.iter().any(|w| w.a.stage == Kept && w.a.running && w.b.stage == Armed), "given up after promising");
         assert!(seen.iter().any(|w| w.settled() && w.ran) && seen.iter().any(|w| w.settled() && w.a.running));
+        assert!(seen.iter().any(|w| w.a.running && w.a.stage == Kept && w.b.stage == Refused && w.b.broken && !w.b.stale), "the target could not start it, and it goes on at the source");
         for w in &stuck {
             assert_eq!(w.cuts, 3, "{w:?}");
         }

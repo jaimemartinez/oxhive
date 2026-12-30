@@ -1,8 +1,8 @@
 //! Works on a repository without Oxhive, for the day everything else is gone.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
-use oxhive_backup::{Confirmed, Cost, RecoveryKey, Repo, Secret, Selection};
+use oxhive_backup::{Bucket, Confirmed, Cost, RecoveryKey, Repo, Report, Secret, Selection};
 use std::fs::File;
 use std::io::{IsTerminal, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -17,8 +17,30 @@ struct Cli {
     /// File with the passphrase or the recovery key, if the repository is encrypted
     #[arg(long, global = true)]
     key_file: Option<PathBuf>,
+    /// Use what there was at that moment, in a storage that locks: 2026-12-24T10:15, in UTC. It can only be read.
+    /// With milliseconds, as history says it, what there was just before
+    #[arg(long, global = true, value_parser = moment)]
+    at: Option<u64>,
     #[command(subcommand)]
     command: Command,
+}
+
+/// In milliseconds. Without them, all that second.
+fn moment(s: &str) -> Result<u64, String> {
+    let (s, part) = s.split_once('.').unwrap_or((s, "999"));
+    let digits = s.bytes().filter(u8::is_ascii_digit).count();
+    let whole = match digits { 8 => format!("{s}T00:00:00"), 12 => format!("{s}:00"), _ => s.into() };
+    let part = part.trim_end_matches('Z');
+    let ms = (part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit())).then(|| part.parse::<u64>().ok()).flatten();
+    ms.and_then(|ms| Some(oxhive_backup::s3::unstamp(&whole)? * 1000 + ms)).ok_or_else(|| "write it like this, in UTC: 2026-12-24T10:15".into())
+}
+
+fn iso_ms(t: u64) -> String {
+    oxhive_backup::s3::iso_ms(t)
+}
+
+fn said(t: u64) -> String {
+    oxhive_backup::s3::iso(t)
 }
 
 #[derive(Subcommand)]
@@ -64,12 +86,22 @@ enum Command {
     Config { id: String },
     /// Read a backup again and check every checksum
     Verify { id: String },
+    /// Put back what a backup lacks from another repository that still has it, and read it again
+    Repair {
+        id: String,
+        /// Folder of the other repository
+        #[arg(long)]
+        from: PathBuf,
+        /// File with the passphrase or the recovery key of the other repository
+        #[arg(long)]
+        from_key_file: Option<PathBuf>,
+    },
     /// Write a disk to a new raw image
     Extract { id: String, disk: String, output: PathBuf },
     /// Forbid deleting a backup for some days from now. It can be extended, never shortened
     Protect {
         id: String,
-        #[arg(value_parser = clap::value_parser!(u32).range(1..=3653))]
+        #[arg(value_parser = clap::value_parser!(u32).range(1..=i64::from(oxhive_backup::LONGEST_DAYS)))]
         days: u32,
     },
     /// Delete a backup, unless it is protected or in use
@@ -78,6 +110,12 @@ enum Command {
     Release { id: String, user: String },
     /// Delete the data no backup uses
     Clean,
+    /// Try whether nobody can delete what is locked in a storage, with a small object
+    TryLock,
+    /// Say when backups were deleted or written over in a storage that locks them
+    History,
+    /// Put back all that was deleted or written over after --at
+    GoBack,
 }
 
 /// Gives the key to a person, or to a file, before anything depends on it.
@@ -97,7 +135,22 @@ fn keep(key: RecoveryKey, file: Option<&Path>, repo: &Path) -> Result<Confirmed>
     key.confirm(&typed).context("nothing has been changed")
 }
 
+fn say(r: &Report) -> Result<()> {
+    for d in &r.damage {
+        eprintln!("{} is damaged at byte {}", d.disk, d.offset);
+    }
+    ensure!(r.damage.is_empty(), "the backup is damaged");
+    println!("Every checksum is correct");
+    Ok(())
+}
+
 fn main() -> Result<()> {
+    let done = run();
+    oxhive_backup::say_over();
+    done
+}
+
+fn run() -> Result<()> {
     let cli = Cli::parse();
     let dir = cli.repo.as_path();
     let secret = cli.key_file.as_ref().map(|f| Secret::from_file(f, &[dir])).transpose()?;
@@ -114,9 +167,50 @@ fn main() -> Result<()> {
         println!("Repository created in {}", dir.display());
         return Ok(());
     }
-    let repo = Repo::open_existing(dir, secret.as_ref())?;
     match cli.command {
-        Command::Init { .. } => unreachable!("done above"),
+        Command::TryLock => {
+            let holds = oxhive_backup::try_lock(&Bucket::read(dir)?, oxhive_backup::USUAL_LOCK)?;
+            match holds.days {
+                0 if holds.ours => println!("It is another server of Oxhive, and it locks nothing: whoever runs it can choose that"),
+                d if holds.ours => println!("It is another server of Oxhive: nobody can delete there what arrives, for {d} days"),
+                _ => holds.seen.iter().for_each(|s| println!("{s}")),
+            }
+            return Ok(());
+        }
+        Command::History => {
+            let all = oxhive_backup::history(&Bucket::read(dir)?, secret.as_ref())?;
+            for c in &all.changes {
+                println!("{} to {}: {} backups deleted, {} written over{}", said(c.from), said(c.to), c.deleted, c.replaced, if c.keys { ", and what opens them changed" } else { "" });
+            }
+            for p in &all.points {
+                println!("To have {} lost backups back: go-back --at {}", p.backups, iso_ms(p.at));
+            }
+            if all.changes.is_empty() {
+                println!("Nothing was deleted or written over");
+            } else if secret.is_none() {
+                println!("Give the passphrase or the recovery key with --key-file, and it says to when it can go back");
+            } else if all.points.is_empty() {
+                println!("With that passphrase or recovery key there is no lost backup to have back");
+            }
+            return Ok(());
+        }
+        Command::GoBack => {
+            let at = cli.at.context("say to which moment with --at")?;
+            let b = Repo::go_back(dir, secret.as_ref().context("give the passphrase or the recovery key with --key-file")?, at)?;
+            println!("Put back: {} backups and {} pieces", b.backups, b.pieces);
+            if b.hidden > 0 {
+                println!("{} later backups were made with other keys, and are not shown any more", b.hidden);
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    let repo = match cli.at {
+        Some(at) => Repo::open_past(dir, secret.as_ref().context("give the passphrase or the recovery key with --key-file")?, at)?,
+        None => Repo::open_existing(dir, secret.as_ref())?,
+    };
+    match cli.command {
+        Command::Init { .. } | Command::TryLock | Command::History | Command::GoBack => unreachable!("done above"),
         Command::Passphrase { new_key_file } => {
             repo.set_passphrase(&Secret::from_file(&new_key_file, &[dir])?, Cost::default())?;
             println!("Passphrase changed. The recovery key is still the same.");
@@ -129,7 +223,7 @@ fn main() -> Result<()> {
         Command::Sync { to, to_key_file, owner, newest, decrypt } => {
             let secret = to_key_file.map(|f| Secret::from_file(&f, &[dir, &to])).transpose()?;
             let other = Repo::open_existing(&to, secret.as_ref()).context("cannot use the destination")?;
-            let what = Selection { owners: owner, newest: newest.map(|n| n as usize), decrypt };
+            let what = Selection { owners: owner, newest: newest.map(|n| n as usize), decrypt, loose: None };
             let r = repo.sync(&other, &what, &mut |_| Ok(()))?;
             for b in &r.copied {
                 println!("{}  {}  {}", b.id, b.meta.owner, b.meta.label);
@@ -164,14 +258,23 @@ fn main() -> Result<()> {
         }
         Command::Config { id } => println!("{}", serde_json::to_string_pretty(&repo.get(&id)?.meta.config)?),
         Command::Verify { id } => {
-            let r = repo.verify(&id, &mut |_| Ok(()))?;
-            for d in &r.damage {
-                eprintln!("{} is damaged at byte {}", d.disk, d.offset);
+            say(&repo.verify(&id, &mut |_| Ok(()))?)?;
+        }
+        Command::Repair { id, from, from_key_file } => {
+            let secret = from_key_file.map(|f| Secret::from_file(&f, &[dir, &from])).transpose()?;
+            let other = Repo::open_existing(&from, secret.as_ref()).context("cannot use the other repository")?;
+            // First, so that what is damaged is set aside.
+            let mut found = repo.verify(&id, &mut |_| Ok(()))?;
+            if !found.damage.is_empty() {
+                let back = repo.repair_from(&id, &other, &mut || Ok(()))?;
+                println!("Pieces put back: {}", back.len());
+                found = repo.verify_repaired(&id, &found, &mut |_| Ok(()))?;
+                let again = repo.lost_again(&back)?;
+                if again > 0 {
+                    println!("Of those, damaged again when they were read: {again}. Do not trust that drive");
+                }
             }
-            if !r.damage.is_empty() {
-                bail!("the backup is damaged");
-            }
-            println!("Every checksum is correct");
+            say(&found)?;
         }
         Command::Extract { id, disk, output } => {
             let b = repo.get(&id)?;
@@ -198,12 +301,16 @@ fn main() -> Result<()> {
             let begun = std::time::Instant::now();
             // A program that starts another one still has the lock for an instant.
             let freed = loop {
-                match repo.clean()? {
+                match repo.clean_told()? {
                     None if begun.elapsed().as_secs() < 3 => std::thread::sleep(std::time::Duration::from_millis(50)),
                     done => break done,
                 }
             };
-            println!("{} bytes freed", freed.context("the repository is in use; try again later")?);
+            let done = freed.context("the repository is in use; try again later")?;
+            println!("{} bytes freed", done.freed);
+            if let Some(until) = done.until {
+                println!("{} bytes that nothing uses cannot be deleted yet. The last ones can from {}", done.held, said(until));
+            }
         }
     }
     Ok(())
