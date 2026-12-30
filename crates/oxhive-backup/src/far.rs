@@ -8,12 +8,17 @@
 
 use crate::key::{hex, random};
 use crate::place::{CHUNKS, CLEANED, Held, Lock, Place};
-use crate::s3::{Bucket, Object, PATIENCE, S3};
+use crate::s3::{Also, Bucket, Object, PATIENCE, S3, http_date};
+use crate::repo::{MARK, SPARE};
+use crate::term::{TERMS, spans};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, ErrorKind};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 /// Whole chunks at the same time, in each direction.
@@ -38,7 +43,8 @@ struct Sending {
     going: usize,
     /// Those that did not arrive the first time.
     again: usize,
-    failed: Option<String>,
+    /// With its kind: whoever copies tries again soon if it was only the line.
+    failed: Option<io::Error>,
 }
 
 #[derive(Default)]
@@ -53,6 +59,10 @@ pub(crate) trait Post: Send + Sync {
     fn put(&self, name: &str, data: &[u8]) -> io::Result<()>;
     fn delete(&self, name: &str) -> io::Result<()>;
     fn list(&self, prefix: &str) -> io::Result<(Vec<Object>, u64)>;
+    /// A folder. A lock is over there when whoever had it goes on, also if the program ends then.
+    fn near(&self) -> bool {
+        false
+    }
 }
 
 impl Post for S3 {
@@ -69,13 +79,21 @@ impl Post for S3 {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Piece {
+    size: u32,
+    /// When it was written.
+    at: u64,
+    /// Nobody asked for it to be locked.
+    loose: bool,
+}
+
 /// All the chunks, as they were listed and with those stored since. It serves while nobody has
 /// cleaned: only then may one go.
 struct Seen {
     cleaned: Vec<u8>,
     at: Instant,
-    /// Size, and when it was written.
-    chunks: HashMap<[u8; 32], (u32, u64)>,
+    chunks: HashMap<[u8; 32], Piece>,
 }
 
 /// And for no longer than this, for those that go in some other way.
@@ -86,24 +104,39 @@ fn chunk(name: &str) -> Option<[u8; 32]> {
 }
 
 type Shared = Arc<(Mutex<Sky>, Condvar)>;
-type Job = (u64, String, Vec<u8>);
+type Job = (u64, String, Vec<u8>, Also);
+/// Days, and bytes that still fit.
+type Ours = Option<(u32, Option<u64>)>;
 
 pub(crate) struct Far {
+    /// What tells it apart from others.
+    at: PathBuf,
     s3: Arc<S3>,
     sending: Shared,
     queue: Mutex<Option<Sender<Job>>>,
     seen: Arc<Mutex<Option<Seen>>>,
     /// Those that are damaged there: only they are replaced.
     bad: Arc<Mutex<HashSet<[u8; 32]>>>,
+    /// Days that a storage is asked to lock what is added.
+    days: Option<u32>,
+    /// What a server of ours says, and when it said it.
+    ours: Mutex<Option<(Instant, Ours)>>,
+    /// Batches whose chunks need not be locked.
+    loose: Mutex<HashSet<u64>>,
+    /// Until when each backup that was read is locked.
+    until: Mutex<HashMap<String, u64>>,
 }
 
+/// A server of ours is asked again after this long.
+const SAID: Duration = Duration::from_secs(600);
+
 /// One that is there already arrived whole, from us or from another server.
-fn send(s3: &S3, seen: &Mutex<Option<Seen>>, bad: &Mutex<HashSet<[u8; 32]>>, name: &str, data: &[u8], again: &mut u32) -> io::Result<()> {
+fn send(s3: &S3, seen: &Mutex<Option<Seen>>, bad: &Mutex<HashSet<[u8; 32]>>, name: &str, data: &[u8], also: Also, again: &mut u32) -> io::Result<()> {
     let id = chunk(name);
     let replace = id.is_none_or(|id| bad.lock().unwrap().contains(&id));
-    let at = if replace { s3.replace(name, data, again)? } else { s3.add(name, data, again)? };
+    let at = if replace { s3.replace(name, data, also, again)? } else { s3.add(name, data, also, again)? };
     if let (Some(id), Some(s)) = (id, &mut *seen.lock().unwrap()) {
-        s.chunks.insert(id, (data.len() as u32, at));
+        s.chunks.insert(id, Piece { size: data.len() as u32, at, loose: also.loose });
     }
     Ok(())
 }
@@ -111,9 +144,9 @@ fn send(s3: &S3, seen: &Mutex<Option<Seen>>, bad: &Mutex<HashSet<[u8; 32]>>, nam
 #[allow(clippy::type_complexity)]
 fn hand((s3, seen, bad): (&S3, &Mutex<Option<Seen>>, &Mutex<HashSet<[u8; 32]>>), sending: &Shared, jobs: &Mutex<Receiver<Job>>) {
     loop {
-        let Ok((batch, name, data)) = jobs.lock().unwrap().recv() else { return };
+        let Ok((batch, name, data, also)) = jobs.lock().unwrap().recv() else { return };
         let mut again = 0;
-        let done = send(s3, seen, bad, &name, &data, &mut again);
+        let done = send(s3, seen, bad, &name, &data, also, &mut again);
         if done.is_err() {
             // It may have arrived although its answer did not: the next copy looks at what there is.
             *seen.lock().unwrap() = None;
@@ -124,7 +157,7 @@ fn hand((s3, seen, bad): (&S3, &Mutex<Option<Seen>>, &Mutex<HashSet<[u8; 32]>>),
             s.going -= 1;
             s.again += usize::from(again > 0);
             if let Err(e) = done {
-                s.failed.get_or_insert(format!("{name} could not be stored: {e}"));
+                s.failed.get_or_insert(io::Error::new(e.kind(), format!("{name} could not be stored: {e}")));
             }
         }
         sending.1.notify_all();
@@ -141,7 +174,7 @@ fn others(what: Lock) -> &'static [&'static str] {
     }
 }
 
-fn try_lock(at: &Arc<dyn Post>, what: Lock) -> Result<Option<Lease>> {
+fn try_post(at: &Arc<dyn Post>, what: Lock) -> Result<Option<Lease>> {
     let kind = match what { Lock::Use => "use", Lock::Clean => "clean", Lock::Guards => "guards", Lock::Keys => "keys" };
     let name = format!("locks/{kind}-{}", hex(&random::<8>()?));
     let start = (Instant::now(), SystemTime::now());
@@ -159,7 +192,7 @@ fn try_lock(at: &Arc<dyn Post>, what: Lock) -> Result<Option<Lease>> {
 pub(crate) fn lock(at: &Arc<dyn Post>, what: Lock) -> Result<Option<Box<dyn Held>>> {
     let start = Instant::now();
     loop {
-        if let Some(l) = try_lock(at, what)? {
+        if let Some(l) = try_post(at, what)? {
             return Ok(Some(Box::new(l)));
         }
         if what == Lock::Clean {
@@ -182,13 +215,39 @@ pub(crate) fn sweep(at: &dyn Post) -> Result<()> {
 
 impl Far {
     pub fn new(bucket: Bucket) -> Result<Self> {
-        Ok(Self { s3: Arc::new(S3::new(bucket)?), sending: Default::default(), queue: Default::default(), seen: Default::default(), bad: Default::default() })
+        let at = [&bucket.url, &bucket.bucket, &bucket.folder].iter().collect();
+        let days = bucket.lock_days;
+        Ok(Self { at, days, ours: Default::default(), loose: Default::default(), until: Default::default(), s3: Arc::new(S3::new(bucket)?), sending: Default::default(), queue: Default::default(), seen: Default::default(), bad: Default::default() })
+    }
+
+    fn ours(&self) -> io::Result<Ours> {
+        // One that is asked for a lock is of another kind.
+        if self.days.is_some() {
+            return Ok(None);
+        }
+        let mut said = self.ours.lock().unwrap();
+        if let Some((_, o)) = said.as_ref().filter(|(at, _)| at.elapsed() < SAID) {
+            return Ok(*o);
+        }
+        let o = self.s3.ours()?;
+        *said = Some((Instant::now(), o));
+        Ok(o)
+    }
+
+    /// Until when a storage is asked to lock it. A server of ours decides by itself.
+    fn also(&self, name: &str) -> Also {
+        let span = self.days.filter(|d| *d > 0).map(spans).and_then(|(backup, piece)| match name {
+            _ if name.starts_with("backups/") => Some(backup),
+            _ if name.starts_with(CHUNKS) || [MARK, SPARE].contains(&name) => Some(piece),
+            _ => None,
+        });
+        Also::until(span.map(|s| self.s3.now() + s))
     }
 
     /// Chunks that somebody found damaged, and nobody has written again since.
-    fn damaged(&self, chunks: &HashMap<[u8; 32], (u32, u64)>) -> io::Result<HashSet<[u8; 32]>> {
+    fn damaged(&self, chunks: &HashMap<[u8; 32], Piece>) -> io::Result<HashSet<[u8; 32]>> {
         let (all, _) = self.s3.list("damaged/")?;
-        Ok(all.iter().filter_map(|o| Some((chunk(&o.name)?, o.modified))).filter(|(id, at)| chunks.get(id).is_some_and(|c| c.1 <= *at)).map(|c| c.0).collect())
+        Ok(all.iter().filter_map(|o| Some((chunk(&o.name)?, o.modified))).filter(|(id, at)| chunks.get(id).is_some_and(|c| c.at <= *at)).map(|c| c.0).collect())
     }
 
     /// Changes each time that somebody deletes chunks, from here or from the other side.
@@ -211,7 +270,7 @@ impl Far {
                     let mut mine = vec![];
                     loop {
                         let Some(n) = shards.lock().unwrap().next() else { return Ok(mine) };
-                        mine.extend(self.s3.list(&format!("{CHUNKS}/{n:02x}/"))?.0.iter().filter_map(|o| Some((chunk(&o.name)?, (o.size as u32, o.modified)))));
+                        mine.extend(self.s3.list(&format!("{CHUNKS}/{n:02x}/"))?.0.iter().filter_map(|o| Some((chunk(&o.name)?, Piece { size: o.size as u32, at: o.modified, loose: o.loose }))));
                     }
                 };
                 let jobs: Vec<_> = (0..HANDS * 2).map(|_| s.spawn(work)).collect();
@@ -222,7 +281,7 @@ impl Far {
         let seen = self.seen.lock().unwrap();
         let chunks = &seen.as_ref().context("nothing was listed")?.chunks;
         let bad = self.damaged(chunks)?;
-        let all = chunks.iter().filter(|(id, _)| !bad.contains(*id)).map(|(id, (size, _))| (hex(id), u64::from(*size))).collect();
+        let all = chunks.iter().filter(|(id, _)| !bad.contains(*id)).map(|(id, p)| (hex(id), u64::from(p.size))).collect();
         *self.bad.lock().unwrap() = bad;
         Ok(all)
     }
@@ -230,7 +289,11 @@ impl Far {
 
 impl Place for Far {
     fn read(&self, name: &str) -> io::Result<Vec<u8>> {
-        self.s3.get(name)
+        let a = self.s3.fetch(name)?;
+        if name.starts_with("backups/") {
+            self.until.lock().unwrap().insert(name.into(), a.until.unwrap_or(0));
+        }
+        Ok(a.body)
     }
 
     fn exists(&self, name: &str) -> io::Result<bool> {
@@ -238,11 +301,12 @@ impl Place for Far {
     }
 
     fn write(&self, name: &str, data: &[u8]) -> Result<()> {
-        Ok(self.s3.put(name, data).map(|_| ())?)
+        self.until.lock().unwrap().remove(name);
+        Ok(self.s3.replace(name, data, self.also(name), &mut 0).map(|_| ())?)
     }
 
     fn write_new(&self, name: &str, data: &[u8]) -> Result<bool> {
-        Ok(self.s3.put_new(name, data)?)
+        Ok(self.s3.put_new(name, data, self.also(name))?)
     }
 
     fn store(&self, batch: u64, name: &str, data: Vec<u8>) -> Result<()> {
@@ -272,7 +336,9 @@ impl Place for Far {
             (all.chunks, all.bytes) = (all.chunks + 1, all.bytes + data.len());
             all.of.entry(batch).or_default().going += 1;
         }
-        tx.send((batch, name.into(), data)).context("nobody is sending")
+        let loose = self.loose.lock().unwrap().contains(&batch);
+        let also = if loose { Also { loose: self.counts(), ..Default::default() } } else { self.also(name) };
+        tx.send((batch, name.into(), data, also)).context("nobody is sending")
     }
 
     fn settle(&self, batch: u64, _: &[String]) -> Result<usize> {
@@ -281,7 +347,7 @@ impl Place for Far {
             all = self.sending.1.wait(all).unwrap();
         }
         let done = all.of.remove(&batch).unwrap_or_default();
-        done.failed.map_or(Ok(done.again), |e| bail!(e))
+        done.failed.map_or(Ok(done.again), |e| Err(e.into()))
     }
 
     fn list(&self, folder: &str) -> Result<Vec<(String, u64)>> {
@@ -329,24 +395,172 @@ impl Place for Far {
     fn far(&self) -> bool {
         true
     }
+
+    fn real(&self) -> io::Result<PathBuf> {
+        Ok(self.at.clone())
+    }
+
+    fn free(&self) -> io::Result<Option<u64>> {
+        Ok(self.ours()?.and_then(|o| o.1))
+    }
+
+    fn lock_days(&self) -> Result<Option<u32>> {
+        Ok(self.days.or(self.ours()?.map(|o| o.0)).filter(|d| *d > 0))
+    }
+
+    fn counts(&self) -> bool {
+        self.ours().is_ok_and(|o| o.is_some())
+    }
+
+    fn now(&self) -> u64 {
+        self.s3.now()
+    }
+
+    fn written(&self, id: &[u8; 32]) -> Option<u64> {
+        self.seen.lock().unwrap().as_ref()?.chunks.get(id).filter(|c| !c.loose).map(|c| c.at)
+    }
+
+    fn retain(&self, names: &[String], until: u64) -> Result<()> {
+        let next = Mutex::new(names.iter());
+        std::thread::scope(|s| {
+            let work = || -> io::Result<()> {
+                loop {
+                    let Some(name) = next.lock().unwrap().next() else { return Ok(()) };
+                    match self.s3.retain(name, None, until, None) {
+                        // It was locked for longer.
+                        Err(e) if e.kind() == ErrorKind::PermissionDenied && self.s3.look(name, None)?.until.is_some_and(|u| u >= until) => {}
+                        done => done.map_err(|e| io::Error::new(e.kind(), format!("{name} could not be locked until {}: {e}", http_date(until))))?,
+                    }
+                }
+            };
+            let jobs: Vec<_> = (0..LANES.min(names.len())).map(|_| s.spawn(work)).collect();
+            jobs.into_iter().try_for_each(|j| j.join().expect("only does I/O"))
+        })?;
+        Ok(())
+    }
+
+    fn locked_until(&self, name: &str) -> io::Result<Option<u64>> {
+        if let Some(u) = self.until.lock().unwrap().get(name) {
+            return Ok(Some(*u).filter(|u| *u > 0));
+        }
+        match self.s3.look(name, None) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            a => Ok(a?.until),
+        }
+    }
+
+    fn terms(&self) -> Result<Vec<(String, u64)>> {
+        let at = format!("{TERMS}/");
+        Ok(self.s3.list(&at)?.0.into_iter().filter_map(|o| Some((o.name.strip_prefix(&at)?.to_string(), o.modified))).collect())
+    }
+
+    fn loose(&self, batch: u64, yes: bool) {
+        let mut all = self.loose.lock().unwrap();
+        if yes { all.insert(batch); } else { all.remove(&batch); }
+    }
+
+    fn forget(&self, batch: u64) {
+        self.loose.lock().unwrap().remove(&batch);
+    }
+
+    fn write_loose(&self, name: &str, data: &[u8]) -> Result<()> {
+        let also = Also { loose: self.counts(), ..Default::default() };
+        Ok(self.s3.replace(name, data, also, &mut 0).map(|_| ())?)
+    }
+}
+
+/// What was seen of the lock of a place.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Holds {
+    /// It is another server of ours: the days are those that whoever runs it chose, and 0 is none.
+    pub ours: bool,
+    pub days: u32,
+    /// Each thing that was tried, and what happened.
+    pub seen: Vec<String>,
+}
+
+/// If it is another server of ours, for how many days nobody can delete there what arrives. 0 is none.
+pub fn lock_there(bucket: &Bucket) -> Result<Option<u32>> {
+    Ok(S3::new(bucket.clone())?.ours()?.map(|o| o.0))
+}
+
+/// Whether nobody can really delete what is locked there. It is tried and not believed: with a small object, that stays there for
+/// some minutes. An error says what the storage did instead.
+pub fn try_lock(bucket: &Bucket, days: u32) -> Result<Holds> {
+    let s3 = S3::new(Bucket { lock_days: None, ..bucket.clone() })?;
+    if let Some((days, _)) = s3.ours()? {
+        return Ok(Holds { ours: true, days, seen: vec![] });
+    }
+    let mut seen = vec![];
+    // Those of the other times, if they can go already.
+    for v in s3.versions(&format!("{CHUNKS}/00/try-")).context("this storage does not keep what is deleted, so it cannot lock anything. Its bucket needs versions and Object Lock")? {
+        let _ = s3.delete_version(&v.name, &v.id, false);
+    }
+    let name = format!("{CHUNKS}/00/try-{}", hex(&random::<8>()?));
+    let until = s3.now() + 600;
+    let put = s3.put_told(&name, b"1", Also::until(Some(until))).context("the storage does not take anything that is locked. The bucket has to be made with Object Lock, and the key has to be allowed to use it (s3:PutObjectRetention)")?;
+    let id = put.version.filter(|v| v != "null").context("the storage took it without a word, but it keeps no versions, so what is written over is lost")?;
+    let there = s3.look(&name, None)?;
+    ensure!(there.until.is_some_and(|u| u.abs_diff(until) < 2), "the storage took it without a word, but it does not say that it is locked. Perhaps the key is not allowed to see it (s3:GetObjectRetention)");
+    let refused = |r: io::Result<()>, what: &str| match r {
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => Ok(()),
+        // Each one says it in its own way. Whether it is still there is looked at after.
+        Err(e) if e.kind() != ErrorKind::TimedOut => Ok(()),
+        Err(e) => Err(anyhow::Error::new(e)),
+        Ok(()) => bail!("{what}: this storage does not protect what is locked"),
+    };
+    let whole = || Ok::<_, io::Error>(s3.get_version(&name, &id)? == b"1");
+    refused(s3.delete_version(&name, &id, false), "a locked object was deleted with the same key")?;
+    refused(s3.delete_version(&name, &id, true), "a locked object was deleted by asking for it in another way")?;
+    ensure!(whole()?, "a locked object is not there any more: this storage does not protect what is locked");
+    seen.push("A small object was locked, and this same key could not delete it".into());
+    refused(s3.retain(&name, Some(&id), until - 300, None), "the time of a locked object was made shorter")?;
+    refused(s3.retain(&name, Some(&id), until, Some("GOVERNANCE")), "a locked object was given a weaker lock")?;
+    let still = s3.look(&name, Some(&id))?.until;
+    ensure!(still.is_some_and(|u| u.abs_diff(until) < 2), "the lock of an object changed when nobody should be able to do it: this storage does not protect what is locked");
+    seen.push("Its time could not be made shorter".into());
+    s3.retain(&name, None, until + 60, None).context("the time of a locked object cannot be made longer, and the pieces that several backups use need it")?;
+    ensure!(s3.look(&name, Some(&id))?.until.is_some_and(|u| u.abs_diff(until + 60) < 2), "the time of a locked object was not made longer, and the pieces that several backups use need it");
+    seen.push("Its time could be made longer".into());
+    s3.put(&name, b"2")?;
+    s3.cover(&name)?;
+    ensure!(!s3.has(&name)?, "what is deleted is still in its place");
+    let all = s3.versions(&name)?;
+    ensure!(all.len() == 3 && all[0].gone && all.iter().any(|v| v.id == id) && whole()?, "what is locked cannot be read after something was written over it");
+    seen.push("It was written over and deleted as any program does, and it could still be read".into());
+    Ok(Holds { ours: false, days, seen })
+}
+
+/// Those that have not said yet, in the storage, that they are over.
+static LEAVING: AtomicUsize = AtomicUsize::new(0);
+
+/// Before the program ends: what is not said there makes the next one wait for half an hour.
+pub fn say_over() {
+    let begun = Instant::now();
+    while LEAVING.load(Ordering::SeqCst) > 0 && begun.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 pub(crate) struct Lease {
     renewed: Arc<Mutex<(Instant, SystemTime)>>,
     over: Arc<(Mutex<bool>, Condvar)>,
+    /// To wait until it is over.
+    last: Option<JoinHandle<()>>,
     /// The key cannot write, so nobody knows that we are here.
     reading: bool,
 }
 
 impl Lease {
-    fn only_to_read() -> Self {
-        Self { renewed: Arc::new(Mutex::new((Instant::now(), SystemTime::now()))), over: Default::default(), reading: true }
+    pub(crate) fn only_to_read() -> Self {
+        Self { renewed: Arc::new(Mutex::new((Instant::now(), SystemTime::now()))), over: Default::default(), last: None, reading: true }
     }
 
     fn start(post: Arc<dyn Post>, name: String, at: (Instant, SystemTime)) -> Self {
-        let l = Self { renewed: Arc::new(Mutex::new(at)), over: Default::default(), reading: false };
-        let (renewed, over) = (l.renewed.clone(), l.over.clone());
-        std::thread::spawn(move || {
+        let mut l = Self { renewed: Arc::new(Mutex::new(at)), over: Default::default(), last: None, reading: false };
+        let (renewed, over, near) = (l.renewed.clone(), l.over.clone(), post.near());
+        LEAVING.fetch_add(1, Ordering::SeqCst);
+        let last = std::thread::spawn(move || {
             let mut wait = RENEW;
             loop {
                 let (end, _) = over.1.wait_timeout_while(over.0.lock().unwrap(), wait, |end| !*end).unwrap();
@@ -364,7 +578,9 @@ impl Lease {
             if post.delete(&name).is_err() {
                 let _ = post.put(&name, b"");
             }
+            LEAVING.fetch_sub(1, Ordering::SeqCst);
         });
+        l.last = near.then_some(last);
         l
     }
 }
@@ -384,6 +600,9 @@ impl Drop for Lease {
     fn drop(&mut self) {
         *self.over.0.lock().unwrap() = true;
         self.over.1.notify_all();
+        if let Some(last) = self.last.take() {
+            let _ = last.join();
+        }
     }
 }
 
@@ -412,4 +631,22 @@ pub fn try_key(bucket: &Bucket) -> Result<Powers> {
     let deletes = !denied(s3.delete(&name))? && !s3.has(&name)?;
     ensure!(s3.list("chunks/00/try-").context("what is there cannot be listed")?.0.iter().any(|o| o.name == name) != deletes, "the list of what is there does not say the truth: backups need one that does");
     Ok(Powers { replaces, deletes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Otherwise a cut of the line looks like any other failure, and the copy waits for an hour.
+    #[test]
+    fn a_chunk_that_the_line_did_not_let_through_says_so() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || l.incoming().for_each(drop));
+        let far = Far::new(Bucket { url, bucket: "copies".into(), folder: "node".into(), region: "us-east-1".into(), key: "k".into(), secret: "s".into(), limit: None, limit_back: None, ca: None, lock_days: Some(0) }).unwrap();
+        far.store(1, "chunks/00/00", vec![7; 1 << 10]).unwrap();
+        let e = far.settle(1, &[]).unwrap_err();
+        assert_eq!(e.downcast_ref::<io::Error>().map(|e| e.kind()), Some(ErrorKind::TimedOut), "{e:#}");
+        assert!(e.to_string().starts_with("chunks/00/00 could not be stored: the storage cannot be reached"), "{e:#}");
+    }
 }
