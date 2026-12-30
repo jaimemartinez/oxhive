@@ -1,0 +1,13 @@
+[package]
+name = "oxhive-engine-cpu-arm64"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ARM64 (A64) for the translator of the Oxhive engine: a table of its instructions"
+publish.workspace = true
+
+[dependencies]
+oxhive-engine-translate = { path = "../oxhive-engine-translate" }
+
+[dev-dependencies]
+libc = "0.2"
