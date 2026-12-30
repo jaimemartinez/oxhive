@@ -1,3 +1,8 @@
+#[cfg(not(test))]
+#[macro_use]
+#[path = "../../oxhive-supervisor/src/shared/say.rs"]
+mod say;
+
 use clap::{Parser, Subcommand};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
@@ -63,6 +68,8 @@ enum Cmd {
     #[command(hide = true)]
     Hold,
     #[command(hide = true)]
+    Translate { root: PathBuf, name: String, with: PathBuf },
+    #[command(hide = true)]
     Keep { order: PathBuf, unit: String },
 }
 
@@ -70,7 +77,7 @@ enum Cmd {
 mod linux {
     use super::*;
     use anyhow::{Context, ensure};
-    use oxhive_box::{boxes::Boxes, config::Config, fetch, keep, proto, serve, unpack};
+    use oxhive_box::{boxes::Boxes, config::Config, fetch, keep, proto, serve, translate, unpack};
     use std::io::Read;
 
     fn user(name: &str) -> anyhow::Result<u32> {
@@ -140,6 +147,7 @@ mod linux {
                 unpack::separate(0)?;
                 let _ = std::io::stdin().read(&mut [0]);
             }
+            Cmd::Translate { root, name, with } => translate::enter(&root, &name, &with).context("its programs cannot be translated")?,
             Cmd::Keep { order, unit } => keep::main(&serde_json::from_slice(&std::fs::read(order)?)?, &unit)?,
         }
         Ok(())
