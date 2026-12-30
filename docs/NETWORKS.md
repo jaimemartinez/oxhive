@@ -21,6 +21,8 @@ Its cards, and groups of them, are [at the end](#cards-of-the-node).
 The page says of each node whether it is connected and since when. That is measured inside the
 encrypted channel, and in both directions.
 
+[The map of the networks](NETWORK-MAP.md) shows them with the cards of each node and the machines, and what is left without network if something falls.
+
 ## The path of a packet
 
 | Layer | What for |
@@ -46,12 +48,68 @@ a cable of 1500, and machines learn it from the card (`host_mtu`) and by DHCP. A
 tried between the nodes: if the small ones arrive and the large ones do not, the page says so, instead
 of leaving some connections hanging for no visible reason.
 
+## The card that a machine sees
+
+Each card has a model, `"model"` in its settings. VirtIO is the usual one, and nothing is written for it. The others are for systems that have no driver for
+VirtIO, and are the four that Proxmox VE has with the same names, so that a machine that comes from there or from VMware keeps the one that it had.
+
+| Model | What it looks like | For | What is known of its safety |
+|---|---|---|---|
+| **VirtIO** | Made for virtual machines | Linux from 2.6.25, BSD, illumos. Windows, with its driver | It has had faults too. It is the simplest of these, the one that most people use and look at, and QEMU treats it as safe against the machine |
+| **`e1000e`** | Intel 82574L, of 2008 | Windows 8, Server 2012 and newer, until they have the drivers. It is what [VMware gives them](https://knowledge.broadcom.com/external/article/321259) | 6 faults with a number in the [list of Debian](https://security-tracker.debian.org/tracker/source-package/qemu). QEMU treats it as [safe against the machine](https://www.qemu.org/docs/master/system/security.html) |
+| **`e1000`** | Intel 82540EM, of 2002 | Windows Vista and 7, Server 2003 to 2008 R2, an old Linux | The same count, and one without a correction, [CVE-2026-144214](https://security-tracker.debian.org/tracker/CVE-2026-144214): see below |
+| **`rtl8139`** | Realtek 8139C+, 100 Mbit/s | Windows 2000 and XP, DOS, and what knows no Intel card | The same fault as `e1000`, [CVE-2026-128868](https://security-tracker.debian.org/tracker/CVE-2026-128868) |
+| **`vmxnet3`** | That of VMware | A machine that comes from VMware and has its driver | QEMU does not count it among the devices that are safe against the machine, and few people look at it. The page says so where it is chosen |
+
+A card is code that a machine can speak to, and it runs in the program that holds it. **None of these is better than VirtIO** for safety, so a system that knows VirtIO is never
+offered another one, and a machine that no longer needs its card is offered to change. If a machine breaks out of its QEMU, [confinement](CONFINEMENT.md) is what is left, as with any device.
+Others that QEMU has (`pcnet`, `ne2000`, `tulip`, `eepro100`, `igb`) are not offered: nothing that we know of needs them once these are there.
+
+The two faults without a correction need the card to be in a port from which it can be taken out while the machine runs. Here a card that is not VirtIO is never in one:
+it sits on the main PCI bus, and is only added, changed or taken out **with the machine off**. That is what we read in their description, and nobody tried to use them against Oxhive.
+
+What is different with all four:
+
+- Their rules, limits and published ports change while the machine runs, as with VirtIO. The card itself does not.
+- They are not told the MTU of their network (`host_mtu` is of VirtIO). In a network between nodes a system that asks by DHCP learns it there, if it
+  listens to it: the network of systemd only does with `UseMTU=yes`, which netplan writes. One with a fixed address has to be given 1350 by hand.
+- The limits of speed and of connections, the firewall and the addresses are the same: they are in the node, on the other side of the card.
+- They are slower, and use more of the processor. Between two nodes with QEMU 10, each a virtual machine itself, which costs these cards much more than a server
+  would: VirtIO gave from 730 to 820 Mbit/s, `vmxnet3` 140, `e1000e` 100 to 110, `e1000` 6 to 48 and `rtl8139` 4 to 50. On an older computer all four gave 2 and
+  VirtIO 47 to 127. Nobody measured them on a real server yet. A limit of 8 Mbit/s held each of them.
+- The driver of FreeDOS for the `e1000` does not work: it speaks to the card by its I/O ports, and [that of QEMU does not listen there](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.0/hw/net/e1000.c). The one for the `rtl8139` is in the same disc.
+- Machines with an ARM processor do not have them.
+- They go with the machine in a move, a backup, a clone, a template and a snapshot. **A node with an earlier version** does not know them, and refuses the machine with that reason
+  instead of giving it another card.
+- To the system, another model is another card: it may have another name inside, and in Windows a fixed address has to be written again. The address of the card (MAC) stays.
+
+`packaging/trial/networks.py` looked at each of the four between two nodes with Debian 13 and QEMU 10, with a Linux inside: its driver, its rules, a snapshot with memory and going back
+to it, three moves while it runs, and a restart. An older node refused the machine and left it as it was. Windows 10, 11 and Server 2022 brought a driver for `e1000e`, `e1000` and
+`rtl8139`. Windows 11 and Server 2022 also had one for `vmxnet3`, and Windows 10 did not.
+
+A card that another platform had and we do not (SR-IOV, Hyper-V, PCnet) comes as the nearest of these. [SYSTEMS.md](SYSTEMS.md) says which one each system gets.
+
+### The address of a card
+
+The hardware address (MAC) comes from the number of the machine, or is random (`56:6f:…`) where that number is not enough: between nodes, or if another machine has it already. An administrator of the whole
+node may ask for another with `hardware_address` in the card (`manager/card_address.rs`), as with fixed addresses. Empty, it goes back to the one of Oxhive. It is refused when it is
+
+- of a group of computers, of nobody, or of those that the network module gives to its own routers (`02:6f:78` to `02:6f:7b`);
+- of another machine or container of the node, also if it waits for a start or is arriving, or of an interface of the node itself. If some machine cannot be read, nobody knows, and it is refused too;
+- of a card of another node in a network between nodes, or in a group of one: the groups go by it, and whoever took it would be let through as the others. Neither does a card with a chosen address enter a network whose groups have it.
+
+It only changes with the machine off. The filters go by the address that the card has, so nothing else changes in them. A clone gets another; a move, a backup and a template keep it. Older nodes read it: they know it from the machines that were
+brought with theirs. What is outside Oxhive is not looked at.
+
 ## Isolation
 
 The protections of the other networks apply here twice: where the frame leaves and where it arrives.
 Each node knows from the others which cards and addresses each one has, and only takes from a node
 what that node has. So a machine cannot use the address of another, nor answer DHCP, not even if its
 own node were not filtering.
+
+The switch of a network learns where a card is only from what its rules have looked at (`no_linklocal_learn`), so nothing that a
+machine sends moves the place of another. A switch that an earlier version made is put right when `oxhive-net` starts.
 
 A card has one holder. A node cannot take the traffic of a machine by saying that it has it: the one
 that had it keeps it until it lets go of it, says that it is moving it there, or has not been heard for
@@ -100,7 +158,8 @@ An address chosen by hand has to be of the part of its node, or the one of the r
 Two machines or containers may have the same address written, to take turns: only one of them runs. The
 second one does not start, and while one runs its address cannot be written in another one of the same
 node. An address that the network gave by itself, or that is on another node, is only looked at when the
-machine starts.
+machine starts. A container says to its networks which card has its address three times in its first seconds, so whoever talked to the one that
+had it before, as with one that was restored, finds the new one at once.
 
 With **names**, a machine called `web` on the network `red` is `web.red.internal` on every node. The node of
 each machine answers, with what the others say of theirs, so names also go on working when the nodes are
@@ -108,6 +167,31 @@ separated. The rules are [those of the networks of a node](../crates/oxhive-net/
 two machines with the same name have none, wherever they are, and each node asks by itself the DNS servers
 of the network, which therefore cannot be machines of it. They can only be turned on when every node has
 said that it understands them, and a node that has not cannot join afterwards.
+
+## What may leave
+
+The [rules for what leaves a machine](../crates/oxhive-net/README.md#what-may-leave) are the same as in the networks of one
+node, with the groups of this network. Both nodes look at them: the one where the machine is, and the one where the packet
+arrives, which does not trust the other.
+
+**Every node has to know them.** Each one says in its greeting what it understands, and the first rule cannot be written
+until all have said so. The page says which one is missing.
+
+If a node goes back later to a version from before them, it opens its networks as always and does not apply them. Its machines
+begin whatever they want there. The others see it: the network shows which node it is, and two versions of the
+definition, one with the rules and one without them. They go on applying the rules to what comes from that node, so
+between machines of the network nothing gets through that they do not allow. What goes out by a router of that same node does.
+
+## The groups and the machines that are gone
+
+A group of a network between nodes has cards, because the number of a machine is only of its node. The card of a
+deleted machine leaves its groups by itself, and the audit log says it. So does that of a machine that moved to a node
+that is not in the network. For that, every node of the network has to be heard and to be sure of which machines it has, for a
+minute: the card of a machine that is off, or whose node is, keeps its place. While a node is missing, or has a version that
+does not say it, the card stays in the group.
+
+It lets nobody in meanwhile. A machine that is made, copied or imported on such a network has cards of its own, which
+nobody has had, whatever its number.
 
 ## The way out
 
@@ -141,7 +225,8 @@ answers from one that begins.
 ## If something fails
 
 - Another node, or the link: the local machines do not notice.
-- `oxhive-vm`: traffic goes on. Nobody learns of new machines meanwhile.
+- `oxhive-vm`: traffic goes on. Nobody learns of new machines meanwhile. When it starts again it says nothing to the other nodes until
+  `oxhive-net` has its cards, or for 20 seconds: they go on with the last that they knew.
 - `oxhive-net`: traffic goes on, and the rules stay as they were, in the kernel. Meanwhile they cannot be changed, no address is
   given and the page does not know who is connected. The address of a machine is given for 24 hours, so after a day without
   the module those that ask for it lose it. systemd starts it again by itself, for as long as it takes.
@@ -198,6 +283,46 @@ take from them what they keep:
 - A card that nobody keeps and is turned off is turned on when a network needs it. The preview says it.
   The node takes no IPv6 address on it nor on a group, so nobody on that cable can reach it, or offer it a
   way out.
+
+**Its rules stay when another program empties the firewall of the node**, which is what restarting the service `nftables`
+or `nft flush ruleset` do.
+
+| The node has | What happens |
+|---|---|
+| Linux 6.9 and nftables 1.1, as Debian 13 | The filter of the networks belongs to `oxhive-net`. The kernel passes over it when the rest is emptied, and lets no other program change it |
+| Anything older, as Ubuntu 24.04 | The kernel says at once that it was deleted, and it is loaded again. Until then, some hundredths of a second, there is no filter |
+
+In both, the filter does not depend on the service: it stays when the service ends, is killed or is updated, and is
+changed in one step, so there is no moment without it and no connection is cut. A service that ends well leaves it as every
+version writes it. If this version is killed and an earlier one is installed over it without starting this one again, the
+earlier one cannot change the filter: `nft delete table bridge oxhive_net; nft delete table inet oxhive_net` lets it. The tables of
+the remote access, of the services and of the containers behind NAT are always put back in the second way.
+
+### How many connections each card may have
+
+Linux keeps every connection that crosses the node in one table, and when it is full nobody opens a new one. So each card has a
+limit of its own, and one machine alone never fills it.
+
+- **The usual limit is an eighth of what the node can follow**: 32768 for each card in a node with more than 4 GiB of memory, where Linux
+  follows 262144, and 8192 in a smaller one. After as many at once as the limit, a thirtieth of it may begin each second with TCP: 1092 and 273.
+  A server that takes more new ones than that, without reusing them, needs a higher limit.
+- **Why an eighth**: one that ends still takes up a place. It is remembered for 10 seconds, instead of 2 minutes, and the kernel may take another
+  minute to give back its place. Counting that, a card takes up less than seven eighths of the table whatever it does, with the times that Linux
+  has for UDP. With the worst that was tried, TCP and UDP that begin and end without pause, it took up 26 %.
+- It is changed in the settings of each machine or container, from 100 to 4000000, at once and without cutting anything. What the node can
+  follow is `net.netfilter.nf_conntrack_max`: raise it too if a machine needs more than that.
+- **At the limit** the connections that are open go on, and new ones are dropped. The page says how many were refused, the alert `connections`
+  tells it, and `oxhive_vm_connections_refused_total` counts them.
+- A connection between two machines of the node is of the one that began it, so nobody uses up what another one has.
+
+It is a table of nftables of its own, `bridge oxhive_count`, with a set for each card that cannot hold more than its limit. Only the first
+packet of each connection is counted, and it costs the same with ten as with a million, unlike the lists of `ct count`. Between two
+machines of a node, 2 to 5 % fewer connections of TCP begin each second, of some 16000, and what goes through one that is open does not
+change (`crates/oxhive-net/tests/real/connections.py`). It takes at most about
+1 MiB of the kernel for each card. It goes on without the service, and it is put back as the filter is.
+
+What it does not cover: a card on NAT of a machine has no interface, and what limits it is the 65536 open files of its process, but
+nothing limits how fast it opens them. On a bridge of the node connections are only followed, and limited, while the node has some network of Oxhive with cards.
 
 Tried beside a real `systemd-networkd` of versions 249, 255 and 259 (Ubuntu 22.04, 24.04 and 26.04), which
 was also started again with a group made. What NetworkManager and ifupdown keep is read from their files,
