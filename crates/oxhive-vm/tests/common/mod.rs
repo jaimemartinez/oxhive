@@ -51,6 +51,11 @@ impl Socket {
         let _ = self.0.write_all(&m).await;
     }
 
+    /// The beginning of a message of that size, and nothing of what it has.
+    pub async fn announce(&mut self, kind: u8, size: u64) {
+        let _ = self.0.write_all(&[&[0x80 | kind, 0xff][..], &size.to_be_bytes(), &[0; 4]].concat()).await;
+    }
+
     pub async fn next(&mut self) -> Frame {
         tokio::time::timeout(Duration::from_secs(30), self.read()).await.expect("nothing comes").unwrap_or(Frame::Closed)
     }

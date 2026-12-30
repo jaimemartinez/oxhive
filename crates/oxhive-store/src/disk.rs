@@ -2,8 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 pub trait Disk: Send {
     fn list(&mut self) -> io::Result<Vec<String>>;
@@ -19,26 +20,102 @@ pub trait Disk: Send {
     /// Settles file creations and removals.
     fn sync_dir(&mut self) -> io::Result<()>;
     fn random(&mut self) -> io::Result<u64>;
+    /// To read its files from any thread, also while this one writes or waits for the drive.
+    fn files(&self) -> Arc<dyn Files>;
+    /// Free bytes, if known. Running out for real takes the engine out of service.
+    fn free(&mut self) -> u64 {
+        u64::MAX
+    }
+}
+
+pub trait Files: Send + Sync {
+    /// Fills `buf` entirely or fails. Without `wait`, only if the drive is not needed for it: otherwise, `WouldBlock`.
+    fn read(&self, name: &str, off: u64, buf: &mut [u8], wait: bool) -> io::Result<()>;
 }
 
 const MAX_READERS: usize = 32;
 
+/// The files of a directory that are open for reading.
+struct Readers {
+    dir: PathBuf,
+    open: Mutex<BTreeMap<String, Arc<File>>>,
+}
+
+impl Readers {
+    fn get(&self, name: &str) -> io::Result<Arc<File>> {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(f) = open.get(name) {
+            return Ok(f.clone());
+        }
+        if open.len() >= MAX_READERS {
+            open.clear();
+        }
+        let f = Arc::new(File::open(self.dir.join(name))?);
+        open.insert(name.into(), f.clone());
+        Ok(f)
+    }
+
+    /// With the list taken until it is gone: one opened in between would be kept, and its space with it.
+    fn remove(&self, name: &str) -> io::Result<()> {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        open.remove(name);
+        std::fs::remove_file(self.dir.join(name))
+    }
+}
+
+impl Files for Readers {
+    fn read(&self, name: &str, off: u64, buf: &mut [u8], wait: bool) -> io::Result<()> {
+        let f = self.get(name)?;
+        if wait { read_at(&f, buf, off) } else { read_cached(&f, buf, off) }
+    }
+}
+
+#[cfg(unix)]
+fn read_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(f, buf, off)
+}
+
+#[cfg(not(unix))]
+fn read_at(f: &File, mut buf: &mut [u8], mut off: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        let n = std::os::windows::fs::FileExt::seek_read(f, buf, off)?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        buf = &mut buf[n..];
+        off += n as u64;
+    }
+    Ok(())
+}
+
+/// Only what the system has in memory. One that cannot tell, or has a part, counts as if it had nothing.
+#[cfg(target_os = "linux")]
+fn read_cached(f: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
+    let len = buf.len();
+    match rustix::io::preadv2(f, &mut [io::IoSliceMut::new(buf)], off, rustix::io::ReadWriteFlags::NOWAIT) {
+        Ok(n) if n == len => Ok(()),
+        _ => Err(io::ErrorKind::WouldBlock.into()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_cached(_: &File, _: &mut [u8], _: u64) -> io::Result<()> {
+    Err(io::ErrorKind::WouldBlock.into())
+}
+
 /// A real directory, locked so that two processes cannot use it.
 pub struct FileDisk {
     dir: PathBuf,
-    writer: Option<(String, File)>,
-    readers: BTreeMap<String, File>,
+    /// The last two used, the latest at the end: a segment and what says how much of it is confirmed.
+    /// An error of the drive is only told to who had the file open.
+    writers: Vec<(String, File)>,
+    readers: Arc<Readers>,
     _lock: File,
 }
 
 impl FileDisk {
     pub fn open(dir: &Path) -> io::Result<Self> {
-        if !dir.is_dir() {
-            std::fs::create_dir_all(dir)?;
-            if let Some(parent) = std::path::absolute(dir)?.parent() {
-                sync_directory(parent)?;
-            }
-        }
+        make_folder(dir)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -46,25 +123,23 @@ impl FileDisk {
         }
         let lock = File::create(dir.join("lock"))?;
         lock.try_lock().map_err(|_| io::Error::other("another process is already using this data directory"))?;
-        Ok(Self { dir: dir.into(), writer: None, readers: BTreeMap::new(), _lock: lock })
-    }
-
-    fn reader(&mut self, name: &str) -> io::Result<&mut File> {
-        if self.readers.len() >= MAX_READERS && !self.readers.contains_key(name) {
-            self.readers.clear();
-        }
-        Ok(match self.readers.entry(name.into()) {
-            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::btree_map::Entry::Vacant(e) => e.insert(File::open(self.dir.join(name))?),
-        })
+        Ok(Self { dir: dir.into(), writers: Vec::new(), readers: Arc::new(Readers { dir: dir.into(), open: Mutex::default() }), _lock: lock })
     }
 
     fn writer(&mut self, name: &str) -> io::Result<&mut File> {
-        if self.writer.as_ref().is_none_or(|(n, _)| n != name) {
-            let f = OpenOptions::new().read(true).write(true).open(self.dir.join(name))?;
-            self.writer = Some((name.into(), f));
+        let w = match self.writers.iter().position(|(n, _)| n == name) {
+            Some(i) => self.writers.remove(i),
+            None => (name.into(), OpenOptions::new().read(true).write(true).open(self.dir.join(name))?),
+        };
+        Ok(self.keep(w))
+    }
+
+    fn keep(&mut self, w: (String, File)) -> &mut File {
+        if self.writers.len() == 2 {
+            self.writers.remove(0);
         }
-        Ok(&mut self.writer.as_mut().expect("just assigned").1)
+        self.writers.push(w);
+        &mut self.writers.last_mut().expect("just added").1
     }
 }
 
@@ -82,14 +157,12 @@ impl Disk for FileDisk {
     }
 
     fn read(&mut self, name: &str, off: u64, buf: &mut [u8]) -> io::Result<()> {
-        let f = self.reader(name)?;
-        f.seek(SeekFrom::Start(off))?;
-        f.read_exact(buf)
+        self.readers.read(name, off, buf, true)
     }
 
     fn create(&mut self, name: &str) -> io::Result<()> {
         let f = OpenOptions::new().read(true).write(true).create_new(true).open(self.dir.join(name))?;
-        self.writer = Some((name.into(), f));
+        self.keep((name.into(), f));
         Ok(())
     }
 
@@ -104,13 +177,13 @@ impl Disk for FileDisk {
     }
 
     fn sync(&mut self, name: &str) -> io::Result<()> {
-        self.writer(name)?.sync_all()
+        // Includes the length, which is all that matters besides the data.
+        self.writer(name)?.sync_data()
     }
 
     fn remove(&mut self, name: &str) -> io::Result<()> {
-        self.readers.remove(name);
-        self.writer.take_if(|(n, _)| n == name);
-        std::fs::remove_file(self.dir.join(name))
+        self.writers.retain(|(n, _)| n != name);
+        self.readers.remove(name)
     }
 
     fn sync_dir(&mut self) -> io::Result<()> {
@@ -120,6 +193,31 @@ impl Disk for FileDisk {
     fn random(&mut self) -> io::Result<u64> {
         crate::random()
     }
+
+    fn files(&self) -> Arc<dyn Files> {
+        self.readers.clone()
+    }
+
+    #[cfg(unix)]
+    fn free(&mut self) -> u64 {
+        rustix::fs::statvfs(&self.dir).map_or(u64::MAX, |s| s.f_bavail.saturating_mul(s.f_frsize))
+    }
+}
+
+/// With those above it, all of them on disk when it returns. One whose name may not be there is not left: the next
+/// attempt would find it and say that it is.
+pub fn make_folder(dir: &Path) -> io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    let dir = std::path::absolute(dir)?;
+    let Some(parent) = dir.parent() else { return Err(io::ErrorKind::NotFound.into()) };
+    make_folder(parent)?;
+    match std::fs::create_dir(&dir) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => return Ok(()),
+        r => r?,
+    }
+    sync_directory(parent).inspect_err(|_| _ = std::fs::remove_dir(&dir))
 }
 
 #[cfg(windows)]
