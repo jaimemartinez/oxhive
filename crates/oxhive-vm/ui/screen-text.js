@@ -57,6 +57,28 @@ export function strokes(text, id, windows = false) {
   return { out, cannot: [...cannot] };
 }
 
+/** For a machine that takes characters and not keys: what a key of the browser writes, "" if it waits for the next one, or null if it is not
+ *  of those that write. */
+export function writes() {
+  let mark = "";
+  return (e, id) => {
+    const other = e.getModifierState?.("AltGraph");
+    if (!other && (e.ctrlKey || e.altKey) || e.metaKey) return null;
+    if (e.key === "Dead") {
+      const at = PLACES.indexOf(e.code), [, plain, shift, more] = LAYOUTS[id], c = other ? more[e.code] : [...(e.shiftKey ? shift : plain)][at];
+      mark = c && /^\p{M}$/u.test(c) ? c : "";
+      return "";
+    }
+    if ([...e.key].length !== 1) return null;
+    const was = mark, alone = Object.keys(ALONE).find((k) => ALONE[k] === was);
+    mark = "";
+    if (!was) return e.key;
+    if (e.key === " ") return alone;
+    const both = (e.key + was).normalize("NFC");
+    return [...both].length === 1 ? both : alone + e.key;
+  };
+}
+
 /** The layout in front of the person is the best guess of the one inside. */
 export async function guess() {
   const said = (navigator.language ?? "en").toLowerCase();

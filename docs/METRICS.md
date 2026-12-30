@@ -105,13 +105,20 @@ is left out, and a stopped machine has no use.
 
 What each machine gets of the processor, how long it waited for it and how long it was at its own limit are in
 `oxhive_vm_cpu_least_cores`, `oxhive_vm_cpu_waited_seconds_total` and `oxhive_vm_cpu_held_seconds_total`
-([what they mean](RESOURCES.md)). They are not kept in the history.
+([what they mean](RESOURCES.md)). `oxhive_vm_connection_limit` and `oxhive_vm_connections_refused_total` are of its [open connections](NETWORKS.md#how-many-connections-each-card-may-have). `oxhive_vm_guarantee_kept` is 0 while something that was guaranteed to a machine is not kept, and
+`oxhive_vm_memory_available_bytes` and `oxhive_vm_memory_returned_bytes` are what its system could still give to a program and what it was asked
+back for the others. They are not kept in the history.
+
+`oxhive_vm_file_system_used_bytes` and `oxhive_vm_file_system_size_bytes`, with the `path` of each one, are how full the file systems inside
+are, as the guest agent says once a minute. Discs, packages and the partitions that Windows keeps for itself are left out, and at most 16 are
+told, the fullest ones. A guest without an agent has none, and neither has a ZFS inside, which the agent does not see. The page of the machine shows them in **Guest**, and
+[there is an alert](../crates/oxhive-watch/README.md#alerts) before one is full.
 
 [`oxhive-watch`](../crates/oxhive-watch/README.md) has metrics of its own with the state of the
 backups, the modules and the alerts. What is in both has the same name and means the same.
 
 ## Not done
 
-- What the guest itself sees: memory used by its programs, and how full its file systems are.
+- What the guest itself sees of its memory, and how full its file systems were before now: that is only known, and told to Prometheus, while it runs.
 - Metrics for each disk or card: they are added up.
 - Copying the history to another node, or into a backup.
