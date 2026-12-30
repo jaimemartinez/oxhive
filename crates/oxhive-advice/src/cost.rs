@@ -9,7 +9,7 @@ use crate::DAY;
 use crate::history::Digest;
 use crate::judge::Facts;
 use crate::store::{Settings, State};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 const HOURS: f64 = 8766.0 / 12.0;
@@ -54,6 +54,57 @@ pub struct Costs {
     pub measured: bool,
     /// What cannot be counted, and why.
     pub missing: Vec<String>,
+}
+
+/// What a new machine would have.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct Size {
+    pub memory_mib: u64,
+    pub disk_gib: u64,
+}
+
+/// What each part costs in a month, or nothing if its price is not known.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Guess {
+    pub hardware: Option<f64>,
+    pub energy: Option<f64>,
+    pub space: Option<f64>,
+    /// Of what is known.
+    pub total: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Prices {
+    pub currency: String,
+    pub months: Vec<Guess>,
+    pub missing: Vec<String>,
+}
+
+/// Before there is one, always on and with its disks full: the most that it has of the node, but for the work of its processor.
+pub fn price(c: &Costs, f: &Facts, set: &Settings, sizes: &[Size]) -> Prices {
+    let p = &set.prices;
+    let hardware = p.hardware.is_some().then_some(c.node.hardware);
+    // Without the figure at rest, all of the energy is shared by memory, as in `costs`.
+    let rest = match (c.watts, p.idle_watts) {
+        (Some(w), Some(i)) if w > 0.0 => (i / w).min(1.0),
+        _ => 1.0,
+    };
+    let energy = (p.energy_kwh.is_some() && c.watts.is_some()).then_some(c.node.energy * rest);
+    let months = sizes.iter().map(|s| {
+        let share = if f.memory == 0 { 1.0 } else { (s.memory_mib as f64 * 1_048_576.0 / f.memory as f64).min(1.0) };
+        let (hardware, energy) = (hardware.map(|h| h * share), energy.map(|e| e * share));
+        let space = p.space_tib.map(|t| s.disk_gib as f64 / 1024.0 * t);
+        Guess { hardware, energy, space, total: [hardware, energy, space].into_iter().flatten().sum() }
+    }).collect();
+    let mut missing: Vec<String> = vec![];
+    if hardware.is_none() {
+        missing.push("The hardware: its price is not known".into());
+    }
+    missing.push(if energy.is_none() { "The energy: its price is not known" } else { "The energy that the work of its processor takes" }.into());
+    if p.space_tib.is_none() {
+        missing.push("The space: its price is not known".into());
+    }
+    Prices { currency: c.currency.clone(), months, missing }
 }
 
 /// `None` without a single price.
@@ -156,6 +207,16 @@ mod tests {
         assert!((c.node.energy - 29.22).abs() < 0.01 && (c.machines[0].month.space - 5.0).abs() < 1e-6);
         assert!((sum(&c).total - c.node.total).abs() < 1e-9, "{c:?}");
         assert!((c.groups["Web"].total - c.machines[0].month.total - c.machines[1].month.total).abs() < 1e-9);
+
+        // Before there is one: a quarter of the memory, of what the node uses at rest, and its disk full.
+        let guess = price(&c, &f, &set, &[Size { memory_mib: 16384, disk_gib: 512 }, Size { memory_mib: u64::MAX, disk_gib: 0 }]);
+        let one = guess.months[0];
+        assert!((one.hardware.unwrap() - 25.0).abs() < 1e-9 && (one.energy.unwrap() - 29.22 / 8.0).abs() < 0.01 && (one.space.unwrap() - 5.0).abs() < 1e-9, "{one:?}");
+        assert!((one.total - 33.65).abs() < 0.01 && guess.months[1].hardware == Some(100.0), "{guess:?}");
+        let mut some = set.clone();
+        (some.prices.energy_kwh, some.prices.space_tib) = (None, None);
+        let guess = price(&costs(&f, &some, &s, now).unwrap(), &f, &some, &[Size { memory_mib: 16384, disk_gib: 512 }]);
+        assert_eq!((guess.months[0].energy, guess.months[0].space, guess.months[0].total, guess.missing.len()), (None, None, 25.0, 2));
 
         // Measured, and with more memory promised than there is.
         s.watts = [(90, (300.0, 2)), (20, (9999.0, 1))].into();
