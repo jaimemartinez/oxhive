@@ -1,3 +1,11 @@
+#[path = "../../oxhive-supervisor/src/shared/threads.rs"]
+mod threads;
+
+#[cfg(not(test))]
+#[macro_use]
+#[path = "../../oxhive-supervisor/src/shared/say.rs"]
+mod say;
+
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use oxhive_placement as engine;
@@ -46,8 +54,11 @@ async fn stdin_closed() {
     let _ = rx.await;
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    threads::run(begin())
+}
+
+async fn begin() -> Result<()> {
     match Cli::parse().command {
         Cmd::Place => filter(engine::place),
         Cmd::Maintenance => filter(engine::maintenance),
