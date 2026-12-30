@@ -1,0 +1,13 @@
+[package]
+name = "oxhive-engine-float"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Floating point of any processor, exact in every bit and every flag, on a node that may be of another kind"
+publish.workspace = true
+
+# What TestFloat calls: packaging/engine/float/testfloat.sh joins it to that program, which is in C.
+[[example]]
+name = "testfloat"
+crate-type = ["staticlib"]
+test = false
