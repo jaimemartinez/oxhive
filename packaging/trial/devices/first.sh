@@ -39,4 +39,6 @@ fi
 mkdir -p /tmp/ask; mount -t 9p -o rw,trans=virtio,version=9p2000.L ask /tmp/ask
 if [ "$what" = node ]; then python3 -u "$here/node.py" "$1" "$2" /tmp/ask; else python3 -u "$here/units.py" "$2" /tmp/ask; fi
 echo "ENDED $?"
+# Whoever is outside switches it off: to do it from here does not always work, and then it was waited for until its limit.
+echo quit >/tmp/ask/quit; mv /tmp/ask/quit /tmp/ask/do; sleep 60
 echo o >/proc/sysrq-trigger; sleep 60

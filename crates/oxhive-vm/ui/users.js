@@ -1,7 +1,8 @@
 // Who is using the console and what they may do; users and own account pages.
 // Hiding things here is a courtesy: the server decides.
 
-import { api, ask, attempt, btn, date, field, h, icon, openDialog, plural, select, state } from "./lib.js";
+import { api, ask, attempt, btn, date, field, h, icon, openDialog, plural, redraw, select, state } from "./lib.js";
+import { unlessChanged } from "./together.js";
 import { companyPanel } from "./oidc.js";
 import { besides, editGrants, review, rightsText, why } from "./access.js";
 import { menuButton, table } from "./widgets.js";
@@ -9,6 +10,8 @@ import { myProjects } from "./projects.js";
 import { signIns } from "./audit.js";
 import { passkeysPanel } from "./passkeys.js";
 import { devicesPanel } from "./vpn.js";
+import { rulesButton } from "./signing.js";
+import { qr } from "./qr.js";
 
 export const ROLES = { viewer: "Viewer", operator: "Operator", administrator: "Administrator" };
 const RANK = Object.keys(ROLES);
@@ -52,8 +55,9 @@ export const sees = () => has("viewer", "vm-view", () => true);
 export const NAMES = {
   "vm-power": "Start, stop and pause", "vm-snapshot": "Make, restore and delete snapshots", "vm-backup": "Back up, verify and look for signs of an attack", "vm-files": "Read and download the files inside the backups",
   "vm-configure": "Change settings and disks", "vm-delete": "Delete machines and containers", "vm-delete-backups": "Delete backups, protect them and decide how long they stay", "vm-put-back": "Restore a backup over its machine, and undo it",
-  "vm-clone": "Copy machines and containers", "vm-migrate": "Move machines to other nodes", "vm-priority": "Decide what each machine gets of the node: its importance and its limits", "folder-share": "Share folders of the node with machines",
+  "vm-clone": "Copy machines and containers", "vm-migrate": "Move machines to other nodes", "vm-priority": "Decide what each machine gets of the node: its importance, its guarantees and its limits", "folder-share": "Share folders of the node with machines",
   "vm-restore": "Restore backups as new machines, and test them", "backups-copy": "Make and verify second copies", "backups-manage": "Decide when backups and snapshots are made and how long they are kept", "networks-manage": "Change networks and the firewall",
+  "vm-create": "Create machines and containers, and import machines", "images-manage": "Upload, download and delete images", "storage-manage": "Add and remove storage locations, and volumes of containers",
 };
 /** What is missing, and the first of the built-in roles that has it. On another node only those count. */
 export const beyond = (role, what) => `Your role does not include this: it needs ${NAMES[what] && ceiling === null ? `“${NAMES[what]}”, which ${ROLES[role]} has` : ROLES[role]}`;
@@ -74,7 +78,14 @@ export function allow(actions, id) {
 
 // ---- Shared by users and tokens ----
 
-export const scope = (a) => (a.vms === null ? "Everything" : plural(a.vms.length, "machine"));
+/** Containers have their numbers above those of the machines. */
+export const isBox = (id) => id > 1_000_000;
+/** "2 machines and 1 container", of their numbers. */
+export const counted = (ids) => {
+  const boxes = ids.filter(isBox).length, machines = ids.length - boxes;
+  return [(machines || !boxes) && plural(machines, "machine"), boxes && plural(boxes, "container")].filter(Boolean).join(" and ");
+};
+export const scope = (a) => (a.vms === null ? "Everything" : counted(a.vms));
 
 /** What access may be given to: containers are in the same list as machines. */
 export const guests = (S) => [...S.vms, ...(S.containers.data ?? [])];
@@ -118,17 +129,24 @@ export function usersPage(S) {
   const url = (u) => `/users/${encodeURIComponent(u.name)}`;
   const send = async (path, method, body) => { await api(path, { method, body }); await load(); };
 
+  /** Changes `more` and nothing else: if somebody changed the user in the meantime, the rest is theirs from then on. */
+  const change = async (u, more) => {
+    await unlessChanged(u.revision, async () => { await load(); Object.assign(u, users.find((x) => x.name === u.name)); })(
+      (q) => api(url(u) + q, { method: "PUT", body: { access: u.access, disabled: u.disabled, ...more } }));
+    await load();
+  };
+
   const create = () => openDialog("New user", [
     field("Name", "name", { maxlength: 32, pattern: "[a-z0-9][a-z0-9._\\-]*", title: "Lowercase letters, digits, dot, hyphen or underscore", autocomplete: "off" }),
     fresh("Password", "new"),
     ...accessFields(guests(S), { role: "viewer", vms: [] }, current.access),
   ], "Create", (f) => send("/users", "POST", { name: f.get("name"), password: f.get("new"), access: readAccess(f) }), { wide: true });
   const access = (u) => openDialog(`Access of ${u.name}`, accessFields(guests(S), u.access, current.access), "Save",
-    (f) => { const access = readAccess(f); return review({ person: { name: u.name, access } }, guests(S), () => send(url(u), "PUT", { access, disabled: u.disabled })); }, { wide: true });
+    (f) => { const access = readAccess(f); return review({ person: { name: u.name, access } }, guests(S), () => change(u, { access })); }, { wide: true });
   const password = (u) => openDialog(`New password for ${u.name}`, [
     fresh("New password", "new"), h("p", { class: "muted" }, "Their sessions end, their API tokens are revoked and their devices lose the remote access."),
-  ], "Change", (f) => send(url(u), "PUT", { access: u.access, disabled: u.disabled, password: f.get("new") }));
-  const enable = (u, disabled) => send(url(u), "PUT", { access: u.access, disabled });
+  ], "Change", (f) => change(u, { password: f.get("new") }));
+  const enable = (u, disabled) => change(u, { disabled });
   const menu = (u) => {
     const mine = u.name === current.user, theirs = u.directory ? "directory" : "company account";
     const own = mine && "You change yours in My account", self = mine && "You cannot do this to your own user";
@@ -153,7 +171,7 @@ export function usersPage(S) {
       { id: "role", label: "Role", value: (u) => ROLES[u.access.role], sig: (u) => `${u.access.role} ${u.besides}`, cell: (u) => [ROLES[u.access.role], u.besides && h("small", {}, `And ${u.besides}`)] },
       { id: "scope", label: "Applies to", hide: "narrow", value: (u) => scope(u.access) },
       { id: "from", label: "Access from", hide: "medium", value: (u) => (u.directory ? "Directory groups" : u.managed ? "Company groups" : "Here"), sig: (u) => `${u.managed} ${u.company}`, cell: (u) => [u.directory ? "Directory groups" : u.managed ? "Company groups" : "Here", u.company && h("small", {}, u.company)] },
-      { id: "factor", label: "Second factor", hide: "medium", value: (u) => (u.directory ? "None" : u.managed ? "At the company" : u.second_factor ? "On" : "Off") },
+      { id: "factor", label: "Second factor", hide: "medium", value: (u) => (u.managed && !u.directory ? "At the company" : u.second_factor ? "On" : "Off") },
       { id: "tokens", label: "API tokens", num: true, hide: "medium", value: (u) => u.tokens },
       { id: "more", label: "", value: () => 0, cell: (u) => menuButton(() => menu(users.find((x) => x.name === u.name) ?? u), `Actions for ${u.name}`) },
     ],
@@ -162,7 +180,7 @@ export function usersPage(S) {
   let first = true;
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Users"), h("p", { class: "muted" }, "What each person may do on this node")),
-      h("div", { class: "tools" }, btn([icon("plus"), "New user"], create, "primary"))), list.el],
+      h("div", { class: "tools" }, rulesButton(me), btn([icon("plus"), "New user…"], create, "primary"))), list.el],
     async update() { if (first) { first = false; await load(); } },
   };
 }
@@ -170,7 +188,7 @@ export function usersPage(S) {
 // ---- My account ----
 
 export function accountPage(S) {
-  const change = btn("Change password", () => password()), create = btn("New token", () => newToken()), company = companyPanel(() => reload());
+  const change = btn("Change password…", () => password()), create = btn("New token…", () => newToken()), company = companyPanel(() => reload());
   const detail = h("p", { class: "muted" }), factor = h("section", { class: "panel" }), notes = h("ul", { class: "notes" });
   let tokens = [];
   const logins = signIns(), mine = myProjects(), keys = passkeysPanel(me, () => reload()), devices = devicesPanel(me, keys);
@@ -200,7 +218,8 @@ export function accountPage(S) {
     }
     const s = await api("/account/totp", { method: "POST", body: { password: f.get("password") } });
     openDialog("Add Oxhive to your authenticator", [
-      h("p", {}, "Enter this key in the app (time-based, 6 digits), or ", h("a", { href: s.uri }, "open it on this device"), "."),
+      h("p", {}, "In the app, add an account and point the camera here:"), qr(s.uri, "Key of the second factor as a QR code"),
+      h("p", {}, "Without a camera, write this key in the app (time-based, 6 digits), or ", h("a", { href: s.uri }, "open it on this device"), "."),
       h("pre", { class: "secret" }, s.secret.match(/.{4}/g).join(" ")),
       field("Code it shows", "code", { inputmode: "numeric", autocomplete: "one-time-code", pattern: "\\s*\\d{6}\\s*", title: "Six digits" }),
     ], "Turn on", async (g) => {
@@ -237,7 +256,7 @@ export function accountPage(S) {
       { id: "scope", label: "Applies to", hide: "narrow", value: (t) => scope(t.access) },
       { id: "created", label: "Created", hide: "medium", value: (t) => t.created, cell: (t) => date(t.created) },
       { id: "expires", label: "Expires", value: (t) => t.expires ?? Infinity, sig: (t) => `${t.expires} ${expired(t)}`, cell: (t) => (t.expires === null ? "Never" : expired(t) ? state("failed", "Expired") : date(t.expires)) },
-      { id: "act", label: "", value: () => 0, cell: (t) => btn("Revoke", () => revoke(t), "plain") },
+      { id: "act", label: "", value: () => 0, cell: (t) => btn("Revoke…", () => revoke(t), "plain") },
     ],
     empty: () => h("p", {}, current.managed ? "Making one takes a password here, which users with an account of the company do not have." : "For scripts and other programs. They never have more access than you."),
   });
@@ -246,9 +265,9 @@ export function accountPage(S) {
     const on = current.second_factor;
     detail.textContent = rightsText(current.rights ?? [], guests(S)).join("; ") || "No access to anything yet";
     change.hidden = create.hidden = factor.hidden = keys.el.hidden = current.managed;
-    factor.replaceChildren(h("header", {}, h("h2", {}, "Second factor"), btn(on ? "Turn off" : "Turn on", on ? turnOff : turnOn, "plain")),
-      h("p", { class: "muted" }, on ? `On, with ${current.authenticator ? "an authenticator app" : "your passkeys"}${current.authenticator && keys.all().length ? " or a passkey" : ""}. ${plural(current.recovery_left, "recovery code")} left` : "Off. Your password alone is enough to log in"));
-    notes.replaceChildren(...(on && current.recovery_left < 3 ? [h("li", {}, "You are running out of recovery codes: turn the second factor off and on again to get new ones.")] : []));
+    redraw(factor, [h("header", {}, h("h2", {}, "Second factor"), btn(on ? "Turn off…" : "Turn on…", on ? turnOff : turnOn, "plain")),
+      h("p", { class: "muted" }, on ? `On, with ${current.authenticator ? "an authenticator app" : "your passkeys"}${current.authenticator && keys.all().length ? " or a passkey" : ""}. ${plural(current.recovery_left, "recovery code")} left` : "Off. Your password alone is enough to log in")]);
+    redraw(notes, on && current.recovery_left < 3 ? [h("li", {}, "You are running out of recovery codes: turn the second factor off and on again to get new ones.")] : []);
     list.set(tokens);
   }
   let first = true;
