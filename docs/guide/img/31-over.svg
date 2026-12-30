@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 312" width="720" height="312" role="img" aria-labelledby="title desc">
+<title id="title">Restoring over a machine keeps what it had until you decide</title>
+<desc id="desc">The disks of the backup are written beside those of the machine, which are then set aside whole. You start the machine, look, and decide. Keeping the restored one deletes what was set aside. Going back puts it again in its place.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<rect class="paper" x=".5" y=".5" width="719" height="311" rx="8"/>
+<text class="b" x="24" y="73">The disks it had</text>
+<text class="b" x="24" y="141">Those of the backup</text>
+<text class="b" x="24" y="201">What you do</text>
+<rect class="keep" x="176" y="52" width="154" height="32" rx="0"/>
+<text class="t-keep" x="188" y="73">Not touched</text>
+<rect class="keep hang" x="330" y="52" width="230" height="32" rx="0"/>
+<text class="t-keep" x="342" y="73">Set aside, whole</text>
+<rect class="keep" x="196" y="120" width="134" height="32" rx="0"/>
+<text class="t-keep" x="208" y="141">Written</text>
+<rect class="bar" x="330" y="120" width="366" height="32" rx="0"/>
+<text class="t-on" x="342" y="141">In use, when you start it</text>
+<text x="176" y="201">Shut it down</text>
+<text x="342" y="201">Start it, and look</text>
+<text class="b" x="572" y="201">Decide</text>
+<path class="go hang" d="M330 36v14M330 86v32M330 154v62"/>
+<path class="go hang" d="M560 36v14M560 86v32M560 154v62"/>
+<path class="axis" d="M24 232h672"/>
+<text class="b" x="24" y="262">Keep the restored one</text>
+<text x="240" y="262">What was set aside is deleted</text>
+<text class="b" x="24" y="290">Go back</text>
+<text x="240" y="290">It is used again, and the restored disks are deleted</text>
+</svg>
