@@ -103,7 +103,7 @@ fn peer(s: &UnixStream) -> Result<(u32, u32)> {
 }
 
 /// `text`, together with an open file.
-fn send_with(s: &UnixStream, text: &[u8], fd: RawFd) -> Result<()> {
+pub fn send_with(s: &UnixStream, text: &[u8], fd: RawFd) -> Result<()> {
     let io = [IoSlice::new(text)];
     // SAFETY: the buffer has room and alignment for one header with one descriptor, and
     // everything it points at outlives the call.

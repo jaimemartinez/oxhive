@@ -1,4 +1,4 @@
-// Draws a QR code (ISO/IEC 18004) with bytes inside: only what a WireGuard file needs, so that its
+// Draws a QR code (ISO/IEC 18004) with bytes inside: only what a WireGuard file and the key of a second factor need, so that their
 // secret does not go through a library or a service of somebody else.
 
 import { svg } from "./lib.js";
