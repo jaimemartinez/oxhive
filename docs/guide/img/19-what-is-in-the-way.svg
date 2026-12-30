@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 246" width="720" height="246" role="img" aria-labelledby="title desc">
+<title id="title">What there is between a guest and the node</title>
+<desc id="desc">A machine has a kernel of its own, and only meets a virtual computer, made by KVM, before the kernel of the node. A container has no kernel of its own: it asks the one of the node, through a list of allowed calls. Whoever breaks the kernel of the node has the whole node.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<defs>
+  <symbol id="machine" viewBox="0 0 16 16"><path d="M2 3h12v8H2zM5.5 13.5h5"/></symbol>
+  <symbol id="container" viewBox="0 0 16 16"><path d="M8 2l5.5 2.6v6.8L8 14l-5.5-2.6V4.6zM2.5 4.6L8 7.2l5.5-2.6M8 7.2V14"/></symbol>
+  <symbol id="node" viewBox="0 0 16 16"><path d="M2.5 3h11v4h-11zM2.5 9h11v4h-11zM4.6 5a.4.4 0 1 0 .8 0 .4.4 0 1 0-.8 0zM4.6 11a.4.4 0 1 0 .8 0 .4.4 0 1 0-.8 0z"/></symbol>
+  <symbol id="shield" viewBox="0 0 16 16"><path d="M8 1.8l5 1.9v3.9c0 3-2.1 5.4-5 6.6-2.9-1.2-5-3.6-5-6.6V3.7z"/></symbol>
+  <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip" d="M0 0l10 5-10 5z"/></marker>
+</defs>
+<rect class="paper" x=".5" y=".5" width="719" height="245" rx="8"/>
+<text class="b" x="24" y="36">Who asks</text>
+<text class="b" x="290" y="36">What is in the way</text>
+<text class="b" x="524" y="36">What is behind</text>
+<rect class="run" x="24" y="54" width="196" height="72" rx="8"/>
+<use href="#machine" class="icon run" x="38" y="64" width="24" height="24"/>
+<text class="b" x="72" y="81">Machine</text>
+<text class="soft" x="38" y="110">A kernel of its own</text>
+<path class="go" d="M220 90h68" marker-end="url(#tip)"/>
+<rect class="plain" x="290" y="54" width="164" height="72" rx="8"/>
+<use href="#shield" class="icon" x="302" y="62" width="24" height="24"/>
+<text class="b" x="334" y="79">KVM</text>
+<text class="soft" x="302" y="110">A virtual computer</text>
+<path class="go" d="M454 90h68" marker-end="url(#tip)"/>
+<rect class="run" x="24" y="150" width="196" height="72" rx="8"/>
+<use href="#container" class="icon run" x="38" y="160" width="24" height="24"/>
+<text class="b" x="72" y="177">Container</text>
+<text class="soft" x="38" y="206">No kernel of its own</text>
+<path class="go" d="M220 186h68" marker-end="url(#tip)"/>
+<rect class="plain" x="290" y="150" width="164" height="72" rx="8"/>
+<use href="#shield" class="icon" x="302" y="158" width="24" height="24"/>
+<text class="b" x="334" y="175">A list</text>
+<text class="soft" x="302" y="206">Allowed calls</text>
+<path class="go" d="M454 186h68" marker-end="url(#tip)"/>
+<rect class="iron" x="524" y="54" width="172" height="168" rx="8"/>
+<use href="#node" class="icon" x="538" y="66" width="24" height="24"/>
+<text class="b" x="572" y="83">Kernel</text>
+<text x="538" y="120">One for the node</text>
+<text class="soft" x="538" y="162">Whoever breaks it</text>
+<text class="soft" x="538" y="182">has the node</text>
+</svg>
