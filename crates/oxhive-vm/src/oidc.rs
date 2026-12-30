@@ -3,7 +3,8 @@
 //! Here is what is agreed with the provider and how its proof is checked. What that proof is
 //! worth on this node is decided in `auth`, together with the passwords.
 
-use crate::auth::{By, Identity, Proven, random_hex};
+use crate::manager::careful::mark;
+use crate::auth::{By, Identity, Proven, home, random_hex};
 use crate::error::{Error, Result};
 use crate::tasks::now;
 use crate::tls::write_private;
@@ -17,7 +18,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use url::{Url, form_urlencoded};
@@ -262,14 +263,6 @@ pub(crate) fn clip(text: &str, max: usize) -> String {
     text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(max).collect()
 }
 
-/// Whoever has one IPv6 address has the whole network of 64 bits.
-fn home(ip: IpAddr) -> IpAddr {
-    match ip.to_canonical() {
-        IpAddr::V6(a) => IpAddr::V6(Ipv6Addr::from_bits(a.to_bits() >> 64 << 64)),
-        v4 => v4,
-    }
-}
-
 /// Only a page of this interface, whatever somebody wrote in the link.
 fn page(to: &str) -> String {
     let good = to.starts_with("#/") && to.len() <= 200 && !to.starts_with("#/signin") && to[2..].bytes().all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b));
@@ -320,8 +313,8 @@ impl Oidc {
         self.enabled().map_or(Value::Null, |(c, _)| json!({ "name": c.name, "address": c.address }))
     }
 
-    /// For administrators. The secret never comes out.
-    pub fn view(&self) -> Result<Value> {
+    /// What its revision is made of: the settings without the secret, and when they were written, because the secret may be all that changed.
+    pub fn shown(&self) -> Result<(Value, Option<std::time::SystemTime>)> {
         let c = self.current.read().unwrap();
         let mut config = serde_json::to_value(c.config.as_deref())?;
         if let Some(m) = config.as_object_mut() {
@@ -329,8 +322,15 @@ impl Oidc {
             m.insert("secret_set".into(), json!(secret.is_some_and(|s| s.as_str().is_some_and(|s| !s.is_empty()))));
             m.insert("redirect".into(), json!(c.config.as_ref().map(|c| c.redirect())));
         }
+        Ok((config, std::fs::metadata(&self.file).and_then(|m| m.modified()).ok()))
+    }
+
+    /// For administrators. The secret never comes out.
+    pub fn view(&self) -> Result<Value> {
+        let shown = self.shown()?;
+        let damaged = self.current.read().unwrap().damaged;
         let problem = self.problem.lock().unwrap().as_ref().map(|(at, text)| json!({ "at": at, "text": text }));
-        Ok(json!({ "config": config, "damaged": c.damaged, "problem": problem }))
+        Ok(json!({ "revision": mark(&shown), "config": shown.0, "damaged": damaged, "problem": problem }))
     }
 
     /// Checks what came from the browser and adds the secret that was not sent again.

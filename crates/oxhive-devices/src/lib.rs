@@ -2,6 +2,11 @@
 //! that a machine could have, take them from the node and hand them over open. What the node uses
 //! is refused, and what a machine leaves goes back to the node. The design is in docs/DEVICES.md.
 
+#[cfg(not(test))]
+#[macro_use]
+#[path = "../../oxhive-supervisor/src/shared/say.rs"]
+mod say;
+
 pub mod client;
 pub mod proto;
 
