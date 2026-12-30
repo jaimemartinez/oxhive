@@ -1,0 +1,47 @@
+# Screens, keys and mice. ../build.rs says how this is written.
+# The names, types and marks are those that a QEMU 10.0 answers to query-qmp-schema; how wide a number is, and what is early, was asked of it too.
+order change-vnc-password { password: str }
+order client_migrate_info { protocol: str, hostname: str, port?: int, tls-port?: int, cert-subject?: str }
+DisplayOptions = { type: (default none gtk sdl egl-headless curses spice-app dbus), full-screen?: bool, window-close?: bool, show-cursor?: bool,
+    gl?: (off on core es), by type (gtk { grab-on-hover?: bool, zoom-to-fit?: bool, show-tabs?: bool, show-menubar?: bool }, curses { charset?: str },
+    egl-headless { rendernode?: str }, dbus { rendernode?: str, addr?: str, p2p?: bool, audiodev?: str }, sdl { grab-mod?: (lctrl-lalt lshift-lctrl-lalt rctrl) }) }
+order query-display-options -> DisplayOptions
+order display-reload { type: (vnc), by type (vnc { tls-certs?: bool }) }
+order display-update { type: (vnc), by type (vnc { addresses?: [Addr] }) }
+order expire_password { protocol: (vnc spice), time: str, by protocol (vnc { display?: str }) }
+Data = (unmapped shift shift_r alt alt_r ctrl ctrl_r menu esc 1 2 3 4 5 6 7 8 9 0 minus equal backspace tab q w e r t y u i o p bracket_left bracket_right ret a s d
+    f g h j k l semicolon apostrophe grave_accent backslash z x c v b n m comma dot slash asterisk spc caps_lock f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 num_lock scroll_lock
+    kp_divide kp_multiply kp_subtract kp_add kp_enter kp_decimal sysrq kp_0 kp_1 kp_2 kp_3 kp_4 kp_5 kp_6 kp_7 kp_8 kp_9 less f11 f12 print home pgup pgdn end left
+    up down right insert delete stop again props undo front copy open paste find cut lf help meta_l meta_r compose pause ro hiragana henkan yen muhenkan
+    katakanahiragana kp_comma kp_equals power sleep wake audionext audioprev audiostop audioplay audiomute volumeup volumedown mediaselect mail calculator computer
+    ac_home ac_back ac_forward ac_refresh ac_bookmarks lang1 lang2 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22 f23 f24)
+Key = { type: (number qcode), by type (number { data: int }, qcode { data: Data }) }
+EventInfo = { type: (key btn rel abs mtt), by type (key { data: { key: Key, down: bool } },
+    btn { data: { button: (left middle right wheel-up wheel-down side extra wheel-left wheel-right touch), down: bool } }, rel { data: { axis: (x y), value: int } },
+    abs { data: { axis: (x y), value: int } }, mtt { data: { type: (begin update end cancel data), slot: int, tracking-id: int, axis: (x y), value: int } }) }
+order input-send-event { device?: str, head?: int, events: [EventInfo] }
+order query-mice -> [{ name: str, index: int, current: bool, absolute: bool }]
+order screendump { filename: str, device?: str, head?: int, format?: (ppm png) }
+order send-key { keys: [Key], hold-time?: int }
+order set_password { protocol: (vnc spice), password: str, connected?: (keep fail disconnect), by protocol (vnc { display?: str }) }
+Channel = { host: str, port: str, family: (ipv4 ipv6 unix vsock unknown), connection-id: int, channel-type: int, channel-id: int, tls: bool }
+Spice = { enabled: bool, migrated: bool, host?: str, port?: int, tls-port?: int, auth?: str, compiled-version?: str, mouse-mode: (client server unknown),
+    channels?: [Channel] }
+order query-spice -> Spice
+Client = { host: str, service: str, family: (ipv4 ipv6 unix vsock unknown), websocket: bool, x509_dname?: str, sasl_username?: str }
+order query-vnc -> { enabled: bool, host?: str, family?: (ipv4 ipv6 unix vsock unknown), service?: str, auth?: str, clients?: [Client] }
+Vencrypt = (plain tls-none x509-none tls-vnc x509-vnc tls-plain x509-plain tls-sasl x509-sasl)
+VncServersServer = { host: str, service: str, family: (ipv4 ipv6 unix vsock unknown), websocket: bool, auth: (none vnc ra2 ra2ne tight ultra tls vencrypt sasl),
+    vencrypt?: Vencrypt }
+VncServer = { id: str, server: [VncServersServer], clients: [Client], auth: (none vnc ra2 ra2ne tight ultra tls vencrypt sasl), vencrypt?: Vencrypt, display?: str }
+order query-vnc-servers -> [VncServer]
+Server = { host: str, port: str, family: (ipv4 ipv6 unix vsock unknown) }
+SpiceConnectedEvent = { server: Server, client: Server }
+event SPICE_CONNECTED SpiceConnectedEvent
+event SPICE_DISCONNECTED SpiceConnectedEvent
+event SPICE_INITIALIZED { server: { host: str, port: str, family: (ipv4 ipv6 unix vsock unknown), auth?: str }, client: Channel }
+event SPICE_MIGRATE_COMPLETED
+ServerInfo = { host: str, service: str, family: (ipv4 ipv6 unix vsock unknown), websocket: bool, auth?: str }
+event VNC_CONNECTED { server: ServerInfo, client: { host: str, service: str, family: (ipv4 ipv6 unix vsock unknown), websocket: bool } }
+event VNC_DISCONNECTED { server: ServerInfo, client: Client }
+event VNC_INITIALIZED { server: ServerInfo, client: Client }
