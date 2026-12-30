@@ -9,7 +9,8 @@ from installed import Api, password, sh, wait
 HERE, UNIT = "/mnt/trial", "oxhive.service"
 failed, broke, api = [], [], Api()
 PORTS = {100: 7100, 101: 7101}
-FILL = "mkdir -p /mnt/x; mount -t tmpfs -o size=2500m x /mnt/x; dd if=/dev/zero of=/mnt/x/a bs=1M count=2350"
+# Not zeros: since 6.12, a kernel in need gives back the large pages that are full of them.
+FILL = "mkdir -p /mnt/x; mount -t tmpfs -o size=2500m x /mnt/x; dd if=/dev/urandom of=/mnt/x/a bs=1M count=2350"
 
 
 def say(*a):
@@ -48,6 +49,7 @@ def part(name, f, restarts=False):
 
 def tidy():
     """As the next one has to find it: with the page, and without the machine that uses up the memory."""
+    let_go()
     try:
         os.kill(json.load(open("/var/lib/oxhive/vms/100/runtime.json"))["pid"], 9)
     except (OSError, ValueError):
@@ -187,21 +189,229 @@ def oomd(since):
     return [l for l in journal(since, "-u", "systemd-oomd") if l.startswith("Killed ")]
 
 
-def exhaust(what, by="node"):
+# Kept in memory, so that nobody can take it, in a slice that systemd-oomd does not watch: what is short is short for the machines.
+HOLDS = "import ctypes, mmap, time; m = mmap.mmap(-1, 800 << 20); c = ctypes.CDLL(None, use_errno=True); a = ctypes.addressof(ctypes.c_char.from_buffer(m)); assert c.mlock(ctypes.c_void_p(a), ctypes.c_size_t(len(m))) == 0, ctypes.get_errno(); print('held', flush=True); time.sleep(1e6)"
+
+
+def hold():
+    """Less memory than the machine reads again and again. With only taking it, some of it goes to the swap once and nobody waits any more."""
+    subprocess.run(["systemd-run", "-q", "--slice=oxtrial", "--unit=oxtrial-holds", "--collect", "-p", "LimitMEMLOCK=infinity", sys.executable, "-c", HOLDS], check=True)
+    if not wait(lambda: "held" in sh("journalctl", "--no-pager", "-o", "cat", "-u", "oxtrial-holds", "--since", "-1min"), 60) or sh("systemctl", "is-active", "oxtrial-holds") != "active":
+        raise RuntimeError("the memory could not be held: " + sh("systemctl", "status", "--no-pager", "oxtrial-holds"))
+
+
+# When little is left, the programs of the server are read from the drive again and again, and what they get back is enough for the kernel to
+# go on without ending anybody: from 4 s to more than 400, as fast as the drive is. This one is whole in memory and asks for more at once, as anybody else in a server could.
+ASKS = """import ctypes, mmap, re, time
+c = ctypes.CDLL(None, use_errno=True)
+assert c.mlockall(3) == 0, ctypes.get_errno()
+short = lambda: int(re.search(r"MemAvailable: +(\\d+)", open("/proc/meminfo").read())[1]) < 300 << 10
+print("ready", flush=True)
+while True:
+    time.sleep(0.2)
+    if short():
+        # Oxhive writes down now and then how much there is, and a machine that has been ended already leaves enough.
+        time.sleep(5)
+        if short():
+            break
+there = "/sys/fs/cgroup/system.slice/oxhive.service/machine-100/cgroup.procs"
+def runs():
+    try:
+        return bool(open(there).read())
+    except OSError:
+        return False
+more = lambda mib: mmap.mmap(-1, mib << 20, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+had = [more(800)]
+print("asked", flush=True)
+# With some swap that may be just what fits, and then nobody has to be ended. Not for ever: with the machine off, or at rest and in the swap,
+# there would be nobody left but the rest of the server.
+while True:
+    time.sleep(10)
+    if len(had) < 9 and runs() and short():
+        had.append(more(64))
+        print("asked for 64 MiB more", flush=True)"""
+
+
+def ask_for_more():
+    """The kernel cannot end this one, so what it chooses is among the rest."""
+    subprocess.run(["systemd-run", "-q", "--slice=oxtrial", "--unit=oxtrial-asks", "--collect", "-p", "LimitMEMLOCK=infinity", "-p", "OOMScoreAdjust=-1000", sys.executable, "-u", "-c", ASKS], check=True)
+    if not wait(lambda: "ready" in sh("journalctl", "--no-pager", "-o", "cat", "-u", "oxtrial-asks", "--since", "-1min"), 60) or sh("systemctl", "is-active", "oxtrial-asks") != "active":
+        raise RuntimeError("nobody can ask for more memory: " + sh("systemctl", "status", "--no-pager", "oxtrial-asks"))
+
+
+# Four that read a file again and again. They let go of it once, or it would count for whoever wrote it.
+# It writes the file itself: what is in memory of a file counts for the group of whoever brought it there, and not for whoever reads it later.
+READS = """import os, sys
+f = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+for _ in range(150): os.write(f, bytes([1]) * (1 << 20))
+os.fsync(f)
+os.fork(), os.fork()
+f, at = os.open(sys.argv[1], os.O_RDONLY), os.getpid() * 7919 * 65536 % (150 << 20)
+while True:
+    at = (at + len(os.pread(f, 65536, at))) % (150 << 20)"""
+
+
+def seen(path):
+    try:
+        return open(path).read().strip()
+    except OSError as e:
+        return repr(e)
+
+
+def how_it_is(group, readers, said):
+    """All that explains why something did not happen in it, so that one time is enough to know."""
+    say("the group:", group, *(("the readers:", readers.pid, "ended with", readers.poll(), "and said:", seen(said) or "nothing") if readers else ()))
+    for name in ("cgroup.procs", "cgroup.type", "memory.current", "memory.high", "memory.max", "memory.swap.current", "memory.swap.max", "memory.events", "memory.pressure", "io.stat", "memory.stat"):
+        say(f"  {name}:", " | ".join(seen(f"{group}/{name}").splitlines()))
+    for pid in seen(f"{group}/cgroup.procs").split():
+        say(f"  {pid}:", seen(f"/proc/{pid}/cmdline").replace("\0", " ")[:80], "|", " ".join(seen(f"/proc/{pid}/io").split()), "|", *re.findall(r"^(?:State|VmRSS|VmSwap):.*", seen(f"/proc/{pid}/status"), re.M), "| waits in", seen(f"/proc/{pid}/wchan"))
+        # Whether the processors of its guest do anything: the time that each thread has worked, twice.
+        say(f"  {pid}:", *(seen(f"/proc/{pid}/task/{t}/comm") + " " + "+".join(seen(f"/proc/{pid}/task/{t}/stat").rsplit(")", 1)[-1].split()[11:13]) + " " + seen(f"/proc/{pid}/task/{t}/wchan") + ";"
+                             for pause in (0, 2) for _ in (time.sleep(pause),) for t in (os.listdir(f"/proc/{pid}/task") if os.path.isdir(f"/proc/{pid}/task") else ())))
+    say(sh("sh", "-c", "free -m; df -h /var/tmp; cat /proc/pressure/memory"))
+    # Twice, to see what still moves: whether it looks for memory, reads its programs again or uses the swap.
+    say(sh("sh", "-c", "for i in 1 2; do grep -E '^(pgscan_direct|pgsteal_direct|pgscan_kswapd|pgsteal_kswapd|pswpin|pswpout|workingset_refault_file|workingset_refault_anon|oom_kill) ' /proc/vmstat | tr '\\n' ' '; echo; sleep 5; done; grep -E '^(MemFree|MemAvailable|Mlocked|Active|Inactive|Cached)' /proc/meminfo"))
+    say("the guest has written:", shell(100, "ls -l /mnt/x/a", 10))
+
+
+def squeeze(group):
+    """What the guest waits for when its memory comes back from the swap does not count as pressure of its group: KVM leaves it to the kernel. So it
+    depended on luck. Here some programs in the same group read a file, with less memory for the group than what cannot be taken from it, and they
+    wait nearly all the time. systemd-oomd only sees a group that makes the kernel look for memory without finding it."""
+    path, said = "/var/tmp/read-again", "/var/tmp/read-again.log"
+    with open(said, "wb") as log:
+        readers = subprocess.Popen(["sh", "-c", 'echo $$ >"$1/cgroup.procs" && exec "$2" -c "$3" "$4"', "sh", group, sys.executable, READS, path], start_new_session=True, stdout=log, stderr=log)
+
+    def reading():
+        """Each of the four has read more than what a program reads to begin, and they are in the group."""
+        n = 0
+        for pid in open(f"{group}/cgroup.procs").read().split():
+            try:
+                if os.getsid(int(pid)) == readers.pid and int(re.search(r"^rchar: (\d+)", open(f"/proc/{pid}/io").read(), re.M)[1]) > 50 << 20:
+                    n += 1
+            except OSError:
+                pass
+        return n == 4 or readers.poll() is not None
+
+    def given_up(why):
+        how_it_is(group, readers, said)
+        with open(f"{os.path.dirname(group)}/memory.swap.max", "w") as f:
+            f.write("max")
+        try:
+            os.killpg(readers.pid, 9)
+        except ProcessLookupError:
+            pass
+        readers.wait()
+        raise RuntimeError(f"{why} in {group}")
+
+    # They read already when it begins, or they would wait before reading anything and nothing would be looked for.
+    if not wait(reading, 120) or readers.poll() is not None:
+        given_up("nobody reads")
+    now = stat(group)
+    # What cannot be taken from it once there is no swap for it. What it has of files does not count: that is what they will be short of.
+    fixed = now["anon"] + now["shmem"]
+    # The one of swap goes in the group above: Oxhive writes its own in the one of the machine every 5 s. With swap again, what was too much
+    # went there and nobody waited any more: 2 s of pressure in 400.
+    for path, value in ((f"{os.path.dirname(group)}/memory.swap.max", 0), (f"{group}/memory.high", fixed * 88 // 100)):
+        with open(path, "w") as f:
+            f.write(str(value))
+    say("the group has", fixed >> 20, "MiB that cannot be taken from it, and", now["file"] >> 20, "of files, and may have", int(open(f"{group}/memory.high").read()) >> 20)
+
+    def looked_for():
+        """Or it has been ended already."""
+        try:
+            return stat(group)["pgscan"] > now["pgscan"] + 1000
+        except OSError:
+            return True
+
+    if not wait(looked_for, 30):
+        given_up("the kernel looks for no memory")
+    return readers
+
+
+def let_go():
+    subprocess.run(["systemctl", "stop", "oxtrial-holds", "oxtrial-asks"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def exhaust(what, by="node", more=True):
+    """`by`: who has to end it. With `any` it is the kernel or systemd-oomd, whoever comes first, and the page has to say which."""
     pid, before, words, since = on(100), (service(), modules()), len(said()), f"@{int(time.time())}"
     # That it is there, and what a person has in front.
     watches, began = [Watch("/healthz"), Watch("/api/vms")], time.monotonic()
     for w in watches:
         w.start()
+    if by == "early":
+        hold()
+    elif more:
+        ask_for_more()
     say(sh("free", "-m"))
+    readers, worst, group = None, {}, f"{os.path.dirname(MANAGER)}/machine-100"
+    # The one that systemd-oomd ends stays quiet: a machine that works says that not everybody waits.
+    # Whoever takes its time needs a guest that lives until then: with 50 MiB left its own system runs out, starts again and gives everything back.
+    fill = FILL.replace("count=2350", "count=1000" if by == "early" else "count=2100" if by == "any" else "count=2350")
+    line = fill if by == "early" else f"{fill}; while :; do cat /mnt/x/a >/dev/null; done"
     try:
         s = socket.create_connection(("127.0.0.1", PORTS[100]), timeout=10)
-        s.sendall(f"{FILL}; while :; do cat /mnt/x/a >/dev/null; done\n".encode())
+        s.sendall(f"{line}\n".encode())
     except OSError as e:
         raise RuntimeError(f"cannot ask the guest to use its memory: {e}")
-    # Not asked to the page, which may take as long as the rest of the server to answer.
-    off = wait(lambda: not runs(pid), 400)
-    say(f"MEASURE {what}: {time.monotonic() - began:.0f} s until it is ended")
+
+    def filled():
+        now = int(open(f"{group}/memory.current").read())
+        time.sleep(3)
+        return now > 1000 << 20 and int(open(f"{group}/memory.current").read()) - now < 4 << 20
+
+    seconds = [0]
+
+    def sample():
+        """What the machine does meanwhile, and what its guest says of itself."""
+        if by != "any" or time.monotonic() - began < seconds[0]:
+            return
+        seconds[0] = time.monotonic() - began + 20
+        has, work = seen(f"/proc/{pid}/status"), seen(f"/proc/{pid}/stat").rsplit(")", 1)[-1].split()[11:13]
+        s.settimeout(0.2)
+        try:
+            told = s.recv(65536).decode(errors="replace").strip()
+        except OSError as e:
+            told = repr(e)
+        say("meanwhile:", *re.findall(r"^(?:VmRSS|VmSwap):.*", has, re.M), "| worked", "+".join(work), "|", " ".join(re.findall(r"^(?:MemAvailable|SwapFree):.*", seen("/proc/meminfo"), re.M)),
+            "| the guest:", told[-300:], "|", shell(100, "free -m; ls -l /mnt/x; dmesg | tail -n 4", 5))
+
+    def ended():
+        sample()
+        for g in (os.path.dirname(group), group) if readers else ():
+            try:
+                p = float(re.search(r"^full avg10=(\S+)", open(f"{g}/memory.pressure").read(), re.M)[1])
+            except (OSError, TypeError):
+                continue
+            worst[os.path.basename(g)] = max(worst.get(os.path.basename(g), 0), p)
+        return not runs(pid)
+
+    try:
+        if by == "early":
+            provoked(f"{what}: the machine has its memory", wait(filled, 120) and str(pid) in open(f"{group}/cgroup.procs").read().split())
+            readers = squeeze(group)
+        # Not asked to the page, which may take as long as the rest of the server to answer.
+        off = wait(ended, 120 if readers else 400)
+        if not off:
+            # Before anything is let go of: what is free after that is what the trial had.
+            how_it_is(group, readers, "/var/tmp/read-again.log")
+    finally:
+        if readers:
+            try:
+                os.killpg(readers.pid, 9)
+            except ProcessLookupError:
+                pass
+            readers.wait()
+            with open(f"{os.path.dirname(group)}/memory.swap.max", "w") as f:
+                f.write("max")
+            say(f"MEASURE {what}: the worst 10 s, in % of the time:", worst)
+    if by != "node":
+        say(sh("oomctl", "dump"))
+    if by != "early" and more:
+        say("the one that asks for more:", *journal(since, "-u", "oxtrial-asks"))
+    let_go()
+    say(f"MEASURE {what}: {time.monotonic() - began:.0f} s until {'it is ended' if off else 'the trial gave up: nobody ended it'}")
     s.close()
     back = wait(answers, 60)
     for w in watches:
@@ -215,7 +425,14 @@ def exhaust(what, by="node"):
     kernel = [l for l in everybody if f"Killed process {pid} " in l]
     say("the kernel:", *everybody)
     check(f"{what}: the kernel ended nothing else", len(everybody) == len(kernel), everybody)
-    if by == "node":
+    if by == "any":
+        early = oomd(since)
+        say("systemd-oomd:", *early)
+        provoked(f"{what}: the system ends the machine because the server has no memory left", off and (kernel or early), (off, everybody, early, sh("free", "-m")))
+        check(f"{what}: systemd-oomd chose nothing else", all("/machine-100 " in l for l in early), early)
+        by = "node" if kernel else "early"
+        say(f"MEASURE {what}: ended by", "the kernel" if kernel else "systemd-oomd")
+    elif by == "node":
         provoked(f"{what}: the kernel ends the machine because the server has no memory left", off and any(l.startswith("Out of memory") for l in kernel), (off, everybody, sh("free", "-m")))
     else:
         early = oomd(since)
@@ -228,6 +445,9 @@ def exhaust(what, by="node"):
     check(f"{what}: the page says why", end.get("by") == by, end)
     m = end.get("memory") or {}
     check(f"{what}: with the memory of the moment before", m and m["used"] > m["total"] * 0.7 and m["machines"][0]["id"] == 100 and {x["id"] for x in m["machines"]} == {100, 101}, m)
+    # It is written just after the page knows it, and with the server so short that is not at once.
+    wait(lambda: len(said()) > words, 20)
+    time.sleep(2)
     now = said()
     check(f"{what}: the activity says it once", len(now) == words + 1 and ("ran" if by == "node" else "running") + " out of memory" in now[0], now)
     check(f"{what}: Oxhive goes on, and it is the same process", (service(), modules()) == before, (before, service(), modules()))
@@ -266,6 +486,8 @@ def healthy():
 def ours_is_chosen():
     """The group of Oxhive itself is the worst one: what is seen, how long it takes to be back, and what the machines notice."""
     on(100), on(101)
+    # Lower than anybody would put it: this is of what is ended and what is said, not of when.
+    watched("4%", "2s")
     life = lambda id: (json.load(open(f"/var/lib/oxhive/vms/{id}/runtime.json"))["pid"], float((shell(id, "cat /proc/uptime") or "0").split()[0]))
     before, words, main = {id: life(id) for id in (100, 101)}, len(said()), service()
     since = f"@{int(time.time())}"
@@ -322,7 +544,7 @@ def compare():
             check(f"{what}: the program is kept, or not, as it was asked", (has["VmLck"] > 0) == with_it, has)
             log = [l for l in open("/var/lib/oxhive/logs/vm.log") if "in memory" in l]
             check(f"{what}: its log says so", log and ("The program stays in memory" if with_it else "cannot be kept in memory") in log[-1], log[-2:])
-            part(what, lambda: found.append((what, exhaust(what), has, kept())))
+            part(what, lambda: found.append((what, exhaust(what, more=False), has, kept())))
     for what, silence, before, after in found:
         say(f"MEASURE {what}: without an answer, /healthz {silence[0]} s and /api/vms {silence[1]} s;", "KiB before", before, "after", after)
 
@@ -377,9 +599,50 @@ def main():
 
     if sys.argv[1] == "--compare":
         return compare()
+    if sys.argv[1] == "--usual":
+        return part("as installed", as_installed)
+    if sys.argv[1] == "--oomd":
+        part("systemd-oomd is there", with_oomd)
+        return part("systemd-oomd", by_oomd)
+    if sys.argv[1] == "--short":
+        part("before it runs out", warned)
+        part("systemd-oomd is there", with_oomd)
+        part("systemd-oomd", lambda: by_oomd(1))
+        part("the group of Oxhive", ours_is_chosen, True)
+        return part("without groups", lambda: without_groups(group), True)
+    part("before it runs out", warned)
     part("the kernel", by_the_kernel)
+    part("as installed", as_installed)
+    part("systemd-oomd is there", with_oomd)
     part("systemd-oomd", by_oomd)
+    # On its own: it also counts if the one before did not get to its end.
+    part("the group of Oxhive", ours_is_chosen, True)
     part("without groups", lambda: without_groups(group), True)
+
+
+def warned():
+    """The alert comes while there is still some left, and it says who took it. Little by little, or there is nothing to warn of."""
+    low = lambda: next((a for a in get("/alerts")["data"]["alerts"] if a["key"] == "node_memory:memory"), None)
+    left = lambda: int(re.search(r"^MemAvailable: +(\d+)", open("/proc/meminfo").read(), re.M)[1]) >> 10
+    pid = on(100)
+    # What it takes at rest is known by then, and there is no alert yet.
+    time.sleep(90)
+    check("before: with memory left there is no alert", low() is None, (left(), low()))
+    shell(100, "mkdir -p /mnt/y && mount -t tmpfs -o size=2400m y /mnt/y")
+    for n in range(60):
+        if (there := left()) < 170:
+            break
+        shell(100, f"dd if=/dev/urandom of=/mnt/y/{n} bs=1M count={min(200, max(5, (there - 150) // 2))} 2>/dev/null", 120)
+        time.sleep(3)
+    provoked("before: there is almost no memory left, and the machine runs", left() < 190 and runs(pid), (left(), sh("free", "-m")))
+    a = wait(low, 120)
+    say("the alert:", json.dumps(a), "with", left(), "MiB left")
+    check("before: the alert comes while the machine still runs", a and runs(pid) and a["critical"], (a, runs(pid)))
+    check("before: it says which machine grew", a and "Machine hungry grew the most" in a["detail"], a)
+    could = get("/node")
+    check("before: and the node says what they could take together", could["memory_could"] > (2560 + 256) << 20 and could["memory_could"] > could["memory_room"], could)
+    do("POST", "/vms/100/power/stop")
+    check("before: with memory again it ends", wait(lambda: low() is None, 420), low())
 
 
 def by_the_kernel():
@@ -408,37 +671,61 @@ def install(line):
         raise RuntimeError(f"{line}: it ended with {r.returncode}")
 
 
-def by_oomd():
-    # Watching the slice where the machines are. With swap, which gives it time to act.
-    install("apt-get install -qy systemd-oomd && fallocate -l 1G /swap && chmod 600 /swap && mkswap -q /swap && swapon /swap")
-    for path, text in (("/etc/systemd/oomd.conf.d/trial.conf", "[OOM]\nDefaultMemoryPressureDurationSec=2s\n"),
-                       ("/etc/systemd/system/system.slice.d/trial.conf", "[Slice]\nManagedOOMMemoryPressure=kill\nManagedOOMMemoryPressureLimit=10%\n")):
+def with_oomd():
+    """With swap, as it is meant to be used."""
+    install("apt-get install -qy systemd-oomd && fallocate -l 2G /swap && chmod 600 /swap && mkswap -q /swap && swapon /swap")
+    watched("30%", "5s")
+
+
+def watched(limit, lasting):
+    """It watches the slice where the machines are, and ends something once it has been over the limit for so long."""
+    for path, text in (("/etc/systemd/oomd.conf.d/trial.conf", f"[OOM]\nDefaultMemoryPressureDurationSec={lasting}\n"),
+                       ("/etc/systemd/system/system.slice.d/trial.conf", f"[Slice]\nManagedOOMMemoryPressure=kill\nManagedOOMMemoryPressureLimit={limit}\n")):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as f:
             f.write(text)
     subprocess.run("systemctl daemon-reload && systemctl restart systemd-oomd && sleep 3 && oomctl dump", shell=True, check=True)
-    say("control groups:", sh("grep", "cgroup2", "/proc/mounts"), "system.slice protects", open("/sys/fs/cgroup/system.slice/memory.low").read().strip())
-    for turn in range(1, 5):
-        if turn == 4:
-            # Asked for only from the service downwards: system.slice, above it, belongs to the whole system and has none.
-            for g in (os.path.dirname(MANAGER), MANAGER):
-                with open(f"{g}/memory.low", "w") as f:
-                    f.write("300M")
-        scanned, low = stat(MANAGER)["pgscan"], open(f"{MANAGER}/memory.events").read().split()[1]
-        exhaust(f"systemd-oomd {turn}", "early")
-        say("looked for memory in the group of Oxhive:", stat(MANAGER)["pgscan"] - scanned, "pages", "with memory.low" if turn == 4 else "", "events of low:", low, "->", open(f"{MANAGER}/memory.events").read().split()[1])
-        say(sh("oomctl", "dump"))
-    for g in (os.path.dirname(MANAGER), MANAGER):
-        with open(f"{g}/memory.low", "w") as f:
-            f.write("0")
-    alerted("systemd-oomd", "4 times")
-    part("the group of Oxhive", ours_is_chosen, True)
+    if sh("systemctl", "is-active", "systemd-oomd") != "active":
+        raise RuntimeError("systemd-oomd does not run")
+
+
+def by_oomd(turns=3):
+    """The true systemd-oomd: it sees the pressure, chooses, ends the machine and writes it down. The pressure and the limit are ours: 20 % for 2 s,
+    lower than anybody would put it, because this is of what it chooses and of what Oxhive says then, and not of when.
+
+    Nor lower than that. Fifteen seconds after ending something it looks again, and the average that it reads has fallen to less than a quarter by
+    then: with less it could still be over the limit, and systemd-oomd would end something else that has nothing to do with it."""
+    watched("20%", "2s")
+    for turn in range(1, turns + 1):
+        what, since = f"systemd-oomd {turn}", f"@{int(time.time())}"
+        exhaust(what, "early")
+        alerted(what, f"{turn} times" if turn > 1 else "had it")
+        # When it would have looked again.
+        time.sleep(40)
+        chosen = oomd(since)
+        check(f"{what}: 40 s later it has ended nothing else", len(chosen) == 1 and "/machine-100 " in chosen[0], chosen)
+        check(f"{what}: Oxhive and the other machine go on 40 s later", healthy() and shell(101, "echo still") == "still", (modules(), machine(101)["status"]))
+
+
+def as_installed():
+    """systemd-oomd as the package of the system leaves it, with little swap, and a server that runs out. Nobody chose here who ends the machine: it is
+    whoever comes first, and what is asked is that it is the machine, that nothing else is touched and that the page says who it was."""
+    say("before installing it:", sh("sh", "-c", "dpkg-query -W -f '${Status}\\n' systemd-oomd 2>&1; systemctl is-enabled systemd-oomd 2>&1"))
+    install("swapoff -a; apt-get install -qy systemd-oomd && fallocate -l 512M /swap-small && chmod 600 /swap-small && mkswap -q /swap-small && swapon /swap-small")
+    say(sh("sh", "-c", "systemctl is-enabled systemd-oomd; systemctl is-active systemd-oomd; grep -rv '^#' /etc/systemd/oomd.conf /usr/lib/systemd/oomd.conf.d /usr/lib/systemd/system/*.d/*oomd*; "
+           "for s in -.slice system.slice oxhive.service; do systemctl show -p Id -p ManagedOOMSwap -p ManagedOOMMemoryPressure -p ManagedOOMMemoryPressureLimit -- $s; done; oomctl dump"))
+    exhaust("as installed", "any")
+    alerted("as installed", "had it")
+    do("POST", "/alerts/vm_memory:100/accept")
+    check("as installed: somebody has seen it, and it ends", wait(lambda: alerts() == [], 60), alerts())
+    subprocess.run("swapoff -a; systemctl stop systemd-oomd.socket systemd-oomd.service", shell=True)
 
 
 def without_groups(group):
     if machine()["status"] != "stopped":
         do("POST", "/vms/100/power/stop")
     subprocess.run("rm -f /etc/systemd/system/system.slice.d/trial.conf; systemctl daemon-reload; systemctl disable --now systemd-oomd.socket systemd-oomd.service; swapoff -a", shell=True)
+    provoked("there is no swap", len(open("/proc/swaps").readlines()) == 1, sh("cat", "/proc/swaps"))
     for a in alerts() or []:
         do("POST", f"/alerts/{a['key']}/accept")
 
@@ -458,7 +745,7 @@ def without_groups(group):
 
 
 print("=== exhaust", flush=True)
-if sys.argv[1:] not in (["--throwaway"], ["--measure"], ["--compare"]) or os.geteuid() != 0:
+if sys.argv[1:] not in (["--throwaway"], ["--measure"], ["--compare"], ["--short"], ["--oomd"], ["--usual"]) or os.geteuid() != 0:
     sys.exit(__doc__)
 try:
     main()
