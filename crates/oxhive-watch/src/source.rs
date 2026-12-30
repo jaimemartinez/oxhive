@@ -42,9 +42,15 @@ pub struct Store {
     pub name: String,
     pub total: u64,
     pub free: u64,
+    /// How many more files fit, and in all. Null where only the space limits them. An older server does not tell it.
+    #[serde(default)]
+    pub files_left: Option<(u64, u64)>,
     /// Why it cannot be used, and then its space is not known.
     #[serde(default)]
     pub problem: Option<String>,
+    /// How its disks are, if it is kept in several nodes: `complete`, `rebuilding`, `at_risk`, `stopped` or `unknown`.
+    #[serde(default)]
+    pub copies: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -65,6 +71,54 @@ pub struct Vm {
     /// What ended it, if it was the system or something outside.
     #[serde(default)]
     pub ended: Option<String>,
+    /// How many times it stopped by itself on this node in the last hour, if it is protected.
+    #[serde(default)]
+    pub crashes: u32,
+    /// It was started with a configuration that is not the one that the cluster knew.
+    #[serde(default)]
+    pub copy_changed: bool,
+    /// Why it was started without the access that it had on another node, while nobody gives it here.
+    #[serde(default)]
+    pub no_access: Option<String>,
+    /// The cluster has not said yet who has access to it, nor its groups.
+    #[serde(default)]
+    pub access_unread: bool,
+    /// The groups of the firewall where it was before, and is not now.
+    #[serde(default)]
+    pub left_groups: Option<LeftGroups>,
+    #[serde(default)]
+    pub connections: Option<Connections>,
+    /// As the guest says, which may say anything. `null` if it does not say it now. An older server does not tell it.
+    #[serde(default)]
+    pub file_systems: Option<Vec<FileSystem>>,
+}
+
+/// One inside a machine.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct FileSystem {
+    pub path: String,
+    pub used: u64,
+    pub total: u64,
+}
+
+/// How the open connections of a machine or container go. Missing where nobody counts them.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct Connections {
+    /// The most that each of its cards may have open at once.
+    pub limit: u32,
+    /// Seconds since the last one that could not begin because of it.
+    #[serde(default)]
+    pub ago: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct LeftGroups {
+    /// The node that it came from.
+    pub from: String,
+    pub groups: Vec<String>,
+    /// It came from no node: it was restored, and this is why it is not in them.
+    #[serde(default)]
+    pub why: Option<String>,
 }
 
 /// The last time that the system ended a machine for memory. It stays for a day, also if the machine runs again.
@@ -76,6 +130,41 @@ pub struct MemoryEnd {
     /// Its own process took too much: it was not for lack of memory in the node.
     pub own: bool,
     pub why: String,
+}
+
+/// How a container ended the last time.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Ended {
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+    pub out_of_memory: bool,
+    pub asked: bool,
+    /// Why it did not even start.
+    pub problem: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Container {
+    pub id: u32,
+    pub name: String,
+    /// `running`, `paused` or `stopped`.
+    pub state: String,
+    /// Something is being done with it.
+    pub busy: bool,
+    pub ended: Option<Ended>,
+    /// It is started again if it ends by itself.
+    pub restart: bool,
+    /// How many times in a row, without lasting ten minutes.
+    pub tries: u32,
+    /// Why its automatic start failed, if that was the last thing done with it.
+    pub start_failed: Option<String>,
+    /// Used and size of its disk, if it is known now.
+    pub disk: Option<(u64, u64)>,
+    /// The same of each volume that it has.
+    pub volumes: BTreeMap<String, Option<(u64, u64)>>,
+    pub connections: Option<Connections>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -105,6 +194,9 @@ pub struct Notice {
     pub subject: String,
     pub title: String,
     pub detail: String,
+    /// It cannot wait, although others of its rule can.
+    #[serde(default)]
+    pub critical: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
@@ -122,6 +214,9 @@ pub struct Audit {
     /// The first 48 bits of the hash of the last record.
     pub check: u64,
     pub failing: bool,
+    /// Since when it does not reach the computer it is sent to, once it is long. An older server does not tell it.
+    #[serde(default)]
+    pub away: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -136,6 +231,9 @@ pub struct Drive {
     pub mounts: Vec<String>,
     /// Storage locations; `null` is the data folder.
     pub locations: Vec<Option<String>>,
+    /// The containers are kept there. An older server does not tell it.
+    #[serde(default)]
+    pub containers: bool,
 }
 
 /// What `oxhive-vm` tells: see `src/watch.rs` there.
@@ -146,6 +244,12 @@ pub struct Feed {
     pub vms: Vec<Vm>,
     #[serde(default)]
     pub memory_ends: Vec<MemoryEnd>,
+    /// `null` if they are not known now. An older server does not tell it.
+    #[serde(default)]
+    pub boxes: Option<Vec<Container>>,
+    /// Why they are not known.
+    #[serde(default)]
+    pub boxes_error: Option<String>,
     pub backups: Option<Backups>,
     pub backups_error: Option<String>,
     pub tasks: Vec<Task>,
@@ -154,6 +258,33 @@ pub struct Feed {
     /// `null` if nobody could read them.
     #[serde(default)]
     pub drives: Option<Vec<Drive>>,
+    /// Rules that did not do something at their hour, in words. An older server does not tell it.
+    #[serde(default)]
+    pub actions: Option<Vec<Notice>>,
+    /// Machines that run a QEMU with a known fault, in words and one for each fault. An older server does not tell it.
+    #[serde(default)]
+    pub qemu: Option<Vec<Notice>>,
+    /// Protected machines with disks where no other node sees their locks, one for each location. An older server does not tell it.
+    #[serde(default)]
+    pub locks: Option<Vec<Notice>>,
+    /// How much of what the cluster keeps for who has access to each machine is taken, from 0 to 1.
+    #[serde(default)]
+    pub shelf_full: Option<f64>,
+    /// Machines that high availability brought and somebody has not got here. An older server does not tell it.
+    #[serde(default)]
+    pub access: Option<Vec<Notice>>,
+    /// What there is to say of the battery of the node. An older server does not tell it.
+    #[serde(default)]
+    pub ups: Option<Vec<Notice>>,
+    /// The mirror of the drives of the system. Null if this node has none.
+    #[serde(default)]
+    pub mirror: Option<Vec<Notice>>,
+    /// What there is to say of the certificate that browsers are shown. Null if this node does not serve HTTPS. An older server does not tell it.
+    #[serde(default)]
+    pub certificate: Option<Vec<Notice>>,
+    /// Whether something keeps the clock of the node in time. Null if it is not known. An older server does not tell it.
+    #[serde(default)]
+    pub clock: Option<Vec<Notice>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -163,6 +294,11 @@ pub struct Module {
     pub healthy: Option<bool>,
     pub restarts: u64,
     pub failures: u32,
+    /// It does not answer, but it is seen to work.
+    #[serde(default)]
+    pub silent_since: Option<u64>,
+    #[serde(default)]
+    pub waits_for_drive: bool,
     pub last_exit: Option<String>,
 }
 
@@ -185,12 +321,19 @@ pub struct Consensus {
     pub saves: Option<bool>,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct Cluster {
     pub id: u64,
     pub quorum: bool,
     #[serde(default)]
     pub consensus: Consensus,
+    /// With the nodes that answer now, and with all of them. An older module only told the second, as the first.
+    #[serde(default)]
+    pub failures_tolerated: usize,
+    #[serde(default)]
+    pub failures_tolerated_with_all: Option<usize>,
+    #[serde(default)]
+    pub missing: Vec<String>,
     pub nodes: Vec<Peer>,
 }
 

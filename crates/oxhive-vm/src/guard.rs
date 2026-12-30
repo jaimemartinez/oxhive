@@ -86,7 +86,7 @@ mod client {
             let exe = std::env::current_exe().ok().filter(|p| !p.ends_with("oxhive-vm"))?;
             exe.ancestors().skip(1).map(|d| d.join("oxhive-vm")).find(|p| p.is_file())
         };
-        match if cfg!(debug_assertions) { tested() } else { None } {
+        match if cfg!(any(test, debug_assertions)) { tested() } else { None } {
             Some(p) => Ok(p),
             // These tests do not know how to be a guard.
             None if cfg!(test) => bail!("oxhive-vm is not built: cargo build -p oxhive-vm"),
