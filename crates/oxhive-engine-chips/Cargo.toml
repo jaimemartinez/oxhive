@@ -1,0 +1,16 @@
+[package]
+name = "oxhive-engine-chips"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The slow chips of the machines of the engine: each one is a folder of src"
+publish.workspace = true
+
+[features]
+trials = ["oxhive-engine-base/trials"]
+
+[dependencies]
+oxhive-engine-base = { path = "../oxhive-engine-base" }
+
+[dev-dependencies]
+oxhive-engine-base = { path = "../oxhive-engine-base", features = ["trials"] }

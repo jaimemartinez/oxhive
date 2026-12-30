@@ -1,0 +1,212 @@
+rule	part	test	what it does not show, or more about it
+1	all devices	whoever_goes_around_is_found	In the laws: registers are put over the memory and moved while the device works. The addresses are those that the orders happen to write; each part points its own ones there on purpose too
+1	VirtIO, all	no_register_is_written_by_a_device	Rings, tables apart and buffers in its own registers, in those of another, on the edge of the memory and at the last address. Not with the whole machine
+2	all devices	whoever_goes_around_is_found	The same, begun by a timer, a line, a message and an answer
+2	VirtIO, all	registers_come_over_the_memory_while_it_works	By an answer, a message and a timer, with registers put over the rings and the buffers
+3	base	what_is_asked_is_answered_once	Taken out, put back to an earlier state and reset, with a request under way. That a late answer changes no memory of the guest is of each drive: see their rows
+3	VirtIO, disk	nothing_comes_back_to_a_device_that_is_not_there	Each kind of request; taken out, reset by the machine, by its bus and by its guest, and moved
+3	the outside of a disk	what_is_forgotten_touches_nothing_and_goes_before	Reading and writing that are forgotten while the drive does not answer. By the kernel, in the_short_way
+3	VirtIO, the others	missing	The laws reset and move them with requests under way; one by one it is not written
+3	the bells of the kernel	bells_that_go_leave_nothing_behind	The area moves without rest while they come and go, 500 times. That both come at the worst moment is left to chance
+3	kvm	a_processor_comes_and_goes	A processor is taken out while the other one runs, 20 times. That it was asked for something at that moment is not made on purpose
+3	flash	what_was_on_its_way_is_asked_again	Each kind of reset, and another state, with a write that has no answer
+4	base	devices_come_and_go_while_others_are_used	Not run under a checker of threads yet
+4	base, under a checker of threads	missing	-
+4	kvm	the_memory_changes_while_it_runs	Also under the checker of threads, with all the others of guests.rs: nothing found. It does not see what the kernel and the guest do
+4	flash, with its thread	a_variable_is_old_or_new_after_a_power_cut	Also under the checker of threads: nothing found
+5	VirtIO, all	nothing_comes_back_to_a_device_that_is_not_there	The queues, by an answer that comes after it was taken out, reset or moved
+6	VirtIO, network	missing	Its lengths are tried by lengths_and_numbers_that_are_not_right, but not joined packets one by one
+6	tables of the firmware	what_cannot_be_a_table_is_refused	They come from who starts the machine, not from the guest: a file with a length that is not its own
+7	base, memory	it_never_goes_out	-
+7	base, areas	accesses_of_any_width_and_across_edges	-
+7	base, the last address	the_last_address_of_all	-
+7	serial	it_keeps_the_laws	By the orders of the laws, not by a list of lengths
+8	base	what_is_not_a_state_is_refused	-
+8	serial	it_keeps_the_laws	By the orders of the laws
+13	all devices	a_row_without_an_end_is_found	In the laws: the same is written without rest and nobody answers
+13	serial	when_nobody_takes_them_they_wait	-
+22	base	what_is_not_a_state_is_refused	-
+22	serial	what_makes_no_sense_is_refused	-
+25	base	memory_that_is_closed_to_the_devices	What a device locks is closed to all that works by itself. The windows of each chipset are of its part
+1	network cards	registers_are_no_memory	Rings, buffers, messages and what is shared, each pointed at registers of others and at its own. ne2k_isa has no work of its own with the memory
+2	network cards	registers_are_no_memory	The same: what comes by the cable, and what a card does later by its clock
+3	network cards	answers_that_come_too_late	After five kinds of reset and move, and with the card taken out: neither its registers nor the memory change
+6	network cards	headers_that_lie	In what comes and in what goes
+7	network cards	numbers_that_cannot_be	By chance, in the memory and in the registers
+8	network cards	numbers_that_cannot_be	By chance
+9	network cards	each_thing_is_read_once	The descriptors of pcnet and vmxnet3, whose owner is looked at before the copy that is used: that is seen only by reading the code. ne2k_isa is not tried. memory_that_changes_by_itself shows that nothing breaks when another one changes the memory without rest
+13	network cards	nothing_grows	-
+22	network cards	it_keeps_the_laws	By the states of the laws
+1	PCI and boards	no_device_reaches_a_register	A list of addresses, its own registers, those of a bridge, of the chips and of the processors among them, by a timer, by an answer and by the message of an interrupt
+2	PCI and boards	no_device_reaches_a_register	The same test
+3	PCI and boards	an_answer_to_what_was_forgotten_does_nothing	Twelve kinds of request and six ways: taken out, function reset, reset from the port above, slot without power, machine reset, moved. The card is one of the test: that each device forgets is in its own rows
+7	PCI and boards	it_keeps_the_laws	By the orders of the laws, that write any bytes in the configuration and in the tables
+8	PCI and boards	it_keeps_the_laws	By the orders of the laws
+22	PCI and boards	what_cannot_be_is_refused	A state of other sizes or of another device. Any bytes are in the laws
+25	PCI and boards	what_is_locked_stays_locked	Each page of the memory of SMM of both machines, against the windows of the chipset, a BAR, the windows of a bridge and a device by itself
+1	AHCI	it_does_not_reach_registers	-
+2	AHCI	what_nobody_wants_any_more	The answer of a drive. It has no timer
+3	AHCI	what_nobody_wants_any_more	In the controller. That whoever serves the drive leaves the memory before it says that it forgot is of `oxhive-engine-disk`
+7	AHCI and the bus master of IDE	any_room_for_an_answer	-
+8	AHCI and the bus master of IDE	any_room_for_an_answer	And the laws, with a guest that knows the commands
+9	AHCI	what_the_guest_wrote_is_read_once	The change is made between two steps, and not by another processor in the middle of one
+9	IDE	the_table_is_read_once	The same
+12	AHCI and the bus master of IDE	any_room_for_an_answer	-
+13	AHCI	no_row_without_an_end	-
+13	IDE	it_keeps_the_laws_with_a_guest_that_knows_it	One command for each cable
+22	AHCI and IDE	it_keeps_the_laws_with_a_guest_that_knows_it	By the states that the laws change
+1	IDE	it_does_not_reach_registers	-
+2	IDE	what_nobody_wants_any_more	-
+3	IDE	what_nobody_wants_any_more	-
+3	kvm	a_processor_comes_and_goes	A processor is taken out while the other one runs, 20 times. That it was asked for something at that moment is not made on purpose
+3	flash	what_was_on_its_way_is_asked_again	Each kind of reset, and another state, with a write that has no answer
+4	kvm	the_memory_changes_while_it_runs	Also under the checker of threads, with all the others of guests.rs: nothing found. It does not see what the kernel and the guest do
+4	flash, with its thread	a_variable_is_old_or_new_after_a_power_cut	Also under the checker of threads: nothing found
+7	VirtIO, all	lengths_and_numbers_that_are_not_right	-
+7	kvm	no_length_of_the_kernel_is_believed	What the guest writes gets to the devices whole, by the base
+7	flash	it_keeps_the_laws	By the orders of the laws
+7	fw_cfg	it_keeps_the_laws	By the orders of the laws
+7	linux	a_header_that_lies_ends_nothing	-
+7	orders	an_empty_machine_with_qtest_and_qmp	Of the order that writes the memory in a file, with addresses and lengths up to the last one. The numbers of the other orders are looked at by the next row
+7	orders, every number	keys_go_down_and_values_are_what_they_should	Each size of number has its limits in the tables of the orders, and what is outside is refused before an order sees it
+7	tables of the firmware	many_processors_change_of_form	Numbers that do not fit in the older form. Texts and sizes of SMBIOS: what_does_not_fit_goes_in_the_new_one_with_all_its_texts
+7	SMBIOS	what_is_asked_wrong_is_said	The numbers of the command line; the guest gives none
+8	base	what_is_not_a_state_is_refused	-
+8	serial	it_keeps_the_laws	By the orders of the laws
+8	VirtIO, all	lengths_and_numbers_that_are_not_right	Queues and lines that there are not
+8	kvm	a_state_that_is_not_its_own_is_refused	-
+8	flash	what_does_not_fit_in_a_piece_is_an_error	-
+8	fw_cfg	it_keeps_the_laws	By the orders of the laws
+8	orders	each_kind_of_bad_order	-
+8	character devices, Telnet	telnet_is_taken_out_of_what_comes	Orders of Telnet cut at any byte are only read, not tried one by one
+8	models of processor	whatever_is_asked_answers	Any leaf and subleaf that a guest asks for
+8	tables of the firmware	missing	A guest writes the registers that the DSDT names; whoever has them looks at them
+9	VirtIO, all	what_changes_while_it_is_read_is_believed_once	Another thread changes the rings, the tables and the buffers. What it finds depends on the moment
+10	VirtIO, all	no_register_is_written_by_a_device	The rings
+10	VirtIO, all	registers_come_over_the_memory_while_it_works	The rings are covered while it works
+10	VirtIO, disk	a_notice_counts_only_while_it_works	After stopping, before starting and between both
+10	the bells of the kernel	a_device_is_told_of_its_bells	Held, moved and taken out while a guest rings without rest
+10	kvm	a_bell_rings_without_coming_out	The bell alone: before it is there, and after it is taken away. The rings are of the queues
+11	kvm	no_length_of_the_kernel_is_believed	The bytes of a port. Those of memory and of a failure inside are cut in the same place, without a test of their own
+12	VirtIO, all	lengths_and_numbers_that_are_not_right	Room of 0 bytes, of 1 and near of each length that means something
+13	all devices	a_row_without_an_end_is_found	In the laws: the same is written without rest and nobody answers
+13	serial	when_nobody_takes_them_they_wait	-
+13	VirtIO, disk	what_waits_has_an_end	-
+13	kvm	smis_without_rest_take_no_memory	-
+13	flash	what_waits_has_an_end	-
+13	fw_cfg	a_row_without_an_end_is_found	By the laws
+13	character devices	what_waits_for_whoever_does_not_read_has_an_end	-
+15	VirtIO, screen	missing	There is no such device yet
+16	VirtIO, screen	missing	There is no such device yet
+20	orders, what is sent	whoever_does_not_read_stops_nobody_and_fills_nothing	-
+20	orders, what comes	long_orders_wait_alone	One of up to 64 MiB of text may wait beside the one that is carried out
+20	orders, before the capabilities	nothing_long_before_the_capabilities	-
+20	character devices	what_waits_for_whoever_does_not_read_has_an_end	TLS and websocket are not there yet
+21	character devices	writing_nothing_is_no_fault	-
+22	base	what_is_not_a_state_is_refused	-
+22	serial	what_makes_no_sense_is_refused	-
+22	VirtIO, all	it_keeps_the_laws	By the laws
+22	kvm	a_state_that_is_not_its_own_is_refused	2000 states with one bit changed: refused or taken, without a panic. The machine is not run with them
+22	flash	it_keeps_the_laws	By the laws
+22	fw_cfg	what_makes_no_sense_is_refused	-
+13	the moment of a disk	copies_that_are_late_have_an_end	In oxhive-blocks, with a target that does not answer
+24	orders, drives	a_device_goes_to_what_keeps_a_moment_and_back	The rest is in oxhive-blocks: nothing_is_guessed_for_a_machine
+7	orders, bitmaps	what_was_written_since_a_moment	Lengths and places come from the disks, which look at them before
+22	orders and character devices	missing	They have no state that moves yet
+6	tables of the firmware	what_cannot_be_a_table_is_refused	They come from who starts the machine, not from the guest: a file with a length that is not its own
+7	tables of the firmware	many_processors_change_of_form	Numbers that do not fit in the older form. Texts and sizes of SMBIOS: what_does_not_fit_goes_in_the_new_one_with_all_its_texts
+7	SMBIOS	what_is_asked_wrong_is_said	The numbers of the command line; the guest gives none
+7	debugger	what_has_no_end_or_is_not_there	Addresses and lengths up to the last one, for reading, writing and breakpoints. Any bytes: any_bytes_with_a_strict_machine and the fuzzer, with "gdb"
+8	models of processor	whatever_is_asked_answers	Any leaf and subleaf that a guest asks for
+8	tables of the firmware	missing	A guest writes the registers that the DSDT names; whoever has them looks at them
+13	PCI and boards	it_keeps_the_laws	The laws run the trial of rows without an end for each one. They ask nobody and keep no rows: the places of a bridge and the messages of a table are of a fixed number
+22	PCI and boards	what_cannot_be_is_refused	A state of other sizes or of another device. Any bytes are in the laws
+25	PCI and boards	what_is_locked_stays_locked	Each page of the memory of SMM of both machines, against the windows of the chipset, a BAR, the windows of a bridge and a device by itself
+25	base	memory_that_is_closed_to_the_devices	What a device locks is closed to all that works by itself. The windows of each chipset are of its part
+25	kvm	an_smi_has_memory_of_its_own	The local APIC of the kernel put over the memory of SMM
+25	q35, all its windows	missing	The trial is written (no_window_goes_over_the_memory_of_smm) and has not run to its end yet
+25	flash	only_who_is_in_smm_gives_orders	-
+26	VirtIO, keys	missing	There is no such device yet
+27	kvm	a_guest_that_knows_of_hyper_v	What a guest leaves when it ends is told as five numbers, never as text
+13	program, what a guest lets go	what_a_guest_lets_go_without_rest_takes_no_memory	Each place is noted once until it is looked at
+13	program: what the guest says to the engine	a_guest_that_says_things_without_rest_fills_nothing	
+7	errors kept of the guest	what_is_wrong_is_not_written	Lengths and places up to the largest number
+8	errors kept of the guest	a_store_that_is_not_one_is_refused	The map of the store, with anything in it
+8	nodes of the memory (-numa)	what_is_wrong	Nodes and processors that are not there
+3	tpm	an_answer_that_comes_late_does_nothing	In CRB and in TIS: reset with an order under way
+7	tpm	lengths_that_make_no_sense	The length that the guest writes in its order, in CRB and in TIS
+8	tpm	it_keeps_the_laws	By the orders of the laws, any register with any size
+8	tpm, what swtpm answers	whatever_it_answers	Answers cut and changed at random
+9	tpm	an_order_goes_and_its_answer_comes	The buffer is of the device, not memory of the guest: the order is copied once, and what is written later is not in it
+12	tpm, what swtpm answers	answers_that_make_no_sense	Longer than there is room for, shorter than a header, and none
+13	tpm	what_is_forgotten_does_not_wait_in_the_row	-
+22	tpm	it_keeps_the_laws	Of the registers. The state of the TPM itself is of swtpm, that looks at it
+26	tpm	missing	What it holds is in memory that is wiped by itself when the last one lets it go. That it is wiped is of the type, without a test here
+1	chips, floppy and 8237	rule_1_and_2_the_dma_reaches_no_register	A sector to and from the registers of the chips and of a witness, and on the edge of the memory
+2	chips, floppy and 8237	rule_1_and_2_the_dma_reaches_no_register	The same: the count comes as a message and the sector as an answer
+1	chips, HPET and APIC	rule_1_and_2_the_message_of_a_timer_reaches_no_register	The address of a message
+2	chips, HPET and APIC	rule_1_and_2_the_message_of_a_timer_reaches_no_register	The same, by a timer
+3	chips, floppy	rule_3_what_was_under_way_comes_back_to_nobody	Reading and writing a sector: reset by its two registers and with the machine, taken out, and with another state. Not in a whole move, nor while it formats
+25	chips, APIC	rule_25_the_local_apic_covers_nothing	
+7	chips	rule_7_and_8_each_place_with_each_extreme	Each register of each chip
+8	chips	rule_7_and_8_each_place_with_each_extreme	Each register of each chip
+7	chips, floppy	rule_7_and_8_each_command_of_the_floppy	Each command with each extreme in its bytes
+8	chips, floppy	rule_7_and_8_each_command_of_the_floppy	Each command with each extreme in its bytes
+13	chips	rule_13_what_waits_has_an_end	With an outside that never answers
+22	chips	rule_22_a_state_that_was_changed	Each byte of a state changed alone, and not two at once
+1	USB, xHCI	rule_1_and_2_no_register_is_reached	A buffer, a ring, contexts, events and commands in the registers of a witness and in its own
+2	USB, xHCI	rule_1_and_2_no_register_is_reached	Only the buffer, by a line that comes later
+3	USB, xHCI	nothing_is_written_after_the_controller_halted_or_began_again	The controller stops or begins again while the device has the memory
+3	USB, xHCI	a_device_that_leaves_ends_what_it_had	The device is taken out
+3	USB, xHCI	a_reset_of_the_port_forgets_what_the_device_had	The port is reset
+3	USB, UHCI and OHCI	nothing_goes_to_memory_that_the_guest_took_back	The list is stopped or changed
+3	USB, EHCI	the_bell_sounds_when_the_device_has_let_go	The guest is told only when nobody has its memory
+14	USB, xHCI	an_end_that_goes_the_other_way_than_its_number_is_refused	The way of an end. Its kind is of the test of OHCI
+14	USB, OHCI	an_end_that_is_of_the_other_kind	One that goes by the clock against one that does not. It is looked at in one place for all the controllers
+13	base	the_wires_of_who_went_away_do_not_stay	The lines of a device that stays, while others come and go
+8	debugger	what_has_no_end_or_is_not_there	Processors, processes and registers that are not there. Of one that goes away: a_processor_that_goes_leaves_its_place_empty
+13	debugger	whoever_asks_without_hearing_is_made_to_wait	Who debugs, and not the guest: what waits to be sent has an end, and nothing more is taken until it has gone
+7	a machine that moves	whatever_comes	Every length and place against what the machine has; also with a fuzzer (fuzz.sh moving).
+13	a machine that moves	what_is_cut_or_changed_on_its_way_is_refused	Only what comes is kept, and each state once and not much bigger than here.
+22	a machine that moves	nothing_is_written_out_of_its_memory	With good sums, from somebody who wants to do harm.
+7	disk images	each_number_of_an_image_at_its_edges	Those of src/crypto, by who writes them
+7	disk images	nothing_that_an_image_says_is_believed	Those of src/crypto, by who writes them
+7	disk images	what_the_fuzz_found	Those of src/crypto, by who writes them
+7	disks over the net	requests_at_the_edges	
+7	disks over the net	what_is_refused_and_with_which_error	
+7	disks over the net	who_does_not_read_is_cut_when_others_need_the_memory	
+8	disk images	each_number_of_an_image_at_its_edges	Those of src/crypto, by who writes them
+8	disk images	nothing_that_an_image_says_is_believed	Those of src/crypto, by who writes them
+8	disk images	what_the_fuzz_found	Those of src/crypto, by who writes them
+8	disks over the net	requests_at_the_edges	
+8	disks over the net	what_is_refused_and_with_which_error	
+8	disks over the net	who_does_not_read_is_cut_when_others_need_the_memory	
+13	disk images	tables_on_top_of_each_other_are_not_all_read	A drive that does not answer while a guest goes on asking
+13	disk images	bitmaps_on_top_of_each_other_are_not_all_read	A drive that does not answer while a guest goes on asking
+13	disk images	a_file_that_says_that_it_is_huge_is_no_work	A drive that does not answer while a guest goes on asking
+13	disk images	one_table_in_every_place_is_not_gone_through	A drive that does not answer while a guest goes on asking
+13	disk images	a_snapshot_with_one_table_in_every_place_is_not_gone_through	A drive that does not answer while a guest goes on asking
+13	disk images	one_full_block_in_every_place_is_not_gone_through	A drive that does not answer while a guest goes on asking
+13	disk images	bitmaps_in_the_holes_of_a_file_take_no_memory	A drive that does not answer while a guest goes on asking
+13	disks over the net	requests_at_the_edges	
+13	disks over the net	what_is_refused_and_with_which_error	
+13	disks over the net	who_does_not_read_is_cut_when_others_need_the_memory	
+17	disks over the net	an_option_is_never_longer_than_itself	
+17	disks over the net	any_negotiation	
+18	disks over the net	what_was_agreed_is_of_that_disk_and_no_other	A client that agrees on one disk, fails to enter another and enters the first keeps what it agreed: the protocol has it so
+18	disks over the net	a_context_of_another_name_is_not_taken	A client that agrees on one disk, fails to enter another and enters the first keeps what it agreed: the protocol has it so
+19	disks over the net	an_answer_that_is_not_whole_is_an_error	
+19	disks over the net	any_server	
+20	disks over the net	who_has_not_entered_and_does_not_read_is_not_listened_to_for_ever	The first one also inside of TLS
+20	disks over the net	what_tls_answers_by_itself_has_an_end	The first one also inside of TLS
+20	disks over the net	an_answer_in_crumbs_does_not_fill_the_memory	The first one also inside of TLS
+20	disks over the net	a_list_that_does_not_end_is_left	The first one also inside of TLS
+21	disks over the net	nothing_to_send_is_not_a_failure	
+22	disks over the net	missing	Nothing of a connection is moved
+22	disk images	another_file_or_another_size_is_not_taken	The state of the jobs and of bitmaps that are only in memory, when they are moved
+22	disk images	what_another_has_is_not_taken_nor_touched	The state of the jobs and of bitmaps that are only in memory, when they are moved
+23	disk images	as_a_plain_disk	The other formats
+23	disk images	refcounts_of_every_width	The other formats
+24	disk images	a_raw_disk_is_raw_whatever_it_begins_with	The tools guess, as those of QEMU do. Who opens the disks of a machine has to ask for Access::said: then a format that is not said is refused in what can be written and in what is behind, and what is only read is raw or is refused
+24	disk images	nothing_is_guessed_for_a_machine	The tools guess, as those of QEMU do. Who opens the disks of a machine has to ask for Access::said: then a format that is not said is refused in what can be written and in what is behind, and what is only read is raw or is refused
+26	disk images	a_key_is_there_for_whoever_uses_it	
