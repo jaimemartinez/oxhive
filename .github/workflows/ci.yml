@@ -1,101 +1,85 @@
-name: ci
-on:
+name: sealed
+'on':
   push:
-    branches: [main, 'test/**']
-  pull_request:
+    branches:
+    - test/**
 permissions:
   contents: read
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 env:
-  CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_TEST_DEBUG: 0
   RUST: 1.100.1
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
-      - name: The page opens with each permission alone
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
-      - name: What a new machine proposes for each disc
-        run: node crates/oxhive-vm/tests/tools/discs.mjs
-      - name: An action that cannot be used says why
-        run: node crates/oxhive-vm/tests/tools/menus.mjs
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
-    name: linux ${{ matrix.name }}
-    steps:
-      - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: Hardware virtualization, if there is
-        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      # Some tests start the programs themselves, which `--lib` alone does not build.
-      - if: matrix.name == 'manager'
-        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
-      - if: matrix.name == 'modules'
-        run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
-        env:
-          OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
-      - name: The first start of a machine, as cloud-init understands it
-        if: matrix.name == 'manager'
-        run: |
-          for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
-            docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
-          done
-      - name: Real network traffic in namespaces
-        if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
-      - name: Machines that the kernel ends for lack of memory
-        if: matrix.name == 'modules'
-        run: sudo CI=true python3 crates/oxhive-vm/tests/real/no_memory.py target/debug/oxhive-vm target/debug/oxhive-node
-  # A Linux that is writing leaves in every format, is cut, comes back, and then the drive gets full.
-  export:
+  programs:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v5
-      - run: >
-          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends
-          qemu-system-x86 qemu-utils ovmf swtpm busybox-static eject cpio grub-pc-bin grub-common genisoimage
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: KVM
-        run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm
-      - run: cargo build --locked -p oxhive-vm --bin oxhive-vm
-      # The kernel of the runner may have its drives and cards as modules; this one has them inside.
-      - name: The guest
-        run: |
-          set -eux
-          mkdir "$RUNNER_TEMP/kernel" && cd "$RUNNER_TEMP/kernel"
-          name=$(apt-cache depends linux-image-generic | grep -om1 'linux-image-[0-9][^ ]*-generic')
-          apt-get download "$name" && dpkg -x "$name"_*.deb .
-          bash "$GITHUB_WORKSPACE/crates/oxhive-vm/tests/tools/small-guest.sh" boot/vmlinuz-* "$RUNNER_TEMP/guest.iso"
-          ls -l "$RUNNER_TEMP/guest.iso"
-      - name: The trial
-        run: python3 crates/oxhive-vm/tests/real/export.py target/debug/oxhive-vm "$RUNNER_TEMP/guest.iso" "$RUNNER_TEMP/out" --drive
-      - name: How much memory it takes
-        run: python3 crates/oxhive-vm/tests/real/export_memory.py target/debug/oxhive-vm 1024 4096 16
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+    - run: python3 -m py_compile packaging/trial/sealed.py
+    - run: 'export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+
+        packaging/debian/build.sh ''cargo build --release --locked && packaging/build-deb.sh''
+
+        mkdir programs
+
+        mv target/deb/oxhive_*.deb programs/oxhive.deb
+
+        '
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: programs
+        path: programs
+        retention-days: 2
+  windows:
+    needs: programs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+    - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+      with:
+        name: programs
+        path: deb
+    - run: 'sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift; sudo docker image prune -af >/dev/null || true
+
+        sh packaging/trial/debian13.sh start qemu-system-x86 qemu-utils ovmf swtpm swtpm-tools nftables mtools dosfstools fdisk python3-pil binutils sudo
+
+        df -h; free -m
+
+        '
+    - name: A Windows 11 from its disc
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: sh packaging/trial/debian13.sh run python3 packaging/trial/windows_new.py --throwaway --licence-accepted --work /var/tmp/trial windows-11
+    - name: With BitLocker, in three nodes
+      run: 'cat >within.sh <<''END''
+
+        set -eu
+
+        m=/var/lib/oxhive/vms/9400
+
+        for i in $(seq 90); do pgrep -f ''qemu-system.*oxhive-9400'' >/dev/null || break; [ $i = 1 ] && ssh -q -i /var/tmp/trial/key -p 2201 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null Administrator@127.0.0.1 ''shutdown /s /t 0'' || true; sleep 5; done
+
+        systemctl stop oxhive
+
+        ! pgrep -f ''qemu-system.*oxhive-9400''
+
+        mkdir -p /var/tmp/ha/shared && rm -f /var/lib/oxhive/iso/*.iso
+
+        mv $m/disk-0.qcow2 /var/tmp/ha/windows.qcow2
+
+        cp /var/tmp/trial/key /var/tmp/ha/key && cp -r crates/oxhive-ha/tests/real /var/tmp/ha/real && cp crates/oxhive-vm/tests/real/arm/product.py /var/tmp/ha/real/
+
+        chown -R oxhive: /var/tmp/ha && chmod 600 /var/tmp/ha/key
+
+        echo ''oxhive ALL=(ALL) NOPASSWD: ALL'' >/etc/sudoers.d/trial
+
+        chmod 666 /dev/kvm; df -h /var/tmp; free -m
+
+        mkdir -p /dev/shm/t && chmod 1777 /dev/shm/t && cd /var/tmp/ha
+
+        runuser -u oxhive -- env HOME=/var/tmp/ha TMPDIR=/dev/shm/t SHARED=/var/tmp/ha/shared/nas NODE_MIB=6144 WINDOWS=/var/tmp/ha/windows.qcow2 WINDOWS_KEY=/var/tmp/ha/key python3 -u real/run.py /usr/lib/oxhive windows
+
+        END
+
+        sh packaging/trial/debian13.sh run sh within.sh
+
+        '

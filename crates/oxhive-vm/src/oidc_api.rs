@@ -3,7 +3,7 @@
 use crate::api::App;
 use crate::audit::{Actor, Doing, Draft, Outcome, actions, note};
 use crate::audit_api::{Arrival, End as Told, arrived, company};
-use crate::auth::{Entered, Login, SESSION_SECS, Second, WRONG_CODE, Witness};
+use crate::auth::{Entered, Login, Second, WRONG_CODE, Witness};
 use crate::error::{Error, Result};
 use crate::passkeys::{Assertion, At};
 use crate::oidc::{self, Answer, CALLBACK, Config, FLOW_SECS, Flow, Half, Purpose};
@@ -119,6 +119,7 @@ async fn callback(State(app): State<App>, ConnectInfo(addr): Address, secure: Se
     let done = set_cookie(secure, "", 0);
     let (to, browser) = (flow.to.clone(), browser.to_string());
     // Apart from the connection, like with a password: whoever hangs up is recorded too.
+    let auth = app.auth.clone();
     let all = tokio::spawn(async move {
         let mut a = Arrival { linking: if let Purpose::Link(me, _) = &flow.purpose { Some(me.user.clone()) } else { None }, ..Default::default() };
         let end = arrive(&app, addr.ip(), &flow, &answer, &browser, &mut a).await;
@@ -135,7 +136,7 @@ async fn callback(State(app): State<App>, ConnectInfo(addr): Address, secure: Se
         end
     });
     match all.await.unwrap_or(Err(End::Failed)) {
-        Ok(Some(token)) => back(&to, vec![secure.set_cookie(&token, SESSION_SECS), done]),
+        Ok(Some(token)) => back(&to, vec![secure.set_cookie(&token, auth.longest()), done]),
         Ok(None) => back("#/account", vec![done]),
         Err(End::Code) => back("#/signin/code", vec![]),
         Err(e) => back(&format!("#/signin/{}", e.word()), vec![done]),
@@ -219,7 +220,7 @@ async fn code(State(app): State<App>, ConnectInfo(addr): Address, secure: Secure
     let (auth, to, audit) = (app.auth.clone(), half.to.clone(), app.tasks.audit.clone());
     let all = tokio::spawn(async move {
         let a = Arrival { user: Some(half.name.clone()), who: Some(half.who.clone()), second_factor: true, ..Default::default() };
-        let done = tokio::task::spawn_blocking(move || auth.enter_with_code(&half.name, &half.who, &Second { code: b.code, passkey: b.passkey, at }, half.revision)).await?;
+        let done = tokio::task::spawn_blocking(move || auth.enter_with_code(&half.name, &half.who, &Second { code: b.code, passkey: b.passkey, at, browser: None }, half.revision)).await?;
         let (a, end) = match &done {
             Ok(Login::Ok(_)) => (a, Told::In),
             // Nothing was tried yet.
@@ -236,7 +237,7 @@ async fn code(State(app): State<App>, ConnectInfo(addr): Address, secure: Secure
         Login::NeedsCode(passkey) => return Ok(needs_second(passkey)),
     };
     app.auth.oidc.end_half(&browser);
-    let cookies = [secure.set_cookie(&token, SESSION_SECS), set_cookie(secure, "", 0)].map(|c| (header::SET_COOKIE, c));
+    let cookies = [secure.set_cookie(&token, app.auth.longest()), set_cookie(secure, "", 0)].map(|c| (header::SET_COOKIE, c));
     Ok((AppendHeaders(cookies), Json(json!({ "to": to }))).into_response())
 }
 
