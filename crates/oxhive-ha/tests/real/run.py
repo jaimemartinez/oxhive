@@ -683,6 +683,90 @@ def only_here():
     n.must("POST", "/vms/103/power/stop")
 
 
+def arriving():
+    """A machine that runs from a backup, and whose disks are not whole yet, is not protected, whoever asks, and no other node starts it."""
+    n = next(x for x in nodes if x is not where(100))
+    others = [x for x in nodes if x is not n]
+    create(n, 104, "source")
+    n.must("POST", "/vms/104/power/stop")
+    fill, at, mib = f"{ROOT}/fill", 64 << 20, 200
+    with open(fill, "wb") as f:
+        for _ in range(mib):
+            f.write(os.urandom(1 << 20))
+    chunks = f"{n.dir}/backups/chunks"
+    found = lambda root: {os.path.relpath(os.path.join(d, f), root) for d, _, fs in os.walk(root) for f in fs}
+    n.must("POST", "/vms/104/backups")
+    first = found(chunks)
+    known = {b["id"] for b in n.get("/backups")["items"]}
+    subprocess.run(["qemu-io", "-f", "qcow2", "-c", f"write -s {fill} {at} {mib}M", disk_of[104]], check=True, stdout=subprocess.DEVNULL)
+    n.must("POST", "/vms/104/backups")
+    [backup] = [b["id"] for b in n.get("/backups")["items"] if b["id"] not in known]
+    before = found(SHARED)
+    n.must("POST", f"/backups/{backup}/run", {"id": 105, "new_address": True, "locations": ["nas"]})
+    # What was not in the first backup cannot be read for now: its system starts, and its disk does not end arriving.
+    away = found(chunks) - first
+    assert away, "nothing would be missing"
+    def carry(a, b):
+        for f in away:
+            os.makedirs(os.path.dirname(f"{b}/{f}"), exist_ok=True)
+            os.rename(f"{a}/{f}", f"{b}/{f}")
+    carry(chunks, f"{ROOT}/away")
+    [disk] = [f"{SHARED}/{f}" for f in found(SHARED) - before if f.endswith(".qcow2")]
+    view = lambda: next(v for v in n.get("/vms") if v["id"] == 105)
+    on = lambda x: x.get("/ha")["here"].get("105")
+    mine = on(n)
+    assert view()["arriving"] and "still arriving" in mine["alone"], (view(), mine)
+
+    def order(x, what, **more):
+        token = open(f"{x.dir}/ha/api.token").read().strip()
+        return x.raw("POST", f"/ha/machines/105/{what}", {"identity": mine["identity"], "epoch": 1 << 40, "until": int(time.clock_gettime(time.CLOCK_BOOTTIME) * 1000) + 60000, **more}, {"authorization": f"Bearer {token}"})
+    # As the page does. It is written down, and its node refuses it, which is told.
+    n.insist("PUT", "/ha/machines/105", {"order": 0})
+    listed = lambda x: next((m for m in ha(x)["machines"] if m["id"] == 105), None)
+    told = until("it says why not", lambda: (lambda m: m and "still arriving" in m["text"] and m["text"])(listed(n)))
+    say("  ", told)
+    for what in ("mark", "extend", "start"):
+        s, v = order(n, what)
+        assert s == 409, (what, s, v)
+    for x in others:
+        s, v = order(x, "can-start")
+        assert s == 200 and v["yes"] is False, v
+        s, v = order(x, "start")
+        assert s == 409, (x.name, s, v)
+    def nobody():
+        assert not protected(105, others[0]) and not any(x.has(105) for x in others) and all(cwd.startswith(n.dir) for _, cwd in qemus(105))
+    for _ in range(20):
+        nobody()
+        assert view()["arriving"] and not on(n)["marked"] and qemus(105)
+        time.sleep(1)
+    # Its node dies: longer than it takes to start one that is protected.
+    n.power_cut()
+    for _ in range(45):
+        nobody()
+        assert not qemus(105)
+        time.sleep(1)
+    carry(f"{ROOT}/away", chunks)
+    n.start()
+    until("its disks are here", lambda: not view().get("arriving"))
+    until("and then it is protected", lambda: protected(105))
+    assert where(105) is n
+    disk_of[105] = disk
+    until("it writes", lambda: writes(105))
+    elsewhere(105, [x.name for x in others])
+    raw = f"{ROOT}/105.raw"
+    subprocess.run(["qemu-img", "convert", "-U", "-f", "qcow2", "-O", "raw", disk, raw], check=True)
+    with open(raw, "rb") as a, open(fill, "rb") as b:
+        a.seek(at)
+        assert a.read(mib << 20) == b.read(), "what arrived is not what was in the backup"
+    os.remove(raw)
+    # Now it is one more: its node dies again, and another one has it.
+    old, since = starts(105), time.time()
+    n.power_cut()
+    moved_once(105, n, old, since, 15)
+    n.start()
+    until("the old copy is given up", lambda: not n.has(105))
+
+
 def maintenance():
     """A node is emptied, moving its machines without stopping them."""
     n = where(100)
@@ -694,7 +778,7 @@ def maintenance():
             time.sleep(2)
             return False
         say("  plan:", [x["text"] for x in p["steps"]], p["risks"], p["warnings"])
-        s, v = n.call("POST", "/ha/maintenance", {"plan": p["id"], "accept_risk": True})
+        s, v = n.call("POST", "/ha/maintenance", {"plan": p["id"], "accept_risk": True, "accept_stops": True, "accept_power_cut": [x["id"] for x in p["stops"]]})
         say("  start:", s, v)
         return s == 204 and p
     until("maintenance begins", begin)
@@ -768,7 +852,7 @@ def move_cut():
             if s != 200 or p["blockers"] or any(x["how"] != "live" for x in p["steps"]):
                 time.sleep(2)
                 return False
-            return n.call("POST", "/ha/maintenance", {"plan": p["id"], "accept_risk": True})[0] == 204
+            return n.call("POST", "/ha/maintenance", {"plan": p["id"], "accept_risk": True, "accept_stops": True, "accept_power_cut": [x["id"] for x in p["stops"]]})[0] == 204
         until("maintenance begins", begin)
         there = until(point, lambda: next((x for x in nodes if os.path.exists(f"{x.dir}/stopped-at")), None))
         to = there if there is not n else next(x for x in nodes if x is not n and any("-incoming" in cmd and (cwd + "/").startswith(x.dir + "/") for _, cwd, cmd in processes()))
@@ -839,7 +923,7 @@ def maintenance_off():
             return False
         say("  plan:", [x["text"] for x in p["steps"]], p["risks"], p["warnings"])
         assert all(x["how"] != "live" for x in p["steps"])
-        return n.call("POST", "/ha/maintenance", {"plan": p["id"], "accept_risk": True})[0] == 204
+        return n.call("POST", "/ha/maintenance", {"plan": p["id"], "accept_risk": True, "accept_stops": True, "accept_power_cut": [x["id"] for x in p["stops"]]})[0] == 204
     try:
         until("maintenance begins", begin)
         since = time.time()
@@ -876,7 +960,7 @@ def node_shut_down():
     assert where(100) is new and starts(100) == before + 1
 
 
-ALL = [servers_killed, node_killed, node_frozen, servers_frozen, server_restarted, node_upgraded, node_shut_down, no_quorum, by_hand, only_here, maintenance, maintenance_off, move_cut, cut_everything]
+ALL = [servers_killed, node_killed, node_frozen, servers_frozen, server_restarted, node_upgraded, node_shut_down, no_quorum, by_hand, only_here, arriving, maintenance, maintenance_off, move_cut, cut_everything]
 nodes, disk_of = [], {}
 watch = Watch()
 failed = True
