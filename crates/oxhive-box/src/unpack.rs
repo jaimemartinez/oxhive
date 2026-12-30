@@ -19,6 +19,8 @@ const MAX_ENTRIES: u64 = 4_000_000;
 /// Compressed data this many times larger than the disk is not an image.
 const MAX_TIMES: u64 = 8;
 const MEMORY: u64 = 1 << 30;
+/// How far back a piece of zstd may look, which is what is kept of it in memory: what the program `zstd` admits if nothing is said.
+const WINDOW: u64 = 128 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -130,6 +132,14 @@ struct Zstd<R> {
     open: bool,
 }
 
+impl<R> Zstd<R> {
+    fn new(from: R) -> Self {
+        let mut d = ruzstd::decoding::FrameDecoder::new();
+        d.set_max_window_size(WINDOW);
+        Self { from, d, open: false }
+    }
+}
+
 impl<R: BufRead> Read for Zstd<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         use ruzstd::decoding::{BlockDecodingStrategy, errors::{FrameDecoderError, ReadFrameHeaderError}};
@@ -162,7 +172,7 @@ fn part(pack: Pack, own: &mut impl BufRead, left: u64, u: &mut Unpacked) -> std:
     let from: Box<dyn Read + '_> = match pack {
         Pack::Plain => Box::new(own),
         Pack::Gzip => Box::new(flate2::bufread::MultiGzDecoder::new(own)),
-        Pack::Zstd => Box::new(Zstd { from: own, d: ruzstd::decoding::FrameDecoder::new(), open: false }),
+        Pack::Zstd => Box::new(Zstd::new(own)),
     };
     let mut g = Gauge { from, sum: Sha256::new(), left };
     layer(&mut g, u)?;
@@ -376,8 +386,37 @@ mod tests {
         all.extend([0x50, 0x2a, 0x4d, 0x18, 2, 0, 0, 0, 9, 9]);
         all.extend(one);
         let mut out = String::new();
-        Zstd { from: &all[..], d: ruzstd::decoding::FrameDecoder::new(), open: false }.read_to_string(&mut out).unwrap();
+        Zstd::new(&all[..]).read_to_string(&mut out).unwrap();
         assert_eq!(out, "ab\nab\n");
+    }
+
+    /// A block of zstd has at most 128 KiB inside, whatever it says.
+    #[test]
+    fn a_block_of_zstd_opens_to_no_more_than_it_may() {
+        let open = |times: u8, extra: u16| {
+            // So many times one letter and then that letter again, `extra` more than 65539 times.
+            let mut block = vec![1 | times << 3, b'a', times, 0x54, 1, 0, 52];
+            (0..times).for_each(|_| block.extend(extra.to_le_bytes()));
+            block.push(1);
+            let mut all = vec![0x28, 0xb5, 0x2f, 0xfd, 0, 0x50, 5 | (block.len() as u8) << 3, 0, 0];
+            all.extend(block);
+            let mut out = vec![];
+            Zstd::new(&all[..]).read_to_end(&mut out).map(|_| out)
+        };
+        assert_eq!(open(1, 0).unwrap(), vec![b'a'; 65540]);
+        assert!(open(4, u16::MAX).is_err());
+    }
+
+    #[test]
+    fn zstd_does_not_look_further_back_than_it_may() {
+        // Three bytes, in a piece that says how much has to be kept: 128 and 256 MiB.
+        let open = |window: u8| {
+            let all = [0x28, 0xb5, 0x2f, 0xfd, 0, window, 0x19, 0, 0, b'a', b'b', b'\n'];
+            let mut out = vec![];
+            Zstd::new(&all[..]).read_to_end(&mut out).map(|_| out)
+        };
+        assert_eq!(open(17 << 3).unwrap(), b"ab\n");
+        assert!(open(18 << 3).is_err());
     }
 
     #[test]
