@@ -1,0 +1,9 @@
+<?xml version="1.0"?>
+<!-- Written for Oxhive, from "z/Architecture Principles of Operation": clock comparator, CPU timer, breaking-event address and prefix. -->
+<!DOCTYPE feature SYSTEM "gdb-target.dtd">
+<feature name="org.gnu.gdb.s390.virt">
+  <reg name="ckc" bitsize="64" type="uint64" group="system"/>
+  <reg name="cputm" bitsize="64" type="uint64" group="system"/>
+  <reg name="last_break" bitsize="64" type="data_ptr" group="system"/>
+  <reg name="prefix" bitsize="64" type="data_ptr" group="system"/>
+</feature>

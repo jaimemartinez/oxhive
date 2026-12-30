@@ -1,0 +1,21 @@
+<?xml version="1.0"?>
+<!-- Written for Oxhive, from "z/Architecture Principles of Operation", "Control Registers". -->
+<!DOCTYPE feature SYSTEM "gdb-target.dtd">
+<feature name="org.gnu.gdb.s390.cr">
+  <reg name="cr0" bitsize="64" type="uint64" group="system"/>
+  <reg name="cr1" bitsize="64" type="uint64" group="system"/>
+  <reg name="cr2" bitsize="64" type="uint64" group="system"/>
+  <reg name="cr3" bitsize="64" type="uint64" group="system"/>
+  <reg name="cr4" bitsize="64" type="uint64" group="system"/>
+  <reg name="cr5" bitsize="64" type="uint64" group="system"/>
+  <reg name="cr6" bitsize="64" type="uint64" group="system"/>
+  <reg name="cr7" bitsize="64" type="uint64" group="system"/>
+  <reg name="cr8" bitsize="64" type="uint64" group="system"/>
+  <reg name="cr9" bitsize="64" type="uint64" group="system"/>
+  <reg name="cr10" bitsize="64" type="uint64" group="system"/>
+  <reg name="cr11" bitsize="64" type="uint64" group="system"/>
+  <reg name="cr12" bitsize="64" type="uint64" group="system"/>
+  <reg name="cr13" bitsize="64" type="uint64" group="system"/>
+  <reg name="cr14" bitsize="64" type="uint64" group="system"/>
+  <reg name="cr15" bitsize="64" type="uint64" group="system"/>
+</feature>

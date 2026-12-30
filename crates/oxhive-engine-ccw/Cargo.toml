@@ -1,0 +1,16 @@
+[package]
+name = "oxhive-engine-ccw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The channels of s390x: what a device behind one is, its programs, and the interrupts of all of them"
+publish.workspace = true
+
+[features]
+trials = ["oxhive-engine-base/trials"]
+
+[dependencies]
+oxhive-engine-base = { path = "../oxhive-engine-base" }
+
+[dev-dependencies]
+oxhive-engine-base = { path = "../oxhive-engine-base", features = ["trials"] }
