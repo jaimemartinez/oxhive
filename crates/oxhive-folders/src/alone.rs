@@ -4,7 +4,7 @@
 
 use anyhow::{Context, Result, ensure};
 use landlock::{ABI, Access, AccessFs, BitFlags, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr, Scope};
-use rustix::fs::{AtFlags, CWD, Mode, OFlags, ResolveFlags};
+use rustix::fs::{AtFlags, CWD, Mode, OFlags, ResolveFlags, StatxFlags};
 use rustix::io::FdFlags;
 use rustix::mount::{MountFlags, MountPropagationFlags, UnmountFlags};
 use rustix::process::{Resource, Rlimit};
@@ -14,7 +14,6 @@ use std::ffi::CString;
 use std::fs::File;
 use std::io::{Error, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -34,7 +33,7 @@ pub struct Order {
 /// Where the socket is handed over.
 pub const DOOR: i32 = 3;
 /// The only name that the folder has for it.
-const HERE: &str = "/folder";
+pub const HERE: &str = "/folder";
 const NEWEST: ABI = ABI::V10;
 /// It keeps open each file that the guest knows about.
 const MAX_FILES: u64 = 1 << 20;
@@ -64,9 +63,9 @@ fn become_it(o: &Order) -> Result<std::convert::Infallible> {
     ensure!(unsafe { libc::syscall(libc::SYS_close_range, 3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) } == 0, "close_range: {}", Error::last_os_error());
     // SAFETY: nobody else in this process has threads or uses these names.
     unsafe { rustix::thread::unshare_unsafe(UnshareFlags::NEWNS | UnshareFlags::NEWNET | UnshareFlags::NEWIPC | UnshareFlags::NEWUTS) }.context("cannot be set apart")?;
-    rustix::mount::mount_change("/", MountPropagationFlags::PRIVATE | MountPropagationFlags::REC)?;
+    rustix::mount::mount_change("/", MountPropagationFlags::PRIVATE | MountPropagationFlags::REC).context("mounts of its own")?;
     // Its list stays outside the new root.
-    let groups = groups_of(&o.user, &std::fs::read_to_string("/etc/group")?);
+    let groups = groups_of(&o.user, &std::fs::read_to_string("/etc/group").context("cannot read /etc/group")?);
     new_root(o)?;
     rustix::process::umask(Mode::empty());
     let set = |what, n: u64| {
@@ -109,7 +108,7 @@ fn new_root(o: &Order) -> Result<()> {
     let put = |from: &Path, to: &Path, flags: MountFlags| -> Result<()> {
         rustix::mount::mount_bind(from, to).with_context(|| format!("cannot put {} in its root", from.display()))?;
         // What was mounted inside stays out: only then does this hold for everything that is seen.
-        Ok(rustix::mount::mount_remount(to, MountFlags::BIND | quiet | flags, none)?)
+        rustix::mount::mount_remount(to, MountFlags::BIND | quiet | flags, none).with_context(|| format!("cannot close {} in its root", from.display()))
     };
     for name in ["usr", "lib", "lib64", "lib32", "bin"] {
         let (from, to) = (Path::new("/").join(name), o.stage.join(name));
@@ -133,8 +132,9 @@ fn new_root(o: &Order) -> Result<()> {
     std::fs::create_dir(&here)?;
     // Through what is open: its name could lead somewhere else by now.
     put(Path::new(&format!("/proc/self/fd/{}", folder.as_raw_fd())), &here, MountFlags::NOEXEC | if o.write { MountFlags::empty() } else { MountFlags::RDONLY })?;
-    let (a, b) = (File::from(folder).metadata()?, std::fs::metadata(&here)?);
-    ensure!((a.dev(), a.ino()) == (b.dev(), b.ino()), "{} has been replaced", o.path.display());
+    let (a, b) = (which(&folder, Path::new(""))?, which(CWD, &here)?);
+    ensure!(a == b, "{} has been replaced", o.path.display());
+    drop(folder);
     // virtiofsd looks for itself in /proc, and does not start without one number of the kernel, whatever its
     // limit is. A /proc with that number would have everything else of the node too: it gets the number, written.
     let all = o.stage.join("processes");
@@ -166,6 +166,13 @@ fn open_folder(path: &Path) -> Result<OwnedFd> {
         rustix::io::Errno::NOSYS => anyhow::anyhow!("cannot open {}: it needs openat2, of Linux 5.6, and this system does not have it or its unit forbids it (RestrictSUIDSGID)", path.display()),
         e => anyhow::anyhow!("cannot open {}: {e}", path.display()),
     })
+}
+
+/// The drive and the number of a folder. Only what this system knows: the server of a folder that comes by NFS takes root for
+/// nobody, and may refuse it even this.
+fn which(at: impl AsFd, path: &Path) -> Result<(u32, u32, u64)> {
+    let s = rustix::fs::statx(at, path, AtFlags::EMPTY_PATH | AtFlags::STATX_DONT_SYNC, StatxFlags::INO).context("cannot see which folder it is")?;
+    Ok((s.stx_dev_major, s.stx_dev_minor, s.stx_ino))
 }
 
 fn groups_of(user: &str, list: &str) -> Vec<u32> {
@@ -234,6 +241,9 @@ mod tests {
             let e = open_folder(&dir.join(path)).unwrap_err().to_string();
             assert!(e.contains(why), "{path}: {e}");
         }
+        let known = |p: &str| which(CWD, &dir.join(p)).unwrap();
+        assert_eq!(which(open_folder(&dir.join("real/in")).unwrap(), Path::new("")).unwrap(), known("real/in"));
+        assert_ne!(known("real/in"), known("real"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

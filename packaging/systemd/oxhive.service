@@ -2,14 +2,17 @@
 Description=Oxhive virtual machine manager
 Documentation=file:///usr/share/doc/oxhive/README.md
 # The network drives are left after the machines when the node shuts down.
-After=network.target remote-fs.target oxhive-volumes.service oxhive-shares.service oxhive-folders.service
+After=network.target remote-fs.target oxhive-volumes.service oxhive-store.service oxhive-shares.service oxhive-folders.service oxhive-seal.service
 RequiresMountsFor=/var/lib/oxhive
+# However many times it fell, or was started again by hand, it is not given up.
 StartLimitIntervalSec=0
 
 [Service]
 Type=exec
 User=oxhive
 Group=oxhive
+# Huge pages for what QEMU translates, if a machine is or may be translated here. It says what it changes, and why in itself.
+ExecStartPre=+-/usr/lib/oxhive/shared-pages
 ExecStart=/usr/lib/oxhive/oxhive run --config /etc/oxhive/oxhive.toml --data /var/lib/oxhive
 Restart=on-failure
 RestartSec=2
@@ -56,6 +59,8 @@ StateDirectoryMode=0700
 # Where oxhive-acme.service finds it. Closed, so that nobody else can answer there.
 RuntimeDirectory=oxhive
 RuntimeDirectoryMode=0700
+# What oxhive-cluster notes here about an error of the drive has to last until the node is restarted.
+RuntimeDirectoryPreserve=yes
 UMask=0077
 ProtectSystem=strict
 ProtectHome=yes
