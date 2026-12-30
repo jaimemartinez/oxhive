@@ -6,6 +6,9 @@ license.workspace = true
 description = "When things will run out, what is wasted, what if, and what each machine costs"
 publish.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }

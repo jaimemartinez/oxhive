@@ -8,8 +8,8 @@ Everything goes through the API of `oxhive-vm serve`, with its confinement requi
 would do it from the page. "install" installs a system from the disc on a disk, and for that the
 machine downloads packages by itself: the disc does not bring those that a start with UEFI needs.
 "keep" and "move" do not wait for that: they import the disc as if it were a disk. It needs the
-packages qemu-system-arm, qemu-efi-aarch64, qemu-system-x86 and qemu-utils, except "missing", which
-has to run without the first two. "button" asks the live system of the disc to shut down, without
+packages qemu-system-arm, qemu-efi-aarch64 (qemu-efi-arm for the disc of 32 bits), qemu-system-x86
+and qemu-utils, except "missing", which has to run without the first two. "button" asks the live system of the disc to shut down, without
 and with the service that listens to the power button; it takes the disc for Intel and AMD too, to
 tell what is of ARM from what is of the system. The pictures of the screens stay in the folder where it is run.
 """
@@ -17,7 +17,9 @@ import base64, http.client, json, os, re, shutil, signal, socket, struct, subpro
 
 ROOT = tempfile.mkdtemp(prefix="oxhive-arm-")
 BEGAN = time.time()
-NAME = "alpine-aarch64.iso"
+# The disc for ARM of 32 bits makes all of it with a machine of 32 bits.
+SMALL = any(a.endswith("alpine-arm.iso") for a in sys.argv)
+NAME, ARCH, SAYS = ("alpine-armv7.iso", "arm", "armv7l") if SMALL else ("alpine-aarch64.iso", "aarch64", "aarch64")
 PACKAGES = "http://dl-cdn.alpinelinux.org/alpine/v3.25/main"
 
 
@@ -77,7 +79,7 @@ class Node:
             body = json.dumps(body)
         c.request(method, path, body, {"content-type": kind, "x-oxhive": "1", "cookie": self.cookie or ""})
         r = c.getresponse()
-        return r.status, r.read(), dict((k.lower(), v) for k, v in r.getheaders())
+        return r.status, r.read(), {k.lower(): v for k, v in reversed(r.getheaders())}
 
     def get(self, path):
         code, body, _ = self.raw("GET", f"/api{path}")
@@ -126,7 +128,7 @@ class Node:
 
 class Text:
     """The text console, through the same WebSocket as the page."""
-    asked = 0
+    asked, PATH = 0, "serial"
 
     def __init__(self, node, vm):
         self.node, self.vm = node, vm
@@ -136,7 +138,7 @@ class Text:
         node, vm, self.heard = self.node, self.vm, time.time()
         self.s = socket.create_connection(("127.0.0.1", node.port), 60)
         self.seen, self.raw = b"", b""
-        self.s.sendall((f"GET /api/vms/{vm}/serial HTTP/1.1\r\nHost: 127.0.0.1:{node.port}\r\nOrigin: http://127.0.0.1:{node.port}\r\nCookie: {node.cookie}\r\n"
+        self.s.sendall((f"GET /api/vms/{vm}/{self.PATH} HTTP/1.1\r\nHost: 127.0.0.1:{node.port}\r\nOrigin: http://127.0.0.1:{node.port}\r\nCookie: {node.cookie}\r\n"
                         f"Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {base64.b64encode(os.urandom(16)).decode()}\r\n\r\n").encode())
         while b"\r\n\r\n" not in self.raw:
             self.raw += self.s.recv(4096) or self.over()
@@ -201,7 +203,8 @@ class Text:
         # What was said before comes again then: each question has its number.
         Text.asked += 1
         end = f"END-{Text.asked}-"
-        self.send(f"{command}; echo {end}$?-")
+        # What is left running has its end already.
+        self.send(f"{command}{'' if command.endswith('&') else ';'} echo {end}$?-")
         out = self.expect(end.encode() + rb"\d+-[\s\S]*# $", limit)
         out = out.rsplit(f"echo {end}$?-", 1)[-1]
         assert f"{end}0-" in out, (command, out)
@@ -210,7 +213,7 @@ class Text:
 
 def machine(id, **settings):
     return {"id": id, "disks": [{"size_gib": 2}],
-            "settings": {"name": f"arm-{id}", "cores": 2, "memory_mib": 1024, "arch": "aarch64", "firmware": "uefi", "iso": NAME, "networks": [{"mode": "user"}],
+            "settings": {"name": f"arm-{id}", "cores": 2, "memory_mib": 1024, "arch": ARCH, "firmware": "uefi", "iso": NAME, "networks": [{"mode": "user"}],
                          "screen": {"card": "virtio", "pointer": "tablet", "tools": True}, **settings}}
 
 
@@ -219,7 +222,7 @@ def upload(node):
         code, body, _ = node.raw("PUT", f"/api/isos/{NAME}", f)
     assert code < 300, (code, body)
     disc = node.get("/isos")[0]
-    assert disc["arch"] == ["aarch64"], disc
+    assert disc["arch"] == [ARCH], disc
     say("the disc is read as one for ARM and nothing else")
 
 
@@ -260,7 +263,7 @@ def install(node, id=100):
     firmware(node, id, began)
     t = node.sign_in(id)
     say(f"the disc asks who is there on its text console {time.time() - began:.0f} s after starting")
-    assert t.run("uname -m") == "aarch64"
+    assert t.run("uname -m") == SAYS
     size, bytes_ = node.picture(id, f"screen-disc-{id}.png")
     say(f"picture of its screen: {size[0]}x{size[1]}, {bytes_} bytes")
     t.run("ip link set eth0 up && udhcpc -i eth0 -n -q", 120)
@@ -293,17 +296,32 @@ def ready(node, id=100):
     with open(DISC, "rb") as f:
         code, body, _ = node.raw("PUT", "/api/imports/ready.img", f)
     assert code < 300, (code, body)
-    node.must("POST", "/imports/ready.img", {"id": id, "arch": "aarch64", "memory_mib": 1024})
+    node.must("POST", "/imports/ready.img", {"id": id, "arch": ARCH, "memory_mib": 1024})
     node.must("POST", f"/vms/{id}/disks", {"size_gib": 2, "bus": "virtio"})
     vm = node.get(f"/vms/{id}")
-    assert vm["settings"]["arch"] == "aarch64" and [d["bus"] for d in vm["disks"]] == ["virtio"] * 2, vm
+    assert vm["settings"]["arch"] == ARCH and [d["bus"] for d in vm["disks"]] == ["virtio"] * 2, vm
     began = time.time()
     node.must("POST", f"/vms/{id}/power/start")
     t = node.sign_in(id)
     say(f"imported from an image, it asks who is there {time.time() - began:.0f} s after starting")
     assert t.run("cat /sys/block/vdb/size") == str(2 << 21)
     t.run("rc-service acpid start")
+    if SMALL:
+        # It is told of its power button in another way, by a pin, and the disc of Alpine may not know those.
+        say("its power button:", t.run("modprobe gpio_pl061; modprobe gpio_keys; sleep 1; cat /proc/device-tree/gpio-keys/poweroff/label /sys/class/input/*/name | tr '\\0' ' '; rc-service acpid restart >/dev/null; true"))
     return t
+
+
+def off(node, id, t):
+    """Shut down when asked, or by its own command where its system does not know the button."""
+    ok, said = node.do("POST", f"/vms/{id}/power/shutdown")
+    assert ok or SMALL, said
+    if not ok:
+        say("the system of this disc does not listen to the power button")
+        # The server left this console while nobody answered it.
+        t.open()
+        t.send("poweroff")
+    node.off(id)
 
 
 def told(t, words, command):
@@ -374,7 +392,9 @@ def part_button():
 
 def part_install():
     n = Node("one")
-    assert n.get("/node")["arm"] == {"missing": None, "translated": True}
+    arm = n.get("/node")["arm"]
+    arm = arm["small"] if SMALL else arm
+    assert arm["missing"] is None and arm["translated"] == (os.uname().machine != "aarch64"), arm
     upload(n)
     for words, change in {"UEFI": dict(firmware="bios"), "TPM": dict(tpm=True), "Secure Boot": dict(secure_boot=True), "Cirrus": dict(screen={"card": "cirrus"})}.items():
         n.refuses(words, "POST", "/vms", machine(100, **change))
@@ -389,7 +409,9 @@ def part_install():
     say(f"its cards are {card.split()}, and it gets an address")
     t.run("grep -q org.qemu.guest_agent.0 /sys/class/virtio-ports/*/name")
     wrong = []
-    if not leaves(n, t, "installed"):
+    if SMALL:
+        off(n, 100, t)
+    elif not leaves(n, t, "installed"):
         wrong.append(f"installed, with the service started by hand: {awake(n, t)}")
     n.must("POST", "/vms/100/power/start")
     n.sign_in(100)
@@ -399,10 +421,12 @@ def part_install():
     until("the machine is known again", lambda: n.get("/vms/100")["status"] == "running", 60)
     assert json.load(open(f"{n.dir}/vms/100/runtime.json"))["pid"] == pid
     t = Text(n, 100)
-    assert t.run("uname -m") == "aarch64"
+    assert t.run("uname -m") == SAYS
     say("another server takes charge of it while it runs")
     n.picture(100, "screen-installed.png")
-    if not leaves(n, t, "with another server"):
+    if SMALL:
+        off(n, 100, t)
+    elif not leaves(n, t, "with another server"):
         wrong.append(f"with another server, with the service started by hand: {awake(n, t)}")
     assert not wrong, wrong
 
@@ -415,8 +439,7 @@ def part_keep():
     backup = n.get("/backups")["items"][0]["id"]
     say("backed up while it runs")
     t.run("echo after > /dev/vdb && sync")
-    n.must("POST", "/vms/100/power/shutdown")
-    n.off(100)
+    off(n, 100, t)
 
     def mark(id, wanted):
         n.must("POST", f"/vms/{id}/power/start")
@@ -435,7 +458,7 @@ def part_keep():
     mark(101, "after")
     say("a copy starts")
     n.must("POST", f"/backups/{backup}/restore", {"id": 102})
-    assert n.get("/vms/102")["settings"]["arch"] == "aarch64"
+    assert n.get("/vms/102")["settings"]["arch"] == ARCH
     mark(102, "before")
     say("restored to another machine, with what there was")
     n.must("POST", f"/backups/{backup}/run", {"id": 103})
@@ -480,8 +503,7 @@ def part_move():
     beats = [int(x) for x in t.run("cat /dev/shm/beats").split()]
     say(f"it went on, and between two of its seconds there were at most {max(y - x for x, y in zip(beats, beats[1:]))}")
     b.picture(100, "screen-moved.png")
-    b.must("POST", "/vms/100/power/shutdown")
-    b.off(100)
+    off(b, 100, t)
     b.must("POST", "/vms/100/migrate", {"node": a.get("/nodes")["fingerprint"]})
     until("it is back", lambda: a.get("/vms/100")["status"] == "stopped", 120)
     a.must("POST", "/vms/100/power/start")
@@ -503,28 +525,36 @@ def part_missing():
     n.must("POST", "/vms/101/power/stop")
 
 
-if __name__ == "__main__":
-    PROGRAM, DISC = map(os.path.abspath, sys.argv[1:3])
-    part = sys.argv[3]
-    try:
-        globals()[f"part_{part}"]()
-        say(f"{part}: ALL WELL")
-        good = True
-    except BaseException:
-        good = False
+def end(good):
+    """What the servers wrote if something failed, and nothing left of this trial."""
+    if not good:
         for d, _, files in os.walk(ROOT):
             for f in files:
                 if f in ("server.log", "qemu.log", "helper.log"):
                     lines = open(os.path.join(d, f), errors="replace").read().split("\n")
                     print(f"---- {d}/{f}\n" + "\n".join(l for l in lines if "password" not in l.lower())[-3000:])
-        raise
+    # Only what this trial started: its folder is in the command of each one.
+    for p in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            if ROOT.encode() in open(f"/proc/{p}/cmdline", "rb").read():
+                os.kill(int(p), signal.SIGKILL)
+        except OSError:
+            pass
+    if good:
+        shutil.rmtree(ROOT, ignore_errors=True)
+
+
+def attempt(name, f):
+    """Runs it, and at the end leaves nothing of it running."""
+    good = False
+    try:
+        f()
+        say(f"{name}: ALL WELL")
+        good = True
     finally:
-        # Only what this trial started: its folder is in the command of each one.
-        for p in filter(str.isdigit, os.listdir("/proc")):
-            try:
-                if ROOT.encode() in open(f"/proc/{p}/cmdline", "rb").read():
-                    os.kill(int(p), signal.SIGKILL)
-            except OSError:
-                pass
-        if good:
-            shutil.rmtree(ROOT, ignore_errors=True)
+        end(good)
+
+
+if __name__ == "__main__":
+    PROGRAM, DISC = map(os.path.abspath, sys.argv[1:3])
+    attempt(sys.argv[3], globals()[f"part_{sys.argv[3]}"])
