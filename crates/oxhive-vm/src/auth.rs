@@ -1,5 +1,6 @@
 //! Proves who is calling: passwords, second factor, sessions, tokens and attempt limits.
 
+use crate::manager::careful::{mark as mark_of, still};
 use crate::access::{Rights, Table};
 use crate::error::{Error, Result};
 use crate::directory::Directory;
@@ -16,22 +17,31 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 mod company;
 mod vpn;
 mod grants;
+pub mod guesses;
+mod holders;
 mod later;
 mod passkeys;
-pub use grants::{Change, GroupChange, PersonChange, ProjectChange, RoleChange};
+pub mod signing;
+pub use grants::{Change, GroupChange, Lost, PersonChange, Project, ProjectChange, RoleChange};
 pub use company::{By, Entered, Proven, Witness};
 pub use passkeys::Second;
+pub use holders::{Holder, Holders, sealed};
 
+/// Until an administrator chooses another one.
 pub const SESSION_SECS: u64 = 12 * 3600;
 const MAX_FAILURES: u32 = 8;
 const WINDOW_SECS: u64 = 300;
+/// Passwords that are checked at the same time, and how many may wait for their turn: each one takes 19 MiB and a
+/// processor, and whoever sends it has not proved anything yet.
+const CHECKS: (usize, usize) = (4, 32);
+pub const BUSY: &str = "Too many people are signing in right now: try again in a moment";
 const ENROL_SECS: u64 = 600;
 const RECOVERY_CODES: usize = 10;
 const MAX_TOKENS: usize = 50;
@@ -43,15 +53,19 @@ const WRONG_CURRENT: &str = "That is not your current password";
 type Attempts<K> = HashMap<K, (u32, u64)>;
 
 pub struct Auth {
+    data: PathBuf,
     file: PathBuf,
     table_file: PathBuf,
     owners_file: PathBuf,
     /// Signs the challenges of the passkeys. Each start has its own.
     seal: Vec<u8>,
+    /// Signs what a browser keeps of who logged in with it.
+    known: Vec<u8>,
     pub oidc: Oidc,
     pub directory: Directory,
     gate: crate::vpn::Gate,
     state: Mutex<State>,
+    checks: Checks,
     /// By the tag of each project.
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -60,12 +74,18 @@ struct State {
     users: Users,
     /// What is given besides. None if its file is damaged: then it gives nothing, and it is not changed.
     table: Option<Table>,
+    signing: signing::Rules,
     /// By the hash of what the browser holds.
     sessions: HashMap<String, Session>,
+    /// By `home`.
     failures: Attempts<IpAddr>,
     /// Wrong second factors by user: whoever gets this far already knows the password and could
     /// try from many addresses.
     code_failures: Attempts<String>,
+    /// Wrong passwords by person, from browsers that are not known.
+    guesses: HashMap<String, guesses::Guess>,
+    /// The ones of each browser that is.
+    browsers: Attempts<String>,
     /// Secrets not confirmed yet, and until when.
     enrolling: HashMap<String, (String, u64)>,
     /// The passkeys of each user.
@@ -75,6 +95,8 @@ struct State {
     /// The newest answer of the directory about each person: one that began before must not undo it.
     looked: HashMap<String, u64>,
     devices: crate::vpn::Devices,
+    /// What else is of a person, and has to stop being it before their name can be of another.
+    on_gone: Option<Gone>,
 }
 
 struct Session {
@@ -85,12 +107,11 @@ struct Session {
     /// When it was last known to be true. Only the directory is asked again.
     confirmed: u64,
     began: u64,
-}
-
-impl Session {
-    fn open(&self) -> bool {
-        self.expires > now() && !(self.by == Some(By::Directory) && now() >= self.confirmed + company::STALE_SECS)
-    }
+    /// The last time that it was used, by a person or by what they left going, and the last time by a person.
+    used: u64,
+    touched: u64,
+    /// Held by each download and upload that began in it.
+    going: Arc<()>,
 }
 
 /// Who makes a request, with what they may do right now.
@@ -110,6 +131,15 @@ impl Identity {
         self.user.contains('@')
     }
 }
+
+/// What somebody may do now, for what goes on without them.
+pub enum Standing {
+    Gone,
+    Disabled,
+    Has(Rights),
+}
+
+type Gone = Box<dyn Fn(&str) -> Result<()> + Send + Sync>;
 
 pub enum Login {
     Ok(String),
@@ -146,6 +176,15 @@ pub fn hash_password(password: &str) -> Result<String> {
     Ok(Argon2::default().hash_password(password.as_bytes(), &salt).map_err(|e| anyhow!("{e}"))?.to_string())
 }
 
+/// Whose attempts count together: whoever has one IPv6 address has the whole network of 64 bits, and one of IPv4
+/// is the same however it is written.
+pub(crate) fn home(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(a) => IpAddr::V6(Ipv6Addr::from_bits(a.to_bits() >> 64 << 64)),
+        v4 => v4,
+    }
+}
+
 /// Counts the attempt before it is checked, so that parallel requests cannot bypass the limit.
 fn attempt<K: Eq + Hash>(list: &mut Attempts<K>, key: K) -> Result<()> {
     list.retain(|_, (_, since)| now() < *since + WINDOW_SECS);
@@ -155,6 +194,39 @@ fn attempt<K: Eq + Hash>(list: &mut Attempts<K>, key: K) -> Result<()> {
     }
     e.0 += 1;
     Ok(())
+}
+
+/// The passwords that are being checked, and those that wait.
+#[derive(Default)]
+struct Checks {
+    now: Mutex<(usize, usize)>,
+    free: Condvar,
+}
+
+struct Turn<'a>(&'a Checks);
+
+impl Checks {
+    /// Waits for its turn; nothing if there are too many before.
+    fn turn(&self) -> Option<Turn<'_>> {
+        let mut now = self.now.lock().unwrap();
+        if now.0 >= CHECKS.0 {
+            if now.1 >= CHECKS.1 {
+                return None;
+            }
+            now.1 += 1;
+            now = self.free.wait_while(now, |n| n.0 >= CHECKS.0).unwrap();
+            now.1 -= 1;
+        }
+        now.0 += 1;
+        Some(Turn(self))
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.0.now.lock().unwrap().0 -= 1;
+        self.0.free.notify_one();
+    }
 }
 
 /// Takes back only the attempt that succeeded: with a full reset, anyone with an account could
@@ -208,7 +280,10 @@ pub fn set_hash(data: &Path, name: &str, hash: &str, drop_second_factor: bool) -
     let hash = hash.to_string();
     let mut users = match users::load(data)? {
         Some(u) => u,
-        None if name == users::FIRST => users::first(hash.clone()),
+        None if name == users::FIRST => {
+            signing::begin(data)?;
+            users::first(hash.clone())
+        }
         None => return Err(Error::not_found("That user does not exist")),
     };
     let u = user(&mut users, name)?;
@@ -238,6 +313,13 @@ impl State {
         self.users = next;
         self.devices.changed.notify_one();
         Ok(out)
+    }
+
+    /// Of a session that is good.
+    fn identity(&self, key: &str) -> Option<Identity> {
+        let name = &self.sessions.get(key)?.user;
+        let u = self.users.get(name).filter(|u| !u.disabled)?;
+        Some(Identity { user: name.clone(), access: self.rights(name, u), session: Some(key.into()), token: None })
     }
 
     fn end_sessions(&mut self, user: &str, except: Option<&str>) {
@@ -279,13 +361,14 @@ impl Auth {
             None => {
                 let p = random_hex(10)?;
                 let users = users::first(hash_password(&p).map_err(|e| anyhow!(e.message))?);
+                signing::begin(data).map_err(|e| anyhow!(e.message))?;
                 users::save(&file, &users).map_err(|e| anyhow!(e.message))?;
                 (users, Some(p))
             }
         };
         let table_file = data.join("access.json");
-        let state = State { table: grants::load(&table_file, &users), users, sessions: Default::default(), failures: Default::default(), code_failures: Default::default(), enrolling: Default::default(), owners: keys::load(data)?, spent: Default::default(), looked: Default::default(), devices: crate::vpn::Devices::load(data)? };
-        Ok((Self { file, table_file, owners_file: keys::file(data), seal: random(32)?, oidc: Oidc::load(data), directory: Directory::load(data), gate: Default::default(), state: Mutex::new(state), turns: Default::default() }, generated))
+        let state = State { table: grants::load(&table_file, &users), users, signing: signing::Rules::load(data), sessions: Default::default(), failures: Default::default(), code_failures: Default::default(), guesses: Default::default(), browsers: Default::default(), enrolling: Default::default(), owners: keys::load(data)?, spent: Default::default(), looked: Default::default(), devices: crate::vpn::Devices::load(data)?, on_gone: None };
+        Ok((Self { data: data.into(), file, table_file, owners_file: keys::file(data), seal: random(32)?, known: guesses::key(data).map_err(|e| anyhow!(e.message))?, oidc: Oidc::load(data), directory: Directory::load(data), gate: Default::default(), state: Mutex::new(state), checks: Default::default(), turns: Default::default() }, generated))
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -293,31 +376,37 @@ impl Auth {
     }
 
     /// Returns the hash it matched, to notice later if it changed in the meantime.
-    fn check_password(&self, ip: IpAddr, name: &str, password: &str) -> Result<Option<String>> {
-        let (hash, known) = {
+    fn check_password(&self, ip: IpAddr, name: &str, password: &str, at: guesses::At) -> Result<Option<String>> {
+        let (counted, (hash, known)) = {
             let mut s = self.state();
-            attempt(&mut s.failures, ip)?;
-            match s.users.get(name).filter(|u| !u.disabled && !u.managed()) {
+            let counted = self.count_password(&mut s, ip, name, false, at)?;
+            (counted, match s.users.get(name).filter(|u| !u.disabled && !u.managed()) {
                 Some(u) => (u.hash.clone(), true),
                 // The same work as for a real one, so the time does not tell who exists.
                 None => (s.users.values().find(|u| !u.managed()).map(|u| u.hash.clone()).unwrap_or_default(), false),
-            }
+            })
         };
         let parsed = PasswordHash::new(&hash).map_err(|e| anyhow!("{e}"))?;
+        let Some(turn) = self.checks.turn() else {
+            // Nothing was looked at, so it is no attempt.
+            self.state().guessed_right(ip, counted);
+            return Err(Error { status: StatusCode::SERVICE_UNAVAILABLE, message: BUSY.into() });
+        };
         let ok = Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok();
+        drop(turn);
         if !ok || !known {
             return Ok(None);
         }
-        succeeded(&mut self.state().failures, &ip);
+        self.state().guessed_right(ip, counted);
         Ok(Some(hash))
     }
 
     /// With a password. With the company account it is `enter`, and both end in `grant`.
     pub fn login(&self, ip: IpAddr, name: &str, password: &str, second: &Second) -> Result<Login> {
-        let hash = self.check_password(ip, name, password)?.ok_or_else(denied)?;
+        let hash = self.check_password(ip, name, password, guesses::At::Login(second.browser.as_deref()))?.ok_or_else(denied)?;
         let mut s = self.state();
         s.users.get(name).filter(|u| u.hash == hash).ok_or_else(denied)?;
-        self.grant(&mut s, name, second, SESSION_SECS, None)
+        self.grant(&mut s, name, second, u64::MAX, None)
     }
 
     /// Once the password or the provider have said who they are.
@@ -338,17 +427,17 @@ impl Auth {
     fn open_session(s: &mut State, name: &str, secs: u64, by: Option<By>) -> Result<String> {
         s.users.get(name).filter(|u| !u.disabled).ok_or_else(denied)?;
         let token = random_hex(32)?;
-        s.sessions.retain(|_, x| x.open());
-        s.sessions.insert(digest(&token), Session { user: name.into(), expires: now() + secs.min(SESSION_SECS), by, confirmed: now(), began: now() });
-        s.devices.touch(name, |o| o.entered = now());
+        s.sessions.retain(|_, x| x.kept(&s.signing));
+        let (now, secs) = (now(), secs.min(s.signing.longest()));
+        s.sessions.insert(digest(&token), Session { user: name.into(), expires: now + secs, by, confirmed: now, began: now, used: now, touched: now, going: Default::default() });
+        s.devices.touch(name, |o| o.entered = now);
         Ok(token)
     }
 
     pub fn by_session(&self, token: &str) -> Option<Identity> {
         let (s, key) = (self.state(), digest(token));
-        let name = &s.sessions.get(&key).filter(|x| x.open())?.user;
-        let u = s.users.get(name).filter(|u| !u.disabled)?;
-        Some(Identity { user: name.clone(), access: s.rights(name, u), session: Some(key), token: None })
+        s.sessions.get(&key).filter(|x| x.open(&s.signing))?;
+        s.identity(&key)
     }
 
     pub fn by_token(&self, token: &str) -> Option<Identity> {
@@ -360,6 +449,29 @@ impl Auth {
         Some(Identity { user: name.clone(), access: s.rights(name, u).within(&t.access), session: None, token: Some(t.name.clone()) })
     }
 
+    pub fn standing(&self, name: &str) -> Standing {
+        let s = self.state();
+        match s.users.get(name) {
+            None => Standing::Gone,
+            Some(u) if u.disabled => Standing::Disabled,
+            Some(u) => Standing::Has(s.rights(name, u)),
+        }
+    }
+
+    /// Issuer and subject of their company account, if they have one.
+    pub fn company_of(&self, name: &str) -> Option<(String, String)> {
+        self.state().users.get(name)?.company.as_ref().map(|c| (c.issuer.clone(), c.subject.clone()))
+    }
+
+    pub fn known_as(&self, issuer: &str, subject: &str) -> Option<String> {
+        self.state().users.iter().find(|(_, u)| u.company.as_ref().is_some_and(|c| c.issuer == issuer && c.subject == subject)).map(|(n, _)| n.clone())
+    }
+
+    /// It is called with the users held: it must not ask for anything of them.
+    pub fn on_gone(&self, f: Gone) {
+        self.state().on_gone = Some(f);
+    }
+
     pub fn exists(&self, name: &str) -> bool {
         self.state().users.contains_key(name)
     }
@@ -367,6 +479,12 @@ impl Auth {
     /// Whether they also come in with a company account, besides their password.
     pub fn linked(&self, name: &str) -> bool {
         self.state().users.get(name).is_some_and(|u| u.company.is_some() && !u.managed())
+    }
+
+    /// Those who may do that, by what they have now.
+    pub fn who(&self, may: impl Fn(&Rights) -> bool) -> Vec<String> {
+        let s = self.state();
+        s.users.iter().filter(|(n, u)| !u.disabled && may(&s.rights(n, u))).map(|(n, _)| n.clone()).collect()
     }
 
     /// The users named in the access to a machine, by themselves or by a token, and how many rules.
@@ -389,7 +507,7 @@ impl Auth {
         if self.state().users.get(name).is_some_and(User::managed) {
             return Err(forbidden("Your account has no password here: it depends on the company account"));
         }
-        self.check_password(ip, name, password)?.ok_or_else(|| forbidden(WRONG_CURRENT))
+        self.check_password(ip, name, password, guesses::At::Session)?.ok_or_else(|| forbidden(WRONG_CURRENT))
     }
 
     pub fn me(&self, who: &Identity) -> Value {
@@ -399,6 +517,7 @@ impl Auth {
             "user": who.user, "access": who.access.summary(), "rights": who.access.view(), "rules": who.access.rules(), "token": who.session.is_none(),
             "company": u.and_then(|u| u.company.as_ref()).map(|c| &c.label), "managed": u.is_some_and(User::managed), "directory": u.and_then(|u| u.company.as_ref()).is_some_and(from_directory),
             "second_factor": s.needs_second(&who.user), "authenticator": u.is_some_and(|u| u.totp.is_some()), "recovery_left": u.map_or(0, |u| u.recovery.len()),
+            "must_set_up": who.session.is_some() && s.lacks_second(&who.user), "idle_secs": s.idle_secs(),
         })
     }
 
@@ -435,7 +554,11 @@ impl Auth {
 
     /// Returns the secret for the authenticator. Nothing changes until `enrol` gets a valid code.
     pub fn begin_enrol(&self, ip: IpAddr, who: &Identity, password: &str, second: &Second) -> Result<Value> {
-        if user(&mut self.state().users, &who.user)?.totp.is_none() {
+        let ask = {
+            let mut s = self.state();
+            user(&mut s.users, &who.user)?.totp.is_none() && !s.may_begin(who)
+        };
+        if ask {
             self.prove(ip, who, password, second)?;
         }
         let mut s = self.state();
@@ -467,6 +590,7 @@ impl Auth {
 
     /// The passkeys stay, as a way in alone.
     pub fn end_second_factor(&self, ip: IpAddr, who: &Identity, password: &str, second: &Second) -> Result<()> {
+        self.state().may_do_without(&who.user)?;
         self.prove(ip, who, password, second)?;
         let mut s = self.state();
         if !s.needs_second(&who.user) {
@@ -538,7 +662,7 @@ impl Auth {
     pub fn users(&self) -> Vec<Value> {
         let s = self.state();
         let view = |(name, u): (&String, &User)| {
-            json!({ "name": name, "access": u.access, "disabled": u.disabled, "second_factor": s.needs_second(name), "passkeys": s.owner(name).map_or(0, |o| o.keys.len()), "tokens": u.tokens.len(),
+            json!({ "name": name, "revision": mark_of(&(&u.access, u.disabled)), "access": u.access, "disabled": u.disabled, "second_factor": s.needs_second(name), "passkeys": s.owner(name).map_or(0, |o| o.keys.len()), "tokens": u.tokens.len(),
                 "company": u.company.as_ref().map(|c| &c.label), "managed": u.managed(), "directory": u.company.as_ref().is_some_and(from_directory) })
         };
         s.users.iter().map(view).collect()
@@ -571,6 +695,7 @@ impl Auth {
         let ends = hash.is_some() || disabled;
         let changed = s.edit(&self.file, |users| {
             let u = user(users, name)?;
+            still(&(&u.access, u.disabled))?;
             if u.managed() && (hash.is_some() || u.access != access) {
                 return Err(Error::conflict("The access of this user comes from the groups of the company account, and there is no password here"));
             }
@@ -640,5 +765,61 @@ impl Auth {
             users::forget_vm(users, vm);
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(super) fn lab() -> (Auth, String, PathBuf) {
+        let data = std::env::temp_dir().join(format!("oxhive-auth-{}", random_hex(6).unwrap()));
+        std::fs::create_dir_all(&data).unwrap();
+        let (auth, password) = Auth::load(&data).unwrap();
+        (auth, password.unwrap(), data)
+    }
+
+    #[test]
+    fn only_some_passwords_are_checked_at_once() {
+        let (auth, password, data) = lab();
+        let auth = Arc::new(auth);
+        let enter = move |auth: &Auth| auth.login([192, 0, 2, 1].into(), "admin", &password, &Second::default()).map(drop).map_err(|e| e.status.as_u16());
+        let mut held: Vec<_> = (0..CHECKS.0).map(|_| auth.checks.turn().unwrap()).collect();
+        let waits: Vec<_> = (0..CHECKS.1).map(|_| {
+            let auth = auth.clone();
+            std::thread::spawn(move || drop(auth.checks.turn().unwrap()))
+        }).collect();
+        while auth.checks.now.lock().unwrap().1 < CHECKS.1 {
+            std::thread::yield_now();
+        }
+        for _ in 0..2 * MAX_FAILURES {
+            assert_eq!(enter(&auth), Err(503));
+        }
+        held.pop();
+        waits.into_iter().for_each(|w| w.join().unwrap());
+        assert_eq!(enter(&auth), Ok(()), "those that were not looked at do not count");
+        held.clear();
+        assert_eq!(*auth.checks.now.lock().unwrap(), (0, 0));
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn attempts_from_one_network_count_together() {
+        let (auth, password, data) = lab();
+        let enter = |ip: &str, password: &str| auth.login(ip.parse().unwrap(), "admin", password, &Second::default()).map(drop).map_err(|e| e.status.as_u16());
+        for n in 0..MAX_FAILURES {
+            assert_eq!(enter(&format!("2001:db8:1:2::{n:x}"), "wrong"), Err(401));
+        }
+        assert_eq!(enter("2001:db8:1:2:ffff::1", &password), Err(429));
+        assert_eq!(enter("2001:db8:1:3::1", &password), Ok(()), "the network beside it");
+        // Not to be told apart by the person.
+        auth.state().guesses.clear();
+        for n in 0..MAX_FAILURES {
+            assert_eq!(enter(if n % 2 == 0 { "192.0.2.1" } else { "::ffff:192.0.2.1" }, "wrong"), Err(401));
+        }
+        assert_eq!(enter("192.0.2.1", &password), Err(429));
+        assert_eq!(enter("192.0.2.2", &password), Ok(()));
+        assert_eq!(auth.state().failures.len(), 4, "one for each network");
+        std::fs::remove_dir_all(&data).unwrap();
     }
 }

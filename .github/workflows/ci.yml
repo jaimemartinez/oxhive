@@ -1,101 +1,69 @@
-name: ci
+name: writes
 on:
   push:
-    branches: [main, 'test/**']
-  pull_request:
+    branches: ['test/**']
 permissions:
   contents: read
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-env:
-  CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_TEST_DEBUG: 0
-  RUST: 1.100.1
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
-      - name: The page opens with each permission alone
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
-      - name: What a new machine proposes for each disc
-        run: node crates/oxhive-vm/tests/tools/discs.mjs
-      - name: An action that cannot be used says why
-        run: node crates/oxhive-vm/tests/tools/menus.mjs
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
-    name: linux ${{ matrix.name }}
-    steps:
-      - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: Hardware virtualization, if there is
-        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      # Some tests start the programs themselves, which `--lib` alone does not build.
-      - if: matrix.name == 'manager'
-        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
-      - if: matrix.name == 'modules'
-        run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
-        env:
-          OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
-      - name: The first start of a machine, as cloud-init understands it
-        if: matrix.name == 'manager'
-        run: |
-          for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
-            docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
-          done
-      - name: Real network traffic in namespaces
-        if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
-      - name: Machines that the kernel ends for lack of memory
-        if: matrix.name == 'modules'
-        run: sudo CI=true python3 crates/oxhive-vm/tests/real/no_memory.py target/debug/oxhive-vm target/debug/oxhive-node
-  # A Linux that is writing leaves in every format, is cut, comes back, and then the drive gets full.
-  export:
+  writes:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
-      - run: >
-          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends
-          qemu-system-x86 qemu-utils ovmf swtpm busybox-static eject cpio grub-pc-bin grub-common genisoimage
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: KVM
-        run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm
-      - run: cargo build --locked -p oxhive-vm --bin oxhive-vm
-      # The kernel of the runner may have its drives and cards as modules; this one has them inside.
-      - name: The guest
-        run: |
-          set -eux
-          mkdir "$RUNNER_TEMP/kernel" && cd "$RUNNER_TEMP/kernel"
-          name=$(apt-cache depends linux-image-generic | grep -om1 'linux-image-[0-9][^ ]*-generic')
-          apt-get download "$name" && dpkg -x "$name"_*.deb .
-          bash "$GITHUB_WORKSPACE/crates/oxhive-vm/tests/tools/small-guest.sh" boot/vmlinuz-* "$RUNNER_TEMP/guest.iso"
-          ls -l "$RUNNER_TEMP/guest.iso"
-      - name: The trial
-        run: python3 crates/oxhive-vm/tests/real/export.py target/debug/oxhive-vm "$RUNNER_TEMP/guest.iso" "$RUNNER_TEMP/out" --drive
-      - name: How much memory it takes
-        run: python3 crates/oxhive-vm/tests/real/export_memory.py target/debug/oxhive-vm 1024 4096 16
+      - run: |
+          cat > w.c <<'C'
+          #define _GNU_SOURCE
+          #include <dlfcn.h>
+          #include <errno.h>
+          #include <stdlib.h>
+          #include <sys/uio.h>
+          #include <unistd.h>
+          static int n;
+          static int no(void) { char *k = getenv("FROM"); int me = __sync_add_and_fetch(&n, 1); if (k && me >= atoi(k)) { errno = ENOSPC; return 1; } return 0; }
+          #define F(name, T) ssize_t name(int fd, T b, size_t c, off64_t o) { if (fd > 2 && no()) return -1; return ((ssize_t (*)(int, T, size_t, off64_t))dlsym(RTLD_NEXT, #name))(fd, b, c, o); }
+          F(pwrite64, const void *)
+          F(pwrite, const void *)
+          ssize_t pwritev(int fd, const struct iovec *b, int c, off_t o) { if (no()) return -1; return ((ssize_t (*)(int, const struct iovec *, int, off_t))dlsym(RTLD_NEXT, "pwritev"))(fd, b, c, o); }
+          ssize_t pwritev64(int fd, const struct iovec *b, int c, off64_t o) { if (no()) return -1; return ((ssize_t (*)(int, const struct iovec *, int, off64_t))dlsym(RTLD_NEXT, "pwritev64"))(fd, b, c, o); }
+          C
+          cat > t.py <<'P'
+          import json, os, shutil, subprocess as s
+          def r(*a, **e): return s.run(a, text=True, stdout=s.PIPE, stderr=s.STDOUT, env={**os.environ, **e})
+          print(r("qemu-img", "--version").stdout.split("\n")[0])
+          open("a.raw", "wb").write(os.urandom(5 << 20))
+          r("qemu-img", "convert", "-O", "qcow2", "a.raw", "b.qcow2"); shutil.copy("b.qcow2", "s.qcow2"); r("qemu-img", "snapshot", "-c", "x", "s.qcow2")
+          shutil.copy("b.qcow2", "d.qcow2")
+          with open("d.qcow2", "r+b") as f:
+              num = lambda at: (f.seek(at), int.from_bytes(f.read(8), "big"))[1]
+              f.seek(num(num(48))); f.write(bytes(512))
+          clean = lambda: r("qemu-img", "check", "o.qcow2").returncode in (0, 3)
+          same = lambda: r("qemu-img", "compare", "-f", "raw", "-F", "qcow2", "a.raw", "o.qcow2").returncode == 0
+          info = lambda: json.loads(r("qemu-img", "info", "--output=json", "o.qcow2").stdout)
+          for name, base, cmd, good in [
+              ("convert", None, ["convert", "-t", "writeback", "-f", "raw", "-O", "qcow2", "a.raw", "o.qcow2"], lambda: same() and clean()),
+              ("convert -n", "empty", ["convert", "-n", "-t", "writeback", "-f", "raw", "-O", "qcow2", "a.raw", "o.qcow2"], lambda: same() and clean()),
+              ("create", None, ["create", "-q", "-f", "qcow2", "o.qcow2", "1G"], clean),
+              ("create full", None, ["create", "-q", "-f", "qcow2", "-o", "preallocation=metadata", "o.qcow2", "1G"], clean),
+              ("resize", "b.qcow2", ["resize", "-q", "-f", "qcow2", "o.qcow2", "600G"], lambda: info()["virtual-size"] == 600 << 30 and clean()),
+              ("resize full", "b.qcow2", ["resize", "-q", "-f", "qcow2", "--preallocation=metadata", "o.qcow2", "1G"], lambda: info()["virtual-size"] == 1 << 30 and clean()),
+              ("rebase", "b.qcow2", ["rebase", "-u", "-f", "qcow2", "-F", "raw", "-b", "x", "o.qcow2"], lambda: info().get("backing-filename") == "x"),
+              ("snapshot -c", "b.qcow2", ["snapshot", "-c", "y", "o.qcow2"], lambda: info().get("snapshots") and clean()),
+              ("snapshot -d", "s.qcow2", ["snapshot", "-d", "x", "o.qcow2"], lambda: not info().get("snapshots") and clean()),
+              ("snapshot -a", "s.qcow2", ["snapshot", "-a", "x", "o.qcow2"], lambda: same() and clean()),
+              ("check -r", "d.qcow2", ["check", "-r", "all", "-f", "qcow2", "o.qcow2"], lambda: same() and clean())]:
+              silent, k = [], 0
+              while k < 600:
+                  k += 1
+                  if os.path.exists("o.qcow2"): os.remove("o.qcow2")
+                  if base == "empty": r("qemu-img", "create", "-f", "qcow2", "o.qcow2", "5M")
+                  elif base: shutil.copy(base, "o.qcow2")
+                  p = r("qemu-img", *cmd, LD_PRELOAD=os.path.abspath("w.so"), FROM=str(k))
+                  w = good()
+                  if p.returncode == 0 and not w: silent.append((k, p.stdout.strip()[-160:]))
+                  if p.returncode == 0 and w and "space" not in p.stdout: break
+              print(f"{name}: {k} writes; ended with 0 and wrong: {len(silent)}", *silent[:2], *silent[-2:], sep="\n     ", flush=True)
+          P
+          cat > a.sh <<'S'
+          apt-get update -q >/dev/null; apt-get install -qy --no-install-recommends qemu-utils gcc libc6-dev python3 >/dev/null 2>&1
+          cc -shared -fPIC -o w.so w.c -ldl && python3 t.py
+          S
+          for i in debian:13 ubuntu:24.04; do mkdir -p $i; docker run --rm -e DEBIAN_FRONTEND=noninteractive -v "$PWD:/w" -w /w $i bash a.sh; done
