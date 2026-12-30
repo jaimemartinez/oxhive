@@ -1,7 +1,7 @@
 //! Differences between two states of a node, in an order that never leaves a VM
 //! switch unfiltered.
 
-use crate::model::{BondMode, DOOR, DOOR_FAR, Key, MESH};
+use crate::model::{BondMode, DOOR, DOOR_FAR, FRONT, FRONT_FAR, Key, MESH};
 use crate::rules::{RESET, Ruleset};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,6 +28,8 @@ pub enum LinkKind {
     Giver,
     /// Cable between a switch and the node, only for the devices of people. The rest is in `door`.
     Door,
+    /// The same for whoever shares the services. The rest is in `front`.
+    Front,
     /// Several cards as one; which ones is in `NodeState::joined`.
     Bond { mode: BondMode },
 }
@@ -69,6 +71,9 @@ pub struct Link {
     /// What enters through it does not leave through another that also is.
     #[serde(default)]
     pub isolated: bool,
+    /// A switch that learns where a card is only from what goes through its rules, and not from what it keeps for itself.
+    #[serde(default)]
+    pub careful: bool,
     /// Nodes to which VXLAN replicates traffic with an unknown destination.
     #[serde(default)]
     pub peers: BTreeSet<Ipv4Addr>,
@@ -137,6 +142,7 @@ pub enum Step {
     RemovePeer { name: String, peer: Ipv4Addr },
     SetUp { name: String, up: bool },
     Isolate { name: String, on: bool },
+    Careful { name: String },
     MeshKey { key: Key, port: u16 },
     MeshAddress { address: Ipv6Addr },
     MeshPeer { key: Key, endpoint: Option<SocketAddr> },
@@ -178,7 +184,7 @@ impl Step {
             Self::Prefer { bond, card } => (Tool::Kernel, format!("# {bond}: preferred card {}\n", card.as_deref().unwrap_or("none"))),
             Self::Create { name, kind } => {
                 let add = match kind {
-                    LinkKind::Bridge => format!("link add name {name} type bridge stp_state 0 mcast_snooping 0 vlan_filtering 0"),
+                    LinkKind::Bridge => format!("link add name {name} type bridge stp_state 0 mcast_snooping 0 vlan_filtering 0 no_linklocal_learn 1"),
                     LinkKind::Vlan { parent, id } => format!("link add link {parent} name {name} type vlan id {id}"),
                     LinkKind::Vxlan { vni, local, port } => {
                         format!("link add name {name} type vxlan id {vni} local {local} dstport {port}")
@@ -193,6 +199,7 @@ impl Step {
                     LinkKind::Tap { owner } => format!("tuntap add dev {name} mode tap user {owner}"),
                     LinkKind::Cable => format!("link add dev {name} type veth peer name {}", crate::model::far_end(name)),
                     LinkKind::Door => format!("link add dev {name} type veth peer name {}", name.replacen(DOOR, DOOR_FAR, 1)),
+                    LinkKind::Front => format!("link add dev {name} type veth peer name {}", name.replacen(FRONT, FRONT_FAR, 1)),
                 };
                 ip(format!("{add}\nlink set dev {name} alias {ALIAS}"))
             }
@@ -201,6 +208,7 @@ impl Step {
             Self::SetMaster { name, master: None } => ip(format!("link set dev {name} nomaster")),
             Self::SetUp { name, up } => ip(format!("link set dev {name} {}", if *up { "up" } else { "down" })),
             Self::Isolate { name, on } => ip(format!("link set dev {name} type bridge_slave isolated {}", if *on { "on" } else { "off" })),
+            Self::Careful { name } => ip(format!("link set dev {name} type bridge no_linklocal_learn 1")),
             Self::MeshAddress { address } => ip(format!("addr replace {address}/32 dev {MESH} nodad")),
             Self::MeshKey { key, port } => (Tool::WireGuard, format!("# {MESH}: key {key}, port {port}\n")),
             Self::MeshPeer { key, endpoint } => (Tool::WireGuard, format!("# {MESH}: node {key} at {}\n", endpoint.map_or("unknown".into(), |e| e.to_string()))),
@@ -219,7 +227,7 @@ impl Step {
             Self::Turn { iface: n, .. } | Self::Join { iface: n, .. } | Self::Leave { iface: n } | Self::Prefer { bond: n, .. } => Some(n),
             Self::Detach { iface: n } | Self::Attach { iface: n, .. } | Self::Delete { name: n } | Self::Create { name: n, .. } => Some(n),
             Self::SetMtu { name: n, .. } | Self::SetMaster { name: n, .. } | Self::SetUp { name: n, .. } => Some(n),
-            Self::AddPeer { name: n, .. } | Self::RemovePeer { name: n, .. } | Self::Isolate { name: n, .. } => Some(n),
+            Self::AddPeer { name: n, .. } | Self::RemovePeer { name: n, .. } | Self::Isolate { name: n, .. } | Self::Careful { name: n } => Some(n),
             Self::MeshKey { .. } | Self::MeshAddress { .. } | Self::MeshPeer { .. } | Self::MeshForget { .. } => Some(MESH),
         }
     }
@@ -244,6 +252,7 @@ impl Step {
                 LinkKind::Bond { mode: BondMode::Lacp } => format!("Create {name}, a group of cards that work at once (LACP)"),
                 LinkKind::Tap { .. } | LinkKind::Cable => format!("Create the machine port {name}"),
                 LinkKind::Door => format!("Create {name}, where remote access comes in"),
+                LinkKind::Front => format!("Create {name}, where the services of several machines answer"),
                 LinkKind::Giver => format!("Create {name}, where addresses are given"),
                 LinkKind::Mesh => format!("Create {name}, the encrypted interface between nodes"),
                 LinkKind::Tunnel { .. } => format!("Create {name}: encrypted tunnel to another node"),
@@ -254,6 +263,7 @@ impl Step {
             Self::AddPeer { name, peer } => format!("Reach the node {peer} through {name}"),
             Self::RemovePeer { name, peer } => format!("Stop reaching the node {peer} through {name}"),
             Self::Isolate { name, on } => format!("Keep {name} {} the other tunnels", if *on { "apart from" } else { "together with" }),
+            Self::Careful { name } => format!("Let the switch {name} learn only from what its rules look at"),
             Self::MeshKey { port, .. } => format!("Listen to the other nodes at UDP port {port}"),
             Self::MeshAddress { address } => format!("Give {MESH} the address {address}"),
             Self::MeshPeer { key, .. } => format!("Let the node with key {:.8} in", key.to_string()),
@@ -284,7 +294,7 @@ impl Step {
                 s.links.values_mut().filter(|l| l.master.as_ref() == Some(name)).for_each(|l| l.master = None);
             }
             Self::Create { name, kind } => {
-                let l = Link { kind: kind.clone(), mtu: 0, master: None, up: false, isolated: false, peers: BTreeSet::new() };
+                let l = Link { kind: kind.clone(), mtu: 0, master: None, up: false, isolated: false, careful: *kind == LinkKind::Bridge, peers: BTreeSet::new() };
                 s.links.insert(name.clone(), l);
                 if *kind == LinkKind::Mesh {
                     s.mesh = Some(Mesh::default());
@@ -317,6 +327,7 @@ impl Step {
             | Self::AddPeer { name, .. }
             | Self::RemovePeer { name, .. }
             | Self::Isolate { name, .. }
+            | Self::Careful { name }
             | Self::SetUp { name, .. } => {
                 let Some(l) = s.links.get_mut(name) else { return };
                 match self {
@@ -330,6 +341,7 @@ impl Step {
                     }
                     Self::SetUp { up, .. } => l.up = *up,
                     Self::Isolate { on, .. } => l.isolated = *on,
+                    Self::Careful { .. } => l.careful = true,
                     _ => {}
                 }
             }
@@ -441,6 +453,9 @@ fn link_steps(name: &str, have: Option<&Link>, want: &Link, steps: &mut Vec<Step
     // A port that changes switch forgets it.
     if want.isolated && (!have.is_some_and(|l| l.isolated && l.master == want.master)) || !want.isolated && have.is_some_and(|l| l.isolated) {
         steps.push(Step::Isolate { name: name(), on: want.isolated });
+    }
+    if want.careful && have.is_some_and(|l| !l.careful) {
+        steps.push(Step::Careful { name: name() });
     }
     if have.is_some_and(|l| l.up) != want.up {
         steps.push(Step::SetUp { name: name(), up: want.up });
