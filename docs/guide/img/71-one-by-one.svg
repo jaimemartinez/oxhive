@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 304" width="720" height="304" role="img" aria-labelledby="title desc">
+<title id="title">An update changes one service at a time</title>
+<desc id="desc">Your machines run all the time. The services with root change first, then the other modules, then the machine manager and last the supervisor. Each one restarts alone and has to be well before the next.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<rect class="paper" x=".5" y=".5" width="719" height="303" rx="8"/>
+<text class="b" x="24" y="48">Your machines</text>
+<rect class="bar" x="230" y="30" width="466" height="28" rx="0"/>
+<text class="t-on" x="242" y="50">run all the time</text>
+<text x="24" y="100">Services with root</text>
+<rect class="plain" x="230" y="80" width="30" height="28" rx="0"/>
+<text class="soft" x="234" y="99">old</text>
+<rect class="plain hang" x="260" y="80" width="28" height="28" rx="0"/>
+<rect class="run" x="288" y="80" width="408" height="28" rx="0"/>
+<text x="300" y="99">new</text>
+<text x="24" y="144">Other modules</text>
+<rect class="plain" x="230" y="124" width="126" height="28" rx="0"/>
+<text class="soft" x="234" y="143">old</text>
+<rect class="plain hang" x="356" y="124" width="28" height="28" rx="0"/>
+<rect class="run" x="384" y="124" width="312" height="28" rx="0"/>
+<text x="396" y="143">new</text>
+<text x="24" y="188">Machine manager</text>
+<rect class="plain" x="230" y="168" width="222" height="28" rx="0"/>
+<text class="soft" x="234" y="187">old</text>
+<rect class="plain hang" x="452" y="168" width="28" height="28" rx="0"/>
+<rect class="run" x="480" y="168" width="216" height="28" rx="0"/>
+<text x="492" y="187">new</text>
+<text x="24" y="232">Supervisor</text>
+<rect class="plain" x="230" y="212" width="318" height="28" rx="0"/>
+<text class="soft" x="234" y="231">old</text>
+<rect class="plain hang" x="548" y="212" width="28" height="28" rx="0"/>
+<rect class="run" x="576" y="212" width="120" height="28" rx="0"/>
+<text x="588" y="231">new</text>
+<text class="soft" x="24" y="280">Each one has to be well for 5 seconds before the next. Not to scale</text>
+</svg>

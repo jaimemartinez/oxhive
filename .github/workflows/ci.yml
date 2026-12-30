@@ -14,25 +14,65 @@ env:
   RUST: 1.100.1
 jobs:
   lint:
-    runs-on: ubuntu-latest
+    # Outside: it reads and compiles, with the programs of Debian 13, and starts nothing.
+    runs-on: ubuntu-24.04
+    container: debian:13
+    defaults: { run: { shell: bash } }
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
+      - run: apt-get update -q && apt-get install -qy --no-install-recommends ca-certificates git rustup gcc libc6-dev python3 nodejs
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
+        run: node --expose-internals --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
       - name: The page opens with each permission alone
         run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
       - name: What a new machine proposes for each disc
         run: node crates/oxhive-vm/tests/tools/discs.mjs
+      - name: Fingers and letters for an Android
+        run: node crates/oxhive-vm/tests/tools/phone.mjs
       - name: An action that cannot be used says why
         run: node crates/oxhive-vm/tests/tools/menus.mjs
+      - name: Two people save the same machine
+        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/together.mjs
+      - name: What two nodes say of their third vote
+        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/two-nodes.mjs
+      - name: Networks and containers are turned on where they were going to be used
+        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/parts.mjs
+      - name: What the window of a new machine sends for each disc
+        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/new-machine.mjs
+      - name: The connection with another platform stays while the page is open
+        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/origins.mjs
+      - name: The line that pairs two nodes, and what stopped by itself
+        run: node crates/oxhive-vm/tests/tools/decides.mjs
+      - name: What is done at once is not waited for
+        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/run.mjs
+      - name: A button is the same after the figures change
+        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/steady.mjs
+      - name: What goes on, how far it is and how to stop it
+        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/tasks.mjs
+      - name: The map of the networks counts well and draws nothing over another
+        run: node crates/oxhive-vm/tests/tools/map.mjs
+      - name: What is drawn in the map becomes the order that it says
+        run: node crates/oxhive-vm/tests/tools/sketch.mjs
       - name: No library with a licence that nobody has accepted
         run: packaging/licenses.py check
+      - name: Every action is named by its commit
+        run: python3 packaging/pinned.py
+      - name: The guide has no broken link nor picture
+        run: packaging/guide_check.py
+      - name: The commands that people are told to type are those of a node
+        run: python3 packaging/orders.py
+      - name: No test passes without having been run
+        run: python3 packaging/ignored.py check
+      - name: Every job runs in Debian 13, or says why not
+        run: python3 packaging/where.py
   linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    defaults: { run: { shell: 'python3 packaging/debian/node.py run {0}' } }
+    # With an AMD the node takes twice as long as with an Intel (packaging/debian/README.md).
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
@@ -45,8 +85,9 @@ jobs:
             tests: --workspace --exclude oxhive-vm
     name: linux ${{ matrix.name }}
     steps:
-      - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./packaging/debian
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables busybox-static iputils-ping tcpdump fonts-dejavu-core
       - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
       - name: Hardware virtualization, if there is
         run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
@@ -56,29 +97,87 @@ jobs:
       # The supervisor starts every module of the package.
       - if: matrix.name == 'modules'
         run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
+      - run: set -f; timeout 80m cargo test --locked --no-fail-fast ${{ matrix.tests }}
         env:
           OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
       - name: The first start of a machine, as cloud-init understands it
         if: matrix.name == 'manager'
+        # Outside: the cloud-init of the systems that go in a machine, each in a container of its own.
+        shell: bash
         run: |
           for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
             docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
           done
+      - name: The key of the encrypted disks with a TPM made of software
+        if: matrix.name == 'modules'
+        run: |
+          sudo apt-get install -y --no-install-recommends swtpm libtss2-esys-3.0.2-0t64 libtss2-mu-4.0.1-0t64 libtss2-rc0t64 libtss2-tcti-swtpm0t64
+          cargo test --locked -p oxhive-node --test seal -- --ignored --nocapture
+        # As root, as oxhive-seal. Since systemd 256 it asks a service of the system for anybody else, which only says yes to an administrator.
+        env: { CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n env }
       - name: Real network traffic in namespaces
         if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
+        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard tun && cargo build -p oxhive-front --locked && cargo test -p oxhive-net --no-fail-fast --test netns --test spans_netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --test front_netns --locked -- --ignored --test-threads=1 && cargo test -p oxhive-trace --test node --locked -- --ignored --exact outside
         env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n env CI=true
+      - name: The filter of the networks when the firewall is emptied
+        if: matrix.name == 'modules'
+        run: sudo CI=true python3 crates/oxhive-net/tests/real/guard.py target/debug/oxhive-net kept
+      - name: The connections that each card may have
+        if: matrix.name == 'modules'
+        run: sudo CI=true python3 crates/oxhive-net/tests/real/connections.py target/debug/oxhive-net
       - name: Machines that the kernel ends for lack of memory
         if: matrix.name == 'modules'
         run: sudo CI=true python3 crates/oxhive-vm/tests/real/no_memory.py target/debug/oxhive-vm target/debug/oxhive-node
+      - name: Machines that share no core at the same moment
+        if: matrix.name == 'modules'
+        run: sudo CI=true python3 crates/oxhive-vm/tests/real/cores.py target/debug/oxhive-vm
+  # Disks made by Linux in each format, read by us without mounting them.
+  files:
+    runs-on: ubuntu-24.04
+    defaults: { run: { shell: 'python3 packaging/debian/node.py run {0}' } }
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./packaging/debian
+      - run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends e2fsprogs xfsprogs ntfs-3g dosfstools gdisk fdisk lvm2
+      - run: sudo modprobe -a loop xfs vfat fuse
+      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+      - run: mkdir "$RUNNER_TEMP/disks" && sudo bash crates/oxhive-files/tests/images.sh "$RUNNER_TEMP/disks" && ls -ls "$RUNNER_TEMP/disks"
+      - run: OXHIVE_FILES_IMAGES="$RUNNER_TEMP/disks" cargo test --locked --release -p oxhive-files --test images -- --ignored --nocapture
+  # Disks, cards, processors, memory and discs come and go while a Linux runs, which then goes to another node and changes there too.
+  changed:
+    runs-on: ubuntu-24.04
+    defaults: { run: { shell: 'python3 packaging/debian/node.py run {0}' } }
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./packaging/debian
+      - run: >
+          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends
+          qemu-system-x86 qemu-utils ovmf swtpm busybox-static eject cpio grub-pc-bin grub-common genisoimage
+      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+      - name: KVM
+        run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm
+      - run: packaging/debian/kernel.sh guest "$RUNNER_TEMP/guest.iso" virtio_mem
+      - run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins
+      # If its name changes nothing would be run, and that is not an error for cargo.
+      - name: The trial
+        run: |
+          set -o pipefail
+          timeout 20m cargo test --locked -p oxhive-vm --lib -- --ignored --exact --nocapture manager::migrate::tests::changed::a_real_guest_changes_while_it_runs_and_moves 2>&1 | tee "$RUNNER_TEMP/said"
+          grep -q '^test result: ok. 1 passed' "$RUNNER_TEMP/said"
+        env:
+          OXHIVE_TEST_ACCEL: kvm
+          OXHIVE_TEST_GUEST: ${{ runner.temp }}/guest.iso
   # A Linux that is writing leaves in every format, is cut, comes back, and then the drive gets full.
   export:
     runs-on: ubuntu-24.04
+    defaults: { run: { shell: 'python3 packaging/debian/node.py run {0}' } }
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./packaging/debian
       - run: >
           sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends
           qemu-system-x86 qemu-utils ovmf swtpm busybox-static eject cpio grub-pc-bin grub-common genisoimage
@@ -86,15 +185,7 @@ jobs:
       - name: KVM
         run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm
       - run: cargo build --locked -p oxhive-vm --bin oxhive-vm
-      # The kernel of the runner may have its drives and cards as modules; this one has them inside.
-      - name: The guest
-        run: |
-          set -eux
-          mkdir "$RUNNER_TEMP/kernel" && cd "$RUNNER_TEMP/kernel"
-          name=$(apt-cache depends linux-image-generic | grep -om1 'linux-image-[0-9][^ ]*-generic')
-          apt-get download "$name" && dpkg -x "$name"_*.deb .
-          bash "$GITHUB_WORKSPACE/crates/oxhive-vm/tests/tools/small-guest.sh" boot/vmlinuz-* "$RUNNER_TEMP/guest.iso"
-          ls -l "$RUNNER_TEMP/guest.iso"
+      - run: packaging/debian/kernel.sh guest "$RUNNER_TEMP/guest.iso"
       - name: The trial
         run: python3 crates/oxhive-vm/tests/real/export.py target/debug/oxhive-vm "$RUNNER_TEMP/guest.iso" "$RUNNER_TEMP/out" --drive
       - name: How much memory it takes
