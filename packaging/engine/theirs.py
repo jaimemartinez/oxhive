@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""The judge of our engine: runs the tests of QEMU, each case by itself, with our programs in the place of its own. theirs.sh prepares it and calls it.
+
+    theirs.py programs CASES.tsv [FAMILY...]   which programs of tests that asks for
+    theirs.py judge FOLDER [FAMILY...]         runs them; FOLDER/results.tsv has every case, results.md the total and the causes
+
+It never shows what a test says, for whoever writes the engine may not see it: only names, results, and a cause in words of ours, which is taken from the orders that
+arrived at our program and what our program answered. The total is always over all the tests of QEMU."""
+import collections, concurrent.futures, glob, hashlib, json, os, re, signal, subprocess, sys, tempfile
+
+LIMIT, AGAIN = float(os.environ.get("SECONDS_EACH", 60)), 15
+STATES = ("passed", "failed", "did not end", "not run")
+# What is not run yet, and why. What joins the functions of QEMU can only be proved by one of ours that proves the same: EQUALS.tsv says which.
+LATER = {
+    "unit": "it tries functions of QEMU from inside: it needs one of ours that proves the same, named in EQUALS.tsv",
+    "schema": "it tries the reader of schemas of QEMU: it needs one of ours that proves the same, named in EQUALS.tsv",
+    "decode": "it tries the reader of instructions of QEMU: it needs one of ours that proves the same, named in EQUALS.tsv",
+    "float": "it tries the floating point of QEMU from inside: it needs one of ours that proves the same, named in EQUALS.tsv",
+    "func": "this judge does not start whole systems yet",
+    "tcg": "there is no translation of ours yet",
+    "disk": "there are no disk tools of ours yet",
+}
+
+
+def read(path, families):
+    """Every case, as (kind, target, program, case), and whether it was asked for."""
+    every = []
+    with open(path, encoding="utf-8") as f:
+        for l in f:
+            if not l.startswith("#"):
+                kind, test, case, targets = l.rstrip("\n").split("\t")
+                every += [(kind, t, test, case) for t in targets.split(",")]
+    names = {"/".join(p for p in c[:3][:n] if p) for c in every for n in (1, 2, 3)}
+    for f in families:
+        if f not in names:
+            sys.exit(f"there is no family {f}: it is KIND, KIND/TARGET or KIND/TARGET/PROGRAM, as in CASES.tsv")
+    return every, {c for c in every if not families or any("/".join(p for p in c[:3][:n] if p) in families for n in (1, 2, 3))}
+
+
+def ran(command, env, limit):
+    """How it ended (None if it did not), and what it wrote in each way."""
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        p = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env, start_new_session=True)
+        try:
+            code = p.wait(limit)
+        except subprocess.TimeoutExpired:
+            code = None
+        try:
+            os.killpg(p.pid, signal.SIGKILL)  # What it started and left behind goes too.
+        except ProcessLookupError:
+            pass
+        p.wait()
+        texts = []
+        for f in (out, err):
+            f.seek(0)
+            texts.append(f.read(16 << 20).decode(errors="replace"))
+    return code, *texts
+
+
+def objects(text):
+    """The objects of JSON that there are in a text, in order."""
+    reader, at = json.JSONDecoder(), 0
+    while (at := text.find("{", at)) >= 0:
+        try:
+            one, at = reader.raw_decode(text, at)
+            yield one
+        except ValueError:
+            at += 1
+
+
+def named(order):
+    """An order of QMP and the device, type or property that it is about: never the rest of what it carries."""
+    a = order.get("arguments")
+    about = [str(a[k]) for k in ("driver", "qom-type", "typename", "type", "property", "command-line") if isinstance(a, dict) and isinstance(a.get(k), str)]
+    return f"`{order.get('execute') or order.get('exec-oob') or '?'}`" + (f" ({', '.join(about)})" if about else "")
+
+
+class Judge:
+    def __init__(self, folder):
+        self.folder, self.ours, self.trap = folder, f"{folder}/ours", f"{folder}/traps"
+        self.sprung = f"{folder}/sprung"
+
+    def prepare(self, targets):
+        os.makedirs("storage-daemon", exist_ok=True)
+        os.makedirs("why", exist_ok=True)
+        whole, self.systems = f"{self.ours}/qemu-system", {}
+        for t in sorted(targets):
+            os.link(whole, f"qemu-system-{t}")
+            with open(f"why/qemu-system-{t}", "w") as f:
+                f.write(f'#!/bin/sh\nexec {os.getcwd()}/qemu-system-{t} "$@" 2>>"$THEIRS_WHY"\n')
+            os.chmod(f"why/qemu-system-{t}", 0o755)
+        # Any other program of QEMU that a test calls and that is not ours yet: it writes down that it was called, and fails.
+        for name in ("qemu-img", "qemu-io", "qemu-nbd", "qemu-storage-daemon", "qemu-system-x86_64", "qemu-ga", "qemu-kvm"):
+            path = f"{self.trap}/{name}"
+            if os.path.exists(f"{self.ours}/{name}"):
+                os.symlink(f"{self.ours}/{name}", path)
+                continue
+            with open(path, "w") as f:
+                f.write(f'#!/bin/sh\necho "{name}	$THEIRS_CASE" >>{self.sprung}\necho "a trap: there is no {name} of ours" >&2\nexit 99\n')
+            os.chmod(path, 0o755)
+        self.env = {**os.environ, "PATH": f"{self.trap}:{os.environ['PATH']}", "QTEST_QEMU_IMG": f"{self.trap}/qemu-img", "QTEST_QEMU_STORAGE_DAEMON_BINARY": f"{self.trap}/qemu-storage-daemon",
+                    "G_TEST_DBUS_DAEMON": os.path.abspath("tests/dbus-vmstate-daemon.sh"), "PYTHON": sys.executable}
+        self.targets, self.sum = targets, self.digest(whole)
+        self.sure("before")
+
+    @staticmethod
+    def digest(path):
+        with open(path, "rb") as f:
+            return hashlib.file_digest(f, "sha256").hexdigest()
+
+    def sure(self, when):
+        """That no program of QEMU can have been called in the place of ours: those with its names are ours, byte for byte, or traps, and there is no other that can be opened."""
+        for t in self.targets:
+            assert self.digest(f"qemu-system-{t}") == self.sum, f"{when}: qemu-system-{t} is not ours"
+        found = subprocess.run(["find", "/", "-xdev", "(", "-name", "qemu-*", "-o", "-name", "kvm", ")", "-type", "f", "-executable", "-not", "-path", f"{self.folder}/*"], capture_output=True, text=True).stdout.split()
+        assert not found, f"{when}: there are programs that are not ours: {found}"
+        # And the trap works.
+        code = subprocess.run(["qemu-storage-daemon", "--version"], env={**self.env, "THEIRS_CASE": "itself"}, capture_output=True).returncode if not os.path.exists(f"{self.ours}/qemu-storage-daemon") else 99
+        with open(self.sprung, "a+", encoding="utf-8") as f:
+            f.seek(0)
+            assert code == 99 and ("\titself\n" in f.read() or os.path.exists(f"{self.ours}/qemu-storage-daemon")), f"{when}: the trap does not work"
+
+    def one(self, c):
+        kind, target, test, case = c
+        command = [f"tests/qtest/{test}", "--tap", "-k", "-m", "thorough", "-p", f"/{target}{case}"]
+        env = {**self.env, "QTEST_QEMU_BINARY": f"./qemu-system-{target}", "THEIRS_CASE": "/".join(c[:3]) + case}
+        code, out, err = ran(command, env, LIMIT)
+        ends = [l for l in out.splitlines() if re.match(rf"(not )?ok \d+ {re.escape(f'/{target}{case}')}(\s|$)", l)]
+        if code == 0 and len(ends) == 1 and ends[0].startswith("ok"):
+            return ("not run", "the test passed it over: it asked our program for something and it is not there") if "# SKIP" in ends[0] else ("passed", "")
+        why = self.cause(command, env, target, bool(ends) or code != 0)
+        return ("did not end" if code is None else "failed"), why
+
+    def cause(self, command, env, target, began):
+        """It is run again, with what our program is asked and what it says written down."""
+        with tempfile.NamedTemporaryFile("r", errors="replace") as why:
+            code, out, err = ran(command, {**env, "QTEST_LOG": "1", "QTEST_QEMU_BINARY": f"./why/qemu-system-{target}", "THEIRS_WHY": why.name}, AGAIN)
+            said = why.read().splitlines()
+        with open(self.sprung, encoding="utf-8") as f:
+            for l in f:
+                if l.rstrip("\n").split("\t")[1] == env["THEIRS_CASE"]:
+                    return f"it calls `{l.split(chr(9))[0]}`, and there is none of ours"
+        lines = re.findall(r"starting QEMU: (.*)", out)
+        words = lines[-1].split() if lines else []
+        start = [f"`{o} {v.split(',')[0]}`" for o, v in zip(words, words[1:]) if o in ("-machine", "-M", "-device", "-object", "-cpu", "-netdev", "-blockdev", "-drive", "-kernel", "-tpmdev") and v.split(",")[0]]
+        start = " with " + ", ".join(dict.fromkeys(start)) if start else ""
+        log = [l for l in said if re.match(r"\[[RSI] ?\+?[\d.]*\]", l)]
+        own = [l for l in said if l not in log and l.strip()]
+        if own and not any(l.startswith("[S") for l in log):
+            return f"our program ended{start}: {own[-1][:240]}"
+        orders, answers = [], []
+        for o in objects(err):
+            if "execute" in o or "exec-oob" in o:
+                orders.append(o)
+            elif "return" in o or "error" in o:
+                answers.append(o)
+        if own and code is not None and re.search(r"thread '.*' panicked|panicked at", " ".join(own)):
+            return f"our program broke{start}: {next(l for l in own if 'panicked' in l)[:240]}"
+        if orders:
+            last = named(orders[-1])
+            if len(answers) < len(orders):
+                return f"the order {last} has no answer{start}"
+            e = answers[-1].get("error")
+            if isinstance(e, dict):
+                if e.get("class") == "CommandNotFound":
+                    return f"the order {last} is not there{start}"
+                return f"the order {last} is refused{start}: {str(e.get('desc'))[:200]}"
+        asked = [m for l in log if (m := re.match(r"\[R ?\+?[\d.]*\] (\S+)(?: (0x[0-9a-fA-F]+))?", l))]
+        if asked and log[-1].startswith("[R"):
+            return f"the request `{asked[-1][1]}` of qtest has no answer{start}"
+        if asked and "FAIL" in log[-1]:
+            return f"the request `{asked[-1][1]}` of qtest is refused{start}"
+        if asked and not orders:
+            return f"it answers otherwise; the last request was `{asked[-1][1]}`" + (f" at {asked[-1][2]}" if asked[-1][2] else "") + start
+        if orders:
+            return f"it answers otherwise; the last order was {named(orders[-1])}" + (f", and the last request `{asked[-1][1]}`" + (f" at {asked[-1][2]}" if asked[-1][2] else "") if asked else "") + start
+        if not lines and began is False:
+            return "the test does not offer the case: our program does not say that it has what the case is about"
+        if own:
+            return f"our program ended{start}: {own[-1][:240]}"
+        return f"our program started{start}, and the test ended before it asked for anything" if lines else "the test ended before it started our program"
+
+    def equals(self):
+        """The cases that one of ours proves: what `cargo test` said of it."""
+        path, log = f"{self.folder}/EQUALS.tsv", f"{self.folder}/equals.log"
+        if not os.path.exists(path) or not os.path.exists(log):
+            return {}
+        with open(log, encoding="utf-8", errors="replace") as f:
+            said = dict(re.findall(r"^test (\S+) \.\.\. (ok|FAILED)$", f.read(), re.M))
+        with open(path, encoding="utf-8") as f:
+            rows = [l.rstrip("\n").split("\t") for l in f if l.strip() and not l.startswith("#")]
+        return {(k, "", t, c): ("passed", "") if said.get(ours) == "ok" else ("failed", f"`{ours}` of ours did not pass or was not run") for k, t, c, ours in rows}
+
+
+def main():
+    if sys.argv[1] == "programs":
+        print("\n".join(sorted({c[2] for c in read(sys.argv[2], sys.argv[3:])[1] if c[0] == "qtest"})), end="\n" if any(c[0] == "qtest" for c in read(sys.argv[2], sys.argv[3:])[1]) else "")
+        return
+    folder, families = sys.argv[2], sys.argv[3:]
+    every, asked = read(f"{folder}/CASES.tsv", families)
+    judge, results = Judge(folder), {}
+    equal = judge.equals()
+    run = sorted(c for c in asked if c[0] == "qtest")
+    judge.prepare({c[1] for c in run})
+    print(f"our program: sha256 {judge.sum}, {os.path.getsize(folder + '/ours/qemu-system'):,} bytes")
+    with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("JOBS", 0)) or os.cpu_count()) as pool:
+        for n, (c, r) in enumerate(zip(run, pool.map(judge.one, run)), 1):
+            results[c] = r
+            if n % 500 == 0:
+                print(f"{n} of {len(run)}", flush=True)
+    judge.sure("after")
+    for c in every:
+        if c not in asked:
+            results[c] = ("not run", "not asked for this time")
+        elif c not in results:
+            results[c] = equal.get(c) or ("not run", LATER[c[0]])
+    assert len(results) == len(every)
+    with open(f"{folder}/results.tsv", "w", encoding="utf-8", newline="\n") as f:
+        f.write("# kind, target, program, case, result, cause in our words\n")
+        for c in sorted(results):
+            if c in asked:
+                f.write("\t".join((*c, *results[c])) + "\n")
+    count = collections.Counter(r[0] for r in results.values())
+    total = f"**{count['passed']:,} pass of {len(every):,}.** " + ", ".join(f"{count[s]:,} {s}" for s in STATES[1:]) + f". Asked for this time: {len(asked):,}."
+    rows = collections.defaultdict(collections.Counter)
+    for c in asked:
+        rows["/".join(p for p in c[:3 if families else 2] if p)][results[c][0]] += 1
+    causes = collections.Counter((results[c][0], results[c][1]) for c in asked if results[c][0] != "passed")
+    with open(f"{folder}/results.md", "w", encoding="utf-8", newline="\n") as f:
+        f.write(total + "\n\nNo program of QEMU was called in the place of ours: before and after, those with its names were ours byte for byte, or traps.\n\n| | " + " | ".join(STATES) + " | of |\n|---" + "|---:" * 5 + "|\n")
+        for k, r in sorted(rows.items()):
+            f.write(f"| {k} | " + " | ".join(str(r[s]) for s in STATES) + f" | {sum(r.values())} |\n")
+        f.write("\n| Cases | Result | Cause |\n|---:|---|---|\n")
+        for (s, w), n in causes.most_common(150):
+            f.write(f"| {n} | {s} | {w.replace('|', '/')} |\n")
+    with open(f"{folder}/results.md", encoding="utf-8") as f:
+        print(f.read())
+
+
+if __name__ == "__main__":
+    main()
