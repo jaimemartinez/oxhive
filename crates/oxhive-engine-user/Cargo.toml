@@ -1,0 +1,13 @@
+[package]
+name = "oxhive-engine-user"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Runs a program of Linux of another processor over the kernel of the node"
+publish.workspace = true
+
+[dependencies]
+libc = "0.2"
+oxhive-engine-cpu-arm64 = { path = "../oxhive-engine-cpu-arm64" }
+oxhive-engine-cpu-x86 = { path = "../oxhive-engine-cpu-x86" }
+oxhive-engine-translate = { path = "../oxhive-engine-translate" }
