@@ -2,6 +2,7 @@
 //! that only opens a few doors, and the bridge that takes its answers to the browser. It never
 //! does anything here: what it advises is asked for by a person, through the usual routes.
 
+use crate::manager::careful::{has_looked, mark, still};
 use crate::api::App;
 use crate::auth::Identity;
 use crate::error::{Error, Result};
@@ -43,13 +44,11 @@ pub fn reader(app: &App, headers: &HeaderMap, method: &str, path: &str) -> Optio
 /// To be merged with the routes that need a session.
 pub fn bridge() -> Router<App> {
     Router::new()
-        .route("/advice", get(async |State(a): State<App>| Json(show(&a, "/v1/advice").await)))
-        .route("/advice/costs", get(async |State(a): State<App>| Json(show(&a, "/v1/costs").await)))
+        .route("/advice", get(advice))
+        .route("/advice/costs", get(async |State(a): State<App>| Json(costs(&a).await)))
         .route("/advice/report", get(report))
         .route("/advice/what-if", post(what_if))
-        .route("/advice/settings", put(async |State(a): State<App>, Json(s): Json<Value>| {
-            change(a, "change the prices and groups of the costs".into(), "PUT", "/v1/settings".into(), s).await
-        }))
+        .route("/advice/settings", put(set_costs))
         .route("/advice/refresh", post(refresh))
         .route("/advice/{key}/dismiss", post(dismiss).delete(async |State(a): State<App>, Path(key): Path<String>| {
             change(a, format!("bring back the advice {}", clean(&key)?), "DELETE", format!("/v1/advice/{}/dismiss", clean(&key)?), Value::Null).await
@@ -75,11 +74,52 @@ fn reach(app: &App) -> Result<(SocketAddr, String)> {
     Ok(access(app).ok_or_else(|| Error::not_found("The advice module is not running"))??)
 }
 
-async fn show(app: &App, path: &str) -> Value {
+/// With the revision of its settings, which the module does not know about.
+async fn costs(app: &App) -> Value {
+    let mut v = show(app, "/v1/costs", Duration::from_secs(5)).await;
+    if let Some(revision) = v.pointer("/data/settings").map(mark) {
+        v["data"]["revision"] = revision.into();
+    }
+    v
+}
+
+async fn set_costs(State(app): State<App>, Json(s): Json<Value>) -> Result<(StatusCode, Json<Value>)> {
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let (addr, token) = reach(&app)?;
+    Ok(app.run("change the prices and groups of the costs", None, |_| async move {
+        let _one = ONE.lock().await;
+        if has_looked() {
+            let (status, reply) = call(addr, "GET", "/v1/costs", &token, "", Duration::from_secs(5)).await?;
+            if !(200..300).contains(&status) {
+                return Err(refused(status, &reply));
+            }
+            still(&serde_json::from_slice::<Value>(&reply)?["settings"])?;
+        }
+        let (status, reply) = call(addr, "PUT", "/v1/settings", &token, &s.to_string(), Duration::from_secs(5)).await?;
+        if (200..300).contains(&status) { Ok(()) } else { Err(refused(status, &reply)) }
+    }))
+}
+
+/// It gives up looking after 10 s, and answers with what it had.
+const LOOKING: Duration = Duration::from_secs(15);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sight {
+    /// Look again before answering, unless it has just looked and nothing changed since.
+    #[serde(default)]
+    fresh: bool,
+}
+
+async fn advice(State(app): State<App>, Query(q): Query<Sight>) -> Json<Value> {
+    Json(if q.fresh { show(&app, "/v1/advice?fresh=true", LOOKING).await } else { show(&app, "/v1/advice", Duration::from_secs(5)).await })
+}
+
+async fn show(app: &App, path: &str, wait: Duration) -> Value {
     match access(app) {
         None => json!({ "state": "absent" }),
         Some(Err(e)) => json!({ "state": "error", "message": format!("{e:#}") }),
-        Some(Ok((addr, token))) => outcome(call(addr, "GET", path, &token, "", Duration::from_secs(5)).await),
+        Some(Ok((addr, token))) => outcome(call(addr, "GET", path, &token, "", wait).await),
     }
 }
 
@@ -90,10 +130,17 @@ fn refused(status: u16, reply: &[u8]) -> Error {
     Error { status, message: message.unwrap_or_else(|| "The advice module did not understand it".into()) }
 }
 
+/// What machines of some sizes would cost. Nothing if the module is not there, or is of before it knew.
+pub(crate) async fn price(app: &App, sizes: &Value) -> Option<Value> {
+    let (addr, token) = access(app)?.ok()?;
+    let (status, reply) = call(addr, "POST", "/v1/price", &token, &sizes.to_string(), Duration::from_secs(5)).await.ok()?;
+    if status == 200 { serde_json::from_slice(&reply).ok() } else { None }
+}
+
 /// It changes nothing, so it answers at once and is not a task.
 async fn what_if(State(app): State<App>, Json(q): Json<Value>) -> Result<Json<Value>> {
     let (addr, token) = reach(&app)?;
-    let (status, reply) = call(addr, "POST", "/v1/what-if", &token, &q.to_string(), Duration::from_secs(20)).await?;
+    let (status, reply) = call(addr, "POST", "/v1/what-if", &token, &q.to_string(), LOOKING + Duration::from_secs(20)).await?;
     if status != 200 {
         return Err(refused(status, &reply));
     }
