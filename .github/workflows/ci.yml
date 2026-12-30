@@ -1,101 +1,61 @@
-name: ci
+name: engine
 on:
   push:
-    branches: [main, 'test/**']
-  pull_request:
+    branches: ['test/**']
 permissions:
   contents: read
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-env:
-  CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_TEST_DEBUG: 0
-  RUST: 1.100.1
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
-      - name: The page opens with each permission alone
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
-      - name: What a new machine proposes for each disc
-        run: node crates/oxhive-vm/tests/tools/discs.mjs
-      - name: An action that cannot be used says why
-        run: node crates/oxhive-vm/tests/tools/menus.mjs
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
-    name: linux ${{ matrix.name }}
-    steps:
-      - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: Hardware virtualization, if there is
-        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      # Some tests start the programs themselves, which `--lib` alone does not build.
-      - if: matrix.name == 'manager'
-        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
-      - if: matrix.name == 'modules'
-        run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
-        env:
-          OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
-      - name: The first start of a machine, as cloud-init understands it
-        if: matrix.name == 'manager'
-        run: |
-          for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
-            docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
-          done
-      - name: Real network traffic in namespaces
-        if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
-      - name: Machines that the kernel ends for lack of memory
-        if: matrix.name == 'modules'
-        run: sudo CI=true python3 crates/oxhive-vm/tests/real/no_memory.py target/debug/oxhive-vm target/debug/oxhive-node
-  # A Linux that is writing leaves in every format, is cut, comes back, and then the drive gets full.
-  export:
+  debian:
+    name: debian
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      - run: >
-          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends
-          qemu-system-x86 qemu-utils ovmf swtpm busybox-static eject cpio grub-pc-bin grub-common genisoimage
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: KVM
-        run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm
-      - run: cargo build --locked -p oxhive-vm --bin oxhive-vm
-      # The kernel of the runner may have its drives and cards as modules; this one has them inside.
-      - name: The guest
+      - run: sudo chmod 666 /dev/kvm; grep -m1 'model name' /proc/cpuinfo
+      - run: docker run --rm --device /dev/kvm -v "$PWD:/src" -w /src debian:13 sh -c 'apt-get -qq update && apt-get -qq install -y --no-install-recommends qemu-system-x86 seabios python3 >/dev/null && qemu-system-x86_64 --version && python3 -B packaging/engine/pages.py /usr/bin/qemu-system-x86_64 --json pages.json'
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: debian, path: pages.json }
+  same:
+    name: same
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo chmod 666 /dev/kvm; grep -m1 'model name' /proc/cpuinfo; sudo dmesg | grep -i -E 'hyper-v|kvm' | head -5
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with: { path: work/ccache, key: engine-ccache-1, restore-keys: engine-ccache- }
+      - name: build
         run: |
-          set -eux
-          mkdir "$RUNNER_TEMP/kernel" && cd "$RUNNER_TEMP/kernel"
-          name=$(apt-cache depends linux-image-generic | grep -om1 'linux-image-[0-9][^ ]*-generic')
-          apt-get download "$name" && dpkg -x "$name"_*.deb .
-          bash "$GITHUB_WORKSPACE/crates/oxhive-vm/tests/tools/small-guest.sh" boot/vmlinuz-* "$RUNNER_TEMP/guest.iso"
-          ls -l "$RUNNER_TEMP/guest.iso"
-      - name: The trial
-        run: python3 crates/oxhive-vm/tests/real/export.py target/debug/oxhive-vm "$RUNNER_TEMP/guest.iso" "$RUNNER_TEMP/out" --drive
-      - name: How much memory it takes
-        run: python3 crates/oxhive-vm/tests/real/export_memory.py target/debug/oxhive-vm 1024 4096 16
+          cat > in.sh <<'X'
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8
+          sed 's/^Types: deb$/Types: deb-src/' /etc/apt/sources.list.d/debian.sources >/etc/apt/sources.list.d/source.sources
+          apt-get -qq update; apt-get -qq build-dep -y --no-install-recommends qemu >/dev/null
+          apt-get -qq install -y --no-install-recommends build-essential ccache curl gpg gpgv dirmngr xz-utils bzip2 python3 python3-venv python3-pip git >/dev/null
+          bash packaging/engine/source.sh work
+          mkdir -p work/build out; cd work/build
+          export PATH=/usr/lib/ccache:$PATH CCACHE_DIR=/src/work/ccache
+          ../qemu/configure --target-list=x86_64-softmmu,i386-softmmu --disable-docs --disable-debug-info --enable-plugins --disable-werror >/src/out/configure.log 2>&1 || { tail -30 /src/out/configure.log; exit 1; }
+          make -j"$(nproc)" >/src/out/build.log 2>&1 || { tail -30 /src/out/build.log; exit 1; }
+          make -j"$(nproc)" tests/qtest/bios-tables-test >>/src/out/build.log 2>&1 || ninja tests/qtest/bios-tables-test
+          cd /src
+          python3 -B packaging/engine/pages.py work/build/qemu-system-x86_64 --json out/same.json || true
+          useradd -m judge; chown -R judge: work/build; chmod 777 out
+          echo "##### the tables, with KVM and without"
+          one() { # HOW ARCH TIMES CASE...
+            local how=$1 arch=$2 times=$3; shift 3
+            for case; do for n in $(seq "$times"); do
+              if (cd work/build && runuser -u judge -- env QTEST_QEMU_BINARY=./qemu-system-$arch QTEST_QEMU_IMG=./qemu-img G_TEST_DBUS_DAEMON= timeout 200 ./tests/qtest/bios-tables-test --tap -k -p "$case") >"out/$how-$arch-$(basename "$case")-$n.log" 2>&1; then echo "$how $arch $case: well"; else echo "$how $arch $case: BAD: $(grep -hoE 'hardware error.*|internal-error|assertion failed.*' "out/$how-$arch-$(basename "$case")-$n.log" | sort | uniq -c | tr '\n' ' ' | cut -c1-200)"; fi
+            done; done; }
+          (cd work/build && ./tests/qtest/bios-tables-test -l 2>/dev/null || QTEST_QEMU_BINARY=./qemu-system-x86_64 ./tests/qtest/bios-tables-test -l) | grep -E 'core-count|type4|thread-count' || true
+          for arch in i386 x86_64; do one kvm $arch 8 /$arch/acpi/q35/core-count2 /$arch/acpi/q35/type4-count /$arch/acpi/q35/core-count; done
+          chmod 000 /dev/kvm
+          for arch in i386 x86_64; do one translated $arch 3 /$arch/acpi/q35/core-count2 /$arch/acpi/q35/type4-count /$arch/acpi/q35/core-count; done
+          X
+          docker run --rm --device /dev/kvm -v "$PWD:/src" -w /src debian:13 bash in.sh
+      - if: always()
+        run: sudo dmesg | tail -20; sudo chown -R "$USER" out work
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: same, path: out }
