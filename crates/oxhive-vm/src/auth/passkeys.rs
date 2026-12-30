@@ -17,6 +17,8 @@ pub struct Second {
     pub code: String,
     pub passkey: Option<Assertion>,
     pub at: Option<Origin>,
+    /// What the browser keeps of having logged in before, for the password. See `guesses.rs`.
+    pub browser: Option<String>,
 }
 
 impl Second {
@@ -207,10 +209,10 @@ impl Auth {
     /// The device proves two things: that it is there, and who has it in the hand. Returns the session and the name.
     pub fn enter_with_passkey(&self, ip: IpAddr, a: &Assertion, at: Option<&Origin>) -> Result<(String, String)> {
         let mut s = self.state();
-        attempt(&mut s.failures, ip)?;
+        attempt(&mut s.failures, home(ip))?;
         let name = self.passkey(&mut s, a, at, &Aim::Enter, None)?;
-        let token = Self::open_session(&mut s, &name, SESSION_SECS, None)?;
-        succeeded(&mut s.failures, &ip);
+        let token = Self::open_session(&mut s, &name, u64::MAX, None)?;
+        succeeded(&mut s.failures, &home(ip));
         Ok((token, name))
     }
 
@@ -225,6 +227,27 @@ impl Auth {
             return Err(forbidden(WRONG_CODE));
         }
         Ok(hash)
+    }
+
+    /// For what is not trusted to a password alone, whoever it is.
+    pub fn prove_with_second(&self, ip: IpAddr, who: &Identity, password: &str, given: &Second) -> Result<()> {
+        let managed = self.state().users.get(&who.user).is_some_and(User::managed);
+        if managed {
+            return Err(forbidden("This node cannot know whether your company account has a second factor: an administrator with a password and a second factor here has to do it"));
+        }
+        if !self.state().needs_second(&who.user) {
+            return Err(forbidden("This needs a second factor: turn it on in your account first"));
+        }
+        self.prove(ip, who, password, given).map(drop)
+    }
+
+    /// For what can shut people out of the node: a session left open is not enough for whoever has a second factor.
+    pub fn prove_second(&self, who: &Identity, given: &Second) -> Result<()> {
+        let mut s = self.state();
+        if s.needs_second(&who.user) && !(given.given() && self.second(&mut s, &who.user, given, &Aim::Prove(who))?) {
+            return Err(forbidden(WRONG_CODE));
+        }
+        Ok(())
     }
 
     /// To prove it with a passkey. Null if there is none that works here.

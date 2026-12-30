@@ -2,6 +2,7 @@
 
 import { isArm } from "./arm.js";
 import { field, h, openDialog, run, select } from "./lib.js";
+import { ofMachine } from "./together.js";
 
 const muted = (text) => h("p", { class: "muted" }, text);
 const onOff = (label, name, on, missing) => {
@@ -55,7 +56,7 @@ export function followFirmware(content) {
 // ---- After the installation ----
 
 export const editSecurity = (vm, node) => {
-  const s = vm.settings;
+  const s = vm.settings, keep = ofMachine(vm);
   return openDialog(`Firmware security of ${s.name}`, [
     onOff("Secure Boot", "secure_boot", s.secure_boot, node.security.secure_boot_missing),
     onOff("TPM 2.0", "tpm", s.tpm, node.security.tpm_missing), ...reasons(node.security),
@@ -65,7 +66,7 @@ export const editSecurity = (vm, node) => {
   ], "Change", async (f) => {
     if (f.get("confirm") !== s.name) throw new Error("The name does not match");
     const read = (name) => (f.has(name) ? f.get(name) === "on" : s[name]);
-    await run(`${vm.url}/security`, { method: "PUT", body: { secure_boot: read("secure_boot"), tpm: read("tpm") } });
+    await keep((q) => run(`${vm.url}/security${q}`, { method: "PUT", body: { secure_boot: read("secure_boot"), tpm: read("tpm") } }));
   }, { danger: true });
 };
 
@@ -73,6 +74,7 @@ const levels = { full: "Full", partial: "Partial", none: "None" };
 /** How the QEMU of a running machine is confined, and why not more. */
 export const confinementLines = (vm) => (vm.confinement ? [["Confinement", [
   h("span", { class: vm.confinement.level === "full" ? "" : "error" }, levels[vm.confinement.level]),
+  vm.confinement.cores_apart && h("small", {}, "No other machine runs on its cores at the same time"),
   vm.confinement.missing.map((m) => h("small", {}, m))]]] : []);
 
 /** Rows for the hardware panel. */

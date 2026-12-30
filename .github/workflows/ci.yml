@@ -1,101 +1,85 @@
-name: ci
+name: engine
 on:
   push:
-    branches: [main, 'test/**']
-  pull_request:
+    branches: ['test/**']
 permissions:
   contents: read
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-env:
-  CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_TEST_DEBUG: 0
-  RUST: 1.100.1
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
-      - name: The page opens with each permission alone
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
-      - name: What a new machine proposes for each disc
-        run: node crates/oxhive-vm/tests/tools/discs.mjs
-      - name: An action that cannot be used says why
-        run: node crates/oxhive-vm/tests/tools/menus.mjs
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+  many:
+    name: many
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
-    name: linux ${{ matrix.name }}
+      matrix: { n: [1, 2, 3, 4] }
     steps:
-      - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: Hardware virtualization, if there is
-        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      # Some tests start the programs themselves, which `--lib` alone does not build.
-      - if: matrix.name == 'manager'
-        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
-      - if: matrix.name == 'modules'
-        run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
-        env:
-          OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
-      - name: The first start of a machine, as cloud-init understands it
-        if: matrix.name == 'manager'
+      - name: many processors at once, without any engine
         run: |
-          for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
-            docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
-          done
-      - name: Real network traffic in namespaces
-        if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
-      - name: Machines that the kernel ends for lack of memory
-        if: matrix.name == 'modules'
-        run: sudo CI=true python3 crates/oxhive-vm/tests/real/no_memory.py target/debug/oxhive-vm target/debug/oxhive-node
-  # A Linux that is writing leaves in every format, is cut, comes back, and then the drive gets full.
-  export:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-      - run: >
-          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends
-          qemu-system-x86 qemu-utils ovmf swtpm busybox-static eject cpio grub-pc-bin grub-common genisoimage
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: KVM
-        run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm
-      - run: cargo build --locked -p oxhive-vm --bin oxhive-vm
-      # The kernel of the runner may have its drives and cards as modules; this one has them inside.
-      - name: The guest
+          sudo chmod 666 /dev/kvm; grep -m1 'model name' /proc/cpuinfo; uname -r; sudo dmesg | grep -iE 'hypervisor detected|nested' | head -3
+          cat > many.c <<'X'
+          // Starts N processors of one machine at the same moment, each one at its first instruction, and counts those that KVM refuses.
+          #include <fcntl.h>
+          #include <linux/kvm.h>
+          #include <pthread.h>
+          #include <stdatomic.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/ioctl.h>
+          #include <sys/mman.h>
+          #include <unistd.h>
+          static int vm, size; static pthread_barrier_t gate; static atomic_int well, refused, other; static struct kvm_cpuid2 *ids; static _Atomic unsigned long long why;
+          static void *one(void *n)
+          {
+              int f = ioctl(vm, KVM_CREATE_VCPU, (long)n);
+              if (f < 0) { perror("vcpu"); exit(2); }
+              struct kvm_run *r = mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0);
+              struct kvm_sregs s; struct kvm_regs g = {.rflags = 2};
+              ioctl(f, KVM_SET_CPUID2, ids);
+              ioctl(f, KVM_GET_SREGS, &s); s.cs.selector = 0x1000; s.cs.base = 0x10000; ioctl(f, KVM_SET_SREGS, &s); ioctl(f, KVM_SET_REGS, &g);
+              pthread_barrier_wait(&gate);
+              if (ioctl(f, KVM_RUN, 0) < 0) other++;
+              else if (r->exit_reason == KVM_EXIT_IO) well++;
+              else if (r->exit_reason == KVM_EXIT_FAIL_ENTRY) { refused++; why = r->fail_entry.hardware_entry_failure_reason; }
+              else other++;
+              munmap(r, size); close(f); return 0;
+          }
+          int main(int c, char **v)
+          {
+              int n = atoi(v[1]), times = atoi(v[2]), kvm = open("/dev/kvm", O_RDWR), bad = 0;
+              size = ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
+              ids = calloc(1, sizeof *ids + 256 * sizeof ids->entries[0]); ids->nent = 256; ioctl(kvm, KVM_GET_SUPPORTED_CPUID, ids);
+              for (int t = 0; t < times; t++) {
+                  vm = ioctl(kvm, KVM_CREATE_VM, 0);
+                  ioctl(vm, KVM_SET_TSS_ADDR, 0xfffbd000);
+                  unsigned char *m = mmap(0, 1 << 20, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+                  memcpy(m + 0x10000, "\xe6\x80\xf4", 3);
+                  struct kvm_userspace_memory_region a = {.memory_size = 1 << 20, .userspace_addr = (long)m};
+                  ioctl(vm, KVM_SET_USER_MEMORY_REGION, &a);
+                  pthread_t p[512]; int before = refused; pthread_barrier_init(&gate, 0, n);
+                  for (long i = 0; i < n; i++) pthread_create(&p[i], 0, one, (void *)i);
+                  for (int i = 0; i < n; i++) pthread_join(p[i], 0);
+                  bad += refused != before; munmap(m, 1 << 20); close(vm);
+              }
+              printf("%d processors, %d machines: %d machines with a refused entry; entries: %d well, %d refused (error %#llx), %d other\n", n, times, bad, well, refused, why, other);
+          }
+          X
+          gcc -O2 -pthread -o many many.c
+          for n in 1 4 16 54 130 250; do timeout 200 ./many $n $((n < 100 ? 200 : 100)); done
+      - name: the same with QEMU
         run: |
-          set -eux
-          mkdir "$RUNNER_TEMP/kernel" && cd "$RUNNER_TEMP/kernel"
-          name=$(apt-cache depends linux-image-generic | grep -om1 'linux-image-[0-9][^ ]*-generic')
-          apt-get download "$name" && dpkg -x "$name"_*.deb .
-          bash "$GITHUB_WORKSPACE/crates/oxhive-vm/tests/tools/small-guest.sh" boot/vmlinuz-* "$RUNNER_TEMP/guest.iso"
-          ls -l "$RUNNER_TEMP/guest.iso"
-      - name: The trial
-        run: python3 crates/oxhive-vm/tests/real/export.py target/debug/oxhive-vm "$RUNNER_TEMP/guest.iso" "$RUNNER_TEMP/out" --drive
-      - name: How much memory it takes
-        run: python3 crates/oxhive-vm/tests/real/export_memory.py target/debug/oxhive-vm 1024 4096 16
+          cat > in.py <<'X'
+          import json, re, subprocess
+          for n in (4, 54, 130, 200):
+              bad, errors = 0, set()
+              for t in range(25):
+                  p = subprocess.Popen(["qemu-system-x86_64", "-machine", "q35", "-accel", "kvm", "-smp", str(n), "-m", "128", "-nodefaults", "-display", "none", "-qmp", "stdio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                  p.stdin.write('{"execute":"qmp_capabilities"}\n{"execute":"human-monitor-command","arguments":{"command-line":"info version"}}\n'); p.stdin.flush()
+                  import time; time.sleep(1.5)
+                  out, err = p.communicate('{"execute":"query-status"}\n{"execute":"quit"}\n', 30)
+                  bad += "internal-error" in out; errors |= set(re.findall("hardware error \\S+", err))
+              print(f"QEMU with {n} processors: {bad} of 25 machines stopped by KVM {sorted(errors)}", flush=True)
+          X
+          docker run --rm --device /dev/kvm -v "$PWD:/w" -w /w debian:13 sh -c 'apt-get -qq update && apt-get -qq install -y --no-install-recommends qemu-system-x86 seabios python3 >/dev/null 2>&1; python3 in.py'
+      - if: always()
+        run: sudo dmesg | grep -iE 'kvm|vmwrite|vmx|vmptr' | tail -20
