@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 290" width="720" height="290" role="img" aria-labelledby="title desc">
+<title id="title">Una regla de dos horas, y una persona en medio</title>
+<desc id="desc">Tres días de una máquina con la regla de encender a las 8 y apagar a las 20. El lunes está encendida de 8 a 20. El martes alguien la vuelve a arrancar a las 21, y sigue encendida durante la noche. El miércoles a las 8 no hay nada que hacer, y a las 20 la regla la apaga.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<defs>
+  <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip" d="M0 0l10 5-10 5z"/></marker>
+</defs>
+<rect class="paper" x=".5" y=".5" width="719" height="289" rx="8"/>
+<text class="b" x="24" y="40">Encender a las 08:00, apagar a las 20:00</text>
+<text class="mid b" x="136" y="72">Lunes</text>
+<text class="mid b" x="360" y="72">Martes</text>
+<text class="mid b" x="584" y="72">Miércoles</text>
+<path class="axis" d="M24 84V200"/>
+<path class="axis" d="M248 84V200"/>
+<path class="axis" d="M472 84V200"/>
+<path class="axis" d="M696 84V200"/>
+<path class="axis" d="M24 160H696"/>
+<rect class="run" x="99" y="112" width="112" height="48" rx="8"/>
+<rect class="run" x="323" y="112" width="112" height="48" rx="8"/>
+<rect class="run" x="444" y="112" width="215" height="48" rx="8"/>
+<text class="mid" x="155" y="141">Encendida</text>
+<text class="mid" x="379" y="141">Encendida</text>
+<text class="mid" x="551" y="141">Encendida</text>
+<text class="mid soft" x="99" y="180">8</text>
+<text class="mid soft" x="211" y="180">20</text>
+<text class="mid soft" x="323" y="180">8</text>
+<text class="mid soft" x="428" y="180">20</text>
+<text class="mid soft" x="547" y="180">8</text>
+<text class="mid soft" x="659" y="180">20</text>
+<path class="go" d="M444 214V166" marker-end="url(#tip)"/>
+<text class="mid b" x="444" y="232">Luis la arranca a las 21:00</text>
+<text class="soft" x="24" y="266">La regla no lo deshace. Vuelve a actuar a su siguiente hora, el miércoles a las 20:00.</text>
+</svg>
