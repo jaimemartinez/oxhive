@@ -6,6 +6,7 @@
 //! keeps its access and its password, and the company account is just another way in.
 
 use super::*;
+use crate::manager::careful::still;
 use crate::audit::{Actor, Audit, Draft, Open, Outcome, actions};
 use crate::vpn::Kin;
 use crate::directory::{DirectorySettings, Look};
@@ -99,11 +100,11 @@ fn free_name(users: &Users, wanted: &str) -> String {
 impl Auth {
     /// The same limit as for passwords: each try makes this server ask the provider.
     pub fn count_attempt(&self, ip: IpAddr) -> Result<()> {
-        attempt(&mut self.state().failures, ip)
+        attempt(&mut self.state().failures, home(ip))
     }
 
     pub fn attempt_succeeded(&self, ip: IpAddr) {
-        succeeded(&mut self.state().failures, &ip);
+        succeeded(&mut self.state().failures, &home(ip));
     }
 
     /// What the groups give, and for how long, if the settings are still those.
@@ -208,7 +209,7 @@ impl Auth {
     pub fn link(&self, me: &Identity, hash: &str, who: &Company, revision: u64) -> Result<bool> {
         let mut s = self.state();
         self.oidc.current(revision)?;
-        let open = me.session.as_ref().and_then(|k| s.sessions.get(k)).is_some_and(|x| x.user == me.user && x.open());
+        let open = me.session.as_ref().and_then(|k| s.sessions.get(k)).is_some_and(|x| x.user == me.user && x.open(&s.signing));
         if !open {
             return Err(forbidden("The session that asked for it has ended"));
         }
@@ -250,6 +251,7 @@ impl Auth {
     /// is changing them.
     pub fn set_company(&self, config: Option<Config>, by: &Identity) -> Result<()> {
         let mut s = self.state();
+        still(&self.oidc.shown()?)?;
         self.oidc.save(config)?;
         s.sessions.retain(|k, x| x.by != Some(By::Company) || Some(k) == by.session.as_ref());
         s.doubt(Kin::Provider);
@@ -261,6 +263,7 @@ impl Auth {
     /// The same as with the provider.
     pub fn set_directory(&self, config: Option<DirectorySettings>, by: &Identity) -> Result<()> {
         let mut s = self.state();
+        still(&self.directory.shown()?)?;
         self.directory.save(config)?;
         s.sessions.retain(|k, x| x.by != Some(By::Directory) || Some(k) == by.session.as_ref());
         s.doubt(Kin::Directory);
@@ -270,7 +273,7 @@ impl Auth {
     /// Whoever has a session from the directory, or a device that depends on it.
     fn with_directory(&self) -> Vec<(String, Company)> {
         let s = &mut *self.state();
-        s.sessions.retain(|_, x| x.open());
+        s.sessions.retain(|_, x| x.kept(&s.signing));
         let names: BTreeSet<&String> = s.sessions.values().filter(|x| x.by == Some(By::Directory)).map(|x| &x.user).chain(s.in_directory()).collect();
         names.into_iter().filter_map(|n| Some((n.clone(), s.users.get(n)?.company.clone()?))).collect()
     }
@@ -303,7 +306,7 @@ impl Auth {
     }
 
     fn confirm_look(&self, name: &str, who: &Company, look: &Look, began: u64, revision: u64, log: &Witness) -> Result<()> {
-        let mut s = self.state();
+        let s = &mut *self.state();
         let access = match &look.groups {
             Some(groups) => self.given(By::Directory, revision, groups)?.0,
             None => self.given(By::Directory, revision, &[]).map(|_| None)?,
@@ -312,8 +315,8 @@ impl Auth {
         if !s.users.get(name).is_some_and(|u| same(u, who)) || !s.newest(who, look.order) {
             return Ok(());
         }
-        self.follow(&mut s, name, who, access.as_ref(), log)?;
-        for x in s.sessions.values_mut().filter(|x| x.user == name && x.by == Some(By::Directory) && x.open()) {
+        self.follow(s, name, who, access.as_ref(), log)?;
+        for x in s.sessions.values_mut().filter(|x| x.user == name && x.by == Some(By::Directory) && x.kept(&s.signing)) {
             x.confirmed = x.confirmed.max(began);
         }
         if access.is_some() {

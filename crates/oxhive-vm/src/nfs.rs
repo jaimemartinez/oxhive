@@ -22,6 +22,20 @@ pub fn is_on_nfs(path: &Path) -> bool {
     std::fs::read_to_string("/proc/self/mountinfo").is_ok_and(|m| mount_of(&m, path).is_some_and(|(kind, _)| kind == "nfs4"))
 }
 
+/// The same with NFS 3. QEMU asks the server whether somebody else has the disk, and there are servers of Linux that answer no when they
+/// do have a lock of another computer: then two of them open it.
+pub fn is_on_nfs3(path: &Path) -> bool {
+    #[cfg(test)]
+    if path.join("is-nfs3").exists() {
+        return true;
+    }
+    std::fs::read_to_string("/proc/self/mountinfo").is_ok_and(|m| is_nfs3(&m, path))
+}
+
+fn is_nfs3(mounts: &str, path: &Path) -> bool {
+    mount_of(mounts, path).is_some_and(|(kind, _)| kind == "nfs")
+}
+
 /// Nothing if this node has not used NFS.
 pub fn identity() -> Option<Identity> {
     let own = std::fs::read_to_string(FILE).ok()?;
@@ -43,6 +57,8 @@ mod tests {
         assert_ne!(understood("debian", "one\n"), understood("debian", "two\n"));
         assert_ne!(understood("debian", "one"), understood("debian", "(null)"));
         assert_ne!(understood("a", "(null)"), understood("b", "(null)"));
-        assert!(!is_on_nfs(&std::env::temp_dir()));
+        assert!(!is_on_nfs(&std::env::temp_dir()) && !is_on_nfs3(&std::env::temp_dir()));
+        let text = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n40 22 0:35 / /a rw - nfs4 x:/a rw,vers=4.2\n41 22 0:36 / /b rw - nfs x:/b rw,vers=3\n";
+        assert_eq!(["/", "/a/x", "/b/x"].map(|p| is_nfs3(text, Path::new(p))), [false, false, true]);
     }
 }
