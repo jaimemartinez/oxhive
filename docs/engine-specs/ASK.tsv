@@ -1,0 +1,83 @@
+# QEMU 10.0.16. Free by their header, with something to look at. Until a person does, they are GPL. Written by packaging/engine/licences.py: do not change it by hand.
+accel/tcg/tcg-runtime.c	MIT	a piece of it is exec/helper-info.c.inc, which is not free or was not found
+audio/audio_win_int.c	public domain	it only says public domain
+audio/paaudio.c	public domain	it only says public domain
+backends/spdm-socket.c	BSD-3-Clause	it says that it comes from somewhere else
+block/amend.c	MIT	it says that it comes from somewhere else
+block/parallels.c	MIT	it says that it comes from somewhere else
+block/parallels.h	MIT	it says that it comes from somewhere else
+block/qcow2-bitmap.c	MIT	it says that it comes from somewhere else
+bsd-user/elfcore.c	public domain	it only says public domain
+bsd-user/errno_defs.h	BSD	it says that it comes from somewhere else
+crypto/aes.c	public domain	it only says public domain
+docs/spin/aio_notify.promela	public domain	it only says public domain
+docs/spin/aio_notify_accept.promela	public domain	it only says public domain
+docs/spin/aio_notify_bug.promela	public domain	it only says public domain
+docs/spin/tcg-exclusive.promela	public domain	it only says public domain
+docs/spin/win32-qemu-event.promela	public domain	it only says public domain
+hw/arm/olimex-stm32-h405.c	MIT	it says that it comes from somewhere else
+hw/arm/stm32f100_soc.c	MIT	it says that it comes from somewhere else
+hw/arm/stm32vldiscovery.c	MIT	it says that it comes from somewhere else
+hw/char/sh_serial.c	MIT	it says that it comes from somewhere else
+hw/display/sm501.c	MIT	it says that it comes from somewhere else
+hw/i2c/allwinner-i2c.c	MIT	it names a licence that is not free
+hw/intc/openpic.c	MIT	it says that it comes from somewhere else
+hw/misc/macio/macio.c	MIT	it says that it comes from somewhere else
+hw/misc/macio/pmu.c	MIT	it says that it comes from somewhere else
+hw/net/can/can_kvaser_pci.c	MIT	it says that it comes from somewhere else
+hw/net/can/can_mioe3680_pci.c	MIT	it says that it comes from somewhere else
+hw/net/can/can_pcm3680_pci.c	MIT	it says that it comes from somewhere else
+hw/net/can/ctucan_core.c	MIT	it says that it comes from somewhere else
+hw/net/can/ctucan_core.h	MIT	it says that it comes from somewhere else
+hw/net/can/ctucan_pci.c	MIT	it says that it comes from somewhere else
+hw/net/can/xlnx-versal-canfd.c	MIT	it says that it comes from somewhere else
+hw/net/can/xlnx-zynqmp-can.c	MIT	it says that it comes from somewhere else
+hw/net/xgmac.c	MIT	it says that it comes from somewhere else
+hw/pci-host/gpex.c	MIT	it says that it comes from somewhere else
+hw/ppc/spapr_nvdimm.c	MIT	it says that it comes from somewhere else
+hw/ppc/spapr_pci.c	MIT	it says that it comes from somewhere else
+hw/scsi/mfi.h	BSD	it says that it comes from somewhere else
+hw/scsi/mpi.h	BSD	it says that it comes from somewhere else
+hw/usb/dev-audio.c	MIT	it says that it comes from somewhere else
+hw/usb/dev-wacom.c	MIT	it says that it comes from somewhere else
+include/fpu/softfloat-macros.h	BSD	it says that it comes from somewhere else
+include/hw/net/xlnx-versal-canfd.h	MIT	it says that it comes from somewhere else
+include/hw/net/xlnx-zynqmp-can.h	MIT	it says that it comes from somewhere else
+include/hw/riscv/boot_opensbi.h	BSD-2-Clause	it says that it comes from somewhere else
+include/hw/usb/dwc2-regs.h	(GPL-2.0-or-later OR BSD-3-Clause)	it names a licence that is not free
+include/hw/xen/interface/io/blkif.h	MIT	it says that it comes from somewhere else
+include/hw/xen/interface/io/usbif.h	MIT	it says that it comes from somewhere else
+include/net/can_emu.h	MIT	it says that it comes from somewhere else
+include/qemu/jhash.h	public domain	it only says public domain
+include/qemu/queue.h	BSD	it says that it comes from somewhere else
+include/standard-headers/linux/fuse.h	((GPL-2.0 WITH Linux-syscall-note) OR BSD-2-Clause)	it names a licence that is not free
+include/standard-headers/linux/virtio_mmio.h	BSD	it says that it comes from somewhere else
+include/tcg/tcg-opc.h	MIT	a piece of it is tcg-target-opc.h.inc, which is not free or was not found
+po/de_DE.po	public domain	it only says public domain
+po/fr_FR.po	public domain	it only says public domain
+po/hu.po	public domain	it only says public domain
+po/it.po	public domain	it only says public domain
+po/sv.po	public domain	it only says public domain
+po/tr.po	public domain	it only says public domain
+po/uk.po	public domain	it only says public domain
+po/zh_CN.po	public domain	it only says public domain
+rust/qemu-api/src/cell.rs	MIT	it says that it comes from somewhere else
+scripts/xml-preprocess.py	MIT	it says that it comes from somewhere else
+subprojects/libvfio-user/include/vfio-user.h	BSD	it says that it comes from somewhere else
+subprojects/libvfio-user/lib/pci_caps.h	BSD	it says that it comes from somewhere else
+target/xtensa/core-dc232b.c	BSD	a piece of it is core-dc232b/xtensa-modules.c.inc, which is not free or was not found
+target/xtensa/core-fsf.c	BSD	a piece of it is core-fsf/xtensa-modules.c.inc, which is not free or was not found
+target/xtensa/translate.c	BSD	a piece of it is exec/helper-info.c.inc, which is not free or was not found
+tcg/loongarch64/tcg-target-con-set.h	MIT	it says that it comes from somewhere else
+tcg/loongarch64/tcg-target-con-str.h	MIT	it says that it comes from somewhere else
+tcg/loongarch64/tcg-target.c.inc	MIT	it says that it comes from somewhere else
+tcg/loongarch64/tcg-target.h	MIT	it says that it comes from somewhere else
+tcg/mips/tcg-target.c.inc	MIT	it says that it comes from somewhere else
+tcg/mips/tcg-target.h	MIT	it says that it comes from somewhere else
+tcg/riscv/tcg-target.c.inc	MIT	it says that it comes from somewhere else
+tcg/tcg.c	MIT	a piece of it is tcg-target.c.inc, which is not free or was not found
+tests/tcg/multiarch/sha1.c	public domain	it only says public domain
+ui/vnc-enc-hextile.c	MIT	a piece of it is vnc-enc-hextile-template.h, which is not free or was not found
+ui/vnc-enc-zrle.c	MIT	a piece of it is vnc-enc-zrle.c.inc, which is not free or was not found
+util/bufferiszero.c	MIT	a piece of it is host/bufferiszero.c.inc, which is not free or was not found
+util/qemu-coroutine-lock.c	MIT	it says that it comes from somewhere else
