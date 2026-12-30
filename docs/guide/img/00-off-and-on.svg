@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 262" width="720" height="262" role="img" aria-labelledby="title desc">
+<title id="title">A machine that is off, and the same one on</title>
+<desc id="desc">A machine is its settings and its disk. When it is off, nothing runs. When it is on, a program of the node reads the settings, uses processor and memory, and writes on the disk.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<defs>
+  <symbol id="drive" viewBox="0 0 16 16"><path d="M2.5 4.2c0-1.2 2.5-1.9 5.5-1.9s5.5.7 5.5 1.9v7.6c0 1.2-2.5 1.9-5.5 1.9s-5.5-.7-5.5-1.9zM2.5 4.2c0 1.2 2.5 1.9 5.5 1.9s5.5-.7 5.5-1.9M2.5 8c0 1.2 2.5 1.9 5.5 1.9s5.5-.7 5.5-1.9"/></symbol>
+  <symbol id="machine" viewBox="0 0 16 16"><path d="M2 3h12v8H2zM5.5 13.5h5"/></symbol>
+  <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip" d="M0 0l10 5-10 5z"/></marker>
+  <marker id="tip-keep" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip-keep" d="M0 0l10 5-10 5z"/></marker>
+</defs>
+<rect class="paper" x=".5" y=".5" width="719" height="261" rx="8"/>
+<text class="b" x="24" y="38">Off</text>
+<text class="b" x="380" y="38">On</text>
+<rect class="plain" x="24" y="54" width="140" height="62" rx="8"/>
+<text class="b" x="40" y="80">Its settings</text>
+<text class="soft" x="40" y="100">What it has</text>
+<rect class="keep" x="180" y="54" width="160" height="62" rx="8"/>
+<use href="#drive" class="icon keep" x="194" y="73" width="24" height="24"/>
+<text class="b" x="228" y="80">Its disk</text>
+<text class="soft" x="228" y="100">Its data</text>
+<rect class="plain" x="380" y="54" width="140" height="62" rx="8"/>
+<text class="b" x="396" y="80">Its settings</text>
+<text class="soft" x="396" y="100">What it has</text>
+<rect class="keep" x="536" y="54" width="160" height="62" rx="8"/>
+<use href="#drive" class="icon keep" x="550" y="73" width="24" height="24"/>
+<text class="b" x="584" y="80">Its disk</text>
+<text class="soft" x="584" y="100">Its data</text>
+<rect class="plain hang" x="24" y="166" width="316" height="72" rx="8"/>
+<text class="mid" x="182" y="198">Nothing runs</text>
+<text class="mid soft" x="182" y="218">No processor, no memory</text>
+<path class="go" d="M450 116v50" marker-end="url(#tip)"/>
+<path class="go keep" d="M616 166v-50" marker-end="url(#tip-keep)"/>
+<rect class="run" x="380" y="166" width="316" height="72" rx="8"/>
+<use href="#machine" class="icon run" x="396" y="190" width="24" height="24"/>
+<text class="b" x="432" y="197">web</text>
+<text class="soft" x="432" y="217">Uses processor and memory</text>
+<text x="628" y="146">Writes</text>
+<text class="end" x="438" y="146">Read once</text>
+</svg>
