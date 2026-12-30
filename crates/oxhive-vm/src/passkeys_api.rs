@@ -3,7 +3,6 @@
 use crate::api::App;
 use crate::audit::note;
 use crate::audit_api::with_passkey;
-use crate::auth::SESSION_SECS;
 use crate::error::Result;
 use crate::passkeys::{Assertion, At, NewPasskey};
 use crate::tls::Secured;
@@ -12,7 +11,7 @@ use axum::{
     Json, Router,
     extract::{ConnectInfo, Path, State},
     http::{StatusCode, header},
-    response::{IntoResponse, Response},
+    response::{AppendHeaders, IntoResponse, Response},
     routing::post,
 };
 use serde_json::{Value, json};
@@ -24,6 +23,7 @@ pub fn open() -> Router<App> {
 
 async fn enter(State(app): State<App>, ConnectInfo(addr): Address, secure: Secured, At(at): At, Json(b): Json<Assertion>) -> Result<Response> {
     // Apart from the connection, like with a password: whoever hangs up is recorded too.
+    let known = app.auth.clone();
     let all = tokio::spawn(async move {
         let auth = app.auth.clone();
         let done = tokio::task::spawn_blocking(move || auth.enter_with_passkey(addr.ip(), &b, at.as_ref())).await?;
@@ -31,7 +31,8 @@ async fn enter(State(app): State<App>, ConnectInfo(addr): Address, secure: Secur
         done
     });
     let (token, user) = all.await??;
-    Ok(([(header::SET_COOKIE, secure.set_cookie(&token, SESSION_SECS))], Json(json!({ "user": user }))).into_response())
+    let cookies = std::iter::once(secure.set_cookie(&token, known.longest())).chain(known.know_browser(&user, false, secure));
+    Ok((AppendHeaders(cookies.map(|c| (header::SET_COOKIE, c)).collect::<Vec<_>>()), Json(json!({ "user": user }))).into_response())
 }
 
 pub async fn list(State(app): State<App>, At(at): At) -> Json<Value> {

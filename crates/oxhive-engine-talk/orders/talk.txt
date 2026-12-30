@@ -1,0 +1,30 @@
+# The conversation itself, files that are handed over, and what is traced and counted. ../build.rs says how this is written.
+# The names, types and marks are those that a QEMU 10.0 answers to query-qmp-schema; how wide a number is, and what is early, was asked of it too.
+order add-fd { fdset-id?: int, opaque?: str } -> { fdset-id: int, fd: int }
+order add_client { protocol: str, fdname: str, skipauth?: bool, tls?: bool }
+order closefd { fdname: str }
+order query-command-line-options { option?: str } -> [{ option: str, parameters: [{ name: str, type: (string boolean number size), help?: str, default?: str }] }] early
+order query-commands -> [{ name: str }] early
+order query-fdsets -> [{ fdset-id: int, fds: [{ fd: int, opaque?: str }] }]
+order getfd { fdname: str }
+order human-monitor-command { command-line: str, cpu-index?: int } -> str is savevm-monitor-nodes
+QmpSchema = { name: str, meta-type: (builtin enum array object alternate command event), features?: [str],
+    by meta-type (builtin { json-type: (string number int boolean null object array value) }, enum { members: [{ name: str, features?: [str] }],
+    values: [str]@deprecated }, array { element-type: str }, object { members: [{ name: str, type: str, default?: any, features?: [str] }], tag?: str,
+    variants?: [{ case: str, type: str }] }, alternate { members: [{ type: str }] }, command { arg-type: str, ret-type: str, allow-oob?: bool },
+    event { arg-type: str }) }
+order query-qmp-schema -> [QmpSchema] early
+order qmp_capabilities { enable?: [(oob)] } early
+order quit early
+order remove-fd { fdset-id: int, fd?: int }
+order query-stats { target: (vm vcpu cryptodev), providers?: [{ provider: (kvm cryptodev), names?: [str] }],
+    by target (vcpu { vcpus?: [str] }) } -> [{ provider: (kvm cryptodev), qom-path?: str, stats: [{ name: str, value: <int | bool | [int]> }] }]
+Stat = { name: str, type: (cumulative instant peak linear-histogram log2-histogram), unit?: (bytes seconds cycles boolean), base?: int, exponent: int,
+    bucket-size?: int }
+order query-stats-schemas { provider?: (kvm cryptodev) } -> [{ provider: (kvm cryptodev), target: (vm vcpu cryptodev), stats: [Stat] }]
+order trace-event-get-state { name: str } -> [{ name: str, state: (unavailable disabled enabled) }]
+order trace-event-set-state { name: str, enable: bool, ignore-unavailable?: bool }
+order query-version -> { qemu: { major: int, minor: int, micro: int }, package: str } early
+Yank = { type: (block-node chardev migration), by type (block-node { node-name: str }, chardev { id: str }) }
+order query-yank -> [Yank] at-once
+order yank { instances: [Yank] } at-once
