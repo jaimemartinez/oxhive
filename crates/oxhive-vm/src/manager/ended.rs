@@ -34,7 +34,12 @@ pub(super) enum By {
     Early,
     /// Signal 9 that nobody here sent, and nothing says that it was for its memory.
     Outside,
+    /// QEMU itself failed.
+    Failed,
 }
+
+/// Those with which a program ends that finds itself wrong, or is: ILL, ABRT, BUS, FPE and SEGV.
+const FAULTS: [i32; 5] = [4, 6, 7, 8, 11];
 
 impl By {
     pub(super) fn told(self) -> &'static str {
@@ -44,6 +49,7 @@ impl By {
             By::Limit => "The system stopped this machine, because a limit of memory was reached that somebody put on Oxhive as a whole.",
             By::Early => "The node was running out of memory and the system (systemd-oomd) stopped this machine.",
             By::Outside => "Something outside Oxhive ended its process.",
+            By::Failed => "QEMU, the program that runs the machine, failed. For the machine it was as a power cut. Its log says more.",
         }
     }
 
@@ -107,8 +113,12 @@ pub(super) struct End {
     child: u32,
     /// How it ended: its signal, if it was one.
     exit: Option<(u32, Option<i32>)>,
+    /// The same in words, with its code.
+    how: Option<(u32, String)>,
     /// The process that we are killing ourselves.
     ours: u32,
+    /// The process that we have asked to end.
+    asked: u32,
     pending: Option<Pending>,
     known: Option<EndedView>,
 }
@@ -137,11 +147,18 @@ fn judge(p: &Pending, child: u32, exit: Option<(u32, Option<i32>)>) -> Verdict {
     }
     match exit.filter(|e| e.0 == p.pid) {
         Some((_, Some(9))) => Verdict::AskTheKernel { killed: true },
+        Some((_, Some(s))) if FAULTS.contains(&s) => Verdict::Known(By::Failed),
         Some(_) => Verdict::Nothing,
         None if child == p.pid => Verdict::Wait,
         // It was started by the server before this one, and only its parent hears how it ended.
         None => Verdict::AskTheKernel { killed: false },
     }
+}
+
+/// What the C library writes when a program finds itself wrong, just before it ends.
+fn says_that_it_failed(log: &[u8]) -> bool {
+    let end = String::from_utf8_lossy(&log[log.len().saturating_sub(4096)..]);
+    end.contains(": Assertion `") && end.trim_end().ends_with("' failed.")
 }
 
 /// What the group of a machine says. If the limit may be of a group above, only the kernel knows.
@@ -167,6 +184,27 @@ impl Entry {
         self.end.lock().unwrap().ours = pid;
     }
 
+    /// Before asking QEMU itself to end.
+    pub(super) fn we_ask_to_end(&self, pid: u32) {
+        self.end.lock().unwrap().asked = pid;
+    }
+
+    pub(super) fn is_ended_by_us(&self, pid: u32) -> bool {
+        let e = self.end.lock().unwrap();
+        e.ours == pid || e.asked == pid
+    }
+
+    /// Its code or its signal, if it was heard.
+    pub(super) fn how_it_ended(&self, pid: u32) -> Option<String> {
+        self.end.lock().unwrap().how.as_ref().filter(|h| h.0 == pid).map(|h| h.1.clone())
+    }
+
+    /// Its process is gone, and how it ended is about to be heard.
+    pub(super) fn is_to_be_heard(&self, pid: u32) -> bool {
+        let e = self.end.lock().unwrap();
+        e.child == pid && e.how.as_ref().is_none_or(|h| h.0 != pid)
+    }
+
     /// It has just been started, and we will hear how it ends.
     pub(super) fn is_child(&self, pid: u32) {
         let mut e = self.end.lock().unwrap();
@@ -175,11 +213,20 @@ impl Entry {
 
     /// Before `clear_runtime`.
     pub(super) fn heard_end(&self, pid: u32, status: std::process::ExitStatus) {
+        let by = if self.is_ended_by_us(pid) {
+            "Oxhive ended it"
+        } else if self.ha.has_passed() {
+            "Its deadline had passed, so its guard ended it"
+        } else {
+            "Oxhive had not asked it to end"
+        };
+        println!("The QEMU of machine {} (process {pid}) ended: {status}. {by}", self.vm().id);
         #[cfg(unix)]
         let signal = std::os::unix::process::ExitStatusExt::signal(&status);
         #[cfg(not(unix))]
         let signal = { let _ = status; None };
-        self.end.lock().unwrap().exit = Some((pid, signal));
+        let mut end = self.end.lock().unwrap();
+        (end.exit, end.how) = (Some((pid, signal)), Some((pid, status.to_string())));
     }
 
     pub(super) fn ended_view(&self) -> Option<EndedView> {
@@ -220,7 +267,7 @@ impl Manager {
     }
 
     fn tell_memory(&self, e: &Entry, by: By, at: u64) {
-        if by != By::Outside {
+        if !matches!(by, By::Outside | By::Failed) {
             let vm = e.vm();
             self.ends.memory.lock().unwrap().insert(vm.id, MemoryEnd { id: vm.id, name: vm.settings.name.clone(), at, own: by == By::Ceiling, why: by.told() });
         }
@@ -295,6 +342,8 @@ impl Manager {
                     return;
                 }
                 None if killed => By::Outside,
+                // All that is left of how it ended, if it was so. It is a new one at each start.
+                None if says_that_it_failed(&super::end_of(&self.vm_dir(e.vm().id).join("qemu.log"))) => By::Failed,
                 // Nobody knows how it ended.
                 None => return e.end.lock().unwrap().pending = None,
             },
@@ -348,12 +397,22 @@ mod tests {
         assert_eq!(judge(&p, 7, None), Verdict::Wait);
         assert_eq!(judge(&p, 7, Some((6, Some(9)))), Verdict::Wait, "that was another one");
         assert_eq!(judge(&p, 7, Some((7, Some(9)))), Verdict::AskTheKernel { killed: true });
-        for exit in [None, Some(6), Some(11), Some(15)] {
+        for exit in [None, Some(15)] {
             assert_eq!(judge(&p, 7, Some((7, exit))), Verdict::Nothing, "{exit:?}");
+        }
+        for exit in FAULTS {
+            assert_eq!(judge(&p, 7, Some((7, Some(exit)))), Verdict::Known(By::Failed), "{exit}");
         }
         assert_eq!(judge(&p, 0, None), Verdict::AskTheKernel { killed: false });
         assert_eq!(judge(&ended(7, Some(By::Node)), 7, None), Verdict::Known(By::Node));
         assert!(By::Node.starved() && By::Limit.starved() && By::Early.starved() && !By::Ceiling.starved() && !By::Outside.starved());
+    }
+
+    #[test]
+    fn knows_a_failure_by_the_last_thing_that_was_written() {
+        let line = "qemu-system-x86_64: block.c:2948: bdrv_replace_child_noperm: Assertion `old_bs != new_bs' failed.\n";
+        assert!(says_that_it_failed(line.as_bytes()) && says_that_it_failed(format!("{}{line}", "é".repeat(5000)).as_bytes()));
+        assert!(!says_that_it_failed(b"") && !says_that_it_failed(format!("{line}terminating on signal 15 from pid 1\n").as_bytes()));
     }
 
     #[test]
