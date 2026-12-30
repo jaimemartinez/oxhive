@@ -41,25 +41,63 @@ pub fn verify(dir: &Path, known: &[Head]) -> anyhow::Result<Report> {
     known.extend(Head::read(dir));
     known.retain(|h| h.seq > 0);
     for _ in 0..3 {
-        if let Some(report) = follow(dir, &known)? {
+        if let Some(report) = of_folder(dir, &known)? {
             return Ok(report);
         }
     }
     bail!("its files change too fast to be read")
 }
 
+/// The same with what a log server kept of one node: the records in the order they came, each one in a line, whatever that server
+/// wrote before it. After a cut some are sent twice, and one that is the same again is no problem.
+pub fn received(file: &Path, known: &[Head]) -> anyhow::Result<Report> {
+    let bytes = std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;
+    let (mut seen, mut last) = (HashMap::new(), 0);
+    let mut kept = vec![];
+    for line in bytes.split(|b| *b == b'\n') {
+        // The hash is just before the first brace that has one.
+        let start = (65..line.len()).find(|i| line[*i] == b'{' && split(&line[i - 65..]).is_some()).map(|i| i - 65);
+        let Some((hash, r)) = start.and_then(|i| parse(line[i..].trim_ascii_end())) else { continue };
+        if r.seq <= last && seen.get(&r.seq).is_some_and(|h| h == hash) {
+            continue;
+        }
+        last = last.max(r.seq);
+        seen.insert(r.seq, hash.to_string());
+        kept.extend_from_slice(line[start.unwrap_or(0)..].trim_ascii_end());
+        kept.push(b'\n');
+    }
+    let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let mut report = follow(1, std::iter::once(Ok((name, kept))), known)?;
+    // It may have begun to receive them later than the first one.
+    if report.first.is_some_and(|f| f > 1) && !report.pruned {
+        report.problems.retain(|p| !p.ends_with(NOT_THEIR_TURN));
+    }
+    Ok(report)
+}
+
+const NOT_THEIR_TURN: &str = "are missing, and not because it was their turn to go";
+
 /// `None` if a file went away in the meantime.
-fn follow(dir: &Path, known: &[Head]) -> anyhow::Result<Option<Report>> {
+fn of_folder(dir: &Path, known: &[Head]) -> anyhow::Result<Option<Report>> {
     let list = files(dir)?;
-    let mut report = Report { files: list.len(), ..Default::default() };
+    let mut gone = false;
+    let read = list.iter().map_while(|(_, path)| match std::fs::read(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            gone = true;
+            None
+        }
+        b => Some(b.with_context(|| format!("cannot read {}", path.display())).map(|b| (path.file_name().unwrap_or_default().to_string_lossy().into_owned(), b))),
+    });
+    let report = follow(list.len(), read, known)?;
+    Ok((!gone).then_some(report))
+}
+
+fn follow(count: usize, parts: impl Iterator<Item = anyhow::Result<(String, Vec<u8>)>>, known: &[Head]) -> anyhow::Result<Report> {
+    let mut report = Report { files: count, ..Default::default() };
     let mut head: Option<Head> = None;
     let (mut pruned, mut seen) = (0, vec![false; known.len()]);
-    for (n, (_, path)) in list.iter().enumerate() {
-        let bytes = match std::fs::read(path) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            b => b.with_context(|| format!("cannot read {}", path.display()))?,
-        };
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
+    for (n, part) in parts.enumerate() {
+        let (name, bytes) = part?;
         // What could not be read, until the record that accounts for it.
         let mut junk: Vec<u8> = vec![];
         for line in bytes.split_inclusive(|b| *b == b'\n') {
@@ -108,7 +146,7 @@ fn follow(dir: &Path, known: &[Head]) -> anyhow::Result<Option<Report>> {
             head = Some(Head { seq: r.seq, hash: hash.into() });
         }
         if !junk.is_empty() {
-            if n + 1 == list.len() {
+            if n + 1 == count {
                 report.unfinished = true;
             } else {
                 report.problem(format!("{name}: its last {} bytes cannot be read", junk.len()));
@@ -119,7 +157,7 @@ fn follow(dir: &Path, known: &[Head]) -> anyhow::Result<Option<Report>> {
     if first > 1 {
         report.pruned = pruned == first - 1;
         if !report.pruned {
-            report.problem(format!("records 1 to {} are missing, and not because it was their turn to go", first - 1));
+            report.problem(format!("records 1 to {} {NOT_THEIR_TURN}", first - 1));
         }
     }
     let last = head.as_ref().map_or(0, |h| h.seq);
@@ -131,5 +169,5 @@ fn follow(dir: &Path, known: &[Head]) -> anyhow::Result<Option<Report>> {
         }
     }
     report.head = head;
-    Ok(Some(report))
+    Ok(report)
 }
