@@ -2,10 +2,12 @@
 //! It runs only when a person asks for it, and only talks to the server that they named. What it
 //! brings is checked afterwards by whoever started it.
 
+use crate::platform;
 use crate::proto::{Pulling, Result, System, failed, refused};
 use crate::reference::{Reference, is_digest, parse};
 use crate::unpack::hex;
 use base64::Engine;
+use rustls::CertificateError;
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -29,6 +31,8 @@ const TRIES: u32 = 4;
 pub struct Job {
     /// Nothing for the list of systems.
     pub reference: Option<String>,
+    /// Of `platform`, and that of the node without it.
+    pub platform: Option<String>,
     pub user: String,
     pub password: String,
     pub plain: Vec<String>,
@@ -72,15 +76,6 @@ pub fn main() {
         }
     };
     say(&work().unwrap_or_else(|e| Said::Failed(e.message)));
-}
-
-/// `amd64`, as images call it.
-pub fn arch() -> &'static str {
-    match std::env::consts::ARCH {
-        "x86_64" => "amd64",
-        "aarch64" => "arm64",
-        other => other,
-    }
 }
 
 struct Web<'a> {
@@ -145,6 +140,22 @@ fn is_foreign(ip: IpAddr) -> bool {
     }
 }
 
+/// Whoever has a registry of their own meets these, so each one says what to do.
+fn distrust(host: &str, why: &CertificateError) -> String {
+    match why {
+        CertificateError::UnknownIssuer => format!("The certificate of {host} is signed by somebody that this node does not know. If the server is yours, put the certificate of whoever signed it in /usr/local/share/ca-certificates, with a name that ends in .crt, run update-ca-certificates and try again"),
+        CertificateError::Expired | CertificateError::ExpiredContext { .. } => format!("The certificate of {host} has expired. Renew it on that server. If it is not old, the clock of this node is wrong"),
+        CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. } => format!("The certificate of {host} is not valid yet: the clock of this node, or of that server, is wrong"),
+        CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. } => format!("The certificate of {host} is of another name. Write the server as its certificate calls it, or give it one for {host}"),
+        // Only the text tells this one apart.
+        other if format!("{other:?}").contains("CaUsedAsEndEntity") => format!("The certificate of {host} is not valid for a server: it is that of an authority, which signs others. Sign one with it for {host}, and use that one on the server"),
+        // The library gives the names of its types for most of them, which tell nothing to whoever reads this.
+        CertificateError::Other(rustls::OtherError(e)) if e.to_string().chars().all(|c| c.is_lowercase() || " ,.'-".contains(c)) => format!("The certificate of {host} is not valid for a server: {e}"),
+        CertificateError::Revoked => format!("The certificate of {host} was withdrawn by whoever signed it. Get another one for that server"),
+        _ => format!("The certificate of {host} is damaged, or was not made for a server. Make another one for it, with its name, and try again"),
+    }
+}
+
 impl<'a> Web<'a> {
     fn new(job: &'a Job) -> Result<Self> {
         let mut roots = rustls::RootCertStore::empty();
@@ -191,7 +202,10 @@ impl<'a> Web<'a> {
 
     fn once(&self, url: &Url, heads: &[(&str, String)]) -> Result<Reply> {
         let host = &url[url::Position::BeforeHost..url::Position::AfterPort];
-        let cut = |e: std::io::Error| failed(format!("The connection with {host} was cut: {e}"));
+        let cut = |e: std::io::Error| failed(match e.get_ref().and_then(|e| e.downcast_ref()) {
+            Some(rustls::Error::InvalidCertificate(why)) => distrust(host, why),
+            _ => format!("The connection with {host} was cut: {e}"),
+        });
         let mut s = self.connect(url)?;
         let mut ask = format!("GET {} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: oxhive\r\nConnection: close\r\n", &url[url::Position::BeforePath..url::Position::AfterQuery]);
         for (k, v) in heads {
@@ -320,7 +334,7 @@ impl<'a> Web<'a> {
                 let _ = std::fs::remove_file(&part);
                 return Err(refused("What was downloaded is not what the image declares: its checksum is different. Nothing was kept"));
             }
-            f.sync_all()?;
+            crate::image::keep(&f, &part)?;
             std::fs::rename(&part, self.job.dir.join(name))?;
             at.done = before + size;
             say(&Said::Progress(at.clone()));
@@ -361,6 +375,7 @@ impl<'a> Web<'a> {
         let server = if host == "docker.io" { "registry-1.docker.io" } else { host };
         let scheme = if self.is_plain(server) { "http" } else { "https" };
         let url = |rest: &str| Url::parse(&format!("{scheme}://{server}/v2/{repository}/{rest}")).map_err(|e| refused(e.to_string()));
+        let platform = self.job.platform.as_deref().map_or_else(|| Ok(platform::own()), platform::parse)?;
         let accept = ["application/vnd.oci.image.index.v1+json", "application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json", "application/vnd.docker.distribution.manifest.v2+json"].join(", ");
         let mut heads = vec![("Accept", accept)];
         let mut wanted = digest.clone();
@@ -388,9 +403,8 @@ impl<'a> Web<'a> {
             }
             let v: Value = serde_json::from_slice(&data).map_err(|_| refused(format!("{server} did not give an image")))?;
             if let Some(all) = v["manifests"].as_array() {
-                let fits = |m: &&Value| m["platform"]["os"] == "linux" && m["platform"]["architecture"] == arch();
-                let found = all.iter().find(fits).and_then(|m| m["digest"].as_str()).filter(|d| is_digest(d));
-                wanted = Some(found.ok_or_else(|| refused(format!("{r} has no version for the processor of this node ({})", arch())))?.to_string());
+                let found = all.iter().find(|m| platform.is(&m["platform"])).and_then(|m| m["digest"].as_str()).filter(|d| is_digest(d));
+                wanted = Some(found.ok_or_else(|| refused(format!("{r} has no version for {}", platform.name)))?.to_string());
                 continue;
             }
             let m = Manifest::read(&data)?;
@@ -426,7 +440,7 @@ impl<'a> Web<'a> {
         let mut out = vec![];
         for p in v["products"].as_object().into_iter().flat_map(|o| o.values()) {
             // The rest are not Linux, or do not start like the others.
-            if p["arch"] != arch() || p["variant"].as_str().is_some_and(|v| v != "default") || p["os"].as_str().is_some_and(|o| ["FreeBSD", "NetBSD", "NixOS"].contains(&o)) {
+            if p["arch"] != platform::own().architecture || p["variant"].as_str().is_some_and(|v| v != "default") || p["os"].as_str().is_some_and(|o| ["FreeBSD", "NetBSD", "NixOS"].contains(&o)) {
                 continue;
             }
             let Some(newest) = p["versions"].as_object().and_then(|o| o.iter().max_by_key(|(k, _)| k.as_str().to_string())).map(|(_, v)| v) else { continue };
@@ -527,6 +541,22 @@ mod tests {
             assert!(!is_foreign(bad.parse().unwrap()), "{bad}");
         }
         assert!(is_foreign("192.0.2.1".parse().unwrap()) && is_foreign("10.0.0.5".parse().unwrap()) && is_foreign("2001:db8::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_certificate_that_is_not_trusted_says_what_to_do() {
+        let of = |e| distrust("registry.example.com", &e);
+        assert!(of(CertificateError::UnknownIssuer).contains("update-ca-certificates"));
+        assert!(of(CertificateError::Expired).contains("Renew it"));
+        assert!(of(CertificateError::NotValidForName).contains("of another name"));
+        let odd = |t: &'static str| of(CertificateError::Other(rustls::OtherError(Arc::new(std::io::Error::other(t)))));
+        assert!(odd("CaUsedAsEndEntity").contains("Sign one with it") && odd("strange").ends_with("a server: strange"), "{}", odd("strange"));
+        for text in [odd("UnsupportedCertVersion"), of(CertificateError::BadEncoding), of(CertificateError::BadSignature)] {
+            assert!(text.contains("Make another one for it") && !text.contains("Unsupported") && !text.contains("Bad"), "{text}");
+        }
+        // This is how it arrives from the connection.
+        let e = std::io::Error::new(std::io::ErrorKind::InvalidData, rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer));
+        assert!(matches!(e.get_ref().and_then(|e| e.downcast_ref()), Some(rustls::Error::InvalidCertificate(_))));
     }
 
     #[test]

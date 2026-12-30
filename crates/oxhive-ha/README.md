@@ -23,9 +23,11 @@ Loopback only, with `Authorization: Bearer` and the token in `DIR/ha/api.token`.
 |---|---|---|
 | `GET /healthz` | | `200` without a token: the process is alive |
 | `GET /readyz` | | `200`, or `503` with the reasons why it cannot protect anything now |
-| `GET /v1/ha` | | Nodes, machines and maintenance, with the reason for each decision in plain sentences |
+| `GET /v1/ha` | | Nodes, machines and maintenance, with the reason for each decision in plain sentences. `stopped`, in a machine: when it last stopped by itself in the last day, why, and when and where it started again |
 | `PUT /v1/machines/{id}` | `{"order":0}` | Protects a running machine of this node, or changes its order. Lower numbers start first |
 | `DELETE /v1/machines/{id}` | | Stops protecting it; it goes on running |
+| `POST /v1/machines/{id}/places` | | Where a protected machine of this node could be moved, and why not elsewhere. It changes nothing |
+| `POST /v1/machines/{id}/move` | `{"to":2,"restart":false,"by":"ana"}` | Moves it to that node, once. With `restart`, if it cannot move while it runs it is shut down and started there. How it goes is its `wish` in the status |
 | `PUT /v1/machines/{id}/wanted` | `{"running":true}` | Starts it or shuts it down. It also clears its failures |
 | `POST /v1/maintenance/plan` | | What emptying this node would take. Touches nothing |
 | `POST /v1/maintenance` | `{"plan":"id","accept_risk":false}` | Carries out the plan that was seen |
