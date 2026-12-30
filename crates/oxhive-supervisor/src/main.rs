@@ -1,3 +1,11 @@
+#[path = "shared/threads.rs"]
+mod threads;
+
+#[cfg(not(test))]
+#[macro_use]
+#[path = "shared/say.rs"]
+mod say;
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use oxhive_supervisor::{config::Config, http, supervisor::{State, Supervisor}};
@@ -42,7 +50,7 @@ enum Cmd {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let rt = tokio::runtime::Runtime::new()?;
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(threads::STACK).build()?;
     let result = rt.block_on(async {
         match cli.command {
             Cmd::Run { config, data, supervised } => run(config.as_deref(), data, supervised).await,
