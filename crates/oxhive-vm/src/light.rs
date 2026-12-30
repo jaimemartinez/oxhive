@@ -63,7 +63,7 @@ fn gzip(body: &[u8]) -> Option<Vec<u8>> {
     z.finish().ok()
 }
 
-fn takes_gzip(h: &HeaderMap) -> bool {
+pub(crate) fn takes_gzip(h: &HeaderMap) -> bool {
     h.get_all(header::ACCEPT_ENCODING).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(|one| {
         let mut one = one.split(';').map(str::trim);
         let refused = |q: &str| q.strip_prefix("q=").is_some_and(|q| q.parse::<f32>().is_ok_and(|q| q == 0.0));

@@ -38,6 +38,9 @@ fn attempt(what: &str, with: &str) -> std::io::Result<()> {
         "create" => File::create_new(with).map(drop),
         "delete" => std::fs::remove_file(with),
         "chmod" => call(unsafe { libc::chmod(path.as_ptr(), 0o777) } as i64),
+        "date" => call(unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), std::ptr::null(), 0) } as i64),
+        // Of a process: the same that it has when nobody chose.
+        "drive-turn" => call(unsafe { libc::syscall(libc::SYS_ioprio_set, 1, number(), 0) }),
         "link" => std::os::unix::fs::symlink("/", with),
         "run" => std::process::Command::new(with).status().map(drop),
         "unix" => std::os::unix::net::UnixStream::connect(with).map(drop),
@@ -48,6 +51,15 @@ fn attempt(what: &str, with: &str) -> std::io::Result<()> {
         "udp" => UdpSocket::bind(with).map(drop),
         // By its number: 15 is what the kernel says of what is plugged in.
         "netlink" => call(unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, number()) } as i64),
+        // By its number, over IP.
+        "protocol" => call(unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, number()) } as i64),
+        // Its level and its number, on a socket of TCP and with nothing in it.
+        "option" => {
+            let (level, name) = with.split_once('/').unwrap();
+            let s = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+            call(s as i64)?;
+            call(unsafe { libc::setsockopt(s, level.parse().unwrap(), name.parse().unwrap(), std::ptr::null(), 0) } as i64)
+        }
         "kill" => call(unsafe { libc::kill(number(), 0) } as i64),
         "trace" => call(unsafe { libc::ptrace(libc::PTRACE_SEIZE, number(), 0, 0) }),
         "memory" => {
@@ -55,6 +67,10 @@ fn attempt(what: &str, with: &str) -> std::io::Result<()> {
             call(unsafe { libc::process_vm_readv(number(), &local, 1, &far, 1, 0) } as i64)
         }
         // Signals that the kernel sends on our behalf when something can be read.
+        "heap" => {
+            let at = unsafe { libc::mmap(std::ptr::null_mut(), (number() as usize) << 20, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0) };
+            if at == libc::MAP_FAILED { Err(Error::last_os_error()) } else { Ok(()) }
+        }
         "owner" => call(unsafe { libc::fcntl(File::open("/dev/null")?.as_raw_fd(), libc::F_SETOWN, number()) } as i64),
         "signal" => call(unsafe { libc::fcntl(File::open("/dev/null")?.as_raw_fd(), 10, libc::SIGKILL) } as i64),
         "owner-ex" => {
