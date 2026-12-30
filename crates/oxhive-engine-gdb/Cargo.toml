@@ -1,0 +1,13 @@
+[package]
+name = "oxhive-engine-gdb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# The machine of the fuzzer.
+trials = []
+
+[lints.rust]
+unsafe_code = "forbid"
