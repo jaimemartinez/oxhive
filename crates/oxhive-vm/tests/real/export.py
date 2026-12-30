@@ -183,7 +183,8 @@ def trial():
             call("PUT", "/isos/guest.iso", raw=f.read())
         do("POST", "/vms", {"id": 100, "settings": {"name": "traveller", "cores": 2, "memory_mib": 512, "iso": "guest.iso", "boot": "cdrom", "networks": [{"mode": "user", "forwards": [{"host": SHELL, "guest": 7000}]}]}, "disks": [{"size_gib": 1}, {"size_gib": 1, "bus": "sata"}]})
         do("POST", "/vms/100/power/start")
-        until("the guest answers", lambda: guest("echo hello") == "hello")
+        # A minute or two from its disc, when this node is a machine itself.
+        until("the guest answers", lambda: guest("echo hello") == "hello", 400)
         say("the guest runs:", guest("uname -r"), "disks:", guest("cat /proc/partitions | grep -v loop | tr '\\n' ' '"))
         fill = "dd if=/dev/urandom of=/dev/vda bs=1M count=40 conv=fsync 2>/dev/null"
         first = "dd if=/dev/vda bs=1M count=40 iflag=direct 2>/dev/null | sha256sum | cut -c1-64"

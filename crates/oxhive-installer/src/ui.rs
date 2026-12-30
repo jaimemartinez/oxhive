@@ -13,10 +13,30 @@ pub struct Begin {
     keyboard: String,
     keyboards: Vec<(String, String)>,
     steps: Vec<(String, String)>,
+    zones: Zones,
     password_least: usize,
 }
 
+/// The time zones in sight, and the one that is chosen or proposed.
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct Zones {
+    zone: String,
+    proposed: bool,
+    rows: Vec<Zone>,
+    more: usize,
+    /// Why there are no rows.
+    nothing: String,
+}
+
 #[derive(Deserialize, Clone, Debug)]
+pub struct Zone {
+    id: String,
+    name: String,
+    now: String,
+    far: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct Part {
     size: u64,
     size_text: String,
@@ -24,7 +44,7 @@ pub struct Part {
     label: String,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct Drive {
     id: String,
     size: u64,
@@ -36,6 +56,18 @@ pub struct Drive {
     holds: Vec<String>,
     parts: Vec<Part>,
     asks_for: Option<String>,
+}
+
+/// What another drive would be as the second one of a mirror.
+#[derive(Deserialize, Clone, Debug)]
+pub struct With {
+    id: String,
+    /// Why it cannot be.
+    why: String,
+    /// It is as the first one, so a mirror is recommended.
+    alike: bool,
+    /// What of the larger one would not be used.
+    unused: String,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -54,9 +86,11 @@ pub struct Plan {
     plan: String,
     name: String,
     keyboard: String,
+    zone: String,
     network: String,
     card: Card,
-    drive: Drive,
+    drives: Vec<Drive>,
+    unused: String,
     others: Vec<Drive>,
 }
 
@@ -65,6 +99,8 @@ pub enum At {
     Language,
     Drive,
     NotEmpty,
+    Second,
+    SecondNotEmpty,
     Network,
     Access,
     Review,
@@ -99,6 +135,8 @@ const DNS: usize = 4;
 const NAME: usize = 5;
 const PASSWORD: usize = 6;
 const AGAIN: usize = 7;
+const PLACE: usize = 8;
+const SECOND_WORDS: usize = 9;
 
 const WIDE: f32 = 680.0;
 const NORMAL: Style = Style(15.0, false, TEXT);
@@ -111,13 +149,19 @@ pub struct Ui {
     begin: Begin,
     drives: Vec<Drive>,
     drive: Option<usize>,
+    /// For the second one of a mirror. Empty if there is no other that can be chosen.
+    with: Vec<With>,
+    /// 0 is that there is none, and the next ones are those of `with`.
+    second: Option<usize>,
     /// The first drive that is seen, if they do not all fit.
     first: usize,
     fit: usize,
+    /// One came or went, and they have not been asked for since then.
+    changed: bool,
     cards: Vec<Card>,
     card: usize,
     fixed: bool,
-    fields: [String; 8],
+    fields: [String; 10],
     clear: bool,
     plan: Option<Plan>,
     step: String,
@@ -140,8 +184,11 @@ impl Ui {
             begin: Begin::default(),
             drives: vec![],
             drive: None,
+            with: vec![],
+            second: None,
             first: 0,
             fit: 1,
+            changed: false,
             cards: vec![],
             card: 0,
             fixed: false,
@@ -169,6 +216,19 @@ impl Ui {
         with["ask"] = json!(what);
         self.asked.push_back(what);
         self.out.push(with);
+    }
+
+    /// By itself only where they are seen: what was accepted is looked at again before writing anything.
+    pub fn drives_changed(&mut self) {
+        self.changed = true;
+        self.look_again();
+    }
+
+    fn look_again(&mut self) {
+        if self.changed && self.at == At::Drive && self.asked.is_empty() {
+            self.changed = false;
+            self.ask("drives", json!({}));
+        }
     }
 
     /// The questions of the page, if they are there and not only the page without them.
@@ -217,13 +277,28 @@ impl Ui {
                 // With the usual keyboard of the language, unless one was chosen: install.py knows.
                 self.begin = serde_json::from_value(ok).map_err(wrong)?;
             }
+            "keyboard" | "zones" | "zone" => self.begin.zones = serde_json::from_value(ok).map_err(wrong)?,
             "drives" => {
-                self.drives = serde_json::from_value(ok).map_err(wrong)?;
-                // None is chosen for anybody.
-                (self.drive, self.first) = (None, 0);
+                let new: Vec<Drive> = serde_json::from_value(ok).map_err(wrong)?;
+                // None is chosen for anybody. What a person chose stays when another one comes or goes, if it is the same in everything.
+                let was = self.drive.take().and_then(|d| self.drives.get(d));
+                self.drive = new.iter().position(|d| Some(d) == was);
+                self.first = self.drive.map_or(0, |d| d.saturating_sub(self.fit.saturating_sub(1)));
+                self.drives = new;
                 self.fields[WORDS].clear();
             }
+            "accept" if self.at == At::NotEmpty => self.ask_second(),
             "accept" => self.ask("cards", json!({})),
+            "seconds" => {
+                self.with = serde_json::from_value(ok).map_err(wrong)?;
+                self.second = None;
+                self.fields[SECOND_WORDS].clear();
+                if self.with.is_empty() {
+                    self.ask("cards", json!({}))
+                } else {
+                    self.go(At::Second)
+                }
+            }
             "cards" => {
                 self.cards = serde_json::from_value(ok).map_err(wrong)?;
                 self.card = 0;
@@ -243,6 +318,7 @@ impl Ui {
             "leave" => self.over = true,
             _ => {}
         }
+        self.look_again();
         Ok(())
     }
 
@@ -253,28 +329,32 @@ impl Ui {
         self.why.clear();
         self.clear = false;
         self.focus = match at {
-            At::Language | At::Drive | At::Network => Stop::List(0),
+            At::Language | At::Drive | At::Second | At::Network => Stop::List(0),
             At::NotEmpty => Stop::Field(WORDS),
+            At::SecondNotEmpty => Stop::Field(SECOND_WORDS),
             At::Access => Stop::Field(NAME),
             // The one that erases is never the one at hand.
             At::Review => Stop::Back,
             At::Progress | At::Ready | At::Stopped => Stop::Next,
         };
+        self.look_again();
     }
 
     /// In the order of the Tab key.
     fn stops(&self) -> Vec<Stop> {
         use Stop::*;
         let mut s = match self.at {
-            At::Language => vec![List(0), List(1), Field(PROBE)],
-            At::Drive => vec![List(0)],
+            At::Language if self.begin.zones.rows.is_empty() => vec![List(0), List(1), Field(PLACE), Field(PROBE)],
+            At::Language => vec![List(0), List(1), Field(PLACE), List(2), Field(PROBE)],
+            At::Drive | At::Second => vec![List(0)],
             At::NotEmpty => vec![Field(WORDS)],
+            At::SecondNotEmpty => vec![Field(SECOND_WORDS)],
             At::Network if self.fixed => vec![List(0), List(1), Field(ADDRESS), Field(GATEWAY), Field(DNS)],
             At::Network => vec![List(0), List(1)],
             At::Access => vec![Field(NAME), Field(PASSWORD), Field(AGAIN)],
             At::Review | At::Progress | At::Ready | At::Stopped => vec![],
         };
-        if matches!(self.at, At::Drive | At::NotEmpty | At::Network | At::Access | At::Review) {
+        if matches!(self.at, At::Drive | At::NotEmpty | At::Second | At::SecondNotEmpty | At::Network | At::Access | At::Review) {
             s.push(Back);
         }
         if self.may_go_on() {
@@ -286,9 +366,11 @@ impl Ui {
     fn may_go_on(&self) -> bool {
         self.asked.is_empty()
             && match self.at {
-                At::Language => !self.begin.languages.is_empty(),
+                At::Language => !self.begin.zones.zone.is_empty(),
                 At::Drive => self.drive.is_some(),
                 At::NotEmpty => !self.fields[WORDS].trim().is_empty(),
+                At::Second => self.second.is_some(),
+                At::SecondNotEmpty => !self.fields[SECOND_WORDS].trim().is_empty(),
                 At::Network => !self.cards.is_empty() && (!self.fixed || !self.fields[ADDRESS].is_empty()),
                 At::Access => !self.fields[NAME].is_empty() && self.fields[PASSWORD].chars().count() >= self.begin.password_least && self.fields[PASSWORD] == self.fields[AGAIN],
                 At::Review => self.plan.is_some(),
@@ -306,6 +388,17 @@ impl Ui {
         }
     }
 
+    fn ask_second(&mut self) {
+        let drive = &self.drives[self.drive.unwrap_or(0)].id;
+        self.ask("seconds", json!({"drive": drive}))
+    }
+
+    /// The second one of the mirror, if there is to be one.
+    fn other(&self) -> Option<&Drive> {
+        let id = &self.with.get(self.second?.checked_sub(1)?)?.id;
+        self.drives.iter().find(|d| d.id == *id)
+    }
+
     fn next(&mut self) {
         if !self.may_go_on() {
             return;
@@ -313,16 +406,27 @@ impl Ui {
         self.why.clear();
         match self.at {
             At::Language => {
+                self.changed = true;
                 self.go(At::Drive);
-                self.ask("drives", json!({}));
             }
             At::Drive => match self.drive.and_then(|d| self.drives.get(d)) {
                 Some(d) if d.asks_for.is_some() => {
                     self.fields[WORDS].clear();
                     self.go(At::NotEmpty)
                 }
+                _ => self.ask_second(),
+            },
+            At::Second => match self.other() {
+                Some(d) if d.asks_for.is_some() => {
+                    self.fields[SECOND_WORDS].clear();
+                    self.go(At::SecondNotEmpty)
+                }
                 _ => self.ask("cards", json!({})),
             },
+            At::SecondNotEmpty => {
+                let Some(id) = self.other().map(|d| d.id.clone()) else { return };
+                self.ask("accept", json!({"drive": id, "words": self.fields[SECOND_WORDS]}))
+            }
             At::NotEmpty => {
                 let drive = &self.drives[self.drive.unwrap_or(0)].id;
                 self.ask("accept", json!({"drive": drive, "words": self.fields[WORDS]}))
@@ -332,8 +436,12 @@ impl Ui {
                 let (Some(d), Some(c)) = (self.drive.and_then(|d| self.drives.get(d)), self.cards.get(self.card)) else { return };
                 let mut plan = self.network();
                 plan["name"] = json!(self.fields[NAME].trim());
-                plan["drive"] = json!(d.id);
-                plan["words"] = json!(self.fields[WORDS]);
+                let (mut drives, mut words) = (vec![&d.id], vec![&self.fields[WORDS]]);
+                if let Some(o) = self.other() {
+                    drives.push(&o.id);
+                    words.push(&self.fields[SECOND_WORDS]);
+                }
+                (plan["drives"], plan["words"]) = (json!(drives), json!(words));
                 plan["mac"] = json!(c.mac);
                 plan["password"] = json!(self.fields[PASSWORD]);
                 plan["again"] = json!(self.fields[AGAIN]);
@@ -357,8 +465,10 @@ impl Ui {
         }
         let to = match self.at {
             At::Drive => At::Language,
-            At::NotEmpty => At::Drive,
-            At::Network => At::Drive,
+            At::NotEmpty | At::Second => At::Drive,
+            At::SecondNotEmpty => At::Second,
+            At::Network if self.with.is_empty() => At::Drive,
+            At::Network => At::Second,
             At::Access => At::Network,
             At::Review => At::Access,
             _ => return,
@@ -371,8 +481,10 @@ impl Ui {
         let of = |all: &[(String, String)], now: &str| ((0..all.len()).collect(), all.iter().position(|x| x.0 == now));
         match (self.at, list) {
             (At::Language, 0) => of(&self.begin.languages, &self.begin.language),
-            (At::Language, _) => of(&self.begin.keyboards, &self.begin.keyboard),
+            (At::Language, 1) => of(&self.begin.keyboards, &self.begin.keyboard),
+            (At::Language, _) => ((0..self.begin.zones.rows.len()).collect(), self.begin.zones.rows.iter().position(|z| z.id == self.begin.zones.zone)),
             (At::Drive, _) => ((0..self.drives.len()).filter(|d| self.drives[*d].refused.is_empty()).collect(), self.drive),
+            (At::Second, _) => ((0..=self.with.len()).filter(|n| *n == 0 || self.with[*n - 1].why.is_empty()).collect(), self.second),
             (At::Network, 0) => ((0..self.cards.len()).collect(), Some(self.card)),
             (At::Network, _) => (vec![0, 1], Some(self.fixed as usize)),
             _ => (vec![], None),
@@ -389,9 +501,13 @@ impl Ui {
                 let id = self.begin.languages[row].0.clone();
                 self.ask("language", json!({"language": id}));
             }
-            (At::Language, _) => {
+            (At::Language, 1) => {
                 self.begin.keyboard = self.begin.keyboards[row].0.clone();
                 self.ask("keyboard", json!({"keyboard": self.begin.keyboard}));
+            }
+            (At::Language, _) => {
+                let id = self.begin.zones.rows[row].id.clone();
+                self.ask("zone", json!({"zone": id}));
             }
             (At::Drive, _) => {
                 self.drive = Some(row);
@@ -401,6 +517,10 @@ impl Ui {
                     self.first = row + 1 - self.fit;
                 }
             }
+            (At::Second, _) => {
+                self.second = Some(row);
+                self.fields[SECOND_WORDS].clear();
+            }
             (At::Network, 0) => self.card = row,
             (At::Network, _) => self.fixed = row == 1,
             _ => {}
@@ -408,6 +528,7 @@ impl Ui {
     }
 
     pub fn key(&mut self, k: Key) {
+        let place = self.fields[PLACE].clone();
         let stops = self.stops();
         let here = stops.iter().position(|s| *s == self.focus);
         let step = |by: usize| match here {
@@ -418,7 +539,10 @@ impl Ui {
             (Key::Tab, _) => self.focus = step(1).unwrap_or(self.focus),
             (Key::BackTab, _) => self.focus = step(stops.len().max(1) - 1).unwrap_or(self.focus),
             (Key::Escape, _) => self.back(),
-            (Key::F5, _) if self.at == At::Drive && self.asked.is_empty() => self.ask("drives", json!({})),
+            (Key::F5, _) if self.at == At::Drive && self.asked.is_empty() => {
+                self.drive = None;
+                self.ask("drives", json!({}))
+            }
             (Key::F2, _) if self.at == At::Access => self.clear = !self.clear,
             (Key::Up | Key::Down, Stop::List(l)) => {
                 let (rows, now) = self.rows(l);
@@ -440,6 +564,10 @@ impl Ui {
             }
             (Key::Enter, Stop::Back) => self.back(),
             (Key::Enter, Stop::Next) => self.next(),
+            (Key::Enter, Stop::Field(PLACE)) if self.asked.is_empty() && self.begin.zones.rows.len() == 1 => {
+                self.choose(2, 0);
+                self.focus = Stop::List(2);
+            }
             (Key::Enter, _) if self.may_go_on() && self.at != At::Language => self.next(),
             // To what is missing, and never to the button that goes back.
             (Key::Enter, _) => self.focus = step(1).filter(|s| *s != Stop::Back).unwrap_or(self.focus),
@@ -452,6 +580,9 @@ impl Ui {
             (Key::Erase, Stop::Field(f)) => drop(self.fields[f].pop()),
             (Key::EraseAll, Stop::Field(f)) => self.fields[f].clear(),
             _ => {}
+        }
+        if self.fields[PLACE] != place {
+            self.ask("zones", json!({"text": self.fields[PLACE]}));
         }
     }
 
@@ -487,7 +618,7 @@ impl Ui {
             (At::Access, self.t("Access", "Acceso")),
             (At::Review, self.t("Review", "Revisión")),
         ];
-        let at = if self.at == At::NotEmpty { At::Drive } else { self.at };
+        let at = if matches!(self.at, At::NotEmpty | At::Second | At::SecondNotEmpty) { At::Drive } else { self.at };
         if let Some(now) = steps.iter().position(|s| s.0 == at) {
             let mut x = w - 28.0;
             for (n, (_, name)) in steps.iter().enumerate().rev() {
@@ -502,7 +633,9 @@ impl Ui {
         match self.at {
             At::Language => self.draw_language(c, x, y),
             At::Drive => self.draw_drive(c, x, y, h - 68.0),
-            At::NotEmpty => self.draw_not_empty(c, x, y),
+            At::NotEmpty => self.draw_not_empty(c, x, y, self.drive.and_then(|d| self.drives.get(d)).cloned(), WORDS),
+            At::Second => self.draw_second(c, x, y, h - 68.0),
+            At::SecondNotEmpty => self.draw_not_empty(c, x, y, self.other().cloned(), SECOND_WORDS),
             At::Network => self.draw_network(c, x, y),
             At::Access => self.draw_access(c, x, y),
             At::Review => self.draw_review(c, x, y),
@@ -523,8 +656,8 @@ impl Ui {
         let y = h - 52.0;
         let (back, next) = match self.at {
             At::Language | At::Network | At::Access => (self.t("Back", "Atrás"), self.t("Continue", "Continuar")),
-            At::Drive => (self.t("Back", "Atrás"), self.t("Continue", "Continuar")),
-            At::NotEmpty => (self.t("Choose another drive", "Elegir otro disco"), self.t("Use this drive", "Usar este disco")),
+            At::Drive | At::Second => (self.t("Back", "Atrás"), self.t("Continue", "Continuar")),
+            At::NotEmpty | At::SecondNotEmpty => (self.t("Choose another drive", "Elegir otro disco"), self.t("Use this drive", "Usar este disco")),
             At::Review => (self.t("Back", "Atrás"), self.t("Erase and install", "Borrar e instalar")),
             At::Progress => ("", ""),
             At::Ready => ("", self.t("Restart", "Reiniciar")),
@@ -536,7 +669,7 @@ impl Ui {
                 continue;
             }
             let on = stop == Stop::Back || self.may_go_on();
-            let danger = stop == Stop::Next && matches!(self.at, At::NotEmpty | At::Review);
+            let danger = stop == Stop::Next && matches!(self.at, At::NotEmpty | At::SecondNotEmpty | At::Review);
             let style = Style(15.0, false, if stop == Stop::Next { if on { BACK } else { MUTED } } else { TEXT });
             let r = rect(x - c.wide(name, style) - 36.0, y, c.wide(name, style) + 36.0, 36.0);
             if stop == Stop::Next {
@@ -554,9 +687,11 @@ impl Ui {
         let refused = self.drives.iter().filter(|d| !d.refused.is_empty()).count();
         let hint: String = match self.at {
             _ if !self.asked.is_empty() => self.t("One moment…", "Un momento…").into(),
+            At::Language if self.begin.zones.zone.is_empty() => self.t("Choose a time zone to go on. UTC is one of them.", "Elige una zona horaria para seguir. UTC es una de ellas.").into(),
             At::Language => self.t("Arrows to choose, Tab to move, Enter to go on", "Flechas para elegir, Tab para moverse, Intro para seguir").into(),
             At::Drive if self.drive.is_none() && refused < self.drives.len() => self.t("Choose a drive to go on. Look again: F5", "Elige un disco para seguir. Volver a mirar: F5").into(),
             At::Drive => self.t("Look again: F5", "Volver a mirar: F5").into(),
+            At::Second if self.second.is_none() => self.t("Choose to go on: a second drive, or only one", "Elige para seguir: un segundo disco, o solo uno").into(),
             At::Access => self.t("F2 shows what you write", "F2 muestra lo que escribes").into(),
             _ => String::new(),
         };
@@ -636,16 +771,43 @@ impl Ui {
     }
 
     fn draw_language(&mut self, c: &mut Canvas, x: f32, y: f32) {
-        let y = self.title(c, x, y, self.t("Language and keyboard", "Idioma y teclado"), self.t("The keyboard is also that of the console of this server.", "El teclado es también el de la consola de este servidor."));
+        let y = self.title(c, x, y, self.t("Language, keyboard and time zone", "Idioma, teclado y zona horaria"), self.t("The keyboard is also that of the console of this server. The automatic backups begin at their hour in this time zone.", "El teclado es también el de la consola de este servidor. Las copias automáticas empiezan a su hora en esta zona horaria."));
         let half = (WIDE - 18.0) / 2.0;
         let names = |all: &[(String, String)]| all.iter().map(|n| n.1.clone()).collect::<Vec<_>>();
         let (languages, keyboards) = (names(&self.begin.languages), names(&self.begin.keyboards));
         c.text(x, y, self.t("Language", "Idioma"), LABEL);
         c.text(x + half + 18.0, y, self.t("Keyboard", "Teclado"), LABEL);
-        self.choices(c, rect(x, y + 14.0, half, 0.0), 0, &languages);
+        let under = self.choices(c, rect(x, y + 14.0, half, 0.0), 0, &languages) + 22.0;
         let end = self.choices(c, rect(x + half + 18.0, y + 14.0, half, 0.0), 1, &keyboards);
-        let label = self.t("Try it here before you write a password", "Pruébalo aquí antes de escribir una contraseña");
-        self.field(c, rect(x, end + 20.0, WIDE, 0.0), label, PROBE);
+        let below = self.draw_zones(c, rect(x, under, half, 0.0));
+        let label = self.t("Try the keyboard here before you write a password", "Prueba aquí el teclado antes de escribir una contraseña");
+        self.field(c, rect(x, (end + 20.0).max(below), WIDE, 0.0), label, PROBE);
+    }
+
+    fn draw_zones(&mut self, c: &mut Canvas, r: Rect) -> f32 {
+        let y = self.field(c, r, self.t("Time zone", "Zona horaria"), PLACE) - 8.0;
+        if self.fields[PLACE].is_empty() {
+            c.text(r.x + 15.0, r.y + 41.0, self.t("Write a city or a country", "Escribe una ciudad o un país"), Style(15.0, false, FAINT));
+        }
+        let z = self.begin.zones.clone();
+        if z.rows.is_empty() {
+            return c.paragraph(r.x, y + 12.0, r.w, &z.nothing, Style(14.0, false, BAD)) + 8.0;
+        }
+        // With the sign of less, that is wider than a hyphen.
+        let hours: Vec<_> = z.rows.iter().map(|z| if z.far == z.id { z.now.clone() } else { format!("{} {}", z.now, z.far.replace('-', "\u{2212}")) }).collect();
+        let names: Vec<_> = z.rows.iter().zip(&hours).map(|(z, h)| c.short(&z.name, NORMAL, r.w - 74.0 - c.wide(h, SMALL))).collect();
+        let end = self.choices(c, rect(r.x, y, r.w, 0.0), 2, &names);
+        for (n, h) in hours.iter().enumerate() {
+            c.text(r.x + r.w - 14.0 - c.wide(h, SMALL), y + 18.0 + 36.0 * n as f32, h, SMALL);
+        }
+        let note = if z.proposed {
+            self.t("Proposed because of the keyboard. Write another place to change it.", "Propuesta por el teclado. Escribe otro lugar para cambiarla.").into()
+        } else if z.more > 0 {
+            format!("{} {}", z.more, self.t("more: write more of the name.", "más: escribe más del nombre."))
+        } else {
+            self.t("This is the hour there now, if the clock of this computer is right.", "Es la hora que es allí ahora, si el reloj de este equipo va bien.").into()
+        };
+        c.paragraph(r.x, end + 16.0, r.w, &note, SMALL) + 6.0
     }
 
     fn icon(&self, c: &mut Canvas, d: &Drive, x: f32, y: f32, color: Color) {
@@ -696,8 +858,8 @@ impl Ui {
         if !d.parts.is_empty() && d.refused.is_empty() { 104.0 } else if d.holds.is_empty() || !d.refused.is_empty() { 68.0 } else { 86.0 }
     }
 
-    fn one_drive(&self, c: &mut Canvas, r: Rect, d: &Drive, dot: Option<bool>) {
-        let good = d.refused.is_empty();
+    fn one_drive(&self, c: &mut Canvas, r: Rect, d: &Drive, dot: Option<bool>, good: bool) {
+        let good = good && d.refused.is_empty();
         let (color, mut x) = (if good { TEXT } else { MUTED }, r.x + 18.0);
         let y = r.y + r.h / 2.0;
         if let Some(on) = dot {
@@ -715,7 +877,9 @@ impl Ui {
         c.text(x, r.y + 25.0, &c.short(&d.name, NORMAL, most), Style(15.0, false, color));
         let line = r.y + 46.0;
         if !good {
-            c.text(x, line, &c.short(&capital(&d.refused), SMALL, most), SMALL);
+            // Why it cannot be the second one goes below.
+            let text = if d.refused.is_empty() { format!("{} {}", self.t("Serial number", "Número de serie"), d.serial) } else { capital(&d.refused) };
+            c.text(x, line, &c.short(&text, SMALL, most), SMALL);
             return;
         }
         let serial = if d.serial.is_empty() { self.t("No serial number", "Sin número de serie").to_string() } else { format!("{} {}", self.t("Serial number", "Número de serie"), d.serial) };
@@ -771,7 +935,7 @@ impl Ui {
             if top > start {
                 c.fill(rect(x, top, WIDE, 1.0), 0.0, LINE);
             }
-            self.one_drive(c, row, d, Some(on));
+            self.one_drive(c, row, d, Some(on), true);
             if d.refused.is_empty() {
                 self.spots.push((row, Spot::Row(0, n)));
             }
@@ -796,11 +960,67 @@ impl Ui {
         self.frame(c, rect(x, y, WIDE, top - y), Stop::List(0));
     }
 
-    fn draw_not_empty(&mut self, c: &mut Canvas, x: f32, y: f32) {
-        let mut y = self.title(c, x, y, self.t("This drive is not empty", "Este disco no está vacío"), self.t("If you go on, all of this is lost, and it cannot be recovered.", "Si sigues, todo esto se pierde y no se puede recuperar."));
-        let Some(d) = self.drive.and_then(|d| self.drives.get(d)).cloned() else { return };
+    /// With one drive nothing changes. With two, the node goes on when one fails.
+    fn draw_second(&mut self, c: &mut Canvas, x: f32, y: f32, floor: f32) {
+        let y = self.title(c, x, y, self.t("A second drive, as a mirror", "Un segundo disco, como espejo"), self.t("Both have the same at every moment: if one fails, the server goes on with the other, and also starts with it. The second one is erased too.", "Los dos tienen lo mismo en todo momento: si falla uno, el servidor sigue con el otro, y también arranca con él. El segundo también se borra."));
+        let note = |w: &With| !w.why.is_empty() || w.alike || !w.unused.is_empty();
+        let drive_high = |w: &With, d: &Drive| if w.why.is_empty() { Self::high(d) } else { 68.0 };
+        let highs: Vec<f32> = std::iter::once(56.0).chain(self.with.iter().map(|w| self.drives.iter().find(|d| d.id == w.id).map_or(0.0, |d| drive_high(w, d) + if note(w) { 20.0 } else { 0.0 }))).collect();
+        // The chosen one is always seen, with those before it that fit.
+        let room = floor - 44.0 - y;
+        let seen = |from: usize| highs[from..].iter().scan(0.0, |sum, h| { *sum += h; (*sum <= room).then_some(()) }).count().max(1);
+        let mut from = 0;
+        while from + seen(from) <= self.second.unwrap_or(0) {
+            from += 1;
+        }
+        let (mut top, last) = (y, from + seen(from));
+        for (n, high) in highs.iter().enumerate().take(last).skip(from) {
+            let row = rect(x, top, WIDE, *high);
+            let on = self.second == Some(n);
+            if on {
+                c.fill(row, 9.0 * (n == from || n + 1 == last) as u8 as f32, TINT);
+            }
+            if n > from {
+                c.fill(rect(x, top, WIDE, 1.0), 0.0, LINE);
+            }
+            if n == 0 {
+                self.dot(c, x + 18.0, top + 28.0, on);
+                c.text(x + 52.0, top + 19.0, self.t("Only one drive", "Solo un disco"), NORMAL);
+                c.text(x + 52.0, top + 38.0, self.t("If it fails, what is on it is lost. Another one can be added later, from the page", "Si falla, se pierde lo que tiene. Se puede añadir otro más adelante, desde la página"), SMALL);
+                self.spots.push((row, Spot::Row(0, 0)));
+            } else if let Some((w, d)) = self.with.get(n - 1).and_then(|w| Some((w.clone(), self.drives.iter().find(|d| d.id == w.id)?.clone()))) {
+                let good = w.why.is_empty();
+                self.one_drive(c, rect(x, top, WIDE, drive_high(&w, &d)), &d, Some(on), good);
+                let (text, color) = if !good {
+                    (capital(&w.why), MUTED)
+                } else if w.alike {
+                    (self.t("Recommended: it is like the first one", "Recomendado: es como el primero").to_string(), OK)
+                } else {
+                    (format!("{} {}", w.unused, self.t("of the larger one would not be used", "del más grande no se usarían")), WARN)
+                };
+                if note(&w) {
+                    let style = Style(13.0, false, color);
+                    c.text(x + 98.0, top + high - 16.0, &c.short(&text, style, WIDE - 120.0), style);
+                }
+                if good {
+                    self.spots.push((row, Spot::Row(0, n)));
+                }
+            }
+            top = row.bottom();
+        }
+        self.frame(c, rect(x, y, WIDE, top - y), Stop::List(0));
+        if from > 0 || last < highs.len() {
+            c.text(x, top + 16.0, &format!("{} {}", self.with.len(), self.t("drives: the arrows show the others", "discos: las flechas muestran los demás")), SMALL);
+        }
+    }
+
+    fn draw_not_empty(&mut self, c: &mut Canvas, x: f32, y: f32, drive: Option<Drive>, words: usize) {
+        let doubt = drive.as_ref().is_some_and(|d| d.asks_for.as_deref() == Some("whole"));
+        let title = if doubt { self.t("Is it this drive?", "¿Es este disco?") } else { self.t("This drive is not empty", "Este disco no está vacío") };
+        let mut y = self.title(c, x, y, title, self.t("If you go on, all of this is lost, and it cannot be recovered.", "Si sigues, todo esto se pierde y no se puede recuperar."));
+        let Some(d) = drive else { return };
         let top = y;
-        self.one_drive(c, rect(x, y, WIDE, Self::high(&d)), &d, None);
+        self.one_drive(c, rect(x, y, WIDE, Self::high(&d)), &d, None, true);
         y += Self::high(&d);
         for h in d.holds.iter().take(5) {
             c.fill(rect(x, y, WIDE, 1.0), 0.0, LINE);
@@ -813,8 +1033,8 @@ impl Ui {
             y += 38.0;
         }
         c.border(rect(x, top, WIDE, y - top), 10.0, 1.0, LINE);
-        let label = if d.serial.is_empty() { self.t("Write its size, as above", "Escribe su tamaño, como aparece arriba") } else { self.t("Write the last four characters of its serial number", "Escribe los cuatro últimos caracteres de su número de serie") };
-        self.field(c, rect(x, y + 24.0, 220.0, 0.0), label, WORDS);
+        let label = if doubt { self.t("Write all of its serial number", "Escribe su número de serie completo") } else if d.serial.is_empty() { self.t("Write its size, as above", "Escribe su tamaño, como aparece arriba") } else { self.t("Write the last four characters of its serial number", "Escribe los cuatro últimos caracteres de su número de serie") };
+        self.field(c, rect(x, y + 24.0, 220.0, 0.0), label, words);
     }
 
     fn draw_network(&mut self, c: &mut Canvas, x: f32, y: f32) {
@@ -908,7 +1128,7 @@ impl Ui {
     fn draw_review(&mut self, c: &mut Canvas, x: f32, y: f32) {
         let mut y = self.title(c, x, y, self.t("Nothing has been written yet", "Todavía no se ha escrito nada"), self.t("This is what will be done. You can still go back.", "Esto es lo que se hará. Todavía puedes volver atrás."));
         let Some(p) = self.plan.clone() else { return };
-        for (name, value, more) in [(self.t("Name", "Nombre"), &p.name, None), (self.t("Network", "Red"), &p.network, Some(format!("{}, {}, {}", p.card.port, p.card.mac, p.card.name))), (self.t("Keyboard", "Teclado"), &p.keyboard, None)] {
+        for (name, value, more) in [(self.t("Name", "Nombre"), &p.name, None), (self.t("Network", "Red"), &p.network, Some(format!("{}, {}, {}", p.card.port, p.card.mac, p.card.name))), (self.t("Keyboard", "Teclado"), &p.keyboard, None), (self.t("Time zone", "Zona horaria"), &p.zone, None)] {
             c.text(x, y, name, Style(15.0, false, MUTED));
             y = c.paragraph(x + 130.0, y, WIDE - 130.0, value, NORMAL);
             if let Some(m) = more {
@@ -918,11 +1138,21 @@ impl Ui {
             y += 6.0;
         }
         y += 8.0;
-        let high = Self::high(&p.drive);
+        let high: f32 = p.drives.iter().map(Self::high).sum();
         let r = rect(x, y, WIDE, high + 40.0);
         c.border(r, 10.0, 1.5, BAD);
-        c.text(x + 20.0, y + 24.0, self.t("This drive will be erased", "Este disco se borrará"), Style(15.0, true, BAD));
-        self.one_drive(c, rect(x, y + 34.0, WIDE, high), &p.drive, None);
+        let two = p.drives.len() > 1;
+        let title = if two { self.t("These two drives will be erased, and will have the same", "Estos dos discos se borrarán, y tendrán lo mismo") } else { self.t("This drive will be erased", "Este disco se borrará") };
+        c.text(x + 20.0, y + 24.0, title, Style(15.0, true, BAD));
+        if !p.unused.is_empty() {
+            let text = format!("{} {}", p.unused, self.t("are not used", "sin usar"));
+            c.text(x + WIDE - 18.0 - c.wide(&text, SMALL), y + 24.0, &text, SMALL);
+        }
+        let mut at = y + 34.0;
+        for d in &p.drives {
+            self.one_drive(c, rect(x, at, WIDE, Self::high(d)), d, None, true);
+            at += Self::high(d);
+        }
         y = r.bottom() + 20.0;
         if !p.others.is_empty() {
             let names: Vec<_> = p.others.iter().map(|d| format!("{}, {}", d.name, d.size_text)).collect();
@@ -941,7 +1171,7 @@ impl Ui {
     }
 
     fn draw_progress(&mut self, c: &mut Canvas, x: f32, y: f32) {
-        let name = self.plan.as_ref().map(|p| p.drive.name.clone()).unwrap_or_default();
+        let name = self.plan.as_ref().map(|p| p.drives.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(" + ")).unwrap_or_default();
         let title = c.short(&format!("{} {name}", self.t("Installing on", "Instalando en")), Style(28.0, true, TEXT), WIDE);
         let mut y = self.title(c, x, y, &title, self.t("Do not turn off the server. If the power fails, begin again: the other drives are not harmed.", "No apagues el servidor. Si se va la luz, empieza de nuevo: los demás discos no sufren."));
         // How far, only when it is known.
