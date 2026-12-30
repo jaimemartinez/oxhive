@@ -1,0 +1,15 @@
+[package]
+name = "oxhive-engine-talk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "How others speak with the engine of the machines"
+publish.workspace = true
+
+[dependencies]
+base64 = "0.22"
+oxhive-blocks = { path = "../oxhive-blocks" }
+oxhive-engine-base = { path = "../oxhive-engine-base" }
+
+[dev-dependencies]
+oxhive-engine-chips = { path = "../oxhive-engine-chips" }
