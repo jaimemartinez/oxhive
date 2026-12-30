@@ -1,0 +1,14 @@
+#!/bin/sh
+# Puts the mirror of the system together: in local-top, and again in local-block if it could not be done yet.
+[ "$1" != prereqs ] || { echo; exit 0; }
+[ -f /etc/oxhive/mirror.json ] && [ ! -e /sys/block/md0/md/array_state ] || exit 0
+modprobe -q raid1
+/usr/lib/oxhive/oxhive-mirror begin
+e=$?
+# Only if it could not even run. If it ran and said no, it knows why.
+if [ $e -ge 126 ]; then
+    id=$(sed -n 's/^ARRAY <ignore> UUID=//p' /etc/mdadm/mdadm.conf)
+    echo "oxhive: the program that chooses the drive did not run ($e). Trying the usual way"
+    mdadm --assemble --config=/dev/null --run /dev/md0 --uuid="$id"
+fi
+exit 0

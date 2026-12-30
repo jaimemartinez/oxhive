@@ -241,7 +241,8 @@ impl Manager {
             sys.refresh_memory();
             let since = |t: Instant| (now - t <= STALE).then(|| (now - t).as_secs_f64());
             if let Some(secs) = last.and_then(since) {
-                let (cpu, memory) = (busy.percent(), sys.used_memory());
+                let (total, free) = crate::process::memory(&sys);
+                let (cpu, memory) = (busy.percent(), total - free);
                 self.meter.now.lock().unwrap().usage = Some((now, cpu, memory));
                 self.meter.history.add(wall, &[(Cpu, cpu.clamp(0.0, 100.0).into(), secs), (Memory, memory as f64, secs)]);
             }
@@ -300,7 +301,7 @@ impl Manager {
     }
 
     fn count_vm(&self, e: &Arc<Entry>) {
-        let (Some(rt), Some(turn)) = (e.runtime(), Turn::take(e, |e| &e.meter.counting)) else { return };
+        let (Some(rt), Some(turn)) = (e.runtime().filter(|r| !r.held), Turn::take(e, |e| &e.meter.counting)) else { return };
         tokio::spawn(async move {
             let e = &turn.0;
             let traffic = e.traffic(rt.pid);
@@ -338,7 +339,7 @@ impl Manager {
             let (Some(rt), Ok(files)) = (e.runtime(), self.disk_files(&e.vm())) else { continue };
             let Some(turn) = Turn::take(e, |e| &e.meter.sizing).filter(|_| !files.is_empty()) else { continue };
             // A device does not say it, and asking its pool runs a program: unknown is not zero.
-            if files.iter().any(|f| is_volume(f)) {
+            if files.iter().any(|f| storage::is_fixed(f)) {
                 continue;
             }
             tokio::task::spawn_blocking(move || {
@@ -426,6 +427,13 @@ impl Manager {
         p.family("vm_cpu_cores", "gauge", "Processor cores assigned.", vms.iter().map(|(v, _)| (label(v), v.vm.settings.cores.into())));
         p.family("vm_memory_limit_bytes", "gauge", "Memory assigned.", vms.iter().map(|(v, _)| (label(v), (v.vm.settings.memory_mib << 20) as f64)));
         self.share_metrics(&mut p, &sees);
+        // What the guest calls each one may have a bar or quotes.
+        let inside: Vec<_> = self.entries().into_iter().filter(|e| sees(e.vm().id)).flat_map(|e| {
+            let id = e.vm().id;
+            e.guest_rooms().unwrap_or_default().into_iter().map(move |r| (format!("vm=\"{id}\",path=\"{}\"", r.path.replace('\\', "\\\\").replace('"', "\\\"")), r))
+        }).collect();
+        p.family("vm_file_system_used_bytes", "gauge", "Used in each file system of the guest, as its agent says.", inside.iter().map(|(l, r)| (l.clone(), r.used as f64)));
+        p.family("vm_file_system_size_bytes", "gauge", "Size of each file system of the guest, as its agent says.", inside.iter().map(|(l, r)| (l.clone(), r.total as f64)));
         p.family("vm_start_time_seconds", "gauge", "When it was started.", vms.iter().filter_map(|(v, _)| Some((label(v), v.started? as f64))));
         let all: Vec<_> = vms.into_iter().map(|(v, n)| (label(&v), n)).collect();
         p.group("vm", &all);

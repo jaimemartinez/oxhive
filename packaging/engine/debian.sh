@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Runs debian.py in a Debian 13 without QEMU, as root and with KVM: packaging/engine/debian.sh ENGINE IMG OUT
+# With FIRMWARE="seabios ovmf" it starts it again with each of those, and the boot loader of the image.
+# With BESIDE=N it puts there Debian's QEMU after that, and does N turns of each one.
+set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+from=https://cloud.debian.org/images/cloud/trixie/latest name=debian-13-nocloud-amd64.qcow2
+apt-get -qq update && DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends ca-certificates curl e2fsprogs fdisk python3 >/dev/null
+mkdir -p /var/tmp/image && cd /var/tmp/image
+curl -fsSL --retry 5 -O "$from/$name" -O "$from/SHA512SUMS"
+grep " $name\$" SHA512SUMS | sha512sum -c
+cd - >/dev/null
+python3 -B "$here/debian.py" "$1" "$2" "/var/tmp/image/$name" "$3"
+for f in ${FIRMWARE:-}; do
+    DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends seabios ovmf >/dev/null
+    echo "== with $f"
+    python3 -B "$here/debian.py" "$1" "$2" "/var/tmp/image/$name" "$3/$f" --firmware "$f"
+done
+[ -n "${BESIDE:-}" ] || exit 0
+DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends qemu-system-x86 seabios >/dev/null
+qemu-system-x86_64 -version | head -1
+python3 -B "$here/debian.py" "$1" "$2" "/var/tmp/image/$name" "$3/beside" --beside "$(command -v qemu-system-x86_64)" --turns "$BESIDE"

@@ -5,11 +5,10 @@
 
 use super::backup::{Busy, Job, blocking, damage, item};
 use super::template::RESERVE;
-use super::vault::same_drive;
 use super::*;
 use crate::tasks::{Tasks, now};
 use anyhow::ensure;
-use oxhive_backup::{Repo, Selection, Synced};
+use oxhive_backup::{Repo, Selection, Synced, no_answer};
 use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::Ordering;
 
@@ -18,6 +17,17 @@ const CHECK: Duration = Duration::from_secs(60);
 /// A drive that takes longer than this to answer is given for disconnected.
 const PATIENCE: Duration = Duration::from_secs(20);
 const RETRY: Duration = Duration::from_secs(3600);
+/// After a drive stopped answering in the middle of a copy, and answers again: what is waited before each new attempt. Then, `RETRY`.
+const AGAIN: [Duration; 3] = [Duration::ZERO, Duration::from_secs(300), Duration::from_secs(1200)];
+const SILENT: &str = "Its drive does not answer. See that the computer that has it is on, and its network. When it answers, it goes on by itself";
+
+/// What the system says when it gives up a network drive, and may be over in a while. A disk that breaks says the first one too.
+fn of_the_network(e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::*;
+    let codes = [5, 112]; // EIO and EHOSTDOWN have no name.
+    let kinds = [TimedOut, WouldBlock, HostUnreachable, NetworkUnreachable, NetworkDown, NotConnected, ConnectionReset, ConnectionAborted, StaleNetworkFileHandle];
+    e.chain().filter_map(|e| e.downcast_ref::<std::io::Error>()).any(|e| kinds.contains(&e.kind()) || cfg!(target_os = "linux") && e.raw_os_error().is_some_and(|c| codes.contains(&c)))
+}
 
 /// The state of the copies the last time the second repository was seen.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -37,6 +47,14 @@ struct Running {
     backup: Mutex<String>,
 }
 
+impl crate::tasks::Count for Running {
+    fn told(&self) -> Option<crate::tasks::Progress> {
+        // The bytes are of this one: how many are left is not known before looking at each.
+        let one = Some(self.backup.lock().unwrap().clone()).filter(|b| !b.is_empty());
+        Some(crate::tasks::Progress { doing: one.map(|b| format!("Copying backup {b}")), ..self.busy.told()? })
+    }
+}
+
 type Slot = Mutex<Option<Arc<Running>>>;
 
 /// While it exists, a copy is under way.
@@ -45,6 +63,7 @@ struct Turn<'a>(&'a Slot, Arc<Running>);
 impl<'a> Turn<'a> {
     fn new(slot: &'a Slot) -> Self {
         let r = Arc::new(Running { busy: Busy::new(Job::Backup), backup: Default::default() });
+        crate::tasks::follow(&r, Some("POST /backups/copy/cancel".into()));
         *slot.lock().unwrap() = Some(r.clone());
         Self(slot, r)
     }
@@ -67,6 +86,8 @@ pub(super) struct Copies {
     bringing: Slot,
     pub(super) turn: tokio::sync::Mutex<()>,
     pub(super) wake: tokio::sync::Notify,
+    /// Copies in a row that ended because a drive did not answer, or the system gave it up.
+    unanswered: AtomicUsize,
 }
 
 impl Copies {
@@ -97,7 +118,7 @@ fn progress(slot: &Slot) -> Option<Value> {
 /// chosen or deleted by owner.
 fn copy(from: &Repo, to: &Repo, to_dir: &Path, r: &Running) -> anyhow::Result<Synced> {
     let mut steps = 0u32;
-    from.sync(to, &Selection::default(), &mut |s| {
+    from.sync(to, &Selection { loose: Some(replicas::is_point), ..Default::default() }, &mut |s| {
         ensure!(!r.busy.cancelled(), CANCELLED);
         let mut backup = r.backup.lock().unwrap();
         if *backup != s.backup {
@@ -110,7 +131,11 @@ fn copy(from: &Repo, to: &Repo, to_dir: &Path, r: &Running) -> anyhow::Result<Sy
         }
         // Far away it is the storage that says when it is full.
         if !to.far() && steps.is_multiple_of(64) {
-            ensure!(free_space(to_dir)? >= RESERVE, "there is not enough free space in the destination: delete old copies there or use a bigger drive");
+            let free = match to.free()? {
+                Some(free) => free,
+                None => free_space(to_dir)?,
+            };
+            ensure!(free >= RESERVE, "there is not enough free space in the destination: delete old copies there or use a bigger drive");
         }
         steps += 1;
         Ok(())
@@ -169,7 +194,7 @@ impl Manager {
     /// Copies what is missing in the second repository. It can be repeated: it goes on from there.
     pub async fn copy_backups(self: &Arc<Self>) -> Result<Option<String>> {
         let second = self.second()?;
-        let _one = self.copies.turn.lock().await;
+        let _one = crate::tasks::waited(self.copies.turn.lock(), "Waiting for what is being done with the second repository to end").await;
         let turn = Turn::new(&self.copies.copying);
         let (this, r) = (self.clone(), turn.1.clone());
         let done = blocking(move || {
@@ -204,12 +229,32 @@ impl Manager {
         })
         .await;
         match done {
-            Ok(s) => all_copied(&s),
+            Ok(s) => {
+                self.copies.unanswered.store(0, Ordering::Relaxed);
+                all_copied(&s)
+            }
             Err(_) if turn.1.busy.cancelled() => Err(Error::conflict(CANCELLED)),
             Err(e) => {
+                self.went_while_copying(&e);
+                let e = if no_answer(&e) {
+                    self.copies.unanswered.fetch_add(1, Ordering::Relaxed);
+                    anyhow::Error::new(NotNow(format!("{}. What was copied is kept, and the rest is copied when it answers", e.root_cause())))
+                } else {
+                    let n = if of_the_network(&e) { self.copies.unanswered.load(Ordering::Relaxed) + 1 } else { 0 };
+                    self.copies.unanswered.store(n, Ordering::Relaxed);
+                    e
+                };
                 self.copies.known.lock().unwrap().error = Some(format!("{e:#}"));
                 Err(e.into())
             }
+        }
+    }
+
+    /// A network drive that says that it is not there ends what waited for it. Until somebody looks again, it is not as it was seen before.
+    fn went_while_copying(&self, e: &anyhow::Error) {
+        if (no_answer(e) || of_the_network(e)) && self.second_place().is_some_and(|s| !s.is_far()) {
+            let mut seen = self.copies.seen.lock().unwrap();
+            (seen["state"], seen["message"], seen["silent_since"]) = (json!("absent"), json!(SILENT), json!(now()));
         }
     }
 
@@ -234,7 +279,9 @@ impl Manager {
             for l in to.list()?.0.iter().filter(|l| l.verified.is_none()) {
                 *r.backup.lock().unwrap() = l.backup.id.clone();
                 r.busy.total.store(l.backup.read, Ordering::Relaxed);
+                let mut rest = super::mend::Pause::new(&this, false);
                 let report = to.verify(&l.backup.id, &mut |done| {
+                    rest.take();
                     ensure!(!r.busy.cancelled(), CANCELLED);
                     r.busy.done.store(done, Ordering::Relaxed);
                     Ok(())
@@ -275,25 +322,34 @@ impl Manager {
         }
     }
 
+    /// What is known of the place of the second copy, also while something waits for it.
+    pub(super) fn copy_seen(&self) -> Value {
+        let mut v = self.copies.seen.lock().unwrap().clone();
+        if let Some(since) = self.second_place().and_then(|s| s.silent_since()) {
+            (v["state"], v["message"], v["silent_since"]) = (json!("absent"), json!(SILENT), json!(since));
+        }
+        v
+    }
+
     /// Both repositories, for those who see the whole node.
     pub async fn repositories(self: &Arc<Self>) -> Result<Value> {
         let first = self.first.clone();
         let data = self.data.clone();
         let dirs = [Some(first.dir.clone()), first.previous(), self.second_place().filter(|s| !s.is_far()).map(|s| s.dir.clone())].into_iter().flatten().collect::<Vec<_>>();
-        let (state, free, previous, beside, drives) = blocking(move || {
+        let (state, free, previous, waits, beside, drives) = blocking(move || {
             let state = first.state();
-            let beside = first.dir.starts_with(&data) || (state.0 != "absent" && same_drive(&first.dir, &data));
-            Ok((state, first.free(), first.previous(), beside, mounts::for_the_page(&dirs, &data)))
+            let beside = first.dir.starts_with(&data) || (state.0 != "absent" && first.is_beside(&data));
+            Ok((state, first.free(), first.previous(), first.waits(), beside, mounts::for_the_page(&dirs, &data)))
         }).await?;
         let copy = self.second_place().map(|s| {
-            let mut v = self.copies.seen.lock().unwrap().clone();
+            let mut v = self.copy_seen();
             let k = self.copies.known.lock().unwrap();
             (v["location"], v["last"], v["error"], v["running"]) = (json!(s.location()), json!(k.at), json!(k.error), json!(progress(&self.copies.copying)));
             v["far"] = self.destination();
             v
         });
         Ok(json!({
-            "first": { "state": state.0, "message": state.1, "encrypted": self.first.encrypted(), "free": free, "beside_machines": beside, "previous": previous, "bringing": progress(&self.copies.bringing) },
+            "first": { "silent_since": self.first.silent_since(), "state": state.0, "message": state.1, "encrypted": self.first.encrypted(), "free": free, "beside_machines": beside, "previous": previous, "waits": waits.is_some(), "previous_seen": waits.is_none_or(|w| w.1), "bringing": progress(&self.copies.bringing) },
             "copy": copy,
             "drives": drives,
         }))
@@ -303,9 +359,14 @@ impl Manager {
     pub async fn copies(self: &Arc<Self>) -> Result<Value> {
         let second = self.second()?;
         let location = second.location();
-        let (good, unreadable) = blocking(move || second.get()?.list()).await?;
+        let lost = self.lost_there().await;
+        // With all of it deleted there is nothing to list, and that is when somebody wants to know what there was.
+        let (good, unreadable) = match blocking(move || second.get()?.list()).await {
+            Err(_) if !lost.changes.is_empty() => Default::default(),
+            all => all?,
+        };
         let items: Vec<Value> = { let o = self.owners(); good.into_iter().map(|l| item(l, &o)).collect() };
-        Ok(json!({ "location": location, "unreadable": unreadable, "items": items }))
+        Ok(json!({ "location": location, "unreadable": unreadable, "items": items, "changes": lost.changes, "points": lost.points }))
     }
 
     // ---- Repositories with a key ----
@@ -331,11 +392,11 @@ impl Manager {
     /// Whether the second repository can be used now.
     pub(super) async fn look_at_second(self: &Arc<Self>) -> bool {
         let Some(second) = self.second_place() else { return false };
-        let first = self.first.dir.clone();
+        let first = self.first.clone();
         let mut look = tokio::task::spawn_blocking(move || {
             let (state, message) = second.state();
-            let both = !second.is_far() && state != "absent" && mounts::does_not_come(&first, false).is_none();
-            json!({ "state": state, "message": message, "free": second.free(), "same_drive": both && same_drive(&first, &second.dir) })
+            let both = !second.is_far() && state != "absent" && mounts::does_not_come(&first.dir, false).is_none();
+            json!({ "state": state, "message": message, "free": second.free(), "same_drive": both && first.is_with(&second) })
         });
         // A network drive may hang instead of failing. The same thread is waited for, not another.
         let seen = loop {
@@ -371,13 +432,19 @@ impl Manager {
             let now = self.second_place().map(|s| s.location());
             if now != place {
                 (place, was_ready) = (now, false);
+                self.copies.unanswered.store(0, Ordering::Relaxed);
             }
             if place.is_none() {
                 self.copies.wake.notified().await;
                 continue;
             }
             let ready = self.look_at_second().await;
-            if ready && self.pending_copies(!was_ready).await && (woken || !was_ready || tried.elapsed() >= RETRY) {
+            let unanswered = self.copies.unanswered.load(Ordering::Relaxed);
+            let wait = if unanswered == 0 { RETRY } else { AGAIN.get(unanswered - 1).copied().unwrap_or(RETRY) };
+            // A drive that did not answer is there again each time that it does, and that is not a reason to begin at once. One far
+            // away is. It may also be back before the copy notices that it went, so its failures count too.
+            let back = !was_ready && (unanswered == 0 || self.second_place().is_some_and(|s| s.is_far()));
+            if ready && self.pending_copies(!was_ready).await && (woken || back || tried.elapsed() >= wait) {
                 let this = self.clone();
                 let task = tasks.spawn("copy backups to the second repository", None, "oxhive", async move { this.copy_backups().await });
                 tasks.finished(task).await;
@@ -507,6 +574,65 @@ pub(super) mod tests {
         lab.same_disks(100, 101).await;
     }
 
+    /// Once it changed, nothing begins by itself until the ones of before are here or somebody says so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_place_waits_for_the_backups_of_before() {
+        let daily = || Policy { every_hours: Some(24), ..Default::default() };
+        let waits = async |m: &Arc<Manager>| { let r = m.repositories().await.unwrap(); (r["first"]["waits"] == true, r["first"]["previous_seen"] == true) };
+        let told = async |m: &Arc<Manager>| m.backup_notices().await.iter().any(|n| n["subject"] == "waits" && n["critical"] == true);
+        for what in ["brought", "left", "not connected", "empty"] {
+            let mut lab = Lab::new().await;
+            if what == "empty" {
+                lab.0.backups().await.unwrap();
+            } else {
+                lab.0.backup(100, false).await.unwrap();
+            }
+            if what == "not connected" {
+                unplug(&lab, "backups");
+            }
+            serve(&mut lab, Some("vault"), false);
+            let m = lab.0.clone();
+            m.set_backup_policy(daily()).unwrap();
+            create(&m, Place::First).await;
+            if what == "empty" {
+                assert!(!waits(&m).await.0 && !told(&m).await, "there was nothing to bring");
+                assert_eq!(m.due().await.unwrap(), [100]);
+                continue;
+            }
+            assert!(m.due().await.unwrap().is_empty() && told(&m).await, "{what}");
+            assert_eq!(waits(&m).await, (true, what != "not connected"));
+            // Another server does not forget it.
+            serve(&mut lab, Some("vault"), false);
+            let m = lab.0.clone();
+            assert!(m.due().await.unwrap().is_empty(), "{what}");
+            match what {
+                "brought" => {
+                    m.bring_backups().await.unwrap();
+                    assert!(m.due().await.unwrap().is_empty(), "it has one of a moment ago");
+                    assert_eq!(m.backups().await.unwrap()["items"].as_array().unwrap().len(), 1);
+                }
+                _ => {
+                    if what == "not connected" {
+                        assert!(error(m.bring_backups()).await.contains("gone for good"));
+                        assert!(m.due().await.unwrap().is_empty());
+                    }
+                    m.leave_previous().unwrap();
+                    assert_eq!(m.due().await.unwrap(), [100], "{what}");
+                }
+            }
+            assert!(!waits(&m).await.0 && !told(&m).await, "{what}");
+        }
+        // One of an earlier version, which never stopped them, goes on as it was.
+        let mut lab = Lab::new().await;
+        lab.0.backup(100, false).await.unwrap();
+        serve(&mut lab, Some("vault"), false);
+        lab.0.set_backup_policy(daily()).unwrap();
+        create(&lab.0, Place::First).await;
+        std::fs::remove_file(lab.1.join("backup-previous-waits")).unwrap();
+        assert!(lab.0.first.previous().is_some() && !waits(&lab.0).await.0);
+        assert_eq!(lab.0.due().await.unwrap(), [100]);
+    }
+
     /// Backups are ordered by the second in which they were made.
     async fn next_second() {
         tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -546,11 +672,17 @@ pub(super) mod tests {
         plug(&lab, "second");
 
         // Cancelled halfway, it goes on the next time.
-        let task = tokio::spawn({ let m = m.clone(); async move { m.copy_backups().await } });
-        while m.cancel_copies().is_err() {
-            assert!(!task.is_finished());
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        let task = {
+            // It waits here with nothing copied until it is cancelled: it may take less than the time to look at it.
+            let second = m.second_place().unwrap();
+            let _held = second.open.lock().unwrap();
+            let task = tokio::spawn({ let m = m.clone(); async move { m.copy_backups().await } });
+            while m.cancel_copies().is_err() {
+                assert!(!task.is_finished());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            task
+        };
         assert_eq!(task.await.unwrap().unwrap_err().message, CANCELLED);
         assert_eq!(states(m.backups().await.unwrap()), ["pending", "copied"]);
         m.copy_backups().await.unwrap();
@@ -602,6 +734,188 @@ pub(super) mod tests {
         }
         assert_eq!(lab.newest().await["copy"]["state"], "copied");
         assert_eq!(tasks.list().len(), 1);
+        keeper.abort();
+    }
+
+    /// What the kernel does to whoever asks a drive that hangs, for all that the process apart does.
+    #[cfg(target_os = "linux")]
+    fn stop(v: &Vault) -> u32 {
+        let p = v.hands.process().expect("somebody has the folder in its hands");
+        // SAFETY: only a signal, to a process that this test began.
+        assert_eq!(unsafe { libc::kill(p as i32, libc::SIGSTOP) }, 0);
+        p
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn until(what: &str, seconds: u64, mut done: impl AsyncFnMut() -> bool) {
+        let begun = Instant::now();
+        while !done().await {
+            assert!(begun.elapsed() < Duration::from_secs(seconds), "{what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drive_that_hangs_in_the_middle_of_a_copy_is_given_up_and_the_copy_goes_on_later() {
+        let mut lab = Lab::new().await;
+        serve(&mut lab, Some("vault"), true);
+        let m = lab.0.clone();
+        create(&m, Place::First).await;
+        create(&m, Place::Copy).await;
+        write(&lab, "write -P 7 0 3M").await;
+        m.backup(100, false).await.unwrap();
+        m.copy_backups().await.unwrap();
+        let before = m.copies().await.unwrap()["items"][0]["id"].as_str().unwrap().to_string();
+
+        // All of it different, so that it takes a while.
+        next_second().await;
+        lab.0.start(100).await.unwrap();
+        for n in 0..120 {
+            lab.guest(0, &format!("write -P {} {}M 1M", n + 9, n + 8)).await;
+        }
+        lab.0.stop(100).await.unwrap();
+        m.backup(100, false).await.unwrap();
+        let second = m.second_place().unwrap();
+        let task = tokio::spawn({ let m = m.clone(); async move { m.copy_backups().await } });
+        let chunks = || walk(&lab.1.join("second/chunks"));
+        let had = chunks();
+        until("it copies", 60, async || chunks() > had).await;
+        let hung = stop(&second);
+        assert!(!task.is_finished(), "it is in the middle");
+
+        // While it hangs the page answers, and says it.
+        until("the page says it", 10, async || {
+            let page = m.repositories().await.unwrap();
+            assert!(page["copy"]["running"].is_object(), "{page}");
+            page["copy"]["state"] == "absent" && page["copy"]["silent_since"].as_u64().is_some_and(|s| now() - s < 30)
+        }).await;
+        assert!(m.backup_notices().await.iter().any(|n| n["subject"] == "second-copy" && n["detail"].as_str().unwrap().contains("does not answer")));
+        m.backup(100, false).await.unwrap();
+
+        let e = task.await.unwrap().unwrap_err();
+        assert!(e.message.contains("does not answer") && e.message.contains("What was copied is kept"), "{}", e.message);
+        assert!(m.copies.known.lock().unwrap().error.as_ref().unwrap().contains("does not answer"));
+
+        // Another process uses it, and the one before is not there any more.
+        assert!(m.look_at_second().await);
+        assert_ne!(second.hands.process(), Some(hung));
+        until("it was ended", 10, async || !Path::new(&format!("/proc/{hung}")).exists()).await;
+        assert!(m.copy_seen()["silent_since"].is_null());
+        assert_eq!(m.copies().await.unwrap()["items"].as_array().unwrap().len(), 1, "what was halfway is not a backup");
+        m.verify_backup(Place::Copy, before.clone()).await.unwrap();
+        let kept = chunks();
+        assert!(kept > had, "what was copied is kept: {kept}, and there were {had}");
+        m.copy_backups().await.unwrap();
+        assert!(chunks() > kept);
+        let all = m.copies().await.unwrap()["items"].as_array().unwrap().clone();
+        assert_eq!(all.len(), 3);
+        for b in all {
+            m.verify_backup(Place::Copy, b["id"].as_str().unwrap().into()).await.unwrap();
+        }
+        // Nobody has it any more: the space of what is deleted there can be freed.
+        m.delete_backup(Place::Copy, before).await.unwrap();
+        assert!(second.get().unwrap().clean().unwrap().is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn walk(dir: &Path) -> usize {
+        std::fs::read_dir(dir).unwrap().map(|d| std::fs::read_dir(d.unwrap().path()).unwrap().count()).sum()
+    }
+
+    /// As a network drive did: one thing never comes back, and the rest of the same folder works.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_thing_that_hangs_does_not_keep_the_others_nor_says_that_a_backup_is_damaged() {
+        let mut lab = Lab::new().await;
+        serve(&mut lab, Some("vault"), true);
+        let m = lab.0.clone();
+        create(&m, Place::First).await;
+        create(&m, Place::Copy).await;
+        write(&lab, "write -P 7 0 3M").await;
+        m.backup(100, false).await.unwrap();
+        m.copy_backups().await.unwrap();
+        let had: HashSet<PathBuf> = files(&lab.1.join("second/chunks"));
+        let first = m.copies().await.unwrap()["items"][0]["id"].as_str().unwrap().to_string();
+        next_second().await;
+        write(&lab, "write -P 8 8M 3M").await;
+        m.backup(100, false).await.unwrap();
+        m.copy_backups().await.unwrap();
+        let second = m.copies().await.unwrap()["items"][0]["id"].as_str().unwrap().to_string();
+
+        // Whoever opens it to read waits for one that writes, and nobody does.
+        let one = files(&lab.1.join("second/chunks")).difference(&had).next().unwrap().clone();
+        let kept = std::fs::read(&one).unwrap();
+        std::fs::remove_file(&one).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(&one).status().unwrap().success());
+        let hangs = tokio::spawn({ let (m, b) = (m.clone(), second.clone()); async move { m.verify_backup(Place::Copy, b).await } });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let begun = Instant::now();
+        assert_eq!(m.copies().await.unwrap()["items"].as_array().unwrap().len(), 2);
+        m.verify_backup(Place::Copy, first.clone()).await.unwrap();
+        assert_eq!(m.restore_from(Place::Copy, first, None, false, vec![]).await.unwrap(), 101);
+        assert!(!hangs.is_finished(), "after {:?}", begun.elapsed());
+        let e = hangs.await.unwrap().unwrap_err();
+        assert!(e.message.contains("does not answer") && !e.message.contains("damaged"), "{}", e.message);
+        let listed = m.copies().await.unwrap();
+        let b = listed["items"].as_array().unwrap().iter().find(|b| b["id"] == second.as_str()).unwrap().clone();
+        assert_ne!(b["verified"]["damaged"].as_u64().unwrap_or(0), 1, "{b}");
+
+        std::fs::remove_file(&one).unwrap();
+        std::fs::write(&one, kept).unwrap();
+        m.verify_backup(Place::Copy, second).await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn files(dir: &Path) -> HashSet<PathBuf> {
+        std::fs::read_dir(dir).unwrap().flat_map(|d| std::fs::read_dir(d.unwrap().path()).unwrap().map(|f| f.unwrap().path())).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_network_that_fails_is_not_a_drive_without_space() {
+        let e = |code: i32| anyhow::Error::new(std::io::Error::from_raw_os_error(code)).context("cannot save the backup to disk");
+        assert!([5, 11, 110, 112, 113, 116].iter().all(|c| of_the_network(&e(*c))));
+        assert!(![2, 13, 28, 30].iter().any(|c| of_the_network(&e(*c))));
+        assert!(!of_the_network(&anyhow::anyhow!("the index is damaged")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drive_that_says_that_it_went_is_not_shown_as_ready() {
+        let mut lab = Lab::new().await;
+        serve(&mut lab, Some("vault"), true);
+        let m = lab.0.clone();
+        create(&m, Place::First).await;
+        create(&m, Place::Copy).await;
+        let failed = |code: i32| m.went_while_copying(&anyhow::Error::new(std::io::Error::from_raw_os_error(code)).context("cannot write to the destination"));
+        assert!(m.look_at_second().await);
+        failed(28);
+        assert_eq!((&m.copy_seen()["state"], &m.copy_seen()["silent_since"]), (&json!("ready"), &Value::Null));
+        failed(112);
+        assert!(m.copy_seen()["state"] == "absent" && m.copy_seen()["silent_since"].is_u64(), "{}", m.copy_seen());
+        assert!(m.look_at_second().await);
+        assert_eq!((&m.copy_seen()["state"], &m.copy_seen()["silent_since"]), (&json!("ready"), &Value::Null));
+    }
+
+    /// Without anybody asking for it, and not after an hour.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_copy_that_was_given_up_begins_again_by_itself() {
+        let mut lab = Lab::new().await;
+        serve(&mut lab, Some("vault"), true);
+        let m = lab.0.clone();
+        create(&m, Place::First).await;
+        create(&m, Place::Copy).await;
+        m.look_at_second().await;
+        m.backup(100, false).await.unwrap();
+        stop(&m.second_place().unwrap());
+        let e = error(m.copy_backups()).await;
+        assert!(e.contains("does not answer"), "{e}");
+        let tasks = Arc::new(Tasks::load(lab.1.join("tasks.jsonl")));
+        let keeper = tokio::spawn(m.clone().keep_copies(tasks.clone()));
+        until("it is copied", 150, async || lab.newest().await["copy"]["state"] == "copied").await;
+        assert!(m.copy_seen()["silent_since"].is_null());
         keeper.abort();
     }
 }
