@@ -1,0 +1,20 @@
+# The cases of QEMU that cannot be run with our program, because they are linked to its own functions, and the test of ours that proves the same. Columns: kind, test, case, ours.
+# A case counts only when that test passes in the same tree, and the count says apart how many are of these.
+float	fp-test-add	fp-test-add	fp_test_add
+float	fp-test-div	fp-test-div	fp_test_div
+float	fp-test-eq_signaling	fp-test-eq_signaling	fp_test_eq_signaling
+float	fp-test-float-to-float	fp-test-float-to-float	fp_test_float_to_float
+float	fp-test-float-to-int	fp-test-float-to-int	fp_test_float_to_int
+float	fp-test-float-to-uint	fp-test-float-to-uint	fp_test_float_to_uint
+float	fp-test-int-to-float	fp-test-int-to-float	fp_test_int_to_float
+float	fp-test-le	fp-test-le	fp_test_le
+float	fp-test-le_quiet	fp-test-le_quiet	fp_test_le_quiet
+float	fp-test-log2	fp-test-log2	fp_test_log2
+float	fp-test-lt_quiet	fp-test-lt_quiet	fp_test_lt_quiet
+float	fp-test-mul	fp-test-mul	fp_test_mul
+float	fp-test-mulAdd	fp-test-mulAdd	fp_test_mul_add
+float	fp-test-rem	fp-test-rem	fp_test_rem
+float	fp-test-round-to-integer	fp-test-round-to-integer	fp_test_round_to_integer
+float	fp-test-sqrt	fp-test-sqrt	fp_test_sqrt
+float	fp-test-sub	fp-test-sub	fp_test_sub
+float	fp-test-uint-to-float	fp-test-uint-to-float	fp_test_uint_to_float
