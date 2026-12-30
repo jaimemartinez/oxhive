@@ -20,6 +20,10 @@ const ROUND: Duration = Duration::from_secs(600);
 const AGAIN: Duration = Duration::from_secs(30);
 /// The same, when nothing was read yet: both start together, and somebody may be looking.
 const FIRST: Duration = Duration::from_secs(3);
+/// Whoever opens the page or asks is not answered with anything older.
+const RECENT: Duration = Duration::from_secs(60);
+/// They do not wait longer: they are answered with what there is, and told.
+const PATIENCE: Duration = Duration::from_secs(10);
 /// Of the time it works on a history, how long it rests after it.
 const REST: u32 = 3;
 /// The ones that matter are first, and nobody reads more.
@@ -41,6 +45,12 @@ struct Inner {
     /// About what it reads.
     problem: Option<String>,
     look: Option<(u64, Look)>,
+    /// When it last asked for everything.
+    whole: Option<Instant>,
+    /// When the last look that went well began.
+    begun: Option<Instant>,
+    /// Why what there is may no longer be true: the last look failed, or a part of it.
+    old: Option<String>,
     /// `None` is the node.
     read: BTreeMap<Option<u32>, Read>,
     reading: Option<(usize, usize)>,
@@ -49,10 +59,22 @@ struct Inner {
     costs: Option<Costs>,
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Reply {
+    #[serde(flatten)]
+    pub answer: whatif::Answer,
+    /// When it looked at what it answers with.
+    pub at: u64,
+    /// Why that may no longer be true.
+    pub old: Option<String>,
+}
+
 pub struct Service {
     inner: Mutex<Inner>,
     files: Files,
     source: Source,
+    /// One look at a time, so that an older one never takes the place of a newer one.
+    looking: tokio::sync::Mutex<()>,
     /// Where the alerts module leaves how to reach it.
     watch: PathBuf,
     wake: tokio::sync::Notify,
@@ -71,7 +93,7 @@ fn gather(look: &Look, read: &BTreeMap<Option<u32>, Read>) -> Facts {
         Machine {
             id: v.id, name: v.settings.name.clone(), cores: v.settings.cores, memory_mib: v.settings.memory_mib, status: v.status.clone(), template: v.template,
             resizing: v.next.as_ref().map(|n| (n.cores, n.memory_mib)).filter(|n| *n != (v.settings.cores, v.settings.memory_mib)),
-            autostart: v.settings.autostart.as_ref().is_some_and(|a| !a.is_null() && *a != Value::Bool(false)), cards: v.settings.networks.len(), disk_gib: v.disks.iter().map(|d| d.size_gib).sum(),
+            autostart: v.settings.autostart.as_ref().is_some_and(|a| !a.is_null() && *a != Value::Bool(false)), cards: v.settings.networks.len(), disk_gib: v.disks.iter().map(|d| d.size_gib).sum(), maps: source::maps(&v.disks),
             digest: r.and_then(|r| r.digest.clone()), snapshots: r.and_then(|r| r.snapshots.clone()), last_backup: backup(v.id),
         }
     }).collect();
@@ -91,19 +113,19 @@ fn gather(look: &Look, read: &BTreeMap<Option<u32>, Read>) -> Facts {
 fn world(f: &Facts, look: &Look) -> World {
     let free = |s: Option<&Vec<source::Location>>| s?.iter().find(|l| l.name.is_none())?.free;
     let mut w = World::default();
-    w.nodes.push(whatif::Node { name: f.node.clone(), cores: f.cores.into(), memory_mib: f.memory >> 20, disk_free: free(look.storage.as_ref()), away: None });
+    w.nodes.push(whatif::Node { name: f.node.clone(), cores: f.cores.into(), memory_mib: f.memory >> 20, memory: look.node.memory_for_machines(), disk_free: free(look.storage.as_ref()), away: None });
     w.machines = f.machines.iter().filter(|m| !m.template).map(|m| whatif::Machine {
         id: m.id, name: m.name.clone(), node: f.node.clone(), on: m.status != "stopped", cores: m.cores.into(), memory_mib: m.memory_mib,
-        disk: m.digest.as_ref().and_then(Digest::space).map_or(m.disk_gib << 30, |s| s as u64),
+        disk: m.digest.as_ref().and_then(Digest::space).map_or(m.disk_gib << 30, |s| s as u64), maps: m.maps,
     }).collect();
     for o in look.fleet.iter().flat_map(|f| &f.nodes).filter(|o| o.managed) {
         // Of one that was never read there is nothing to count.
         let Some(node) = &o.node else { continue };
         let away = (o.state != "ok").then(|| "it does not answer now".to_string());
-        w.nodes.push(whatif::Node { name: o.name.clone(), cores: node.cores.into(), memory_mib: node.memory_total >> 20, disk_free: free(o.storage.as_ref()), away });
+        w.nodes.push(whatif::Node { name: o.name.clone(), cores: node.cores.into(), memory_mib: node.memory_total >> 20, memory: node.memory_for_machines(), disk_free: free(o.storage.as_ref()), away });
         w.machines.extend(o.vms.iter().flatten().filter(|v| !v.template).map(|v| whatif::Machine {
             id: v.id, name: v.settings.name.clone(), node: o.name.clone(), on: v.status != "stopped", cores: v.settings.cores.into(), memory_mib: v.settings.memory_mib,
-            disk: v.disks.iter().map(|d| d.size_gib).sum::<u64>() << 30,
+            disk: v.disks.iter().map(|d| d.size_gib).sum::<u64>() << 30, maps: source::maps(&v.disks),
         }));
     }
     w
@@ -138,7 +160,7 @@ impl Service {
         let (settings, state, notes) = files.load(now());
         notes.iter().for_each(|n| eprintln!("Warning: {n}"));
         let inner = Inner { settings, state, notes, ..Default::default() };
-        Arc::new(Self { inner: Mutex::new(inner), files, source, watch, wake: tokio::sync::Notify::new(), beat: Mutex::new(Instant::now()) })
+        Arc::new(Self { inner: Mutex::new(inner), files, source, looking: Default::default(), watch, wake: tokio::sync::Notify::new(), beat: Mutex::new(Instant::now()) })
     }
 
     fn inner(&self) -> MutexGuard<'_, Inner> {
@@ -189,19 +211,80 @@ impl Service {
 
     pub async fn round(&self) {
         self.alive();
-        let look = self.source.look().await;
-        let look = match look {
+        let due = {
+            let _one = self.looking.lock().await;
+            self.see(None).await
+        };
+        let Some(due) = due else { return };
+        for (n, id) in due.iter().enumerate() {
+            self.inner().reading = Some((n, due.len()));
+            self.alive();
+            let started = Instant::now();
+            self.read(*id).await;
+            tokio::time::sleep(started.elapsed().min(Duration::from_secs(10)) * REST).await;
+        }
+        {
+            let mut i = self.inner();
+            i.reading = None;
+            i.think(now());
+        }
+        self.save();
+        self.weekly(now()).await;
+    }
+
+    /// For somebody who is waiting: looks again, and only at the machines and the nodes if the rest is recent and
+    /// nothing changed. If it cannot, what there was stays, and it is said that it is old.
+    pub async fn fresh(&self) {
+        let asked = Instant::now();
+        let look = async {
+            let _one = self.looking.lock().await;
+            let recent = {
+                let i = self.inner();
+                // Somebody else waited for the same.
+                if i.begun.is_some_and(|b| b >= asked) {
+                    return;
+                }
+                i.look.as_ref().filter(|_| i.whole.is_some_and(|w| w.elapsed() < RECENT)).map(|l| l.1.clone())
+            };
+            self.see(recent).await;
+        };
+        if tokio::time::timeout(PATIENCE, look).await.is_err() {
+            self.inner().old = Some(format!("the node did not answer in {} s", PATIENCE.as_secs()));
+        }
+        // The history of a machine that was not there before is read by the round.
+        let i = self.inner();
+        let new = i.look.iter().flat_map(|l| &l.1.vms).any(|v| !v.template && !i.read.contains_key(&Some(v.id)));
+        if new && i.reading.is_none() {
+            self.wake.notify_one();
+        }
+    }
+
+    /// Looks, and says of which ones the history has to be read. None if it could not. Needs `looking`.
+    async fn see(&self, recent: Option<Look>) -> Option<Vec<Option<u32>>> {
+        let begun = Instant::now();
+        let (mut look, whole) = match self.source.look(recent.as_ref()).await {
             Ok(l) => l,
             // What was known goes on being shown, with its date.
             Err(e) => {
-                self.inner().problem = Some(format!("{e:#}"));
-                return;
+                let mut i = self.inner();
+                (i.problem, i.old) = (Some(format!("{e:#}")), Some(format!("{e:#}")));
+                return None;
             }
         };
         let at = now();
-        let due: Vec<Option<u32>> = {
+        Some({
             let mut i = self.inner();
             i.problem = None;
+            i.old = None;
+            if look.fleet.is_none() {
+                // Without news of the others, they are still there.
+                look.fleet = i.look.as_mut().and_then(|l| l.1.fleet.take());
+                i.old = look.problems.iter().find(|p| p.contains("the other nodes")).cloned();
+            }
+            i.begun = Some(begun);
+            if whole {
+                i.whole = Some(begun);
+            }
             let sizes: Vec<(u32, u32)> = look.vms.iter().map(|v| (v.id, v.settings.cores)).collect();
             i.state.sized(&sizes, at);
             for l in look.storage.iter().flatten() {
@@ -224,21 +307,7 @@ impl Service {
             i.look = Some((at, look));
             i.think(at);
             due
-        };
-        for (n, id) in due.iter().enumerate() {
-            self.inner().reading = Some((n, due.len()));
-            self.alive();
-            let started = Instant::now();
-            self.read(*id).await;
-            tokio::time::sleep(started.elapsed().min(Duration::from_secs(10)) * REST).await;
-        }
-        {
-            let mut i = self.inner();
-            i.reading = None;
-            i.think(now());
-        }
-        self.save();
-        self.weekly(now()).await;
+        })
     }
 
     async fn read(&self, id: Option<u32>) {
@@ -287,7 +356,7 @@ impl Service {
         problems.extend(i.problem.clone());
         problems.extend(i.look.iter().flat_map(|l| l.1.problems.clone()));
         json!({
-            "at": i.look.as_ref().map(|l| l.0), "reading": i.reading.map(|(done, all)| json!({ "done": done, "all": all })),
+            "at": i.look.as_ref().map(|l| l.0), "old": i.old, "reading": i.reading.map(|(done, all)| json!({ "done": done, "all": all })),
             "node": i.facts.node, "nodes": i.look.as_ref().map(|(_, l)| world(&i.facts, l).nodes.iter().map(|n| json!({ "name": n.name, "cores": n.cores, "memory_mib": n.memory_mib })).collect::<Vec<_>>()),
             "advice": advice, "more": v.advice.len().saturating_sub(SHOWN), "resources": v.resources, "unknown": v.unknown,
             "dismissed": v.dismissed.iter().map(|(k, d)| json!({ "key": k, "title": d.title, "by": d.by, "reason": d.reason, "at": d.at })).collect::<Vec<_>>(),
@@ -298,6 +367,12 @@ impl Service {
     pub fn costs(&self) -> Value {
         let i = self.inner();
         json!({ "settings": i.settings, "costs": i.costs, "alerts": self.watch.join("api.addr").exists() })
+    }
+
+    /// Nothing without a single price.
+    pub fn price(&self, sizes: &[crate::cost::Size]) -> Option<crate::cost::Prices> {
+        let i = self.inner();
+        Some(crate::cost::price(i.costs.as_ref()?, &i.facts, &i.settings, sizes))
     }
 
     pub fn set(&self, s: Settings) -> Result<(), String> {
@@ -338,13 +413,20 @@ impl Service {
         Ok(())
     }
 
-    pub fn ask(&self, q: &whatif::Question) -> Result<whatif::Answer, String> {
-        let w = {
+    pub fn ask(&self, q: &whatif::Question) -> Result<Reply, String> {
+        let (w, at, old) = {
             let i = self.inner();
-            let (_, look) = i.look.as_ref().ok_or("Nothing was read yet. Try again in a moment")?;
-            world(&i.facts, look)
+            let (at, look) = i.look.as_ref().ok_or_else(|| match &i.old {
+                Some(why) => format!("Nothing was read yet: {why}"),
+                None => "Nothing was read yet. Try again in a moment".into(),
+            })?;
+            (world(&i.facts, look), *at, i.old.clone())
         };
-        w.ask(q)
+        let answer = w.ask(q).map_err(|e| match &old {
+            Some(why) if e.starts_with("There is no") => format!("{e}. It could not look again, so it may be there by now: {why}"),
+            _ => e,
+        })?;
+        Ok(Reply { answer, at, old })
     }
 
     pub fn report(&self, what: &str) -> Option<String> {
