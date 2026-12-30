@@ -1,3 +1,8 @@
+#[cfg(not(test))]
+#[macro_use]
+#[path = "../../oxhive-supervisor/src/shared/say.rs"]
+mod say;
+
 use clap::{Parser, Subcommand};
 
 /// Oxhive: gives devices of the node to machines, for the VM manager. It runs as root, refuses what
