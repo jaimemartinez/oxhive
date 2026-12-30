@@ -26,18 +26,20 @@ impl Manager {
         if s.secure_boot {
             return self.tools.secure.as_ref().ok_or_else(|| Error::bad(qemu::NO_SECURE_BOOT));
         }
-        if s.arch() == Arch::Aarch64 {
-            return self.tools.arm.uefi.as_ref().ok_or_else(|| Error::bad(self.tools.arm.missing().unwrap_or_default()));
+        if s.arch().is_arm() {
+            return self.tools.arm.firmware(s.arch()).ok_or_else(|| Error::bad(self.tools.arm.missing(s.arch()).unwrap_or_default()));
         }
         self.tools.uefi.as_ref().ok_or_else(|| Error::bad("Cannot find the QEMU UEFI firmware on this machine"))
     }
 
     /// How a machine runs here, from what the node prefers to the last resort.
     pub(super) fn accel_of(&self, s: &Settings) -> Vec<String> {
-        match s.arch() {
-            Arch::X86_64 => self.accel.clone(),
-            Arch::Aarch64 => crate::arm::accel(&self.accel),
+        let mut accel = crate::arm::accel(s.arch(), &self.accel);
+        // There a machine is told to be the processor of the node or another one, and QEMU cannot change that when it finds no KVM.
+        if s.arch().is_arm() && accel.len() > 1 && accel[0] == "kvm" && !Path::new("/dev/kvm").exists() {
+            accel.remove(0);
         }
+        accel
     }
 
     /// Leaves the firmware ready for a machine that is about to start.
@@ -49,7 +51,7 @@ impl Manager {
         // Those of ARM have a memory for each, of a whole size.
         let join = cfg!(target_os = "linux") && s.arch() == Arch::X86_64;
         let vars = qemu::vars_path(dir);
-        let old = match std::fs::read(&vars) {
+        let old = match qemu::read_vars(dir) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             b => Some(b?),
         };
@@ -62,10 +64,11 @@ impl Manager {
 
     /// Whoever creates, starts or receives a machine asks here through `check_security`.
     fn check_arch(&self, s: &Settings) -> Result<()> {
-        match self.tools.arm.missing() {
-            Some(why) if s.arch() == Arch::Aarch64 => Err(Error::bad(why)),
-            _ => Ok(()),
-        }
+        let missing = match s.arch() {
+            Arch::X86_64 => self.tools.missing(),
+            a => self.tools.arm.missing(a),
+        };
+        missing.map_or(Ok(()), |why| Err(Error::bad(why)))
     }
 
     /// Says what is missing before there is a machine that cannot start.
@@ -138,7 +141,7 @@ impl Manager {
         if vm.settings.tpm {
             let dir = self.vm_dir(vm.id);
             all.extend(tpm::read(&dir)?.map(|state| ("tpm", state)));
-            all.extend(std::fs::read(qemu::vars_path(&dir)).ok().map(|vars| (Self::kept_vars(&vm.settings), vars)));
+            all.extend(qemu::vars_if_any(&dir)?.map(|vars| (Self::kept_vars(&vm.settings), vars)));
         }
         Ok(all)
     }
@@ -190,6 +193,39 @@ impl Manager {
 mod tests {
     use super::super::backup::tests::Lab;
     use super::*;
+
+    #[test]
+    fn what_a_machine_writes_is_read_up_to_a_size() {
+        let dir = std::env::temp_dir().join(format!("oxhive-sizes-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("tpm")).unwrap();
+        let grow = |file: &Path, size: u64| std::fs::File::create(file).unwrap().set_len(size).unwrap();
+        let (vars, state, log) = (qemu::vars_path(&dir), tpm::state_path(&dir), dir.join("qemu.log"));
+        assert!(qemu::vars_if_any(&dir).unwrap().is_none() && tpm::read(&dir).unwrap().is_none() && end_of(&log).is_empty());
+        grow(&vars, qemu::MAX_VARS);
+        grow(&state, tpm::LARGEST);
+        assert_eq!(qemu::read_vars(&dir).unwrap().len() as u64, qemu::MAX_VARS);
+        assert_eq!(tpm::read(&dir).unwrap().unwrap().len() as u64, tpm::LARGEST);
+        // They take no room, and nobody has the memory for them.
+        grow(&vars, 1 << 40);
+        grow(&state, 1 << 40);
+        assert_eq!(qemu::vars_if_any(&dir).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert!(tpm::read(&dir).is_err());
+        let screen = reach::screen(&dir);
+        std::fs::write(&screen, b"<html>").unwrap();
+        assert!(reach::picture(&screen).is_err(), "it is not a picture");
+        std::fs::write(&screen, b"\x89PNG\r\n\x1a\nrest").unwrap();
+        assert_eq!(reach::picture(&screen).unwrap().len(), 12);
+        grow(&screen, 1 << 40);
+        assert!(reach::picture(&screen).is_err());
+        // Of a log, the last lines that are whole.
+        std::fs::write(&log, "short\n").unwrap();
+        assert_eq!(end_of(&log), b"short\n");
+        let line = format!("{}\n", "x".repeat(99));
+        std::fs::write(&log, line.repeat(10_000) + "last\n").unwrap();
+        let end = end_of(&log);
+        assert!(end.len() <= 256 << 10 && end.starts_with(line.as_bytes()) && end.ends_with(b"x\nlast\n"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// The lab, with firmware and programs that exist even where the real ones do not.
     async fn lab(tools: impl FnOnce(&mut Tools)) -> Lab {

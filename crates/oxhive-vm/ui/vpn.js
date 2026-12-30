@@ -1,7 +1,8 @@
 // Remote access: the phones and laptops of each person, in their account, and those of everybody
 // for whoever manages the users.
 
-import { api, ask, btn, bytes, date, field, h, openDialog, plural, state } from "./lib.js";
+import { api, ask, btn, bytes, date, field, h, openDialog, plural, redraw, state } from "./lib.js";
+import { unlessChanged } from "./together.js";
 import { table } from "./widgets.js";
 import { copyButton } from "./steps.js";
 import { fileFor, newKeys } from "./wireguard.js";
@@ -73,14 +74,14 @@ export function devicesPanel(me, keys) {
       { id: "name", label: "Device", value: (d) => d.name, sig: (d) => JSON.stringify([d.name, d.waits, lacking(d)]), cell: (d) => [d.name, d.waits && h("small", {}, d.waits), lacking(d).length > 0 && h("small", {}, `It was added before ${lacking(d).join(", ")} was open: to reach it, remove it and add it again`)] },
       { id: "state", label: "State", value: (d) => (d.waits ? "Waiting" : isOn(d) ? "Connected" : "Not connected"), sig: (d) => `${d.waits} ${d.in} ${isOn(d)}`, cell: condition },
       { id: "last", label: "Last connected", hide: "narrow", value: (d) => d.last ?? 0, sig: seen, cell: seen },
-      { id: "act", label: "", value: () => 0, cell: (d) => btn("Remove", () => remove(d), "plain") },
+      { id: "act", label: "", value: () => 0, cell: (d) => btn("Remove…", () => remove(d), "plain") },
     ],
     empty: () => h("p", {}, usable().length ? "None yet. With one, you reach your machines from anywhere, without opening them to the Internet." : v.machines?.length ? "None of your machines can be reached yet: an administrator has to open its network." : "There is no machine that you may reach like this: an administrator has to give you access to one."),
   });
   /** Networks that a device does not look for here, because they came after it. */
   const lacking = (d) => Object.entries(v.networks ?? {}).filter(([n, c]) => c.some((x) => !(d.networks[n] ?? []).includes(x))).map(([n]) => n);
 
-  const plus = btn("Add device", add), problem = h("p", { class: "error" }), about = h("p", { class: "muted" }), reach = h("ul", { class: "steps" });
+  const plus = btn("Add device…", add), problem = h("p", { class: "error" }), about = h("p", { class: "muted" }), reach = h("ul", { class: "steps" });
   const el = h("section", { hidden: true }, h("div", { class: "bar" }, h("h2", {}, "Remote access"), h("span", { class: "grow" }), plus), problem, list.el, about, reach);
   function draw() {
     el.hidden = !v.on && !v.devices.length;
@@ -91,7 +92,7 @@ export function devicesPanel(me, keys) {
     about.hidden = !v.on || !v.devices.length;
     about.textContent = `They stop if you do not enter this page for ${v.days} days, until you do.${usable().length ? " They reach these machines, on every port. If the place from where you connect uses the same addresses, they are not reached from there:" : " There is nothing now that they could reach."}`;
     reach.hidden = about.hidden;
-    reach.replaceChildren(...(v.machines ?? []).map((m) => h("li", {}, m.problem ? `${m.name}, not reachable. ${m.problem}` : `${m.name}: ${m.ips.join(", ")}`)));
+    redraw(reach, (v.machines ?? []).map((m) => h("li", {}, m.problem ? `${m.name}, not reachable. ${m.problem}` : `${m.name}: ${m.ips.join(", ")}`)));
   }
   async function update() { v = await api("/account/devices"); draw(); }
   return { el, update, count: () => v.devices.length };
@@ -104,7 +105,7 @@ export function devicesPage(S) {
   const line = (k, ...c) => h("div", {}, h("dt", {}, k), h("dd", {}, c));
   const notes = h("ul", { class: "notes" }), panel = h("section", { class: "panel" }), open = h("section"), tools = h("div", { class: "tools" });
   const load = async () => { last = Date.now(); v = await api("/vpn"); draw(); };
-  const save = async (settings) => { try { late(await api("/vpn/settings", { method: "PUT", body: settings })); } finally { await load(); } };
+  const save = async (settings) => { try { late(await unlessChanged(v.revision, () => {})((q) => api(`/vpn/settings${q}`, { method: "PUT", body: settings }))); } finally { await load(); } };
 
   const edit = (on) => {
     const s = v.settings;
@@ -130,7 +131,7 @@ export function devicesPage(S) {
       { id: "last", label: "Last connected", hide: "narrow", value: (d) => d.last ?? 0, sig: seen, cell: seen },
       { id: "through", label: "Downloaded and sent", hide: "medium", value: (d) => (d.sent ?? 0) + (d.received ?? 0), cell: (d) => (d.last ? `${bytes(d.sent)} and ${bytes(d.received)}` : "") },
       { id: "address", label: "Address", hide: "medium", value: (d) => d.address, cell: (d) => h("span", { class: "num" }, d.address) },
-      { id: "act", label: "", value: () => 0, cell: (d) => btn("Cut", () => cut(d), "plain") },
+      { id: "act", label: "", value: () => 0, cell: (d) => btn("Cut…", () => cut(d), "plain") },
     ],
     empty: () => h("p", {}, v?.settings.on ? "Nobody has added a device yet. Each person does it in My account." : "Nobody has a device."),
   });
@@ -142,17 +143,17 @@ export function devicesPage(S) {
     const now = JSON.stringify([s, places, bad, v.problem, v.problems, v.waiting]);
     if (now === shown) return;
     shown = now;
-    tools.replaceChildren(...(s.on ? [btn("Turn off", off), btn("Settings", () => edit(true))] : [btn("Turn on", () => edit(true), "primary", { disabled: Boolean(v.problem) })]));
-    notes.replaceChildren(...[
+    redraw(tools, s.on ? [btn("Turn off…", off), btn("Settings…", () => edit(true))] : [btn("Turn on…", () => edit(true), "primary", { disabled: Boolean(v.problem) })]);
+    redraw(notes, [
       v.problem && h("li", { class: "bad" }, v.problem),
       s.on && v.waiting && h("li", { class: "bad" }, `The network of this node does not have the last changes, and they are tried again by themselves: ${v.waiting}`),
       ...(v.problems ?? []).map((p) => h("li", {}, p)),
       s.on && !v.problem && !places.length && h("li", {}, h("div", { class: "line" }, h("span", { class: "grow" }, "No network is open to the devices, so they reach nothing. Edit a network and open it."), h("a", { class: "btn", href: `${S.link}/networks` }, "Networks"))),
-    ].filter(Boolean));
-    panel.replaceChildren(h("dl", {}, line("State", s.on ? state("running", "On") : state("stopped", "Off")), ...(s.address ? [line("Devices call at", `${s.address}, UDP port ${s.port}`)] : []), line("Addresses of the devices", s.range),
-      line("Open networks", places.length ? places.map((p) => h("div", {}, `${p.network}, ${p.cidrs.join(", ")}`)) : "None")));
+    ]);
+    redraw(panel, [h("dl", {}, line("State", s.on ? state("running", "On") : state("stopped", "Off")), ...(s.address ? [line("Devices call at", `${s.address}, UDP port ${s.port}`)] : []), line("Addresses of the devices", s.range),
+      line("Open networks", places.length ? places.map((p) => h("div", {}, `${p.network}, ${p.cidrs.join(", ")}`)) : "None"))]);
     open.hidden = !bad.length;
-    open.replaceChildren(h("div", { class: "bar" }, h("h2", {}, "Machines that no device reaches")), h("ul", { class: "steps" }, bad.map((c) => h("li", {}, `${c.name ?? c.vm}, in ${c.network}. ${c.problem}`))));
+    redraw(open, [h("div", { class: "bar" }, h("h2", {}, "Machines that no device reaches")), h("ul", { class: "steps" }, bad.map((c) => h("li", {}, `${c.name ?? c.vm}, in ${c.network}. ${c.problem}`)))]);
   }
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Remote access"), h("p", { class: "muted" }, "Phones and laptops that reach the machines from outside, each one only those of its owner")), tools), notes, panel,
