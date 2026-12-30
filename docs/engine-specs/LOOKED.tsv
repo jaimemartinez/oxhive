@@ -1,0 +1,18 @@
+# QEMU 10.0.16. Free by their header, and used. LOOKED AT BY THE DESCRIBER, NOT BY A PERSON: the review of the licences begins here. File, licence, what it says of its origin, what was found. Written by packaging/engine/licences.py: do not change it by hand.
+block/amend.c	MIT	Heavily based on create.c	block/create.c is MIT, in TAKE.tsv
+block/qcow2-bitmap.c	MIT	This file is derived from qcow2-snapshot.c, original copyright: 2004-2006 Fabrice Bellard	block/qcow2-snapshot.c is MIT, in TAKE.tsv, and its header has that same copyright; the coordinator read both headers too
+hw/arm/olimex-stm32-h405.c	MIT	implementation is derived from netduinoplus2	hw/arm/netduinoplus2.c is MIT, in TAKE.tsv
+hw/arm/stm32f100_soc.c	MIT	implementation is derived from stm32f205_soc	hw/arm/stm32f205_soc.c is MIT, in TAKE.tsv
+hw/arm/stm32vldiscovery.c	MIT	implementation is derived from netduinoplus2	hw/arm/netduinoplus2.c is MIT, in TAKE.tsv
+hw/char/sh_serial.c	MIT	Based on serial.c - QEMU 16450 UART emulation	hw/char/serial.c is MIT, in TAKE.tsv
+hw/i386/pc_q35.c	MIT	This is based on pc.c, but heavily modified	pc.c is MIT, in 10.0.16 and in 1.2, before this one was made
+hw/ide/core.c	MIT	These values were based on a Seagate ST3500418AS but have been modified	It is a table of what a drive that was on sale says of itself, not code of others
+hw/intc/openpic.c	MIT	Based on OpenPic implementations	What it names after that are user manuals of Motorola, not code of others. Its header file says no licence: it is not in the folder of who writes, and mac.md has what is needed
+hw/isa/lpc_ich9.c	MIT	This is based on piix.c, but heavily modified	No file had that name when this one was made: in 1.2 they were hw/piix_pci.c and hw/piix4.c, both MIT, as hw/isa/piix.c is in 10.0.16
+hw/misc/macio/pmu.c	MIT	Based on the CUDA device	hw/misc/macio/cuda.c is MIT, in TAKE.tsv, with those same authors. Its header file says no licence and has a table: it is not in the folder of who writes, and mac.md has what is needed
+hw/net/xgmac.c	MIT	derived from the Xilinx AXI-Ethernet by Edgar E. Iglesias	hw/net/xilinx_axienet.c is MIT, in TAKE.tsv, and its header has that same author
+hw/pci-host/gpex.c	MIT	Code loosely based on q35.c	q35.c is MIT and is in this same list
+hw/pci-host/q35.c	MIT	This is based on piix.c, but heavily modified	The same as lpc_ich9.c; what hw/piix_pci.c had of this is hw/pci-host/i440fx.c in 10.0.16, MIT too
+hw/usb/dev-audio.c	MIT	lousely based on usb net device code	hw/usb-net.c is MIT in 0.12, and hw/usb/dev-network.c in 10.0.16
+hw/usb/dev-wacom.c	MIT	Based on hw/usb-hid.c	It is MIT in 0.12, and hw/usb/dev-hid.c in 10.0.16
+system/vl.c	MIT	(it includes qemu-options.def)	That piece, the list of options, comes from qemu-options.hx, which says no licence: it is not in the folder of who writes, and command-line.md has what is needed

@@ -277,7 +277,13 @@ async fn nobody_gets_the_passkeys_of_whoever_had_their_name() {
     let kept = std::fs::read(s.data.join("passkeys.json")).unwrap();
     // Disabled, it does not let in either.
     let body = json!({ "access": { "role": "administrator", "vms": null }, "disabled": true });
-    assert_eq!(s.status(&s.admin, "PUT", "/users/ana", Some(body)).await, 204);
+    let revision = s.get(&s.admin, "/users").await.as_array().unwrap().iter().find(|u| u["name"] == "ana").unwrap()["revision"].as_str().unwrap().to_string();
+    assert_eq!(s.status(&s.admin, "PUT", "/users/ana?revision=0", Some(body.clone())).await, 409, "somebody else changed her");
+    assert_eq!(s.status(&s.admin, "PUT", &format!("/users/ana?revision={revision}"), Some(body)).await, 204);
+    let places = |r: &str| (format!("/downloads/inside?revision={r}"), Some(json!({ "places": ["nas.example.com:443"] })));
+    let shown = s.get(&s.admin, "/downloads").await["revision"].as_str().unwrap().to_string();
+    let put = async |r: &str| { let (at, b) = places(r); s.status(&s.admin, "PUT", &at, b).await };
+    assert_eq!([put(&shown).await, put(&shown).await], [204, 409], "the second time it is another list");
     assert_eq!(s.enter(3, &d, &GOOD).await.0, 401);
     assert_eq!(s.status(&s.admin, "DELETE", "/users/ana", None).await, 204);
     assert!(!std::fs::read_to_string(s.data.join("passkeys.json")).unwrap().contains(&d.id()));
@@ -337,4 +343,28 @@ async fn one_challenge_opens_one_session_however_many_ask_at_once() {
         good += (r.0 == 200) as u32;
     }
     assert_eq!(good, 1);
+}
+
+#[tokio::test]
+async fn a_passkey_also_proves_who_says_who_is_told_of_the_alerts() {
+    let s = Server::new().await;
+    s.watched().await;
+    let d = s.add(&s.admin, &s.admin_password, "laptop").await;
+    let new = |name: &str, password: &str, passkey: Value| Some(json!({ "destination": { "kind": "webhook", "name": name, "url": "http://127.0.0.1:1/x", "secret": "0123456789-S3CRET", "inside": true }, "proof": { "password": password, "passkey": passkey } }));
+    let begin = async || s.call(&s.admin, "POST", "/account/second-factor", None).await.1;
+    let add = async |body: Option<Value>| s.call(&s.admin, "POST", "/alerts/destinations", body).await.0.as_u16();
+    // Having one is not yet asking for it.
+    assert_eq!(add(new("early", &s.admin_password, d.sign(&begin().await, &GOOD))).await, 403);
+    assert_eq!(s.require(&s.admin, &s.admin_password, &d).await.0, 200);
+
+    let (other, options) = (Device::new(), begin().await);
+    assert_eq!(add(new("a", &s.admin_password, json!(null))).await, 403);
+    assert_eq!(add(new("a", &s.admin_password, other.sign(&options, &GOOD))).await, 403, "of nobody");
+    assert_eq!(add(new("a", &s.admin_password, d.sign(&begin().await, &Say { origin: "https://localhost.example.com", ..GOOD }))).await, 403, "from a page that copies this one");
+    assert_eq!(add(new("a", "wrong", d.sign(&begin().await, &GOOD))).await, 403);
+    let good = d.sign(&begin().await, &GOOD);
+    assert_eq!(add(new("a", &s.admin_password, good.clone())).await, 200);
+    assert_eq!(add(new("b", &s.admin_password, good)).await, 403, "used once");
+    let there = s.get(&s.admin, "/alerts").await["data"]["destinations"].clone();
+    assert_eq!((there.as_array().unwrap().len(), &there[0]["name"]), (1, &json!("a")));
 }
