@@ -46,8 +46,36 @@ pub enum Ask {
     Status,
     /// Only forward: an order that arrives late does not bring it closer.
     Extend { until: u64 },
-    /// Lets the machine go on without a deadline, and ends.
+    /// Lets the machine go on without a deadline, and ends. Whoever does not hear the answer asks something else afterwards: it is
+    /// attended in order, so then it is known.
     Release,
+}
+
+/// Where a guard leaves the number of the QEMU that it is about to let go, in the folder of the machine.
+#[cfg(target_os = "linux")]
+const LET_GO: &str = "guard.released";
+
+/// What the guards of a machine did, in its folder: when they were asked to let go, and when a deadline passed.
+#[cfg(target_os = "linux")]
+pub const LOG: &str = "guard.log";
+
+/// Whether the guard of that QEMU let go of it because it was asked. If not, one without a guard is ending.
+pub fn has_let_go(dir: &std::path::Path, pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    return std::fs::read_to_string(dir.join(LET_GO)).is_ok_and(|t| t.trim() == pid.to_string());
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (dir, pid);
+        false
+    }
+}
+
+/// Once it is written that the machine is not protected.
+pub fn forget_release(dir: &std::path::Path) {
+    #[cfg(target_os = "linux")]
+    let _ = std::fs::remove_file(dir.join(LET_GO));
+    #[cfg(not(target_os = "linux"))]
+    let _ = dir;
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -86,7 +114,7 @@ mod client {
             let exe = std::env::current_exe().ok().filter(|p| !p.ends_with("oxhive-vm"))?;
             exe.ancestors().skip(1).map(|d| d.join("oxhive-vm")).find(|p| p.is_file())
         };
-        match if cfg!(debug_assertions) { tested() } else { None } {
+        match if cfg!(any(test, debug_assertions)) { tested() } else { None } {
             Some(p) => Ok(p),
             // These tests do not know how to be a guard.
             None if cfg!(test) => bail!("oxhive-vm is not built: cargo build -p oxhive-vm"),

@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 214" width="720" height="214" role="img" aria-labelledby="title desc">
+<title id="title">A machine that runs from its backup while its disk fills up</title>
+<desc id="desc">The machine writes only on its new disk. The whole backup is copied to that disk in the background. When the machine asks for something that has not arrived, it is read from the backup, which is never changed.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<defs>
+  <symbol id="machine" viewBox="0 0 16 16"><path d="M2 3h12v8H2zM5.5 13.5h5"/></symbol>
+  <symbol id="drive" viewBox="0 0 16 16"><path d="M2.5 4.2c0-1.2 2.5-1.9 5.5-1.9s5.5.7 5.5 1.9v7.6c0 1.2-2.5 1.9-5.5 1.9s-5.5-.7-5.5-1.9zM2.5 4.2c0 1.2 2.5 1.9 5.5 1.9s5.5-.7 5.5-1.9M2.5 8c0 1.2 2.5 1.9 5.5 1.9s5.5-.7 5.5-1.9"/></symbol>
+  <symbol id="backup" viewBox="0 0 16 16"><path d="M3 8a5 5 0 1 0 5-5 5.6 5.6 0 0 0-4 1.7M3.5 2.2v2.7h2.7M8 5.3V8l2 1.3"/></symbol>
+  <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip" d="M0 0l10 5-10 5z"/></marker>
+  <marker id="tip-keep" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip-keep" d="M0 0l10 5-10 5z"/></marker>
+</defs>
+<rect class="paper" x=".5" y=".5" width="719" height="213" rx="8"/>
+<rect class="run" x="24" y="56" width="168" height="76" rx="8"/>
+<use href="#machine" class="icon run" x="40" y="72" width="24" height="24"/>
+<text class="b" x="76" y="86">Machine</text>
+<text class="soft" x="40" y="116">Runs at once</text>
+<rect class="keep" x="288" y="56" width="168" height="76" rx="8"/>
+<use href="#drive" class="icon keep" x="304" y="72" width="24" height="24"/>
+<text class="b" x="340" y="86">Its new disk</text>
+<text class="soft" x="304" y="116">Fills up</text>
+<rect class="copy" x="552" y="56" width="144" height="76" rx="8"/>
+<use href="#backup" class="icon on" x="566" y="72" width="24" height="24"/>
+<text class="b t-on" x="600" y="86">Backup</text>
+<text class="t-on" x="566" y="116">Is not changed</text>
+<path class="go" d="M192 76h92" marker-end="url(#tip)"/>
+<text class="mid" x="238" y="66">Writes</text>
+<path class="go keep" d="M288 112h-92" marker-end="url(#tip-keep)"/>
+<text class="mid" x="238" y="132">Reads</text>
+<path class="go keep" d="M552 76h-92" marker-end="url(#tip-keep)"/>
+<text class="mid" x="504" y="60">All of it</text>
+<path class="go keep" d="M624 132v36h-516v-32" marker-end="url(#tip-keep)"/>
+<text class="mid" x="366" y="190">What it asks for and has not arrived yet</text>
+</svg>
