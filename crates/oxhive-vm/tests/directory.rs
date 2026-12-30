@@ -648,6 +648,8 @@ async fn the_settings_are_only_for_administrators_and_keep_the_secret() {
     }
     let (_, v, _) = s.call(&s.admin, "GET", "/directory", Value::Null).await;
     assert!(!v.to_string().contains(READER.1) && v["config"]["secret_set"] == true, "{v}");
+    let at = |r: &Value| format!("/directory?revision={}", r.as_str().unwrap());
+    assert_eq!(s.call(&s.admin, "PUT", &at(&json!("0")), s.config()).await.0, 409, "somebody else changed it");
     let v = s.check("ana", |c| c["secret"] = Value::Null).await;
     assert_eq!((&v["groups"], &v["access"]["role"]), (&json!([group("ops")]), &json!("operator")), "{v}");
     // The secret does not follow to another server.
@@ -668,6 +670,8 @@ async fn the_settings_are_only_for_administrators_and_keep_the_secret() {
     s.set(|c| (c["filter"], c["secret"]) = (json!("(!(uid=ana))"), Value::Null)).await;
     assert_eq!(s.who(&ana).await, None);
     assert_eq!(s.login("ana", ANA).await.0, 401, "the filter leaves her out");
+    let v = s.call(&s.admin, "GET", "/directory", Value::Null).await.1;
+    assert_eq!(s.call(&s.admin, "PUT", &at(&v["revision"]), s.config()).await.0, 204);
     let eve = s.enters("eve", EVE).await;
     assert_eq!(s.call(&s.admin, "DELETE", "/directory", Value::Null).await.0, 204);
     assert_eq!((s.who(&eve).await, s.login("eve", EVE).await.0), (None, 404));
