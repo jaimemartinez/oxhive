@@ -1,0 +1,844 @@
+// Own
+//! The program as a test of QEMU starts it.
+use oxhive_blocks::options::Value;
+use oxhive_blocks::options::json::parse;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::process::{Child, Command, Stdio};
+
+const PROGRAM: &str = env!("CARGO_BIN_EXE_oxhive-engine");
+
+/// The order of the members of an answer means nothing.
+#[track_caller]
+fn is(got: &str, wanted: &str) {
+    assert_eq!(parse(got.as_bytes()).unwrap(), parse(wanted.as_bytes()).unwrap());
+}
+#[track_caller]
+fn event(line: &str, name: &str) -> Value {
+    let line = parse(line.as_bytes()).unwrap();
+    assert_eq!(line.get("event").and_then(Value::text), Some(name));
+    line
+}
+
+struct Line(BufReader<UnixStream>);
+
+impl Line {
+    fn get(&mut self) -> String {
+        let mut line = String::new();
+        self.0.read_line(&mut line).unwrap();
+        line.trim_end().to_string()
+    }
+    fn ask(&mut self, text: &str) -> String {
+        self.0.get_mut().write_all(text.as_bytes()).unwrap();
+        self.get()
+    }
+}
+
+struct Ran {
+    child: Child,
+    qtest: Line,
+    qmp: Line,
+    _at: tempfile::TempDir,
+}
+
+impl Drop for Ran {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn start(more: &[&str]) -> Ran {
+    agree(more, "{'execute': 'qmp_capabilities'}")
+}
+fn agree(more: &[&str], how: &str) -> Ran {
+    let at = tempfile::tempdir().unwrap();
+    let [q, m] = ["q", "m"].map(|n| at.path().join(n));
+    let [hq, hm] = [&q, &m].map(|p| UnixListener::bind(p).unwrap());
+    let mut child = Command::new(PROGRAM)
+        .args(["-qtest", &format!("unix:{}", q.display()), "-qtest-log", "/dev/null", "-chardev", &format!("socket,path={},id=char0", m.display())])
+        .args(["-mon", "chardev=char0,mode=control", "-display", "none", "-audio", "none", "-machine", "none"])
+        .args(more)
+        .args(["-accel", "qtest"])
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let [qtest, qmp] = [hq, hm].map(|h| {
+        // One that ends at once never comes.
+        h.set_nonblocking(true).unwrap();
+        let s = loop {
+            match h.accept() {
+                Ok((s, _)) => break s,
+                Err(_) => assert_eq!(child.try_wait().unwrap(), None, "{more:?}"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        s.set_nonblocking(false).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(30))).unwrap();
+        Line(BufReader::new(s))
+    });
+    let mut ran = Ran { child, qtest, qmp, _at: at };
+    let hello = parse(ran.qmp.get().as_bytes()).unwrap();
+    assert!(hello.get("QMP").unwrap().get("version").unwrap().get("qemu").unwrap().get("major").is_some());
+    is(&ran.qmp.ask(how), r#"{"return": {}}"#);
+    ran
+}
+
+/// One that waits for somebody outside does not stop those that go out of their turn.
+#[test]
+fn out_of_their_turn() {
+    use rustix::fs::{CWD, FileType, Mode, mknodat};
+    let at = tempfile::tempdir().unwrap();
+    let rules = [1, 2].map(|n| at.path().join(format!("rules{n}")));
+    let mut r = agree(&[], "{'execute': 'qmp_capabilities', 'arguments': {'enable': ['oob']}}");
+    for (n, path) in rules.iter().enumerate() {
+        mknodat(CWD, path, FileType::Fifo, Mode::from_raw_mode(0o600), 0).unwrap();
+        let path = path.display();
+        let order = format!("{{'execute': 'blockdev-add', 'id': {n}, 'arguments': {{'driver': 'blkdebug', 'node-name': 'n{n}', 'config': '{path}', 'image': {{'driver': 'null-co'}}}}}}");
+        r.qmp.0.get_mut().write_all(order.as_bytes()).unwrap();
+    }
+    r.qmp.0.get_mut().write_all(b"{'execute': 'nothing', 'id': 'bad'}").unwrap();
+    for n in 0..3 {
+        assert_eq!(parse(r.qmp.ask(&format!("{{'exec-oob': 'migrate-pause', 'id': 'now{n}'}}")).as_bytes()).unwrap().get("id").and_then(Value::text), Some(&*format!("now{n}")));
+    }
+    for (n, path) in rules.iter().enumerate() {
+        drop(std::fs::File::options().write(true).open(path).unwrap());
+        is(&r.qmp.get(), &format!(r#"{{"return": {{}}, "id": {n}}}"#));
+    }
+    assert!(r.qmp.get().contains("CommandNotFound"));
+}
+
+#[test]
+fn an_empty_machine_with_qtest_and_qmp() {
+    let mut r = start(&["-nodefaults", "-m", "1", "-name", "one"]);
+    assert_eq!(r.qtest.ask("endianness\n"), "OK little");
+    assert_eq!(r.qtest.ask("writel 0xffffc 0x01020304\n"), "OK");
+    assert_eq!(r.qtest.ask("readq 0xffffc\n"), "OK 0x0000000001020304");
+    assert_eq!(r.qtest.ask("inw 0x3f8\n"), "OK 0xffff");
+    assert_eq!(r.qtest.ask("clock_step 5\n"), "OK 5");
+    is(&r.qmp.ask("{'execute': 'query-name'}"), r#"{"return": {"name": "one"}}"#);
+    is(&r.qmp.ask("{'execute': 'query-status'}"), r#"{"return": {"running": true, "status": "running"}}"#);
+    // Its memory in a file, and none if a part is not there.
+    let [whole, none] = ["whole", "none"].map(|n| r._at.path().join(n));
+    let save = |path: &std::path::Path, size: u32| format!("{{'execute': 'pmemsave', 'arguments': {{'val': 1048572, 'size': {size}, 'filename': '{}'}}}}", path.display());
+    is(&r.qmp.ask(&save(&whole, 4)), r#"{"return": {}}"#);
+    assert_eq!(std::fs::read(whole).unwrap(), [4, 3, 2, 1]);
+    assert!(r.qmp.ask(&save(&none, 5)).contains("GenericError") && !none.exists());
+    // Rules 7 and 8 of what ours must not do.
+    for (val, size) in [(0, u64::MAX), (u64::MAX, 1), (u64::MAX, u64::MAX), (1 << 63, 1 << 63), (1 << 20, 1)] {
+        let order = format!("{{'execute': 'pmemsave', 'arguments': {{'val': {val}, 'size': {size}, 'filename': '{}'}}}}", none.display());
+        assert!(r.qmp.ask(&order).contains("GenericError") && !none.exists(), "{val} {size}");
+    }
+    // The event comes before the answer, as the order was done before.
+    event(&r.qmp.ask("{'execute': 'stop'}"), "STOP");
+    is(&r.qmp.get(), r#"{"return": {}}"#);
+    is(&r.qmp.ask("{'execute': 'quit'}"), r#"{"return": {}}"#);
+    let end = event(&r.qmp.get(), "SHUTDOWN");
+    assert_eq!(end.get("data"), Some(&parse(br#"{"guest": false, "reason": "host-qmp-quit"}"#).unwrap()));
+    assert_eq!(r.child.wait().unwrap().code(), Some(0));
+}
+
+#[test]
+fn its_last_word_is_heard() {
+    for _ in 0..40 {
+        let mut r = start(&[]);
+        is(&r.qmp.ask("{'execute': 'quit'}"), r#"{"return": {}}"#);
+        event(&r.qmp.get(), "SHUTDOWN");
+    }
+}
+
+#[test]
+fn what_it_has_is_a_tree() {
+    let mut r = start(&[]);
+    is(&r.qmp.ask("{'execute': 'qom-get', 'arguments': {'path': '/machine', 'property': 'type'}}"), r#"{"return": "none-machine"}"#);
+    let list = r.qmp.ask("{'execute': 'qom-list', 'arguments': {'path': 'machine'}}");
+    let one = parse(br#"{"name": "peripheral", "type": "child<container>"}"#).unwrap();
+    assert!(parse(list.as_bytes()).unwrap().get("return").and_then(Value::list).unwrap().contains(&one), "{list}");
+    let no = r.qmp.ask("{'execute': 'qom-get', 'arguments': {'path': '/machine', 'property': 'x'}}");
+    is(&no, r#"{"error": {"class": "GenericError", "desc": "Property 'none-machine.x' not found"}}"#);
+    assert!(r.qmp.ask("{'execute': 'qom-list', 'arguments': {'path': '/no'}}").contains(r#""class": "DeviceNotFound""#));
+}
+
+#[test]
+fn before_the_machine_is_made() {
+    let mut r = start(&["--preconfig"]);
+    assert_eq!(r.qtest.ask("endianness\n"), "OK little");
+    is(&r.qmp.ask("{'execute': 'query-status'}"), r#"{"return": {"running": false, "status": "prelaunch"}}"#);
+    assert!(r.qmp.ask("{'execute': 'query-cpus-fast'}").contains("is permitted only after machine initialization has completed"));
+    event(&r.qmp.ask("{'execute': 'x-exit-preconfig'}"), "RESUME");
+    is(&r.qmp.get(), r#"{"return": {}}"#);
+    assert!(r.qmp.ask("{'execute': 'x-exit-preconfig'}").contains("GenericError"));
+    assert_eq!(r.qtest.ask("endianness\n"), "OK little");
+}
+
+#[test]
+fn it_works_inside_its_sandbox() {
+    let mut r = start(&["-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny"]);
+    for thread in std::fs::read_dir(format!("/proc/{}/task", r.child.id())).unwrap() {
+        let is = std::fs::read_to_string(thread.unwrap().path().join("status")).unwrap();
+        assert!(is.contains("NoNewPrivs:\t1\n") && is.contains("Seccomp:\t2\n"), "{is}");
+    }
+    r.does("object-add", "'qom-type': 'memory-backend-ram', 'id': 'a', 'size': 4096");
+    assert!(r.qmp.ask("{'execute': 'query-status'}").contains("return"));
+    r.quits();
+}
+
+#[test]
+fn its_faults_have_the_time_and_the_name() {
+    let out = Command::new(PROGRAM).args(["-m", "x", "-name", "one", "-msg", "timestamp=on,guest-name=on"]).stdin(Stdio::null()).output().unwrap();
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(said.as_bytes()[10] == b'T' && said[27..].starts_with(&format!(" one {PROGRAM}: -m x: ")) && said.as_bytes()[26] == b'Z', "{said}");
+}
+
+#[test]
+fn a_signal_ends_it_well() {
+    let mut r = start(&[]);
+    let id = r.child.id().to_string();
+    assert!(Command::new("kill").arg(&id).status().unwrap().success());
+    assert_eq!(r.child.wait().unwrap().code(), Some(0));
+    let mut rest = String::new();
+    r.qmp.0.read_to_string(&mut rest).unwrap();
+    assert!(rest.contains(r#""reason": "host-signal""#), "{rest}");
+}
+
+#[test]
+fn what_is_not_there_is_refused() {
+    for (words, text) in [
+        (&["-machine", "none"][..], "need -accel kvm"),
+        (&["-accel", "qtest"], "No machine specified"),
+        (&["-accel", "qtest", "-machine", "x"], "-machine x: unsupported machine type"),
+        (&["-device", "x"], "-device x: 'x' is not a valid device model name"),
+        (&["-readconfig", "/nowhere"], "-readconfig /nowhere: No such file or directory"),
+        (&["-object", "x,id=a"], "Parameter 'qom-type' does not accept value 'x'"),
+        (&["-object", "memory-backend-ram,id=a,size=1M,sized=2"], "Invalid parameter 'sized'"),
+        (&["-object", "memory-backend-ram,id=a"], "Parameter 'size' is missing"),
+        (&["-device", "virtio-blk,x=1", "-accel", "qtest", "-machine", "none"], "No 'PCI' bus found for device"),
+        (&["-m", "64,slots=2"], "slots specified but no max-size"),
+        (&["-m", "64,maxmem=32M"], "(0x2000000) must be at least the initial memory size (0x4000000)"),
+        (&["-m", "64,slots=2,maxmem=1G"], "is not there yet"),
+        (&["-uuid", "1"], "-uuid 1: failed to parse UUID"),
+        (&["-global", "virtio-blk-pci.x=1"], "Property 'virtio-blk-pci.x' not found"),
+        (&["-nothing"], "-nothing: there is no such option"),
+        (&["-m", "x"], "-m x: Parameter 'size' expects size"),
+        (&["-accel", "qtest", "-machine", "none", "-smp", "2"], "The max CPUs supported by machine 'none' is 1"),
+        (&["-accel", "kvm,kernel-irqchip=split"], "only kernel-irqchip=on is there yet"),
+        (&["-accel", "tcg", "-machine", "none"], "-accel tcg: that is not there yet"),
+        (&["-accel", "kvm,device=/nowhere", "-machine", "none"], "-accel kvm: Could not access KVM kernel module: No such file or directory"),
+        (&["-accel", "qtest", "-machine", "pc", "-cpu", "qemu64"], "-cpu qemu64: only the model host is there yet"),
+        (&["-cpu", "nothing"], "-cpu nothing: unable to find CPU model 'nothing'"),
+        (&["-cpu", "qemu64,nothing=1"], "nothing"),
+        (&["-sandbox", "on,spawn=x"], "-sandbox on,spawn=x: invalid argument for spawn: x"),
+        (&["-action", "panic=x"], "Parameter 'panic' does not accept value 'x'"),
+        (&["-mon", "chardev=a,mode=control"], "chardev \"a\" not found"),
+    ] {
+        let out = Command::new(PROGRAM).args(words).stdin(Stdio::null()).output().unwrap();
+        let said = String::from_utf8(out.stderr).unwrap();
+        assert!(said.starts_with(PROGRAM) && said.contains(text) && out.status.code() == Some(1), "{words:?}, {}: {said}", out.status);
+    }
+}
+
+#[test]
+fn its_character_devices() {
+    let at = tempfile::tempdir().unwrap();
+    let path = at.path().join("s");
+    let server = format!("unix:{},server=on,wait=off", path.display());
+    let mut r = start(&["-chardev", "ringbuf,id=r,size=4", "-chardev", "null,id=n", "-qmp", &server]);
+    is(&r.qmp.ask("{'execute': 'ringbuf-write', 'arguments': {'device': 'r', 'data': 'YWJjZGVm', 'format': 'base64'}}"), r#"{"return": {}}"#);
+    let read = |device: &str, size: i32| format!("{{'execute': 'ringbuf-read', 'arguments': {{'device': '{device}', 'size': {size}}}}}");
+    for (order, wanted) in [
+        (read("r", 9), "cdef"),
+        (read("r", 9), ""),
+        (read("r", 0), "size must be greater than zero"),
+        (read("n", 1), "n is not a ringbuf device"),
+        (read("x", 1), "Device 'x' not found"),
+        ("{'execute': 'chardev-remove', 'arguments': {'id': 'char0'}}".into(), "Chardev 'char0' is busy"),
+        ("{'execute': 'chardev-remove', 'arguments': {'id': 'n'}}".into(), "{}"),
+        ("{'execute': 'chardev-remove', 'arguments': {'id': 'n'}}".into(), "Chardev 'n' not found"),
+    ] {
+        let said = r.qmp.ask(&order);
+        assert!(said.contains(wanted), "{order}: {said}");
+    }
+    let more = at.path().join("t");
+    let add = |id: &str, more: &str| format!("{{'execute': 'chardev-add', 'arguments': {{'id': '{id}', 'backend': {{{more}}}}}}}");
+    let socket = |server: bool| format!("'type': 'socket', 'data': {{'server': {server}, 'addr': {{'type': 'unix', 'data': {{'path': '{}'}}}}}}", more.display());
+    for (order, wanted) in [
+        (add("m", "'type': 'null', 'data': {}"), "{}"),
+        (add("m", "'type': 'null', 'data': {}"), "Chardev with id 'm' already exists"),
+        (add("1", "'type': 'null', 'data': {}"), "expects an identifier"),
+        (add("x", "'type': 'x', 'data': {}"), "Parameter 'type' does not accept value 'x'"),
+        (add("x", "'type': 'mux', 'data': {'chardev': 'm'}"), "not there yet"),
+        (add("b", "'type': 'ringbuf', 'data': {'size': 3}"), "size of ringbuf chardev must be power of two"),
+        // Neither of them waits.
+        (add("s", &socket(true)), "{}"),
+        (add("c", &socket(false)), "{}"),
+    ] {
+        let said = r.qmp.ask(&order);
+        assert!(said.contains(wanted), "{order}: {said}");
+    }
+    // Whoever gives orders goes away, and another one comes.
+    for _ in 0..3 {
+        let s = UnixStream::connect(&path).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(30))).unwrap();
+        let mut l = Line(BufReader::new(s));
+        assert!(l.get().contains("QMP"));
+        is(&l.ask("{'execute': 'qmp_capabilities'}"), r#"{"return": {}}"#);
+        let all = parse(l.ask("{'execute': 'query-chardev'}").as_bytes()).unwrap();
+        let name = format!("unix:{},server=on", path.display());
+        let open = |c: &Value| c.get("filename").and_then(Value::text) == Some(&name) && c.get("frontend-open") == Some(&Value::Bool(true));
+        assert!(all.get("return").and_then(Value::list).unwrap().iter().any(open), "{all:?}");
+    }
+}
+
+#[test]
+fn disks_with_a_name() {
+    let at = tempfile::tempdir().unwrap();
+    let (disk, rules) = (at.path().join("disk"), at.path().join("rules"));
+    std::fs::write(&disk, [7; 4096]).unwrap();
+    assert!(Command::new("mkfifo").arg(&rules).status().unwrap().success());
+    let first = format!("driver=file,node-name=f,filename={}", disk.display());
+    let mut r = start(&["-blockdev", &first]);
+    let add = |more: &str| format!("{{'execute': 'blockdev-add', 'arguments': {{{more}}}}}");
+    for (order, wanted) in [
+        (add("'driver': 'raw', 'node-name': 'r', 'file': 'f'"), "{}"),
+        (add("'driver': 'raw', 'node-name': 'r', 'file': 'f'"), "Duplicate nodes with node-name='r'"),
+        (add("'driver': 'raw', 'node-name': 's', 'file': 'f'"), "'r' is over it"),
+        (add("'driver': 'raw', 'node-name': 's', 'file': 'x'"), "Cannot find device='x' nor node-name='x'"),
+        (add("'driver': 'null-co'"), "'node-name' must be specified for the root node"),
+        (add("'driver': 'null-co', 'node-name': 'n', 'x': 1"), "Parameter 'x' is unexpected"),
+        ("{'execute': 'query-named-block-nodes'}".into(), r#""node-name": "r""#),
+        ("{'execute': 'query-block'}".into(), "[]"),
+        ("{'execute': 'blockdev-del', 'arguments': {'node-name': 'f'}}".into(), "Node f is in use"),
+        ("{'execute': 'blockdev-del', 'arguments': {'node-name': 'r'}}".into(), "{}"),
+        ("{'execute': 'blockdev-del', 'arguments': {'node-name': 'f'}}".into(), "{}"),
+        ("{'execute': 'blockdev-del', 'arguments': {'node-name': 'f'}}".into(), "Failed to find node with node-name='f'"),
+    ] {
+        let said = r.qmp.ask(&order);
+        assert!(said.contains(wanted), "{order}: {said}");
+    }
+    // One that waits for its rules keeps those after it waiting, but not one out of its turn.
+    let path = at.path().join("m");
+    let server = format!("unix:{},server=on,wait=off", path.display());
+    let _r = start(&["-qmp", &server]);
+    let s = UnixStream::connect(&path).unwrap();
+    s.set_read_timeout(Some(std::time::Duration::from_secs(30))).unwrap();
+    let mut l = Line(BufReader::new(s));
+    l.get();
+    is(&l.ask("{'execute': 'qmp_capabilities', 'arguments': {'enable': ['oob']}}"), r#"{"return": {}}"#);
+    let waits = add(&format!("'driver': 'blkdebug', 'node-name': 'b', 'config': '{}', 'image': {{'driver': 'null-co'}}", rules.display()));
+    let said = l.ask(&format!("{waits}{{'execute': 'query-name', 'id': 2}}{{'exec-oob': 'migrate-pause', 'id': 3}}"));
+    assert_eq!(parse(said.as_bytes()).unwrap().get("id"), Some(&3.into()), "{said}");
+    std::fs::write(&rules, "").unwrap();
+    is(&l.get(), r#"{"return": {}}"#);
+    is(&l.get(), r#"{"return": {}, "id": 2}"#);
+}
+
+#[test]
+fn objects_and_the_file_of_its_number() {
+    let at = tempfile::tempdir().unwrap();
+    let (file, pid) = (at.path().join("c"), at.path().join("pid"));
+    std::fs::write(&file, "[memory]\nsize = \"200\"\n[object \"b\"]\nqom-type = \"memory-backend-ram\"\nsize = \"4M\"\n").unwrap();
+    let mut r = start(&["-uuid", "00112233-4455-6677-8899-aabbccddeeff", "-object", "memory-backend-ram,id=a,size=1M", "-pidfile", pid.to_str().unwrap(), "-readconfig", file.to_str().unwrap()]);
+    let all = parse(r.qmp.ask("{'execute': 'query-memdev'}").as_bytes()).unwrap();
+    let mut all: Vec<_> = all.get("return").and_then(Value::list).unwrap().iter().map(|m| (m.get("id").and_then(Value::text).unwrap().to_string(), m.get("size").cloned())).collect();
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    let size = |mib: u64| Some(Value::from(mib << 20));
+    assert_eq!(all, [("a".to_string(), size(1)), ("b".into(), size(4)), ("ram".into(), size(200))]);
+    assert!(r.qmp.ask("{'execute': 'query-uuid'}").contains("00112233-4455-6677-8899-aabbccddeeff"));
+    assert_eq!(std::fs::read_to_string(&pid).unwrap().trim(), r.child.id().to_string());
+    r.qmp.ask("{'execute': 'quit'}");
+    assert_eq!(r.child.wait().unwrap().code(), Some(0));
+    assert!(!pid.exists());
+}
+
+/// As whoever has the permission to open the disks does it for a program that has not.
+#[test]
+fn files_come_beside_the_orders() {
+    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+    use std::os::fd::AsFd;
+    let at = tempfile::tempdir().unwrap();
+    let path = at.path().join("d");
+    std::fs::write(&path, [7; 4096]).unwrap();
+    let mut r = start(&[]);
+    let with = |r: &mut Ran, order: &str, file: &std::fs::File| {
+        let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut beside = SendAncillaryBuffer::new(&mut space);
+        let all = [file.as_fd()];
+        assert!(beside.push(SendAncillaryMessage::ScmRights(&all)));
+        sendmsg(r.qmp.0.get_ref(), &[std::io::IoSlice::new(order.as_bytes())], &mut beside, SendFlags::empty()).unwrap();
+        r.qmp.get()
+    };
+    let none = "No file descriptor supplied via SCM_RIGHTS";
+    assert!(r.qmp.ask("{'execute': 'add-fd'}").contains(none));
+    let read = std::fs::File::open(&path).unwrap();
+    let write = std::fs::File::options().read(true).write(true).open(&path).unwrap();
+    // One that comes with an order that does not want it is not of the next.
+    is(&with(&mut r, "{'execute': 'query-fdsets'}", &read), r#"{"return": []}"#);
+    assert!(r.qmp.ask("{'execute': 'add-fd'}").contains(none));
+    assert!(with(&mut r, "{'execute': 'add-fd', 'arguments': {'fdset-id': 3, 'opaque': 'mine'}}", &write).contains("\"fdset-id\": 3"));
+    let add = "{'execute': 'blockdev-add', 'arguments': {'driver': 'raw', 'node-name': 'd', 'file': {'driver': 'file', 'filename': '/dev/fdset/3'}}}";
+    is(&r.qmp.ask(add), r#"{"return": {}}"#);
+    is(&r.qmp.ask("{'execute': 'remove-fd', 'arguments': {'fdset-id': 3}}"), r#"{"return": {}}"#);
+    is(&r.qmp.ask("{'execute': 'query-fdsets'}"), r#"{"return": [{"fdset-id": 3, "fds": []}]}"#);
+    is(&r.qmp.ask("{'execute': 'blockdev-del', 'arguments': {'node-name': 'd'}}"), r#"{"return": {}}"#);
+    is(&r.qmp.ask("{'execute': 'query-fdsets'}"), r#"{"return": []}"#);
+    // By a name: a cable that is already open.
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    is(&with(&mut r, "{'execute': 'getfd', 'arguments': {'fdname': 'cable'}}", &std::os::fd::OwnedFd::from(theirs).into()), r#"{"return": {}}"#);
+    let chardev = "{'execute': 'chardev-add', 'arguments': {'id': 'c', 'backend': {'type': 'socket', 'data': {'server': false, 'addr': {'type': 'fd', 'data': {'str': 'cable'}}}}}}";
+    is(&r.qmp.ask(chardev), r#"{"return": {}}"#);
+    assert!(r.qmp.ask(&chardev.replace("'c'", "'e'")).contains("cable"));
+    assert!(r.qmp.ask("{'execute': 'closefd', 'arguments': {'fdname': 'cable'}}").contains("'cable' not found"));
+    drop(ours);
+}
+
+#[test]
+fn people_order_too() {
+    let mut r = start(&["-m", "1", "-monitor", "null"]);
+    let mut say = |line: &str| {
+        let answer = r.qmp.ask(&format!("{{'execute': 'human-monitor-command', 'arguments': {{'command-line': '{line}'}}}}"));
+        parse(answer.as_bytes()).unwrap().get("return").and_then(Value::text).unwrap_or_else(|| panic!("{line}: {answer}")).to_string()
+    };
+    assert_eq!(say("info status"), "running: true\r\nstatus: running\r\n");
+    assert_eq!(say("p 2*3"), "0x0000000000000006\r\n");
+    assert!(say("info version").contains("major: 10\r\n"));
+    assert_eq!(say("object_add memory-backend-ram,id=a,size=1M"), "");
+    assert!(say("info memdev").contains("id: a\r\n") && say("info qom-tree").contains("/objects/a (memory-backend-ram)\r\n"));
+    assert_eq!((say("object_del a"), say("object_del a")), (String::new(), "Error: object 'a' not found\r\n".into()));
+    assert!(say("cpu 7").starts_with("Error: ") && say("info registers").contains("not there yet"));
+    assert!(say("help").lines().count() > 100);
+    let no = r.qmp.ask("{'execute': 'human-monitor-command', 'arguments': {'command-line': 'info status', 'cpu-index': 5}}");
+    assert!(no.contains("GenericError"), "{no}");
+}
+
+/// Runs what `qemu-img` does.
+fn img(words: &[&str]) -> String {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let words: Vec<_> = ["img"].iter().chain(words).map(std::ffi::OsString::from).collect();
+    let code = oxhive_blocks::img::main(&words, &mut out, &mut err);
+    assert_eq!(code, 0, "{words:?}: {}", String::from_utf8_lossy(&err));
+    String::from_utf8(out).unwrap()
+}
+/// Images one over another: each has a letter of its own at a place of its own, and what the last one reads.
+fn images(at: &std::path::Path, names: &[&str]) -> Vec<u8> {
+    let of = |n: &str| at.join(n).display().to_string();
+    let mut all = vec![0; 1 << 20];
+    for (n, name) in names.iter().enumerate() {
+        match n.checked_sub(1) {
+            None => img(&["create", "-q", "-f", "qcow2", &of(name), "1M"]),
+            Some(below) => img(&["create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", &of(names[below]), &of(name)]),
+        };
+        all[n << 17..(n << 17) + 70000].fill(b'a' + n as u8);
+        // Only what is new is written in it.
+        let want = oxhive_blocks::open::Want { access: oxhive_blocks::file::Access { write: true, ..Default::default() }, backing: true, ..Default::default() };
+        let node = oxhive_blocks::open::open(&of(name), &want).unwrap();
+        node.write((n as u64) << 17, &all[n << 17..(n << 17) + 70000]).unwrap();
+        node.close().unwrap();
+    }
+    all
+}
+fn read(path: &std::path::Path) -> Vec<u8> {
+    let raw = path.with_extension("read");
+    img(&["convert", "-O", "raw", &path.display().to_string(), &raw.display().to_string()]);
+    std::fs::read(raw).unwrap()
+}
+impl Ran {
+    /// Until an event that has that, and whatever else is said before.
+    #[track_caller]
+    fn until(&mut self, what: &str) -> Vec<String> {
+        let mut all = Vec::new();
+        while !all.last().is_some_and(|l: &String| l.contains(what)) {
+            let line = self.qmp.get();
+            assert!(!line.is_empty() && !line.contains("\"error\""), "{what}: {line} after {all:?}");
+            all.push(line);
+        }
+        all
+    }
+    #[track_caller]
+    fn does(&mut self, order: &str, more: &str) {
+        self.qmp.0.get_mut().write_all(format!("{{'execute': '{order}', 'arguments': {{{more}}}, 'id': '{order}'}}").as_bytes()).unwrap();
+        self.until(&format!("\"id\": \"{order}\""));
+    }
+    #[track_caller]
+    fn refuses(&mut self, order: &str, more: &str, why: &str) {
+        let said = self.qmp.ask(&format!("{{'execute': '{order}', 'arguments': {{{more}}}}}"));
+        assert!(said.contains("\"error\"") && said.contains(why), "{order} {more}: {said}");
+    }
+    /// The program ends, so all is in the images.
+    fn quits(mut self) {
+        self.qmp.0.get_mut().write_all(b"{'execute': 'quit'}").unwrap();
+        self.until("SHUTDOWN");
+        let since = std::time::Instant::now();
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(since.elapsed().as_secs() < 30, "it does not end");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(self.child.wait().unwrap().code(), Some(0));
+    }
+}
+fn blockdev(name: &str, path: &std::path::Path) -> String {
+    format!("driver=qcow2,node-name={name},file.driver=file,file.filename={}", path.display())
+}
+
+#[test]
+fn a_chain_becomes_shorter() {
+    let ends = |l: &str, id: &str| l.contains("JOB_STATUS_CHANGE") && l.contains(&format!("\"id\": \"{id}\"")) && l.contains("\"status\": \"null\"");
+    for how in ["stream", "part", "middle", "active", "cancel"] {
+        let at = tempfile::tempdir().unwrap();
+        let path = |n: &str| at.path().join(n);
+        let names = ["a", "b", "c", "d"];
+        let wanted = images(at.path(), &names);
+        let base = path("b").display().to_string();
+        let mut r = start(&["-blockdev", &blockdev("top", &path("d"))]);
+        r.refuses("block-commit", "'device': 'x', 'job-id': 'j'", "DeviceNotFound");
+        r.refuses("block-stream", "'device': 'top'", "An explicit job ID is required");
+        r.refuses("block-stream", "'device': 'top', 'job-id': 'j', 'base': 'x'", "in the backing chain");
+        r.refuses("block-job-cancel", "'device': 'j'", "DeviceNotActive");
+        let backing = match how {
+            "stream" => {
+                r.does("block-stream", "'device': 'top', 'job-id': 'j'");
+                None
+            }
+            "part" => {
+                r.does("block-stream", &format!("'device': 'top', 'job-id': 'j', 'base': '{base}'"));
+                Some("b")
+            }
+            "middle" => {
+                r.does("block-commit", &format!("'device': 'top', 'job-id': 'j', 'base': '{base}', 'top': '{}'", path("c").display()));
+                Some("b")
+            }
+            _ => {
+                r.does("block-commit", &format!("'device': 'top', 'job-id': 'j', 'base': '{base}', 'auto-finalize': false, 'auto-dismiss': false"));
+                // It may have come to be ready before the answer.
+                loop {
+                    let all = r.qmp.ask("{'execute': 'query-block-jobs'}");
+                    if all.contains("\"ready\": true") {
+                        break;
+                    }
+                    assert!(!all.contains("\"error\""), "{all}");
+                }
+                Some("c")
+            }
+        };
+        if ["active", "cancel"].contains(&how) {
+            r.refuses("blockdev-del", "'node-name': 'top'", "is in use");
+            r.does(if how == "active" { "block-job-complete" } else { "block-job-cancel" }, "'device': 'j'");
+            loop {
+                let all = r.qmp.ask("{'execute': 'query-jobs'}");
+                if all.contains("\"pending\"") {
+                    break;
+                }
+            }
+            r.does("job-finalize", "'id': 'j'");
+            r.does("job-dismiss", "'id': 'j'");
+        } else {
+            loop {
+                let line = r.qmp.get();
+                assert!(!line.is_empty() && !line.contains("\"error\""), "{how}: {line}");
+                if ends(&line, "j") {
+                    break;
+                }
+            }
+        }
+        is(&r.qmp.ask("{'execute': 'query-jobs'}"), r#"{"return": []}"#);
+        r.quits();
+        assert!(read(&path("d")) == wanted, "{how}");
+        let said = img(&["info", &path("d").display().to_string()]);
+        match backing {
+            None => assert!(!said.contains("backing file"), "{how}: {said}"),
+            Some(b) => assert!(said.contains(&format!("backing file: {}", path(b).display())), "{how}: {said}"),
+        }
+        if ["active", "cancel"].contains(&how) {
+            // It has what those above it had.
+            assert!(read(&path("b")) == wanted, "{how}");
+        }
+    }
+}
+
+#[test]
+fn copies_of_a_disk() {
+    for how in ["mirror", "backup"] {
+        let at = tempfile::tempdir().unwrap();
+        let path = |n: &str| at.path().join(n);
+        let wanted = images(at.path(), &["a", "b"]);
+        img(&["create", "-q", "-f", "qcow2", &path("t").display().to_string(), "1M"]);
+        img(&["create", "-q", "-f", "qcow2", &path("small").display().to_string(), "64k"]);
+        let drive = format!("file={},format=qcow2,if=none,id=disk", path("b").display());
+        let mut r = start(&["-drive", &drive, "-blockdev", &blockdev("t", &path("t")), "-blockdev", &blockdev("small", &path("small"))]);
+        let order = format!("blockdev-{how}");
+        r.refuses(&order, "'device': 'disk', 'target': 'disk', 'sync': 'full'", "");
+        r.refuses(&order, "'device': 'disk', 'target': 'x', 'sync': 'full'", "node-name='x'");
+        r.refuses(&order, "'device': 'disk', 'target': 't', 'sync': 'full', 'filter-node-name': 'f'", "is not there yet");
+        r.refuses(&order, "'device': 'disk', 'target': 't', 'sync': 'full', 'speed': -1", "'speed'");
+        if how == "backup" {
+            r.refuses(&order, "'device': 'disk', 'target': 'small', 'sync': 'full'", "Source and target image have different sizes");
+        }
+        r.refuses("block_set_io_throttle", "'device': 'disk', 'bps': -1, 'bps_rd': 0, 'bps_wr': 0, 'iops': 0, 'iops_rd': 0, 'iops_wr': 0", "must be within");
+        r.does("block_set_io_throttle", "'device': 'disk', 'bps': 0, 'bps_rd': 0, 'bps_wr': 0, 'iops': 1000000, 'iops_rd': 0, 'iops_wr': 0");
+        // It keeps the name of its drive.
+        r.does(&order, "'device': 'disk', 'target': 't', 'sync': 'full'");
+        if how == "mirror" {
+            while !r.qmp.ask("{'execute': 'query-block-jobs'}").contains("\"ready\": true") {}
+            r.refuses("block-stream", "'device': 'disk', 'job-id': 'other'", "in use by block job: mirror");
+            r.does("block-job-complete", "'device': 'disk'");
+        }
+        loop {
+            let all = r.qmp.ask("{'execute': 'query-jobs'}");
+            assert!(!all.contains("\"error\""), "{all}");
+            if all == r#"{"return": []}"# {
+                break;
+            }
+        }
+        let said = r.qmp.ask("{'execute': 'query-named-block-nodes'}");
+        assert!(!said.contains("\"error\""), "{said}");
+        // And how fast it may go.
+        assert!(r.qmp.ask("{'execute': 'query-block'}").contains("\"iops\": 1000000"));
+        r.quits();
+        assert!(read(&path("t")) == wanted && read(&path("b")) == wanted, "{how}");
+    }
+}
+
+#[test]
+fn several_disks_at_the_same_instant() {
+    let at = tempfile::tempdir().unwrap();
+    let path = |n: &str| at.path().join(n);
+    images(at.path(), &["a"]);
+    images(at.path(), &["b"]);
+    let wanted = read(&path("a"));
+    std::fs::write(path("plain"), vec![0; 65536]).unwrap();
+    img(&["create", "-q", "-f", "qcow2", &path("over").display().to_string(), "1M"]);
+    let drive = |n: &str, format: &str| format!("file={},format={format},if=none,id={n}", path(n).display());
+    let mut r = start(&["-drive", &drive("a", "qcow2"), "-drive", &drive("b", "qcow2"), "-drive", &drive("plain", "raw"), "-blockdev", &blockdev("over", &path("over"))]);
+    let one = |device: &str, name: &str| format!("{{'type': 'blockdev-snapshot-internal-sync', 'data': {{'device': '{device}', 'name': '{name}'}}}}");
+    let over = "{'type': 'blockdev-snapshot', 'data': {'node': 'a', 'overlay': 'over'}}";
+    // If one cannot be made there is none.
+    for bad in [one("plain", "s"), one("x", "s"), "{'type': 'abort', 'data': {}}".into(), one("b", "s")] {
+        r.refuses("transaction", &format!("'actions': [{}, {}, {over}, {bad}]", one("a", "s"), one("b", "s")), "");
+        assert!(!r.qmp.ask("{'execute': 'query-block'}").contains("\"snapshots\""), "{bad}");
+    }
+    r.refuses("transaction", &format!("'actions': [{}], 'properties': {{'completion-mode': 'grouped'}}", one("a", "s")), "grouped");
+    r.does("transaction", &format!("'actions': [{}, {}]", one("a", "s"), one("b", "s")));
+    r.refuses("blockdev-snapshot-internal-sync", "'device': 'a', 'name': 's'", "already has");
+    r.refuses("blockdev-snapshot-delete-internal-sync", "'device': 'a', 'name': 'no'", "no such");
+    let gone = r.qmp.ask("{'execute': 'blockdev-snapshot-delete-internal-sync', 'arguments': {'device': 'a', 'name': 's'}}");
+    assert!(gone.contains("\"name\": \"s\"") && gone.contains("vm-state-size"), "{gone}");
+    r.does("block_resize", "'device': 'plain', 'size': 131072");
+    r.refuses("block_resize", "'size': 131072", "exactly one");
+    r.does("blockdev-snapshot", "'node': 'a', 'overlay': 'over'");
+    let told = r.qmp.ask("{'execute': 'query-block'}");
+    assert!(told.contains("\"node-name\": \"over\""), "{told}");
+    r.quits();
+    assert_eq!(std::fs::metadata(path("plain")).unwrap().len(), 131072);
+    assert!(img(&["snapshot", "-l", &path("b").display().to_string()]).contains(" s "));
+    assert!(!img(&["snapshot", "-l", &path("a").display().to_string()]).contains(" s "));
+    assert!(read(&path("a")) == wanted);
+}
+
+#[test]
+fn a_disk_is_given_to_others() {
+    let at = tempfile::tempdir().unwrap();
+    let wanted = images(at.path(), &["a"]);
+    let socket = at.path().join("s").display().to_string();
+    let mut r = start(&["-blockdev", &blockdev("a", &at.path().join("a"))]);
+    let export = |id: &str, more: &str| format!("'type': 'nbd', 'id': '{id}', 'node-name': 'a'{more}");
+    r.refuses("block-export-add", &export("x", ""), "NBD server not running");
+    r.refuses("nbd-server-stop", "", "NBD server not running");
+    let server = format!("'addr': {{'type': 'unix', 'data': {{'path': '{socket}'}}}}");
+    r.does("nbd-server-start", &server);
+    r.refuses("nbd-server-start", &server, "NBD server already running");
+    r.refuses("block-export-add", "'type': 'nbd', 'id': 'x', 'node-name': 'b'", "Cannot find device='' nor node-name='b'");
+    r.refuses("block-export-add", &export("1", ""), "Invalid block export id");
+    r.refuses("block-export-add", &export("x", ", 'iothread': 't'"), "'iothread' is not there yet");
+    r.refuses("block-export-add", "'type': 'fuse', 'id': 'x', 'node-name': 'a', 'mountpoint': '/x'", "is not there yet");
+    r.does("block-export-add", &export("x", ", 'name': 'one', 'writable': true"));
+    r.does("block-export-add", &export("y", ""));
+    r.refuses("block-export-add", &export("x", ""), "Block export id 'x' is already in use");
+    r.refuses("block-export-add", &export("z", ", 'name': 'one'"), "NBD server already has export named 'one'");
+    r.refuses("blockdev-del", "'node-name': 'a'", "Node a is in use");
+    // Nobody can have a disk whole while somebody else writes in it.
+    r.refuses("blockdev-snapshot-internal-sync", "'device': 'a', 'name': 's'", "an export writes in it");
+    let all = r.qmp.ask("{'execute': 'query-block-exports'}");
+    is(&all, r#"{"return": [{"id": "x", "type": "nbd", "node-name": "a", "shutting-down": false}, {"id": "y", "type": "nbd", "node-name": "a", "shutting-down": false}]}"#);
+    let uri = |name: &str| format!("nbd+unix:///{name}?socket={socket}");
+    for name in ["one", "a"] {
+        let out = at.path().join("out");
+        img(&["convert", "-f", "raw", "-O", "raw", &uri(name), &out.display().to_string()]);
+        assert!(std::fs::read(out).unwrap() == wanted, "{name}");
+    }
+    let open = |write: bool, name: &str| {
+        let want = oxhive_blocks::open::Want { format: Some("raw".into()), access: oxhive_blocks::file::Access { write, ..Default::default() }, ..Default::default() };
+        oxhive_blocks::open::open(&uri(name), &want)
+    };
+    assert!(open(true, "a").is_err(), "it is only to be read");
+    let node = open(true, "one").unwrap();
+    node.write(0, &[7; 512]).unwrap();
+    node.flush().unwrap();
+    r.refuses("block-export-del", "'id': 'x'", "export 'x' still in use");
+    r.refuses("block-export-del", "'id': 'w'", "Export 'w' is not found");
+    r.qmp.0.get_mut().write_all(b"{'execute': 'block-export-del', 'arguments': {'id': 'x', 'mode': 'hard'}}").unwrap();
+    r.until("BLOCK_EXPORT_DELETED");
+    assert!(node.read(0, &mut [0; 512]).is_err());
+    drop(node);
+    // The event may come before the answer or behind it.
+    r.does("blockdev-snapshot-internal-sync", "'device': 'a', 'name': 's'");
+    r.does("nbd-server-stop", "");
+    assert!(!at.path().join("s").exists());
+    is(&r.qmp.ask("{'execute': 'query-block-exports'}"), r#"{"return": []}"#);
+    // One that is there at the end goes with the program.
+    r.does("nbd-server-start", &server);
+    r.does("block-export-add", &export("x", ", 'writable': true"));
+    r.quits();
+    let mut wanted = wanted;
+    wanted[..512].fill(7);
+    assert!(read(&at.path().join("a")) == wanted);
+}
+
+#[test]
+fn encrypted_disks() {
+    let at = tempfile::tempdir().unwrap();
+    let path = at.path().join("a").display().to_string();
+    img(&["create", "-q", "--object", "secret,id=s0,data=rosebud", "-f", "luks", "-o", "key-secret=s0,iter-time=10", &path, "1M"]);
+    let disk = |name: &str, secret: &str| format!("'driver': 'luks', 'node-name': '{name}', 'key-secret': '{secret}', 'read-only': true, 'file': {{'driver': 'file', 'filename': '{path}'}}");
+    let mut r = start(&["-blockdev", &format!("driver=luks,node-name=a,key-secret=s0,read-only=on,file.driver=file,file.filename={path}"), "-object", "secret,id=s0,data=rosebud"]);
+    r.refuses("blockdev-add", &disk("b", "s1"), "s1");
+    r.does("object-add", "'qom-type': 'secret', 'id': 's1', 'data': 'another'");
+    let no = r.qmp.ask(&format!("{{'execute': 'blockdev-add', 'arguments': {{{}}}}}", disk("b", "s1")));
+    assert!(no.contains("\"error\"") && !no.contains("another"), "{no}");
+    r.does("object-del", "'id': 's1'");
+    r.does("object-add", "'qom-type': 'secret', 'id': 's1', 'data': 'cm9zZWJ1ZA==', 'format': 'base64'");
+    r.does("blockdev-add", &disk("b", "s1"));
+    let all = r.qmp.ask("{'execute': 'query-named-block-nodes'}");
+    assert!(all.matches("\"encrypted\": true").count() >= 2 && !all.contains("rosebud"), "{all}");
+    r.quits();
+    // Nor when it is what is wrong.
+    let out = Command::new(PROGRAM).args(["-object", "secret,id=1,data=rosebud"]).stdin(Stdio::null()).output().unwrap();
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.code() == Some(1) && said.contains("identifier") && !said.contains("rosebud"), "{said}");
+}
+
+/// The answers that say how the image of a drive is.
+fn told_of(r: &mut Ran, what: &str) -> bool {
+    r.qmp.ask("{'execute': 'query-block'}").contains(what)
+}
+
+#[test]
+fn orders_that_make_their_image() {
+    let at = tempfile::tempdir().unwrap();
+    let path = |n: &str| at.path().join(n);
+    let file = |n: &str| path(n).display().to_string();
+    let wanted = images(at.path(), &["back", "a"]);
+    let mut r = start(&["-drive", &format!("file={},format=qcow2,if=none,id=a", file("a"))]);
+
+    // A snapshot in a file of its own. What was there is behind it.
+    let snap = |name: &str, more: &str| format!("'device': 'a', 'snapshot-file': '{}'{more}", file(name));
+    r.refuses("blockdev-snapshot-sync", &format!("'snapshot-file': '{}'", file("s1")), "exactly one");
+    r.refuses("blockdev-snapshot-sync", &snap("s1", ", 'format': 'raw'"), "Backing file not supported");
+    r.refuses("blockdev-snapshot-sync", &snap("s1", ", 'mode': 'existing'"), "No such file");
+    assert!(!path("s1").exists());
+    r.does("blockdev-snapshot-sync", &snap("s1", ", 'snapshot-node-name': 'one'"));
+    r.refuses("blockdev-snapshot-sync", &snap("s2", ", 'snapshot-node-name': 'one'"), "Duplicate nodes with node-name='one'");
+    assert!(!path("s2").exists(), "what is wrong is seen before anything is made");
+    // Without a name, and in a transaction that fails: nothing is left but the file.
+    let one = format!("{{'type': 'blockdev-snapshot-sync', 'data': {{{}}}}}", snap("s2", ""));
+    r.refuses("transaction", &format!("'actions': [{one}, {{'type': 'abort', 'data': {{}}}}]"), "aborted");
+    assert!(told_of(&mut r, "\"node-name\": \"one\""));
+    r.does("transaction", &format!("'actions': [{one}]"));
+    let nodes = r.qmp.ask("{'execute': 'query-named-block-nodes'}");
+    assert!(nodes.contains("s2\""), "{nodes}");
+    assert!(img(&["info", "-U", &file("s2")]).contains(&format!("backing file: {}", file("s1"))));
+
+    // Only what a file says of what is behind it.
+    r.refuses("change-backing-file", "'device': 'a', 'image-node-name': 'no', 'backing-file': 'x'", "image file not found");
+    r.does("change-backing-file", "'device': 'a', 'image-node-name': 'one', 'backing-file': 'a'");
+    assert!(img(&["info", "-U", &file("s1")]).contains("backing file: a"));
+
+    // A copy of a moment, that goes when it ends.
+    r.does("drive-backup", &format!("'device': 'a', 'job-id': 'b', 'sync': 'full', 'target': '{}', 'format': 'raw'", file("copy")));
+    r.until("BLOCK_JOB_COMPLETED");
+    r.until("null");
+    assert!(std::fs::read(path("copy")).unwrap() == wanted);
+    assert!(!r.qmp.ask("{'execute': 'query-named-block-nodes'}").contains("copy\""), "nobody has it");
+
+    // And another disk, to which the machine passes.
+    let mirror = |name: &str, more: &str| format!("'device': 'a', 'job-id': 'm', 'target': '{}'{more}", file(name));
+    r.refuses("drive-mirror", &mirror("m", ", 'sync': 'incremental'"), "not supported");
+    r.refuses("drive-mirror", &mirror("m", ", 'sync': 'full', 'replaces': 'one'"), "not there yet");
+    assert!(!path("m").exists());
+    r.does("drive-mirror", &mirror("m", ", 'sync': 'top', 'format': 'qcow2'"));
+    r.until("BLOCK_JOB_READY");
+    r.does("block-job-complete", "'device': 'm'");
+    r.until("BLOCK_JOB_COMPLETED");
+    r.until("null");
+    assert!(told_of(&mut r, "m\""));
+    assert!(!r.qmp.ask("{'execute': 'query-named-block-nodes'}").contains("s2\""), "the one that was left is nobody's");
+    r.quits();
+    assert!(read(&path("m")) == wanted);
+}
+
+#[test]
+fn what_was_written_since_a_moment() {
+    let at = tempfile::tempdir().unwrap();
+    let file = |n: &str| at.path().join(n).display().to_string();
+    images(at.path(), &["a"]);
+    let socket = file("s");
+    let mut r = start(&["-blockdev", &blockdev("a", &at.path().join("a"))]);
+    let of = |name: &str, more: &str| format!("'node': 'a', 'name': '{name}'{more}");
+    let told = |r: &mut Ran| {
+        let all = r.qmp.ask("{'execute': 'query-named-block-nodes'}");
+        let from = all.find("\"dirty-bitmaps\": ").map_or("", |n| &all[n..]);
+        from[..from.find(']').unwrap_or(0)].to_string()
+    };
+    assert_eq!(told(&mut r), "");
+    r.refuses("block-dirty-bitmap-add", &of("x", ", 'granularity': 1000"), "power of 2");
+    r.refuses("block-dirty-bitmap-add", &of("x", ", 'persistent': true"), "not there yet");
+    r.refuses("block-dirty-bitmap-clear", &of("x", ""), "Bitmap 'x' could not be found");
+    r.does("block-dirty-bitmap-add", &of("x", ""));
+    r.does("block-dirty-bitmap-add", &of("off", ", 'disabled': true, 'granularity': 4096"));
+    r.refuses("block-dirty-bitmap-add", &of("x", ""), "already");
+
+    // Somebody outside writes, and sees with NBD where.
+    r.does("nbd-server-start", &format!("'addr': {{'type': 'unix', 'data': {{'path': '{socket}'}}}}"));
+    r.refuses("block-export-add", "'type': 'nbd', 'id': 'e', 'node-name': 'a', 'bitmaps': ['no']", "could not be found");
+    r.does("block-export-add", "'type': 'nbd', 'id': 'e', 'node-name': 'a', 'name': 'e', 'writable': true, 'bitmaps': ['x', {'node': 'a', 'name': 'off'}]");
+    let want = oxhive_blocks::open::Want { format: Some("raw".into()), access: oxhive_blocks::file::Access { write: true, ..Default::default() }, ..Default::default() };
+    let outside = oxhive_blocks::open::open(&format!("nbd+unix:///e?socket={socket}"), &want).unwrap();
+    outside.write(300 << 10, &[9; 512]).unwrap();
+    outside.flush().unwrap();
+    drop(outside);
+    let now = told(&mut r);
+    assert!(now.contains("\"count\": 65536") && now.contains("\"count\": 0") && now.contains("\"busy\": true"), "{now}");
+    r.refuses("block-dirty-bitmap-remove", &of("x", ""), "is in use");
+    let map = img(&["map", "--output=json", "--image-opts", &format!("driver=nbd,server.type=unix,server.path={socket},export=e,x-dirty-bitmap=qemu:dirty-bitmap:x")]);
+    assert!(map.contains("\"start\": 262144"), "{map}");
+    r.qmp.0.get_mut().write_all(b"{'execute': 'block-export-del', 'arguments': {'id': 'e', 'mode': 'hard'}}").unwrap();
+    r.until("BLOCK_EXPORT_DELETED");
+    r.qmp.ask("{'execute': 'nbd-server-stop'}");
+
+    // All or none.
+    let act = |kind: &str, more: &str| format!("{{'type': 'block-dirty-bitmap-{kind}', 'data': {{'node': 'a', {more}}}}}");
+    let four = [act("add", "'name': 'new'"), act("merge", "'target': 'new', 'bitmaps': ['x']"), act("clear", "'name': 'x'"), act("disable", "'name': 'x'"), act("remove", "'name': 'off'")].join(", ");
+    let before = told(&mut r);
+    r.refuses("transaction", &format!("'actions': [{four}, {{'type': 'abort', 'data': {{}}}}]"), "aborted");
+    let same = |a: &str, b: &str| {
+        let sorted = |t: &str| { let mut all: Vec<_> = t.split('{').map(|s| s.trim_end_matches([',', ' ', '}']).to_string()).collect(); all.sort(); all };
+        assert_eq!(sorted(a), sorted(b));
+    };
+    same(&told(&mut r), &before);
+    r.does("transaction", &format!("'actions': [{four}]"));
+    let now = told(&mut r);
+    assert!(now.contains("\"name\": \"new\"") && !now.contains("\"off\"") && now.contains("\"recording\": false"), "{now}");
+
+    // Only that is copied, and then it begins again.
+    let copy = |name: &str, more: &str| format!("'device': 'a', 'job-id': 'b', 'target': '{}', 'format': 'qcow2', 'bitmap': 'new'{more}", file(name));
+    r.refuses("drive-backup", &copy("c", ", 'sync': 'none', 'bitmap-mode': 'always'"), "does not produce meaningful bitmap outputs");
+    r.refuses("drive-backup", &copy("c", ", 'sync': 'incremental', 'bitmap-mode': 'never'"), "must be 'on-success'");
+    assert!(!at.path().join("c").exists());
+    r.does("drive-backup", &copy("c", ", 'sync': 'incremental'"));
+    r.until("BLOCK_JOB_COMPLETED");
+    r.until("null");
+    let now = told(&mut r);
+    assert!(!now.contains("65536, \"count\": 65536") && !now.contains("\"busy\": true"), "{now}");
+    r.quits();
+    let mut wanted = vec![0; 1 << 20];
+    wanted[300 << 10..(300 << 10) + 512].fill(9);
+    assert!(read(&at.path().join("c")) == wanted);
+}
