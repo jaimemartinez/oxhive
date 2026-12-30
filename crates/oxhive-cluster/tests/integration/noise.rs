@@ -46,7 +46,7 @@ async fn only_members_with_the_right_keys_get_in() {
 
     // Legitimate member; several requests over the same channel.
     let inv = n.create_invite(Duration::from_secs(60)).unwrap();
-    let two = join_cluster(&inv, data("two", "127.0.0.1:9".into())).await.unwrap();
+    let two = join_cluster(&inv, data("two", "127.0.0.1:9".into()), 0).await.unwrap();
     assert_eq!((two.psk.clone(), two.seeds[&1].clone()), (one.psk.clone(), one.peer()));
     let mut c = NoiseTransport(Arc::new(two.clone())).channel(1, &one.peer());
     for _ in 0..3 {
@@ -66,6 +66,45 @@ async fn only_members_with_the_right_keys_get_in() {
     assert!(matches!(probe(two, &n).await, Ok(Response::Probe(_))));
 }
 
+/// The address of something that leads there, and takes that long to let each thing through, in both directions.
+async fn far(to: String, delay: Duration) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = l.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        while let Ok((near, _)) = l.accept().await {
+            let ((a, b), (c, d)) = (near.into_split(), TcpStream::connect(&to).await.unwrap().into_split());
+            for (mut from, mut into) in [(a, d), (c, b)] {
+                tokio::spawn(async move {
+                    let mut buffer = vec![0; 65536];
+                    while let Ok(n @ 1..) = from.read(&mut buffer).await {
+                        tokio::time::sleep(delay).await;
+                        if into.write_all(&buffer[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    address
+}
+
+/// Of the 0.25 s between two messages of the leader, openraft leaves three quarters for each. Connecting and asking take 0.24 s here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_is_reached_although_connecting_takes_longer_than_a_request_can_wait() {
+    let (_d, n) = founder().await;
+    let inv = n.create_invite(Duration::from_secs(60)).unwrap();
+    let two = join_cluster(&inv, data("two", "127.0.0.1:9".into()), 0).await.unwrap();
+    let mut peer = n.identity().peer();
+    peer.address = far(peer.address.clone(), Duration::from_millis(60)).await;
+    let mut c = NoiseTransport(Arc::new(two)).channel(1, &peer);
+    let mut answers = 0;
+    for _ in 0..40 {
+        answers += usize::from(c.call(&Request::Probe, Duration::from_millis(187)).await.is_ok());
+    }
+    assert!(answers > 0, "it never answered");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn invites_are_single_use_and_expire() {
     let (_d, n) = founder().await;
@@ -74,15 +113,15 @@ async fn invites_are_single_use_and_expire() {
     let inv = n.create_invite(Duration::from_secs(60)).unwrap();
     // With another secret there is no entry, and the attempt does not spend the good one.
     let forged = Invite { secret: Secret(random_bytes()), ..inv.clone() };
-    assert!(join_cluster(&forged, new_node("bad")).await.is_err());
+    assert!(join_cluster(&forged, new_node("bad"), 0).await.is_err());
     // Two at once with the same invite: only one gets in.
-    let (a, b) = tokio::join!(join_cluster(&inv, new_node("a")), join_cluster(&inv, new_node("b")));
+    let (a, b) = tokio::join!(join_cluster(&inv, new_node("a"), 0), join_cluster(&inv, new_node("b"), 0));
     assert!(a.is_ok() != b.is_ok());
-    assert!(join_cluster(&inv, new_node("c")).await.is_err());
+    assert!(join_cluster(&inv, new_node("c"), 0).await.is_err());
 
     let short = n.create_invite(Duration::from_millis(100)).unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(join_cluster(&short, new_node("d")).await.is_err());
+    assert!(join_cluster(&short, new_node("d"), 0).await.is_err());
     assert_eq!(n.status().nodes.len(), 2);
 }
 
@@ -106,6 +145,6 @@ async fn garbage_does_not_bring_the_node_down() {
     }
     tokio::time::sleep(Duration::from_millis(5500)).await;
     let inv = n.create_invite(Duration::from_secs(60)).unwrap();
-    join_cluster(&inv, data("b", "b:1".into())).await.unwrap();
+    join_cluster(&inv, data("b", "b:1".into()), 0).await.unwrap();
     assert!(n.has_quorum());
 }
