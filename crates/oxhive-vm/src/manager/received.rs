@@ -22,6 +22,13 @@ pub struct Sender {
     address: Option<String>,
     #[serde(default)]
     port: Option<u16>,
+    /// For how many days nobody can delete what arrives, with any key nor from the page of this node.
+    #[serde(default)]
+    lock_days: Option<u32>,
+    /// It sends its backups here already, and only those days change. More of them count for what is here too, and fewer only for
+    /// what arrives later.
+    #[serde(default)]
+    change: bool,
 }
 
 impl Manager {
@@ -36,7 +43,10 @@ impl Manager {
                 // One repository inside each folder, which is what `code` says.
                 let records = std::fs::read_dir(keys.folder(&k.bucket).join("node/backups")).into_iter().flatten().flatten();
                 let times: Vec<u64> = records.filter_map(|f| Some(f.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs())).collect();
-                json!({ "name": k.bucket, "key": k.key, "deletes": k.may == May::All, "most_gib": k.most_gib, "backups": times.len(), "last": times.iter().max() })
+                let promise = keys.promise(&k.bucket).ok().flatten();
+                // Until when the last one is locked, in the time of this system: the clock of what is locked may be behind.
+                let ends = promise.as_ref().and_then(|p| Some(p.until(*times.iter().max()?, false))).filter(|t| *t > 0).map(|t| t.saturating_add_signed(crate::tasks::now() as i64 - keys.now().unwrap_or_else(crate::tasks::now) as i64));
+                json!({ "lock_days": promise.map_or(0, |p| p.days()), "locked_until": ends.filter(|t| *t > crate::tasks::now()), "name": k.bucket, "key": k.key, "deletes": k.may == May::All, "most_gib": k.most_gib, "backups": times.len(), "last": times.iter().max() })
             });
             let items: Vec<Value> = items.collect();
             Ok(json!({ "items": items, "address": keys.address() }))
@@ -57,7 +67,13 @@ impl Manager {
     pub fn add_sender(&self, s: Sender) -> Result<Value> {
         let keys = self.received()?;
         let bad = |e: anyhow::Error| Error::bad(format!("{e:#}"));
-        if keys.list()?.iter().any(|k| k.bucket == s.name) {
+        let there = keys.list()?.iter().any(|k| k.bucket == s.name);
+        if s.change {
+            let days = s.lock_days.ok_or_else(|| Error::bad("Say for how many days nobody can delete what arrives"))?;
+            keys.lock(&s.name, days).map_err(bad)?;
+            return Ok(json!({ "code": null }));
+        }
+        if there {
             return Err(Error::conflict(format!("There is already a server called {}: take its key away first if you want to give it another", s.name)));
         }
         let before = keys.address();
@@ -67,6 +83,12 @@ impl Manager {
         };
         let certificate = keys.set_address(&at).map_err(bad)?;
         let k = keys.add(&s.name, if s.deletes { May::All } else { May::Add }, s.most_gib).map_err(bad)?;
+        if let Some(days) = s.lock_days.filter(|d| *d > 0)
+            && let Err(e) = keys.lock(&s.name, days)
+        {
+            keys.remove(&k.key).map_err(bad)?;
+            return Err(bad(e));
+        }
         Ok(json!({ "code": code(&k, &at, &certificate) }))
     }
 

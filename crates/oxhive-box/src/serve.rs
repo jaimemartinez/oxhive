@@ -35,6 +35,7 @@ fn told(ask: &Ask) -> Option<String> {
         Ask::Pull { .. } => "download an image".into(),
         Ask::ImageDelete { .. } => "delete an image".into(),
         Ask::VolumeCreate { .. } => "create a volume".into(),
+        Ask::VolumeGrow { .. } => "grow a volume".into(),
         Ask::VolumeDelete { .. } => "delete a volume".into(),
         Ask::Snapshot { id, .. } => format!("take a snapshot of container {id}"),
         Ask::SnapshotDelete { id, .. } => format!("delete a snapshot of container {id}"),
@@ -55,7 +56,7 @@ fn answer(b: &Boxes, ask: Ask) -> Result<(serde_json::Value, Option<File>)> {
         Ask::Create { settings, image } => value(b.create(settings, &image)?),
         Ask::Update { id, settings } => value(b.update(id, settings)?),
         Ask::Delete { id } => value(b.delete(id)?),
-        Ask::Start { id, wires } => value(b.start(id, &wires)?),
+        Ask::Start { id, wires, apart } => value(b.start(id, (!apart).then_some(&wires[..]))?),
         Ask::Stop { id, seconds } => value(b.stop(id, seconds)?),
         Ask::Logs { id, after } => value(b.logs(id, after)?),
         Ask::Use {} => value(b.usage()),
@@ -66,11 +67,12 @@ fn answer(b: &Boxes, ask: Ask) -> Result<(serde_json::Value, Option<File>)> {
         Ask::TermClose { id, term } => value(b.terms.close(id, &term)?),
         Ask::Images {} => value(b.images()),
         Ask::Systems {} => value(b.images.systems()?),
-        Ask::Pull { reference, user, password } => value(b.images.pull(&reference, user, password)?),
+        Ask::Pull { reference, user, password, platform } => value(b.images.pull(&reference, platform.as_deref(), user, password)?),
         Ask::PullCancel {} => value(b.images.cancel()?),
         Ask::ImageDelete { image } => value(b.images.delete(&image)?),
         Ask::Volumes {} => value(b.volumes()?),
         Ask::VolumeCreate { name, size_gib } => value(b.volume_create(&name, size_gib)?),
+        Ask::VolumeGrow { name, size_gib } => value(b.volume_grow(&name, size_gib)?),
         Ask::VolumeDelete { name } => value(b.volume_delete(&name)?),
         Ask::Snapshot { id, name } => value(b.snapshot(id, &name)?),
         Ask::SnapshotDelete { id, name } => value(b.snapshot_delete(id, &name)?),
@@ -139,6 +141,8 @@ pub fn serve(b: Arc<Boxes>) -> anyhow::Result<()> {
     println!("Serving containers at {}", path.display());
     let watcher = b.clone();
     std::thread::spawn(move || watcher.watch());
+    let guard = b.clone();
+    std::thread::spawn(move || guard.guard_filter());
     let talks = Arc::new(AtomicUsize::new(0));
     for s in listener.incoming() {
         let Ok(s) = s else {
