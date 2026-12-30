@@ -1,0 +1,13 @@
+[package]
+name = "oxhive-engine-share"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A folder of the host inside a guest, with the 9P protocol: who reads the messages, and what is behind them"
+publish.workspace = true
+
+[dependencies]
+oxhive-engine-base = { path = "../oxhive-engine-base" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
