@@ -15,6 +15,8 @@ pub trait Host {
     fn now(&self) -> u64;
     /// Puts the files of a version, whatever there is now, also if it is halfway.
     fn install(&mut self, release: &Release) -> Done;
+    /// Whether what was left halfway can be finished now. After a cut the volume of the data may come later than this.
+    fn ready(&mut self) -> Done;
     /// Whether that version reads what this node has now, besides the format of the data.
     fn fits(&mut self, release: &Release) -> Done;
     /// What has to change to the installed version, in order.
@@ -137,6 +139,8 @@ pub fn recover(h: &mut impl Host, mut job: Job) -> Result<Job, String> {
     if !job.phase.under_way() {
         return Ok(job);
     }
+    // It stays as it was, to be tried again: for this nobody has to be called.
+    h.ready()?;
     // One that cannot go back only has the way forward.
     let returns = job.can_return() && job.from.as_ref().is_some_and(|r| h.fits(r).is_ok());
     let (during, release, then) = if returns { (Phase::Undoing, job.from.clone(), Phase::Returning) } else { (Phase::Installing, job.to.clone(), Phase::Restarting) };
@@ -154,6 +158,9 @@ pub fn recover(h: &mut impl Host, mut job: Job) -> Result<Job, String> {
 
 /// With the services running, what `recover` left.
 pub fn resume(h: &mut impl Host, job: Job) -> Result<Job, String> {
+    if job.phase.under_way() {
+        h.ready()?;
+    }
     match job.phase {
         Phase::Restarting => forward(h, job),
         Phase::Returning => back(h, job),
@@ -184,6 +191,8 @@ mod tests {
         log: Vec<String>,
         /// The replicated disks are in the format of the second version as soon as it runs.
         converts: bool,
+        /// The volume of the data is not mounted.
+        away: bool,
         /// The versions that wrote data.
         wrote: BTreeSet<String>,
     }
@@ -233,7 +242,11 @@ mod tests {
             (self.files, self.half) = (r.version.clone(), false);
             Ok(())
         }
+        fn ready(&mut self) -> Done {
+            if self.away { Err("not mounted".into()) } else { Ok(()) }
+        }
         fn fits(&mut self, r: &Release) -> Done {
+            assert!(!self.away, "asked of data that are not there");
             if self.converts && self.wrote.contains("2") && r.store < 2 { Err("format 2".into()) } else { Ok(()) }
         }
         fn services(&mut self) -> Result<Vec<String>, String> {
@@ -350,6 +363,32 @@ mod tests {
         let mut job = Job { machines: vec![Machine { pid: 7, since: 9, name: "db".into() }], ..Job::default() };
         phase(&mut h, &mut job, Phase::Done).unwrap();
         assert!(job.notes[0].ends_with(": db"), "one with its number is not it");
+    }
+
+    /// After a cut the volume of the data can take longer to be mounted than this to begin.
+    #[test]
+    fn what_was_left_halfway_waits_for_the_volume_of_the_data() {
+        for data in [1, 2] {
+            let mut whole = Fake::new();
+            run(&mut whole, release("1", 1), release("2", data)).unwrap();
+            for cut in 0..whole.actions {
+                let mut h = Fake::new();
+                h.cut = Some(cut);
+                let _ = run(&mut h, release("1", 1), release("2", data));
+                (h.cut, h.away) = (None, true);
+                let left = h.disk.clone();
+                if left.phase.under_way() {
+                    let before = (h.actions, h.files.clone(), h.half);
+                    assert!(recover(&mut h, left.clone()).is_err() && resume(&mut h, left.clone()).is_err(), "cut at {cut}");
+                    assert!(h.disk == left && before == (h.actions, h.files.clone(), h.half), "cut at {cut}: it was touched: {:?}", h.disk);
+                }
+                h.away = false;
+                let job = recover(&mut h, left).unwrap();
+                h.boot();
+                let job = resume(&mut h, job).unwrap();
+                assert!(!job.phase.under_way() && job.phase != Phase::Stuck && !h.half, "cut at {cut}: {job:?}");
+            }
+        }
     }
 
     /// The power goes at each action, and again at each action of what follows.
