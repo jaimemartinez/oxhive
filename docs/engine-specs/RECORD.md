@@ -1,0 +1,49 @@
+# Who read what
+
+The engine of the machines (`crates/oxhive-engine`, see [ENGINE.md](../ENGINE.md)) is Apache-2.0 and is made without the parts of QEMU that are
+GPL or LGPL. This page says how that is kept, and who opened which files. It is written as the work goes, not afterwards.
+
+## The rules
+
+- [TAKE.tsv](TAKE.tsv) has the files of QEMU 10.0.16 that are free by their own header (MIT, BSD, ISC, CC0). They may be taken over to Rust with
+  their notices. [ASK.tsv](ASK.tsv) has those in doubt, which count as GPL until their header is looked at, and [REST.txt](REST.txt) everything
+  else, which is GPL, LGPL, or says nothing, and then it is GPL-2.0-or-later as the LICENSE of QEMU says. `packaging/engine/licences.py` writes the three.
+- What is in the last two is written with two hands. **One describes**: it may open them, and writes a page here, in [this form](README.md), with what they do seen from
+  outside: registers, states, orders, answers, limits. No code, no names of its inside, nor how it is divided. **The other writes** the Rust from that page, the
+  public documents of the hardware and what the tests answer, and does not open them.
+- Who describes writes no Rust of the engine, not even for a part that it did not describe.
+- Who writes gets a folder with only the files of TAKE.tsv (`licences.py clean`), the descriptions, the public documents and the answers of the tests. No other
+  source of QEMU, and no network.
+- Each module says at its beginning where it comes from. `licences.py check` refuses one that does not, or that names a file that is not in TAKE.tsv.
+- The tests of QEMU are GPL. They stay outside this repository and are run as they are.
+
+## What this does not assure
+
+Both hands are language models. QEMU is public, and its source was probably in what they were trained on. "Has never opened those files" can be made
+true of a session and of what it was given; it cannot be made true of the training. So:
+
+- Each module is compared by machine with the source of QEMU, by `packaging/engine/alike.py`: words, strange numbers, and the shape of the functions. What it
+  finds is looked at by who described that part, not by who wrote it.
+- Whether this is enough is a question for a lawyer. Nobody has answered it yet, and nothing here says that somebody has.
+
+## Who opened what
+
+Everything of release 10.0.16 unless it says another thing.
+
+### The describer and designer
+
+It has written no Rust of the engine.
+
+| When | Files | What for |
+|---|---|---|
+| 2026-12-29 | `LICENSE` (its first 40 lines), `VERSION`, `rust/Cargo.toml`, `rust/hw/char/pl011/Cargo.toml` | Licences, and how far the Rust of QEMU goes. Before the rule of the two hands |
+| 2026-12-29 | The headers of `hw/i386/pc_q35.c`, `hw/isa/lpc_ich9.c`, `hw/pci-host/q35.c`, `hw/ide/core.c`, `system/vl.c`, `tcg/tcg.c`, all MIT, with the few lines that follow them | To decide what was in doubt |
+| 2026-12-29 | `tests/meson.build`, `tests/Makefile.include`, `tests/tcg/Makefile.target`, `tests/qemu-iotests/meson.build`, parts of `tests/qtest/meson.build`, `tests/functional/meson.build` and `tests/unit/meson.build`, some lines of `configure` | How the tests are registered, for the inventory |
+
+| 2026-12-29 | `system/qtest.c`, parts of `tests/qtest/libqtest.c` | [qtest.md](qtest.md) |
+
+Programs of ours have gone through every file to sort them by their header and to count lines. That shows nobody their contents.
+
+### Who writes
+
+Nobody has begun.
