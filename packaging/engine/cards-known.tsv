@@ -1,0 +1,256 @@
+Cards	What was asked	Where	Theirs	Ours	Why ours stays
+e1000,e1000-82544gc,e1000-82545em	after a reset, register 0	4	0	140240	CTRL is also at 4, as the manual says
+e1000,e1000-82544gc,e1000-82545em	after a reset, register 0	8	80080783	80080083	the reset has ended, and the memory has been read
+e1000,e1000-82544gc,e1000-82545em	after a reset, register 0	10	188	180	the memory has been read
+e1000,e1000-82544gc,e1000-82545em	EEPROM	4	(65535, True)	(0, True)	CTRL is also at 4, as the manual says
+e1000,e1000-82544gc,e1000-82545em	EEPROM	8	(12288, True)	(0, True)	the reset has ended, and the memory has been read
+e1000,e1000-82544gc,e1000-82545em	EEPROM	10	(8, True)	(0, True)	the memory has been read
+e1000,e1000-82544gc,e1000-82545em,e1000e,igb	PHY	1	1821794d	1821796d	a link that is there has been agreed; in theirs it is only so after the driver asks again
+e1000,e1000-82544gc,e1000-82545em	PHY	12	58320000	18320000	the PHY of the manual has it
+e1000,e1000-82544gc,e1000-82545em	PHY	13	58330000	18330000	the PHY of the manual has it
+e1000,e1000-82544gc,e1000-82545em,e1000e,igb	another PHY	0	583f0000	58420000	an error says for which PHY and which register
+e1000,e1000-82544gc,e1000-82545em	after ones, register 0	4	0	140240	CTRL is also at 4, as the manual says
+e1000,e1000-82544gc,e1000-82545em	after ones, register 0	8	80080783	80080081	the link goes down when the driver resets the PHY
+e1000,e1000-82544gc,e1000-82545em	after ones, register 0	10	1ff	1f7	bits without a use, and places where theirs answers with a register that does nothing
+e1000,e1000-82544gc,e1000-82545em	after ones, register 0	14	fffffffe	ff10	bits without a use, and places where theirs answers with a register that does nothing
+e1000,e1000-82544gc,e1000-82545em	after ones, register 0	18 28-30 170 410 2160 2168 2828 3830 5000	0	ffffffff	bits without a use, and places where theirs answers with a register that does nothing
+e1000,e1000-82544gc,e1000-82545em,e1000e,igb	after ones, register 0	20	50000000	ffffffff	bits without a use, and places where theirs answers with a register that does nothing
+e1000,e1000-82544gc,e1000-82545em,e1000e	after ones, register 0	178	0	ffffffff	bits without a use, and places where theirs answers with a register that does nothing
+e1000,e1000-82544gc,e1000-82545em,e1000e	after ones, register 0	2414 241c 2424 242c 3414 341c 3424 342c	0	1fff	bits without a use, and places where theirs answers with a register that does nothing
+e1000,e1000-82544gc,e1000-82545em	after ones, register 0	3410 3418	7ff	1fff	bits without a use, and places where theirs answers with a register that does nothing
+e1000,e1000-82544gc,e1000-82545em,e1000e	after ones, register 0	3820	0	ffff	bits without a use, and places where theirs answers with a register that does nothing
+e1000,e1000-82544gc,e1000-82545em,e1000e,igb	after ones, register 0	4058	ffffffff	0	bits without a use, and places where theirs answers with a register that does nothing
+e1000,e1000-82544gc,e1000-82545em	after ones, register 0	5820	222300	ffffffff	bits without a use, and places where theirs answers with a register that does nothing
+e1000,e1000-82544gc,e1000-82545em,e1000e,igb	after ones, register 0	585c 5900 93fc 9bfc	0	ffffffff	bits without a use, and places where theirs answers with a register that does nothing
+e1000,e1000-82544gc,e1000-82545em	after ones, register 0	5b50	ffffffff	0	bits without a use, and places where theirs answers with a register that does nothing
+e1000,e1000-82544gc,e1000-82545em,e1000e	after ones, register 0	5f00-5f18	7ff	ffffffff	bits without a use, and places where theirs answers with a register that does nothing
+e1000,e1000-82544gc,e1000-82545em,e1000e,igb	after ones, register 0	9000-93f8	f	ffffffff	bits without a use, and places where theirs answers with a register that does nothing
+e1000,e1000-82544gc,e1000-82545em	after its own reset, register 0	4	0	140240	CTRL is also at 4, as the manual says
+e1000,e1000-82544gc,e1000-82545em	after its own reset, register 0	8	80080783	80080081	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000,e1000-82544gc,e1000-82545em	after its own reset, register 0	10	1ff	180	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000,e1000-82544gc,e1000-82545em	after its own reset, register 0	14	fffffffe	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000,e1000-82544gc,e1000-82545em	after its own reset, register 0	20	50000000	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000,e1000-82544gc,e1000-82545em	after its own reset, register 0	38	ffffffff	8100	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000,e1000-82544gc,e1000-82545em	after its own reset, register 0	c0 100 400 2800-2804 3800-3804 3828 4058 5200-53fc 5408-547c 5600-5800 5808 5810 5838 5840-5858 5880-588c 5a00-5a7c 5b50 9800-9bf8 10000-1fffc	ffffffff	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000,e1000-82544gc,e1000-82545em,e1000e	after its own reset, register 0	c4	ffff	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000,e1000-82544gc,e1000-82545em	after its own reset, register 0	458 2810 2818 2820 282c 3810 3818 382c	ffff	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000,e1000-82544gc,e1000-82545em	after its own reset, register 0	e00	ffffffff	602	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000,e1000-82544gc,e1000-82545em	after its own reset, register 0	1000	ffffffff	100030	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000,e1000-82544gc,e1000-82545em	after its own reset, register 0	2410 2418 2420 2428 2430 3420 3428 3430	1fff	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000,e1000-82544gc,e1000-82545em	after its own reset, register 0	2808 3808	fff80	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000,e1000-82544gc,e1000-82545em	after its own reset, register 0	3410 3418 5f00-5f18	7ff	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000,e1000-82544gc,e1000-82545em	after its own reset, register 0	5400	ffffffff	12005452	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000,e1000-82544gc,e1000-82545em	after its own reset, register 0	5404	ffffffff	80005634	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000,e1000-82544gc,e1000-82545em	after its own reset, register 0	5820	222300	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000,e1000-82544gc,e1000-82545em	after its own reset, register 0	9000-93f8	f	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000e	configuration	c8	22d001	3d001	the version of the capability of power
+e1000e,igb	after a reset, register 0	4	0	100241	CTRL is also at 4, as the manual says
+e1000e	after a reset, register 0	8	80283	80683	the reset has ended, and the memory has been read
+e1000e,igb	after a reset, register 0	1010	80000000	40000	the firmware has ended, which a driver waits for
+e1000e	PHY page 0,	1	1821794d	1821796d	a link that is there has been agreed; in theirs it is only so after the driver asks again
+e1000e	PHY page 2,	1	1821794d	1821796d	a link that is there has been agreed; in theirs it is only so after the driver asks again
+e1000e	PHY page 3,	1	1821794d	1821796d	a link that is there has been agreed; in theirs it is only so after the driver asks again
+e1000e	PHY page 5,	1	1821794d	1821796d	a link that is there has been agreed; in theirs it is only so after the driver asks again
+e1000e	PHY page 6,	1	1821794d	1821796d	a link that is there has been agreed; in theirs it is only so after the driver asks again
+e1000e	PHY page 193,	1	1821794d	1821796d	a link that is there has been agreed; in theirs it is only so after the driver asks again
+e1000e	PHY page 769,	1	1821794d	1821796d	a link that is there has been agreed; in theirs it is only so after the driver asks again
+e1000e	PHY page 776,	1	1821794d	1821796d	a link that is there has been agreed; in theirs it is only so after the driver asks again
+e1000e	PHY page 778,	1	1821794d	1821796d	a link that is there has been agreed; in theirs it is only so after the driver asks again
+e1000e,igb	after ones, register 0	4	0	100241	CTRL is also at 4, as the manual says
+e1000e	after ones, register 0	8	80683	80681	the link goes down when the driver resets the PHY
+e1000e	after ones, register 0	10	ffff87ff	30fbcf	bits without a use, and places where theirs answers with a register that does nothing
+e1000e	after ones, register 0	14	fffc	fffffffe	bits without a use, and places where theirs answers with a register that does nothing
+e1000e,igb	after ones, register 0	18	ffffcfff	ffffffff	bits without a use, and places where theirs answers with a register that does nothing
+e1000e,igb	after ones, register 0	2c-30 170	ffff	ffffffff	bits without a use, and places where theirs answers with a register that does nothing
+e1000e	after ones, register 0	38 1028 5f40	ffff	ffffffff	bits without a use, and places where theirs answers with a register that does nothing
+e1000e	after ones, register 0	c8	ffffffff	7fffffff	bits without a use, and places where theirs answers with a register that does nothing
+e1000e	after ones, register 0	d0	1f782d7	7fffffff	bits without a use, and places where theirs answers with a register that does nothing
+e1000e	after ones, register 0	dc	ffffffff	1f00000	bits without a use, and places where theirs answers with a register that does nothing
+e1000e	after ones, register 0	110 420 2800 2900 3800 3900	fffffff0	ffffffff	bits without a use, and places where theirs answers with a register that does nothing
+e1000e	after ones, register 0	160	fff8	ffffffff	bits without a use, and places where theirs answers with a register that does nothing
+e1000e	after ones, register 0	168	8000fff8	ffffffff	bits without a use, and places where theirs answers with a register that does nothing
+e1000e,igb	after ones, register 0	200-3fc b600	0	ffffffff	bits without a use, and places where theirs answers with a register that does nothing
+e1000e	after ones, register 0	404 1024 2c10 3004 5864-5868 5b04 5b0c 5b54-5b60 1a000-1fffc	0	ffffffff	bits without a use, and places where theirs answers with a register that does nothing
+e1000e	after ones, register 0	440	0	ffff	bits without a use, and places where theirs answers with a register that does nothing
+e1000e	after ones, register 0	f10 1050 5830 5ca8-5cfc	ffffffff	0	bits without a use, and places where theirs answers with a register that does nothing
+e1000e	after ones, register 0	1008	3f	ffffffff	bits without a use, and places where theirs answers with a register that does nothing
+e1000e,igb	after ones, register 0	1010	ffffffff	40000	bits without a use, and places where theirs answers with a register that does nothing
+e1000e	after ones, register 0	102c	2	fffffffe	bits without a use, and places where theirs answers with a register that does nothing
+e1000e,igb	after ones, register 0	2160	8000fff8	ffffffff	bits without a use, and places where theirs answers with a register that does nothing
+e1000e,igb	after ones, register 0	2168	fff8	ffffffff	bits without a use, and places where theirs answers with a register that does nothing
+e1000e	after ones, register 0	2170	ffffffff	3f3f3f7f	bits without a use, and places where theirs answers with a register that does nothing
+e1000e	after ones, register 0	3840 3940	780007ff	ffffffff	bits without a use, and places where theirs answers with a register that does nothing
+e1000e,igb	after ones, register 0	4100	1	0	bits without a use, and places where theirs answers with a register that does nothing
+e1000e,igb	after ones, register 0	5010-501c 5b30 9400-97f8 b610 b618-b61c b624-b630	ffffffff	0	bits without a use, and places where theirs answers with a register that does nothing
+e1000e,igb	after ones, register 0	5b50	ffffffff	f	bits without a use, and places where theirs answers with a register that does nothing
+e1000e,igb	after ones, register 0	5b68	1f	0	bits without a use, and places where theirs answers with a register that does nothing
+e1000e	after ones, register 0	5f1c-5f28	7ff	0	bits without a use, and places where theirs answers with a register that does nothing
+e1000e	after its own reset, register 0	0	140241	100241	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000e,igb	after its own reset, register 0	4	0	100241	CTRL is also at 4, as the manual says
+e1000e	after its own reset, register 0	8	80283	80681	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000e	after its own reset, register 0	14 1028-102c	2	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000e	after its own reset, register 0	38	0	8100	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000e	after its own reset, register 0	e8-f8	ffff	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000e	after its own reset, register 0	410	602008	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000e	after its own reset, register 0	e00	68302	602	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000e	after its own reset, register 0	f00	8	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000e	after its own reset, register 0	f10	30d	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000e	after its own reset, register 0	1008	3f	ffffffff	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000e,igb	after its own reset, register 0	1010	80000000	40000	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000e	after its own reset, register 0	1030	c0000000	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000e	after its own reset, register 0	1050	1	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000e	after its own reset, register 0	2828	10000	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000e,igb	after its own reset, register 0	2928	10000	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000e	after its own reset, register 0	3410 3418 3420 3428 8010 8018	600	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000e	after its own reset, register 0	5820	10000000	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000e	after its own reset, register 0	5b00	6800200	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000e	after its own reset, register 0	5b30	20000004	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+e1000e,igb	after its own reset, register 0	b600-b604	ffffffff	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+igb	configuration	40	225001	35001	the version of the capability of power
+igb	after a reset, register 0	8	80080481	280683	the reset has ended, and the memory has been read
+igb	after a reset, register 0	10	1110	300	the memory has been read
+igb	after a reset, register 0	c4c	40	0	256 bytes of headers, as the manual says
+igb	after a reset, register 0	c8c	ff	0	256 bytes of headers, as the manual says
+igb	after a reset, register 0	280c 290c 2a0c 2b0c c00c c04c c08c c0cc c10c c14c c18c c1cc c20c c24c c28c c2cc c30c c34c c38c c3cc	0	400	256 bytes of headers, as the manual says
+igb	EEPROM	8	(4160, True)	(65535, True)	the reset has ended, and the memory has been read
+igb	EEPROM	10	(4, True)	(65535, True)	the memory has been read
+igb	PHY	5	182507e0	182505e0	the PHY of the manual has it
+igb	PHY	9	18290f00	18290e00	the PHY of the manual has it
+igb	PHY	b	582b0000	182b0000	the PHY of the manual has it
+igb	PHY	c	582c0000	182c0000	the PHY of the manual has it
+igb	PHY	d	582d0000	182d0000	the PHY of the manual has it
+igb	PHY	e	582e0000	182e0000	the PHY of the manual has it
+igb	PHY	10	18300120	18300000	the PHY of the manual has it
+igb	PHY	11	1831c000	1831ac04	the PHY of the manual has it
+igb	PHY	14	58340000	18340000	the PHY of the manual has it
+igb	PHY	15	58350000	18350000	the PHY of the manual has it
+igb	PHY	16	58360000	18360000	the PHY of the manual has it
+igb	PHY	17	58370000	18370000	the PHY of the manual has it
+igb	PHY	18	58380000	18380000	the PHY of the manual has it
+igb	PHY	19	1839008d	18390000	the PHY of the manual has it
+igb	PHY	1a	583a0000	183a0000	the PHY of the manual has it
+igb	PHY	1b	583b0000	183b0000	the PHY of the manual has it
+igb	PHY	1c	583c0000	183c0000	the PHY of the manual has it
+igb	PHY	1d	583d0000	183d0000	the PHY of the manual has it
+igb	PHY	1e	583e0000	183e0000	the PHY of the manual has it
+igb	PHY	1f	583f0000	183f0000	the PHY of the manual has it
+igb	after ones, register 0	8	80080481	280681	the link goes down when the driver resets the PHY
+igb	after ones, register 0	10	ffff95ff	30fbcf	bits without a use, and places where theirs answers with a register that does nothing
+igb	after ones, register 0	14	fffc	fffe	bits without a use, and places where theirs answers with a register that does nothing
+igb	after ones, register 0	1c 103c 5520-555c 5824 5860 5b00 5b08 5b10-5b2c 10024 1002c-10030 10080 10124 1012c-10130 10180 10224 1022c-10230 10280 10324 1032c-10330 10380 10424 1042c-10430 10480 10524 1052c-10530 10580 10624 1062c-10630 10680 10724 1072c-10730 10780 11700-1173c	ffffffff	0	bits without a use, and places where theirs answers with a register that does nothing
+igb	after ones, register 0	34 e14 104c 1510 2170 2814 2914 2a14 2b14 5480-54dc 55fc 59e0-59fc 5a80-5aa0 5f00-5f38 9800-9bf8 a000-a1fc c014 c054 c094 c0d4 c114 c154 c194 c1d4 c214 c254 c294 c2d4 c314 c354 c394 c3d4	0	ffffffff	bits without a use, and places where theirs answers with a register that does nothing
+igb	after ones, register 0	c8 1504-1508	0	7fffffff	bits without a use, and places where theirs answers with a register that does nothing
+igb	after ones, register 0	d0	77d4fbfd	7fffffff	bits without a use, and places where theirs answers with a register that does nothing
+igb	after ones, register 0	168	8000fff8	0	bits without a use, and places where theirs answers with a register that does nothing
+igb	after ones, register 0	1524 152c	1ffffff	ffffffff	bits without a use, and places where theirs answers with a register that does nothing
+igb	after ones, register 0	1530	fe000000	ffffffff	bits without a use, and places where theirs answers with a register that does nothing
+igb	after ones, register 0	1580	40000000	0	bits without a use, and places where theirs answers with a register that does nothing
+igb	after ones, register 0	1680-16e0	7fffffff	7fff	bits without a use, and places where theirs answers with a register that does nothing
+igb	after ones, register 0	2404 3404	ffffffff	7f	bits without a use, and places where theirs answers with a register that does nothing
+igb	after ones, register 0	2408	ffffffff	ffff	bits without a use, and places where theirs answers with a register that does nothing
+igb	after ones, register 0	2410 2418 2420 2428 2430 3410 3418 3420 3428 3430 8000 8008 8010 8018	1fff	0	bits without a use, and places where theirs answers with a register that does nothing
+igb	after ones, register 0	2460	ffff	0	bits without a use, and places where theirs answers with a register that does nothing
+igb	after ones, register 0	2800 2900 2a00 2b00 3800 3900 3a00 3b00 c000 c040 c080 c0c0 c100 c140 c180 c1c0 c200 c240 c280 c2c0 c300 c340 c380 c3c0 e000 e040 e080 e0c0 e100 e140 e180 e1c0 e200 e240 e280 e2c0 e300 e340 e380 e3c0	ffffffe0	ffffff80	bits without a use, and places where theirs answers with a register that does nothing
+igb	after ones, register 0	2808 2908 2a08 2b08 3808 3908 3a08 3b08 c008 c048 c088 c0c8 c108 c148 c188 c1c8 c208 c248 c288 c2c8 c308 c348 c388 c3c8 e008 e048 e088 e0c8 e108 e148 e188 e1c8 e208 e248 e288 e2c8 e308 e348 e388 e3c8	ffff0	fff80	bits without a use, and places where theirs answers with a register that does nothing
+igb	after ones, register 0	2830 c030	ffffffff	fff	bits without a use, and places where theirs answers with a register that does nothing
+igb	after ones, register 0	2930 2a30 2b30 c070 c0b0 c0f0 c130 c170 c1b0 c1f0 c230 c270 c2b0 c2f0 c330 c370 c3b0 c3f0	0	fff	bits without a use, and places where theirs answers with a register that does nothing
+igb	after ones, register 0	b614 b620	ffffffff	fffffffe	bits without a use, and places where theirs answers with a register that does nothing
+igb	after ones, register 3	2000	3ff	0	bits without a use, and places where theirs answers with a register that does nothing
+igb	after its own reset, register 0	0	100209	100241	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+igb	after its own reset, register 0	8	80080481	280681	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+igb	after its own reset, register 0	10	1110	300	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+igb	after its own reset, register 0	34	0	ffffffff	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+igb	after its own reset, register 0	400	a40400f8	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+igb	after its own reset, register 0	404	10840	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+igb	after its own reset, register 0	410	601008	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+igb	after its own reset, register 0	c84 c8c-c90	ff	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+igb	after its own reset, register 0	e00	7068302	602	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+igb	after its own reset, register 0	1680-16e0	7fffffff	7fff	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+igb	after its own reset, register 0	2404 3404	ffffffff	7f	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+igb	after its own reset, register 0	280c 290c 2a0c 2b0c c00c c04c c08c c0cc c10c c14c c18c c1cc c20c c24c c28c c2cc c30c c34c c38c c3cc	0	400	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+igb	after its own reset, register 0	2828 c028	2010000	2000000	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+igb	after its own reset, register 0	2a28 2b28 c068 c0a8 c0e8 c128 c168 c1a8 c1e8 c228 c268 c2a8 c2e8 c328 c368 c3a8 c3e8	10000	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+igb	after its own reset, register 0	3590	44	4	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+igb	after its own reset, register 0	3814 3914 3a14 3b14 e014 e054 e094 e0d4 e114 e154 e194 e1d4 e214 e254 e294 e2d4 e314 e354 e394 e3d4	2a00	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+igb	after its own reset, register 0	5b00	6850200	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+igb	after its own reset, register 3	2000	3ff	0	a reset by CTRL puts the registers as at the beginning, as the manual says; theirs keeps them
+rtl8139	after a reset, register 1	37	11	1	a reset that has ended says so
+rtl8139	after a reset, register 1	38	0	f0	each byte of a register can be read
+rtl8139	after a reset, register 1	39	0	ff	each byte of a register can be read
+rtl8139	after a reset, register 1	42	0	80	each byte of a register can be read
+rtl8139	after a reset, register 1	60	0	f	each byte of a register can be read
+rtl8139	after a reset, register 1	63	0	10	each byte of a register can be read
+rtl8139	after a reset, register 1	64	0	2d	each byte of a register can be read
+rtl8139	after a reset, register 1	65	0	78	each byte of a register can be read
+rtl8139	after a reset, register 1	66-68/2	0	e1	each byte of a register can be read
+rtl8139	after a reset, register 1	67-69/2	0	5	each byte of a register can be read
+rtl8139	after a reset, register 1	6a	0	1	each byte of a register can be read
+rtl8139	after a reset, register 1	74	0	40	each byte of a register can be read
+rtl8139	after a reset, register 1	75	0	3	each byte of a register can be read
+rtl8139	after ones, register 1	38	0	f0	each byte of a register can be read
+rtl8139	after ones, register 1	39	0	ff	each byte of a register can be read
+rtl8139	after ones, register 1	42	0	80	each byte of a register can be read
+rtl8139	after ones, register 1	44	0	bf	each byte of a register can be read
+rtl8139	after ones, register 1	60	0	f	each byte of a register can be read
+rtl8139	after ones, register 1	63	0	10	each byte of a register can be read
+rtl8139	after ones, register 1	64	0	2d	each byte of a register can be read
+rtl8139	after ones, register 1	65	0	78	each byte of a register can be read
+rtl8139	after ones, register 1	66-68/2	0	e1	each byte of a register can be read
+rtl8139	after ones, register 1	67-69/2	0	5	each byte of a register can be read
+rtl8139	after ones, register 1	6a	0	1	each byte of a register can be read
+rtl8139	after ones, register 1	74	0	40	each byte of a register can be read
+rtl8139	after ones, register 1	75	0	3	each byte of a register can be read
+rtl8139	after its own reset, register 1	38	0	f0	each byte of a register can be read
+rtl8139	after its own reset, register 1	39	0	ff	each byte of a register can be read
+rtl8139	after its own reset, register 1	42	0	80	each byte of a register can be read
+rtl8139	after its own reset, register 1	50	ce	0	after its own reset
+rtl8139	after its own reset, register 1	60	0	f	each byte of a register can be read
+rtl8139	after its own reset, register 1	63	0	10	each byte of a register can be read
+rtl8139	after its own reset, register 1	64	0	2d	each byte of a register can be read
+rtl8139	after its own reset, register 1	65	0	78	each byte of a register can be read
+rtl8139	after its own reset, register 1	66-68/2	0	e1	each byte of a register can be read
+rtl8139	after its own reset, register 1	67-69/2	0	5	each byte of a register can be read
+rtl8139	after its own reset, register 1	6a	0	1	each byte of a register can be read
+rtl8139	after its own reset, register 1	74	0	40	each byte of a register can be read
+rtl8139	after its own reset, register 1	75	0	3	each byte of a register can be read
+rtl8139	after its own reset, register 1	ec	ff	0	after its own reset
+ne2k_pci	after a reset, port 0	0	0	21	after a reset it is stopped and says so, as the 8390 does
+ne2k_pci	PROM	6-7/1	1212	0	theirs shows what an earlier reset left in its memory
+ne2k_pci	PROM	8-9/1	3434	0	theirs shows what an earlier reset left in its memory
+ne2k_pci	PROM	a-b/1	5656	0	theirs shows what an earlier reset left in its memory
+ne2k_pci	page 0,	7	40	c0	after a reset it is stopped and says so, as the 8390 does
+ne2k_pci	after its own reset, port 0	0	ff	21	after a reset it is stopped and says so, as the 8390 does
+ne2k_pci	after its own reset, port 0	5-6/1	40	0	after a reset it is stopped and says so, as the 8390 does
+ne2k_pci	after its own reset, port 0	7	0	80	after a reset it is stopped and says so, as the 8390 does
+ne2k_pci	after its own reset, port 0	8	0	1	after a reset it is stopped and says so, as the 8390 does
+ne2k_pci	after its own reset, port 0	a	0	50	after a reset it is stopped and says so, as the 8390 does
+ne2k_pci	after its own reset, port 0	b	0	43	after a reset it is stopped and says so, as the 8390 does
+tulip	after a reset, register 1	48	fff483ff	fffc83ff	the wire of the PHY is high when nobody speaks, and what is without a use reads one
+tulip	PHY	1	702c	f02c	theirs loses the highest bit of a register
+tulip	after ones, register 1	48	ffffffff	fffffff7	the wire of the PHY is high when nobody speaks, and what is without a use reads one
+tulip	configuration, command and state after ones	0	80003	3	without leave to use the memory it does nothing that interrupts
+tulip	after its own reset, register 1	48	fff483ff	fffc83f7	the wire of the PHY is high when nobody speaks, and what is without a use reads one
+vmxnet3	configuration	48	929c10	928410	the order of the capabilities
+vmxnet3	configuration	84	800005	809c05	the order of the capabilities
+vmxnet3	configuration	9c	188411	180011	the order of the capabilities
+vmxnet3	after a reset, register 0	4 c 14 1c 24 2c 34 3c 44 4c 54 5c 64 6c 74 7c 84 8c 94 9c a4 ac b4 bc c4	1	0	there is nothing between two masks
+vmxnet3	after ones, register 0	4 c 14 1c 24 2c 34 3c 44 4c 54 5c 64 6c 74 7c 84 8c 94 9c a4 ac b4 bc c4	1	0	there is nothing between two masks
+vmxnet3	after ones, register 1	10 18	0	ffffffff	what was written is read
+vmxnet3	after ones, register 1	28	12005452	ffffffff	what was written is read
+vmxnet3	after its own reset, register 0	4 c 14 1c 24 2c 34 3c 44 4c 54 5c 64 6c 74 7c 84 8c 94 9c a4 ac b4 bc c4	1	0	there is nothing between two masks
+vmxnet3	after its own reset, register 1	10 18	0	ffffffff	what was written is read
+i82550,i82551,i82557a,i82557b,i82557c,i82558a,i82558b,i82559a,i82559b,i82559c,i82559er,i82562,i82801	after a reset, register 0	13	10	0	bits without a use
+i82550,i82551,i82557a,i82557b,i82557c,i82558a,i82558b,i82559a,i82559b,i82559c,i82559er,i82562,i82801	after ones, register 0	e	ff	7	bits without a use, and a wire that nobody holds
+i82550,i82551,i82557a,i82557b,i82557c,i82558a,i82558b,i82559a,i82559b,i82559c,i82559er,i82562,i82801	after ones, register 0	13	ff	3f	bits without a use
+i82550,i82551,i82558a,i82558b,i82559a,i82559b,i82559c,i82559er,i82562,i82801	configuration, command and state after ones	0	2900003	2980003	the PHY was asked to interrupt when it ends
+i82550,i82551,i82557a,i82557b,i82557c,i82558a,i82558b,i82559a,i82559b,i82559c,i82559er,i82562,i82801	after its own reset, register 0	e	8	0	bits without a use, and a wire that nobody holds
+i82550,i82551,i82557a,i82557b,i82557c,i82558a,i82558b,i82559a,i82559b,i82559c,i82559er,i82562,i82801	after its own reset, register 0	13	10	0	bits without a use
+i82557a,i82557b,i82557c	configuration, command and state after ones	0	2800003	2880003	the PHY was asked to interrupt when it ends
+i82550,i82551,i82557a,i82557b,i82557c,i82558a,i82558b,i82559a,i82559b,i82559c,i82559er,i82562,i82801	bits of register 0	3	2		the order to interrupt is never read, as the manual says
+i82550,i82551,i82557a,i82557b,i82557c,i82558a,i82558b,i82559a,i82559b,i82559c,i82559er,i82562,i82801	bits of register 0	8-b/1	ff		this register is only written
+i82550,i82551,i82557a,i82557b,i82557c,i82558a,i82558b,i82559a,i82559b,i82559c,i82559er,i82562,i82801	bits of register 0	e	f8		bits without a use, and a wire that nobody holds
+i82550,i82551,i82557a,i82557b,i82557c,i82558a,i82558b,i82559a,i82559b,i82559c,i82559er,i82562,i82801	bits of register 0	13	c0		bits without a use
+tulip	bits of register 1	48	80008		the wires of the PHY and of the small memory when nobody speaks
+vmxnet3	bits of register 0	4-c4/8	1		there is nothing between two masks
+rtl8139	bits of register 1	37	10		a reset that has ended says so
+ne2k_pci	bits of port 0	0	ff		after a reset it is stopped and says so, as the 8390 does

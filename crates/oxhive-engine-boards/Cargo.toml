@@ -1,0 +1,21 @@
+[package]
+name = "oxhive-engine-boards"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The machines of the engine: which parts each one has, and where"
+publish.workspace = true
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs", "any_zlib"] }
+oxhive-engine-base = { path = "../oxhive-engine-base" }
+oxhive-engine-boot = { path = "../oxhive-engine-boot" }
+oxhive-engine-ccw = { path = "../oxhive-engine-ccw" }
+oxhive-engine-chips = { path = "../oxhive-engine-chips" }
+oxhive-engine-drives = { path = "../oxhive-engine-drives" }
+oxhive-engine-pci = { path = "../oxhive-engine-pci" }
+oxhive-engine-tables = { path = "../oxhive-engine-tables" }
+ruzstd = "0.9.1"
+
+[dev-dependencies]
+oxhive-engine-virtio = { path = "../oxhive-engine-virtio" }
