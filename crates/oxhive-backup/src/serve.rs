@@ -6,7 +6,7 @@
 
 use crate::Reader;
 use anyhow::{Context, Result, bail, ensure};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -22,7 +22,9 @@ const LONGEST: u32 = 32 << 20;
 const PATIENCE: Duration = Duration::from_secs(12);
 const RETRY: Duration = Duration::from_millis(500);
 const WORKERS: usize = 6;
-const EIO: u32 = 5;
+/// What cannot be read from the backups. Not the usual one (5, EIO): QEMU repeats this number when it pauses the machine, and that one is
+/// what the drive of the machine would say.
+const AWAY: u32 = 108; // ESHUTDOWN
 const EPERM: u32 = 1;
 const EINVAL: u32 = 22;
 
@@ -43,16 +45,49 @@ impl Conn for std::os::unix::net::UnixStream {
     }
 }
 
-/// One disk and the repositories that have it, best first.
+/// Where a disk is read from.
+pub trait Disk: Send + Sync {
+    fn size(&self) -> u64;
+    /// All of it and right, or an error.
+    fn read(&self, at: u64, buf: &mut [u8]) -> Result<()>;
+    /// Where to try whether it can be read again, if it is not known what failed.
+    fn first_data(&self) -> Option<u64> {
+        Some(0)
+    }
+    /// For one that keeps pieces, which say nothing of where they came from: whether that answers now.
+    fn answers(&self) -> bool {
+        true
+    }
+}
+
+impl Disk for Reader {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read(&self, at: u64, buf: &mut [u8]) -> Result<()> {
+        Reader::read(self, at, buf)
+    }
+
+    fn first_data(&self) -> Option<u64> {
+        Reader::first_data(self)
+    }
+}
+
+/// One disk and the places that have it, best first.
 pub struct Export {
     size: u64,
-    from: Vec<Reader>,
+    from: Vec<Box<dyn Disk>>,
 }
 
 impl Export {
     pub fn new(from: Vec<Reader>) -> Result<Self> {
-        let size = from.first().context("nowhere to read the disk from")?.size;
-        ensure!(from.iter().all(|r| r.size == size), "the copies of the disk differ in size");
+        Self::of(from.into_iter().map(|r| Box::new(r) as Box<dyn Disk>).collect())
+    }
+
+    pub fn of(from: Vec<Box<dyn Disk>>) -> Result<Self> {
+        let size = from.first().context("nowhere to read the disk from")?.size();
+        ensure!(from.iter().all(|r| r.size() == size), "the copies of the disk differ in size");
         Ok(Self { size, from })
     }
 
@@ -92,7 +127,10 @@ pub struct Server {
     next: AtomicU64,
     /// Requests that ended with an error.
     failures: AtomicU64,
+    under_way: Mutex<UnderWay>,
     patience: Duration,
+    /// What does not answer, for people.
+    what: String,
 }
 
 fn reply(out: &Out, handle: [u8; 8], error: u32, data: &[u8]) -> Result<()> {
@@ -110,6 +148,25 @@ fn take<const N: usize>(s: &mut dyn Read) -> Result<[u8; N]> {
     Ok(b)
 }
 
+/// QEMU may ask for one thing in several pieces, and says that it failed once it has the answer to them all: maybe long after the first error.
+#[derive(Default)]
+struct UnderWay {
+    requests: BTreeSet<u64>,
+    /// Errors in all by then, and the first request that came later.
+    failed: VecDeque<(u64, u64)>,
+    settled: u64,
+}
+
+impl UnderWay {
+    fn settled(&mut self) -> u64 {
+        let first = self.requests.first().copied().unwrap_or(u64::MAX);
+        while let Some(f) = self.failed.pop_front_if(|f| f.1 <= first) {
+            self.settled = f.0;
+        }
+        self.settled
+    }
+}
+
 struct Ask {
     number: u64,
     at: u64,
@@ -118,11 +175,16 @@ struct Ask {
 
 impl Server {
     pub fn new(exports: HashMap<String, Export>) -> Arc<Self> {
-        Self::with_patience(exports, PATIENCE)
+        Self::with_patience(exports, PATIENCE, "the repository of the backups")
     }
 
-    fn with_patience(exports: HashMap<String, Export>, patience: Duration) -> Arc<Self> {
-        let s = Arc::new(Self { exports, open: Default::default(), trouble: Default::default(), next: Default::default(), failures: Default::default(), patience });
+    /// Of something that is not a repository.
+    pub fn of(exports: HashMap<String, Export>, what: &str) -> Arc<Self> {
+        Self::with_patience(exports, PATIENCE, what)
+    }
+
+    fn with_patience(exports: HashMap<String, Export>, patience: Duration, what: &str) -> Arc<Self> {
+        let s = Arc::new(Self { what: what.into(), exports, open: Default::default(), trouble: Default::default(), next: Default::default(), failures: Default::default(), under_way: Default::default(), patience });
         let weak = Arc::downgrade(&s);
         std::thread::spawn(move || {
             while let Some(s) = weak.upgrade() {
@@ -151,18 +213,34 @@ impl Server {
         self.failures.load(Ordering::Relaxed)
     }
 
+    /// The errors for which all that was asked together with them has been answered too. Whoever asked may not have read it yet.
+    pub fn settled(&self) -> u64 {
+        self.under_way.lock().unwrap().settled()
+    }
+
+    fn failed(&self) {
+        let mut u = self.under_way.lock().unwrap();
+        let all = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
+        let next = self.next.load(Ordering::Relaxed);
+        match u.failed.back_mut() {
+            Some(last) if last.1 == next => *last = (all, next),
+            _ => u.failed.push_back((all, next)),
+        }
+    }
+
     /// Answers with an error what has waited too long, such as with a network drive that hangs.
     fn give_up(&self) {
         let late: Vec<_> = {
             let mut open = self.open.lock().unwrap();
             // With room for the error of the repository itself, which says more.
             let late: Vec<u64> = open.iter().filter(|(_, o)| o.since.elapsed() > self.patience + RETRY * 4).map(|(n, _)| *n).collect();
-            late.iter().filter_map(|n| open.remove(n)).collect()
+            late.iter().filter_map(|n| Some((*n, open.remove(n)?))).collect()
         };
-        for Waiting { out, handle, .. } in late {
-            self.trouble.lock().unwrap().get_or_insert_with(|| Trouble { why: "the repository of the backups does not answer".into(), export: String::new(), at: 0 });
-            self.failures.fetch_add(1, Ordering::Relaxed);
-            let _ = reply(&out, handle, EIO, &[]);
+        for (n, Waiting { out, handle, .. }) in late {
+            self.trouble.lock().unwrap().get_or_insert_with(|| Trouble { why: format!("{} does not answer", self.what), export: String::new(), at: 0 });
+            self.failed();
+            let _ = reply(&out, handle, AWAY, &[]);
+            self.under_way.lock().unwrap().requests.remove(&n);
         }
     }
 
@@ -171,9 +249,9 @@ impl Server {
         let Some(t) = self.trouble.lock().unwrap().clone() else { return };
         let mut piece = [0; 512];
         let good = match self.exports.get(&t.export) {
-            Some(e) => e.read(t.at.min(e.size.saturating_sub(512)), &mut piece[..e.size.min(512) as usize]).is_ok(),
+            Some(e) => e.from.iter().any(|d| d.answers()) && e.read(t.at.min(e.size.saturating_sub(512)), &mut piece[..e.size.min(512) as usize]).is_ok(),
             // It is not known which one failed: some data of each one.
-            None => self.exports.values().all(|e| e.from[0].first_data().is_none_or(|at| e.read(at, &mut piece[..(e.size - at).min(512) as usize]).is_ok())),
+            None => self.exports.values().all(|e| e.from.iter().any(|d| d.answers()) && e.from[0].first_data().is_none_or(|at| e.read(at, &mut piece[..(e.size - at).min(512) as usize]).is_ok())),
         };
         if good {
             *self.trouble.lock().unwrap() = None;
@@ -198,10 +276,11 @@ impl Server {
         let _ = match read {
             Ok(()) => reply(&out, handle, 0, &buf),
             Err(_) => {
-                self.failures.fetch_add(1, Ordering::Relaxed);
-                reply(&out, handle, EIO, &[])
+                self.failed();
+                reply(&out, handle, AWAY, &[])
             }
         };
+        self.under_way.lock().unwrap().requests.remove(&a.number);
     }
 
     /// Attends one connection until it is closed.
@@ -233,7 +312,12 @@ impl Server {
             match kind {
                 0 if len > LONGEST || at.checked_add(len.into()).is_none_or(|end| end > size) => reply(&out, handle, EINVAL, &[])?,
                 0 => {
-                    let number = self.next.fetch_add(1, Ordering::Relaxed);
+                    let number = {
+                        let mut u = self.under_way.lock().unwrap();
+                        let number = self.next.fetch_add(1, Ordering::Relaxed);
+                        u.requests.insert(number);
+                        number
+                    };
                     self.open.lock().unwrap().insert(number, Waiting { since: Instant::now(), out: out.clone(), handle });
                     tx.send(Ask { number, at, len })?;
                 }
@@ -311,6 +395,24 @@ mod tests {
     const MIB: usize = 1 << 20;
 
     /// Three pieces of data, a hole, and half a piece.
+    #[test]
+    fn an_error_is_settled_once_all_that_was_asked_with_it_is_answered() {
+        let mut u = UnderWay { requests: [3, 4, 7].into(), ..Default::default() };
+        // Request 3 fails when 7 was the last one, and 4 goes well much later.
+        u.failed.push_back((1, 8));
+        u.requests.remove(&3);
+        assert_eq!(u.settled(), 0);
+        u.requests.insert(8);
+        u.requests.remove(&4);
+        assert_eq!(u.settled(), 0);
+        u.requests.remove(&7);
+        assert_eq!(u.settled(), 1, "the ones that came later have nothing to do with it");
+        u.failed.push_back((2, 9));
+        assert_eq!(u.settled(), 1);
+        u.requests.clear();
+        assert_eq!(u.settled(), 2);
+    }
+
     fn content() -> Vec<u8> {
         let mut x = 7u64;
         let mut v: Vec<u8> = (0..3 * MIB).map(|_| { x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (x >> 33) as u8 }).collect();
@@ -349,7 +451,7 @@ mod tests {
 
     fn server(repos: &[(Arc<Repo>, crate::Backup)]) -> Arc<Server> {
         let from = repos.iter().map(|(r, b)| Reader::open(r, b, "disk-0").unwrap()).collect();
-        Server::with_patience(HashMap::from([("one".to_string(), Export::new(from).unwrap())]), Duration::from_secs(1))
+        Server::with_patience(HashMap::from([("one".to_string(), Export::new(from).unwrap())]), Duration::from_secs(1), "the repository")
     }
 
     #[test]
@@ -383,7 +485,8 @@ mod tests {
         let away = dir.with_extension("away");
         std::fs::rename(dir.join("chunks"), &away).unwrap();
         let start = Instant::now();
-        assert!(c.read(0, &mut [0; 512]).is_err());
+        let e = c.read(0, &mut [0; 512]).unwrap_err();
+        assert_eq!(e.downcast_ref::<crate::nbd::Refused>().unwrap().0, 108, "it is told apart from an error of the drive of the machine");
         assert!(start.elapsed() < Duration::from_secs(5) && s.trouble().is_some());
         c.read(3 * MIB as u64 + 5, &mut [0; 512]).unwrap();
         std::fs::rename(&away, dir.join("chunks")).unwrap();
