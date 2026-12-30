@@ -1,0 +1,122 @@
+# The tree of objects, and the devices. ../build.rs says how this is written.
+# The names, types and marks are those that a QEMU 10.0 answers to query-qmp-schema; how wide a number is, and what is early, was asked of it too.
+Out = { mixing-engine?: bool, fixed-settings?: bool, frequency?: int, channels?: int, voices?: int, format?: (u8 s8 u16 s16 u32 s32 f32), buffer-length?: int }
+NoneAudiodev = { in?: Out, out?: Out }
+OutInfo = { mixing-engine?: bool, fixed-settings?: bool, frequency?: int, channels?: int, voices?: int, format?: (u8 s8 u16 s16 u32 s32 f32), buffer-length?: int,
+    dev?: str, period-length?: int, try-poll?: bool }
+AudiodevsIn = { mixing-engine?: bool, fixed-settings?: bool, frequency?: int, channels?: int, voices?: int, format?: (u8 s8 u16 s16 u32 s32 f32),
+    buffer-length?: int, server-name?: str, client-name?: str, connect-ports?: str, start-server?: bool, exact-name?: bool }
+AudiodevsIn2 = { mixing-engine?: bool, fixed-settings?: bool, frequency?: int, channels?: int, voices?: int, format?: (u8 s8 u16 s16 u32 s32 f32),
+    buffer-length?: int, dev?: str, buffer-count?: int, try-poll?: bool }
+AudiodevsIn3 = { mixing-engine?: bool, fixed-settings?: bool, frequency?: int, channels?: int, voices?: int, format?: (u8 s8 u16 s16 u32 s32 f32),
+    buffer-length?: int, name?: str, stream-name?: str, latency?: int }
+AudiodevsIn4 = { mixing-engine?: bool, fixed-settings?: bool, frequency?: int, channels?: int, voices?: int, format?: (u8 s8 u16 s16 u32 s32 f32),
+    buffer-length?: int, buffer-count?: int }
+Audiodev = { id: str, driver: (none alsa dbus jack oss pa pipewire sdl spice wav), timer-period?: int, by driver (none NoneAudiodev, alsa { in?: OutInfo,
+    out?: OutInfo, threshold?: int }, dbus { in?: Out, out?: Out, nsamples?: int }, jack { in?: AudiodevsIn, out?: AudiodevsIn }, oss { in?: AudiodevsIn2,
+    out?: AudiodevsIn2, try-mmap?: bool, exclusive?: bool, dsp-policy?: int }, pa { in?: AudiodevsIn3, out?: AudiodevsIn3, server?: str },
+    pipewire { in?: AudiodevsIn3, out?: AudiodevsIn3 }, sdl { in?: AudiodevsIn4, out?: AudiodevsIn4 }, spice NoneAudiodev, wav { in?: Out, out?: Out, path?: str }) }
+order query-audiodevs -> [Audiodev]
+order query-cryptodev -> [{ id: str, service: [(cipher hash mac aead akcipher)], client: [{ queue: int, type: (builtin vhost-user lkcf) }] }]
+DeviceListPropertiesAnswer = { name: str, type: str, description?: str, default-value?: any }
+order device-list-properties { typename: str } -> [DeviceListPropertiesAnswer]
+order device-sync-config { id: str } is unstable
+order device_add { driver: str, bus?: str, id?: str } is json-cli json-cli-hotplug
+order device_del { id: str }
+QomType = (acpi-generic-initiator acpi-generic-port authz-list authz-listfile authz-pam authz-simple can-bus can-host-socketcan colo-compare cryptodev-backend
+    cryptodev-backend-builtin cryptodev-backend-lkcf cryptodev-vhost-user dbus-vmstate filter-buffer filter-dump filter-mirror filter-redirector filter-replay
+    filter-rewriter input-barrier input-linux iommufd iothread main-loop memory-backend-epc memory-backend-file memory-backend-memfd memory-backend-ram
+    memory-backend-shm pef-guest pr-manager-helper qtest rng-builtin rng-egd rng-random secret secret_keyring sev-guest sev-snp-guest thread-context s390-pv-guest
+    throttle-group tls-creds-anon tls-creds-psk tls-creds-x509 tls-cipher-suites x-remote-object@unstable x-vfio-user-server@unstable)
+ColoCompareObjectAdd = { primary_in: str, secondary_in: str, outdev: str, iothread: str, notify_dev?: str, compare_timeout?: u64, expired_scan_cycle?: u32,
+    max_queue_size?: u32, vnet_hdr_support?: bool }
+MemoryBackendEpcObjectAdd = { dump?: bool, host-nodes?: [u16], merge?: bool, policy?: (default preferred bind interleave), prealloc?: bool, prealloc-threads?: u32,
+    prealloc-context?: str, share?: bool, reserve?: bool, size: u64, x-use-canonical-path-for-ramblock-id?: bool }
+MemoryBackendFileObjectAdd = { dump?: bool, host-nodes?: [u16], merge?: bool, policy?: (default preferred bind interleave), prealloc?: bool, prealloc-threads?: u32,
+    prealloc-context?: str, share?: bool, reserve?: bool, size: u64, x-use-canonical-path-for-ramblock-id?: bool, align?: u64, offset?: u64, discard-data?: bool,
+    mem-path: str, pmem?: bool, readonly?: bool, rom?: (auto on off) }
+MemoryBackendMemfdObjectAdd = { dump?: bool, host-nodes?: [u16], merge?: bool, policy?: (default preferred bind interleave), prealloc?: bool, prealloc-threads?: u32,
+    prealloc-context?: str, share?: bool, reserve?: bool, size: u64, x-use-canonical-path-for-ramblock-id?: bool, hugetlb?: bool, hugetlbsize?: u64, seal?: bool }
+SevGuestObjectAdd = { sev-device?: str, cbitpos?: u32, reduced-phys-bits: u32, kernel-hashes?: bool, dh-cert-file?: str, session-file?: str, policy?: u32,
+    handle?: u32, legacy-vm-type?: (auto on off) }
+SevSnpGuestObjectAdd = { sev-device?: str, cbitpos?: u32, reduced-phys-bits: u32, kernel-hashes?: bool, policy?: u64, guest-visible-workarounds?: str,
+    id-block?: str, id-auth?: str, author-key-enabled?: bool, host-data?: str, vcek-disabled?: bool }
+Limits = { iops-total?: int, iops-total-max?: int, iops-total-max-length?: int, iops-read?: int, iops-read-max?: int, iops-read-max-length?: int, iops-write?: int,
+    iops-write-max?: int, iops-write-max-length?: int, bps-total?: int, bps-total-max?: int, bps-total-max-length?: int, bps-read?: int, bps-read-max?: int,
+    bps-read-max-length?: int, bps-write?: int, bps-write-max?: int, bps-write-max-length?: int, iops-size?: int }
+ThrottleGroupObjectAdd = { limits?: Limits, x-iops-total?: int@unstable, x-iops-total-max?: int@unstable, x-iops-total-max-length?: int@unstable,
+    x-iops-read?: int@unstable, x-iops-read-max?: int@unstable, x-iops-read-max-length?: int@unstable, x-iops-write?: int@unstable, x-iops-write-max?: int@unstable,
+    x-iops-write-max-length?: int@unstable, x-bps-total?: int@unstable, x-bps-total-max?: int@unstable, x-bps-total-max-length?: int@unstable,
+    x-bps-read?: int@unstable, x-bps-read-max?: int@unstable, x-bps-read-max-length?: int@unstable, x-bps-write?: int@unstable, x-bps-write-max?: int@unstable,
+    x-bps-write-max-length?: int@unstable, x-iops-size?: int@unstable }
+TlsCredsAnonObjectAdd = { verify-peer?: bool, dir?: str, endpoint?: (client server), priority?: str }
+InetSocket = { host: str, port: str, numeric?: bool, to?: u16, ipv4?: bool, ipv6?: bool, keep-alive?: bool, mptcp?: bool }
+Addr = { type: (inet unix vsock fd), by type (inet InetSocket, unix { path: str, abstract?: bool, tight?: bool }, vsock { cid: str, port: str }, fd { str: str }) }
+ObjectAdd = { qom-type: QomType, id: str, by qom-type (acpi-generic-initiator { pci-dev: str, node: u32 }, acpi-generic-port { pci-bus: str, node: u32 },
+    authz-list { policy?: (deny allow), rules?: [{ match: str, policy: (deny allow), format?: (exact glob) }] }, authz-listfile { filename: str, refresh?: bool },
+    authz-pam { service: str }, authz-simple { identity: str }, can-host-socketcan { if: str, canbus: str }, colo-compare ColoCompareObjectAdd,
+    cryptodev-backend { queues?: u32, throttle-bps?: u64, throttle-ops?: u64 }, cryptodev-backend-builtin { queues?: u32, throttle-bps?: u64, throttle-ops?: u64 },
+    cryptodev-backend-lkcf { queues?: u32, throttle-bps?: u64, throttle-ops?: u64 }, cryptodev-vhost-user { queues?: u32, throttle-bps?: u64, throttle-ops?: u64,
+    chardev: str }, dbus-vmstate { addr: str, id-list?: str }, filter-buffer { netdev: str, queue?: (all rx tx), status?: str, position?: str,
+    insert?: (before behind), interval: u32 }, filter-dump { netdev: str, queue?: (all rx tx), status?: str, position?: str, insert?: (before behind), file: str,
+    maxlen?: u32 }, filter-mirror { netdev: str, queue?: (all rx tx), status?: str, position?: str, insert?: (before behind), outdev: str, vnet_hdr_support?: bool },
+    filter-redirector { netdev: str, queue?: (all rx tx), status?: str, position?: str, insert?: (before behind), indev?: str, outdev?: str,
+    vnet_hdr_support?: bool }, filter-replay { netdev: str, queue?: (all rx tx), status?: str, position?: str, insert?: (before behind) },
+    filter-rewriter { netdev: str, queue?: (all rx tx), status?: str, position?: str, insert?: (before behind), vnet_hdr_support?: bool }, input-barrier { name: str,
+    server?: str, port?: str, x-origin?: str, y-origin?: str, width?: str, height?: str }, input-linux { evdev: str, grab_all?: bool, repeat?: bool,
+    grab-toggle?: (ctrl-ctrl alt-alt shift-shift meta-meta scrolllock ctrl-scrolllock) }, iommufd { fd?: str }, iothread { aio-max-batch?: int,
+    thread-pool-min?: int, thread-pool-max?: int, poll-max-ns?: int, poll-grow?: int, poll-shrink?: int }, main-loop { aio-max-batch?: int, thread-pool-min?: int,
+    thread-pool-max?: int }, memory-backend-epc MemoryBackendEpcObjectAdd, memory-backend-file MemoryBackendFileObjectAdd,
+    memory-backend-memfd MemoryBackendMemfdObjectAdd, memory-backend-ram MemoryBackendEpcObjectAdd, memory-backend-shm MemoryBackendEpcObjectAdd,
+    pr-manager-helper { path: str }, qtest { chardev: str, log?: str }, rng-builtin { opened?: bool@deprecated }, rng-egd { opened?: bool@deprecated, chardev: str },
+    rng-random { opened?: bool@deprecated, filename?: str }, secret { format?: (raw base64), keyid?: str, iv?: str, data?: str, file?: str },
+    secret_keyring { format?: (raw base64), keyid?: str, iv?: str, serial: i32 }, sev-guest SevGuestObjectAdd, sev-snp-guest SevSnpGuestObjectAdd,
+    thread-context { cpu-affinity?: [u16], node-affinity?: [u16] }, throttle-group ThrottleGroupObjectAdd, tls-creds-anon TlsCredsAnonObjectAdd,
+    tls-creds-psk { verify-peer?: bool, dir?: str, endpoint?: (client server), priority?: str, username?: str }, tls-creds-x509 { verify-peer?: bool, dir?: str,
+    endpoint?: (client server), priority?: str, sanity-check?: bool, passwordid?: str }, tls-cipher-suites TlsCredsAnonObjectAdd, x-remote-object { fd: str,
+    devid: str }, x-vfio-user-server { socket: Addr, device: str }) }
+order object-add ObjectAdd early
+order object-del { id: str } early
+Bus = { number: int, secondary: int, subordinate: int, io_range: { base: int, limit: int }, memory_range: { base: int, limit: int }, prefetchable_range: { base: int,
+    limit: int } }
+PciBridge = { bus: Bus, devices?: [Device] }
+Device = { bus: int, slot: int, function: int, class_info: { desc?: str, class: int }, id: { device: int, vendor: int, subsystem?: int, subsystem-vendor?: int },
+    irq?: int, irq_pin: int, qdev_id: str, pci_bridge?: PciBridge, regions: [{ bar: int, type: str, address: int, size: int, prefetch?: bool, mem_type_64?: bool }] }
+order query-pci -> [{ bus: int, devices: [Device] }]
+order query-pr-managers -> [{ id: str, connected: bool }] early
+order qom-get { path: str, property: str } -> any early
+order qom-list { path: str } -> [DeviceListPropertiesAnswer] early
+order qom-list-properties { typename: str } -> [DeviceListPropertiesAnswer] early
+order qom-list-types { implements?: str, abstract?: bool } -> [{ name: str, abstract?: bool, parent?: str }] early
+order qom-set { path: str, property: str, value: any } early
+Tpm = { id: str, model: (tpm-tis tpm-crb tpm-spapr), options: { type: (passthrough emulator), by type (passthrough { data: { path?: str, cancel-path?: str } },
+    emulator { data: { chardev: str } }) } }
+order query-tpm -> [Tpm]
+order query-tpm-models -> [(tpm-tis tpm-crb tpm-spapr)]
+order query-tpm-types -> [(passthrough emulator)]
+order x-query-usb -> { human-readable-text: str } is unstable
+order x-query-virtio -> [{ path: str, name: str }] is unstable
+order x-query-virtio-queue-element { path: str, queue: u16, index?: u16 } -> { name: str, index: int, descs: [{ addr: int, len: int, flags: [str] }],
+    avail: { flags: int, idx: int, ring: int }, used: { flags: int, idx: int } } is unstable
+VirtioQueueStatus = { name: str, queue-index: int, inuse: int, vring-num: int, vring-num-default: int, vring-align: int, vring-desc: int, vring-avail: int,
+    vring-used: int, last-avail-idx?: int, shadow-avail-idx?: int, used-idx: int, signalled-used: int, signalled-used-valid: bool }
+order x-query-virtio-queue-status { path: str, queue: u16 } -> VirtioQueueStatus is unstable
+BackendFeatures = { transports: [str], dev-features?: [str], unknown-dev-features?: int }
+VhostDev = { n-mem-sections: int, n-tmp-sections: int, nvqs: int, vq-index: int, features: BackendFeatures, acked-features: BackendFeatures,
+    backend-features: BackendFeatures, protocol-features: { protocols: [str], unknown-protocols?: int }, max-queues: int, backend-cap: int, log-enabled: bool,
+    log-size: int }
+VirtioStatus = { name: str, device-id: int, vhost-started: bool, device-endian: str, guest-features: BackendFeatures, host-features: BackendFeatures,
+    backend-features: BackendFeatures, num-vqs: int, status: { statuses: [str], unknown-statuses?: int }, isr: int, queue-sel: int, vm-running: bool, broken: bool,
+    disabled: bool, use-started: bool, started: bool, start-on-kick: bool, disable-legacy-check: bool, bus-name: str, use-guest-notifier-mask: bool,
+    vhost-dev?: VhostDev }
+order x-query-virtio-status { path: str } -> VirtioStatus is unstable
+VirtioVhostQueueStatus = { name: str, kick: int, call: int, desc: int, avail: int, used: int, num: int, desc-phys: int, desc-size: int, avail-phys: int,
+    avail-size: int, used-phys: int, used-size: int }
+order x-query-virtio-vhost-queue-status { path: str, queue: u16 } -> VirtioVhostQueueStatus is unstable
+order xen-event-inject { port: u32 } only i386 x86_64
+order xen-event-list -> [{ port: int, vcpu: int, type: (closed unbound interdomain pirq virq ipi), remote-domain: str, target: int, pending: bool,
+    masked: bool }] only i386 x86_64
+event DEVICE_DELETED { device?: str, path: str }
+event DEVICE_UNPLUG_GUEST_ERROR { device?: str, path: str }
+event PR_MANAGER_STATUS_CHANGED { id: str, connected: bool }
+event VFU_CLIENT_HANGUP { vfu-id: str, vfu-qom-path: str, dev-id: str, dev-qom-path: str }

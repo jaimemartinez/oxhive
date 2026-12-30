@@ -1,0 +1,17 @@
+rule	part	test	what it does not show, or more about it
+1	all devices	whoever_goes_around_is_found	In the laws: registers are put over the memory and moved while the device works. The addresses are those that the orders happen to write; each part points its own ones there on purpose too
+2	all devices	whoever_goes_around_is_found	The same, begun by a timer, a line, a message and an answer
+3	base	what_is_asked_is_answered_once	Taken out, put back to an earlier state and reset, with a request under way. That a late answer changes no memory of the guest is of each drive: see their rows
+4	base	devices_come_and_go_while_others_are_used	Not run under a checker of threads yet
+4	base, under a checker of threads	missing	-
+7	base, memory	it_never_goes_out	-
+7	base, areas	accesses_of_any_width_and_across_edges	-
+7	base, the last address	the_last_address_of_all	-
+7	serial	it_keeps_the_laws	By the orders of the laws, not by a list of lengths
+8	base	what_is_not_a_state_is_refused	-
+8	serial	it_keeps_the_laws	By the orders of the laws
+13	all devices	a_row_without_an_end_is_found	In the laws: the same is written without rest and nobody answers
+13	serial	when_nobody_takes_them_they_wait	-
+22	base	what_is_not_a_state_is_refused	-
+22	serial	what_makes_no_sense_is_refused	-
+25	base	memory_that_is_closed_to_the_devices	What a device locks is closed to all that works by itself. The windows of each chipset are of its part
