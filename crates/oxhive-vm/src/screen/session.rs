@@ -3,13 +3,14 @@
 //! From the browser, in binary and little endian: `1, key, down`; `2, buttons, x: u16, y: u16`
 //! (from 0 to 65535 on each side); `3, buttons, dx: i16, dy: i16`; `4, number: u32` when a picture
 //! is drawn; `5` to release everything;
-//! `6, …` a piece of a file, of 64 KiB at most. To the browser: `1` a picture (see `encode`), `2, x, y, w,
+//! `6, …` a piece of a file, of 64 KiB at most; `7, how many, (finger, x: u16, y: u16)…` all the fingers on
+//! the screen of an Android. To the browser: `1` a picture (see `encode`), `2, x, y, w,
 //! h: u16, RGBA` the shape of the pointer, `3` when the guest has not said any, and `7` a piece of
 //! sound (see `sound`). The rest is JSON.
 
 use super::encode::{Encoder, STILL};
 use super::flow::Flow;
-use super::{News, Place};
+use super::{News, Place, Taken};
 use crate::api::App;
 use crate::audit::{Audit, Draft, Outcome};
 use crate::error::{Error, Result};
@@ -136,6 +137,42 @@ enum Said {
     Sound { on: bool },
     #[serde(rename = "file-stop")]
     FileStop,
+    /// Which files an Android has in its downloads, and a piece of one, for the person to keep.
+    Files,
+    Piece { name: String, at: u64 },
+    /// Those that an Android has instead of keys.
+    Button { name: Button },
+    /// Typed as it is.
+    Write { text: String },
+    /// Quarters of a turn.
+    Turn { to: u8 },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Button {
+    Back,
+    Home,
+    Recent,
+    Power,
+    Louder,
+    Quieter,
+    Paste,
+}
+
+impl Button {
+    /// As Android calls it in `KeyEvent`.
+    fn code(self) -> u32 {
+        match self {
+            Button::Home => 3,
+            Button::Back => 4,
+            Button::Louder => 24,
+            Button::Quieter => 25,
+            Button::Power => 26,
+            Button::Recent => 187,
+            Button::Paste => 279,
+        }
+    }
 }
 
 /// Of a visit that lasts: when the browser was last heard, and whether it did something.
@@ -258,6 +295,14 @@ fn quick(b: &[u8], place: &Place, shared: &Shared) -> bool {
             shared.watch.used();
             return place.piece(piece);
         }
+        // From a page of before, which does not say when.
+        [7, ref fingers @ ..] => place.touch(fingers, None),
+        [9, a, b, c, d] => {
+            place.clock(u32::from_le_bytes([a, b, c, d]));
+            return true;
+        }
+        [9, a, b, c, d, ref fingers @ ..] => place.touch(fingers, Some(u32::from_le_bytes([a, b, c, d]))),
+        [8, a, b, c, d, e, f, g, h] => place.scroll(u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]), i16::from_le_bytes([e, f]), i16::from_le_bytes([g, h])),
         [5] => {
             place.release();
             return true;
@@ -295,11 +340,28 @@ async fn obey(said: Said, place: &Place, shared: &Shared, visit: &Visit) {
         },
         Said::Sound { on } => place.listen(on),
         Said::FileStop => place.stop_file(),
+        Said::Files => drop(place.files()),
+        Said::Piece { name, at } => {
+            if place.piece_of(&name, at) && at == 0 {
+                visit.did("console.taken", &[("name", name.into())]).await;
+            }
+        }
+        Said::Button { name } => act(place.button(name.code()), shared),
+        Said::Write { text } => act(place.write(&text), shared),
+        Said::Turn { to } => act(place.turn(to), shared),
         Said::Answer { yes } => {
             if place.answer(yes) {
                 visit.did("console.give", &[]).await;
             }
         }
+    }
+}
+
+/// As with a key: what comes next is worth a picture at once.
+fn act(done: bool, shared: &Shared) {
+    if done {
+        shared.flow.lock().unwrap().touch(Instant::now());
+        shared.watch.used();
     }
 }
 
@@ -313,11 +375,13 @@ async fn show(tx: &mut Sink, place: &Place, shared: &Shared, visit: &Visit) -> S
         // What wakes it from now on may change what is about to be read.
         let wake = shared.wake.notified();
         let (open, want, pause) = {
-            let (f, exact) = (shared.flow.lock().unwrap(), shared.exact.load(Ordering::Relaxed));
+            let phone = place.is_phone().then(|| { let p = place.hub.picture.read().unwrap(); p.w * p.h });
+            let (mut f, exact) = (shared.flow.lock().unwrap(), shared.exact.load(Ordering::Relaxed));
+            f.lively = phone;
             let pause = f.pause(Instant::now()).filter(|_| !exact);
             (f.open() && pause.is_none() && shared.shown.load(Ordering::Relaxed), f.want(exact), pause)
         };
-        let News { marks, shape, state, text, file, sounds, over } = place.news(open);
+        let News { marks, shape, state, text, taken, file, sounds, over } = place.news(open);
         let mut out = vec![];
         let reply = shared.reply.lock().unwrap().take();
         out.extend([state, file, reply].into_iter().flatten().map(|s| Message::Text(s.to_string().into())));
@@ -334,6 +398,15 @@ async fn show(tx: &mut Sink, place: &Place, shared: &Shared, visit: &Visit) -> S
             // Before it leaves.
             visit.did("console.clipboard", &[("to", "the person".into()), ("bytes", t.len().into())]).await;
             out.push(Message::Text(json!({ "t": "text", "text": t }).to_string().into()));
+        }
+        match taken {
+            None => {}
+            Some(Taken::Files(all)) => {
+                let list: Vec<_> = all.iter().map(|(name, size)| json!({ "name": name, "size": size })).collect();
+                out.push(Message::Text(json!({ "t": "files", "list": list }).to_string().into()));
+            }
+            Some(Taken::Piece(None)) => out.push(Message::Text(json!({ "t": "files", "gone": true }).to_string().into())),
+            Some(Taken::Piece(Some(p))) => out.push(Message::Binary([&[8][..], &p.size.to_le_bytes(), &p.at.to_le_bytes(), &p.data].concat().into())),
         }
         out.extend(sounds.into_iter().map(|b| Message::Binary(b.to_vec().into())));
         if ping.elapsed() >= PING {
@@ -352,6 +425,8 @@ async fn show(tx: &mut Sink, place: &Place, shared: &Shared, visit: &Visit) -> S
         if marks.is_some() || owed {
             let hub = place.hub.clone();
             let marks = marks.unwrap_or_default();
+            // What a film may take is counted from here: making its picture is part of the time of that picture.
+            let began = Instant::now();
             let made = tokio::task::spawn_blocking(move || {
                 let p = hub.picture.read().unwrap();
                 let f = encoder.frame(&p, &marks, want, Instant::now());
@@ -364,7 +439,7 @@ async fn show(tx: &mut Sink, place: &Place, shared: &Shared, visit: &Visit) -> S
                 {
                     let (mut flow, now) = (shared.flow.lock().unwrap(), Instant::now());
                     flow.sent(f.number, f.bytes.len(), now);
-                    flow.film(f.moving, now);
+                    flow.film(f.moving, began);
                 }
                 if tx.send(Message::Binary(f.bytes.into())).await.is_err() {
                     return String::new();
