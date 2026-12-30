@@ -1,0 +1,13 @@
+[package]
+name = "oxhive-engine-cpu-x86"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "What each instruction of x86 does, for the translator of the engine"
+publish.workspace = true
+
+[dependencies]
+oxhive-engine-translate = { path = "../oxhive-engine-translate" }
+
+[dev-dependencies]
+libc = "0.2"
