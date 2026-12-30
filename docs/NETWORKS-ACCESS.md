@@ -77,31 +77,11 @@ permissions than the service has, which are only those over the network. It is c
 
 ## Load balancer
 
-A **service** has a name, a port and a group of machines. The rest is derived: its address, the rule that lets the
-balancer reach the group, the test of each machine, and its name in `NET.internal` if the network has names.
+See [FRONT.md](FRONT.md): a service of several machines inside a network, over TCP. What is left:
 
-1. **First stage: TCP, inside a network.** Each new connection goes to the machine with the fewest open ones.
-   A machine that does not accept a connection three times in a row gets no new ones until it accepts one again.
-2. **Then, from the cable of the node.** The service is also published on a port of the node. A port in use is
-   refused with the name of who has it.
-3. **Then, HTTPS.** With certificates, once the node can get them. Not before: a page that asks for a key to be
-   pasted is a key that somebody has in an email.
-
-What must not happen:
-
-- **All machines fail the test at once.** It is more likely that the test is wrong than that all died. New connections
-  go to all of them, and the page says so in red.
-- **A machine is taken out while people use it.** Its open connections go on until they end, or until a time that is
-  shown.
-- **The machine does not know who called.** It sees the address of the balancer. It is said beside the field, and PROXY
-  protocol can be turned on for programs that understand it.
-- **The balancer is restarted.** Its connections are cut: they are ended in it. That is the price of not giving the kernel
-  of the node the traffic of the machines. An update says how many there are before it does it.
-
-## What the balancer has to prove first
-
-- That a process without privileges can take its connections with nothing worth stealing in it.
-- How much it carries, and what it costs in processor, against the same traffic without it.
-- That a liar on the network cannot answer for its address, as with whoever gives the addresses.
+1. **From the cable of the node.** The service is also published on a port of the node. A port in use is refused with the
+   name of who has it.
+2. **HTTPS.** With certificates, once the node can get them. Not before: a page that asks for a key to be pasted is a key that
+   somebody has in an email.
 
 It does not look inside HTTP (paths, headers): a machine with a program made for it does that better.

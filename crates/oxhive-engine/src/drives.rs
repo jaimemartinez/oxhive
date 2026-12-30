@@ -1,0 +1,328 @@
+// Spec: docs/engine-specs/command-line.md
+//! The drives of the machine: `-drive`, `-blockdev` with `blockdev-add`, and which device each one is in.
+use crate::engine::Engine;
+use crate::line::Values;
+use oxhive_blocks::img::info;
+use oxhive_blocks::file::{Access, Cache};
+use oxhive_blocks::node::Node;
+use oxhive_blocks::open::{Names, Want, from_options, open};
+use oxhive_blocks::options::Flat;
+use oxhive_engine_base::{Machine, Slot};
+use oxhive_engine_disk::{Disk, On, Setup, Told, Trouble};
+use oxhive_engine_talk::json::{Json, Object, nothing, object, text};
+use oxhive_engine_talk::qmp::{Fault, Order, orders};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+struct Drive {
+    id: String,
+    file: String,
+    cache: Cache,
+    node: Arc<dyn Node>,
+    setup: Setup,
+    disk: Option<Disk>,
+    /// It is a flash.
+    flash: bool,
+    /// It came by its `node-name`, which is its `id`. The names of those that it is over.
+    named: bool,
+    over: Vec<String>,
+}
+
+/// The names of others that the options of one give, however deep.
+fn others(tree: &Object, out: &mut Vec<String>) {
+    for (key, value) in tree.iter() {
+        match value {
+            Json::Text(name) if matches!(key, "file" | "backing" | "image" | "data-file" | "header") => out.push(name.clone()),
+            Json::Object(o) => others(o, out),
+            _ => {}
+        }
+    }
+}
+fn why_in_use(all: &[Drive], id: &str) -> Option<String> {
+    let d = all.iter().find(|d| d.id == id)?;
+    let above = all.iter().find(|o| o.over.iter().any(|n| n == id));
+    // Several may read the same one.
+    match above {
+        _ if d.disk.is_some() || d.flash => Some("a device has it".into()),
+        Some(o) if d.node.writable() => Some(format!("'{}' is over it", o.id)),
+        _ => None,
+    }
+}
+
+/// All of them, in the order in which they were asked for.
+#[derive(Default)]
+pub struct Drives(Mutex<Vec<Drive>>);
+
+/// What `-drive` asks for by itself, with the drive that it is for. The rest have to come with `-device`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Alone {
+    Virtio(String),
+    /// Which of the flashes of the board, if it says so.
+    Flash(Option<u64>, String),
+}
+
+fn on(v: &Values, key: &str, others: On) -> Result<On, String> {
+    match v.get(key) {
+        None => Ok(others),
+        Some("report") => Ok(On::Say),
+        Some("ignore") => Ok(On::Pass),
+        Some("stop") => Ok(On::Stop),
+        Some("enospc") => Ok(On::StopIfFull),
+        Some(other) => Err(format!("'{other}' invalid {} error action", if key == "werror" { "write" } else { "read" })),
+    }
+}
+
+impl Drives {
+    fn all(&self) -> MutexGuard<'_, Vec<Drive>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn open(&self, v: &Values) -> Result<Option<Alone>, String> {
+        v.of_group("drive")?;
+        let alone = match v.get("if") {
+            None => return Err("say if=none, if=virtio or if=pflash: the other buses are not there yet".into()),
+            Some(bus @ ("none" | "virtio" | "pflash")) => bus,
+            Some(other) => return Err(format!("unsupported bus type '{other}'")),
+        };
+        let unit = match v.get("unit") {
+            None => None,
+            Some(n) if alone == "pflash" => Some(n.parse().map_err(|_| "Parameter 'unit' expects a number")?),
+            Some(_) => return Err("unit is only for if=pflash".into()),
+        };
+        let file = v.get("file").ok_or("a drive without file is not there yet")?;
+        let read_only = v.yes("readonly")?.or(v.yes("read-only")?) == Some(true);
+        let cache = match v.get("cache") {
+            None => Cache::default(),
+            Some(c) => Cache::parse(c).ok_or_else(|| format!("invalid cache option '{c}'"))?,
+        };
+        let unmap = match v.get("discard") {
+            None | Some("off" | "ignore") => false,
+            Some("on" | "unmap") => true,
+            Some(_) => return Err("invalid discard option".into()),
+        };
+        // Each drive is read and written in the best way that there is here for it: a person may say one, and what the guest sees is the same.
+        if let Some(way) = v.get("aio")
+            && !matches!(way, "threads" | "native" | "io_uring")
+        {
+            return Err("invalid aio option".into());
+        }
+        let own = Setup::default();
+        let setup = Setup { read_error: on(v, "rerror", own.read_error)?, write_error: on(v, "werror", own.write_error)?, ..own };
+        let mut all = self.all();
+        let id = v.get("id").map_or_else(|| format!("{}{}", if alone == "none" { "virtio" } else { alone }, all.len()), String::from);
+        if all.iter().any(|d| d.id == id) {
+            return Err(format!("Duplicate ID '{id}' for drive"));
+        }
+        let access = Access { write: !read_only, unmap, cache, ..Access::default() };
+        let want = Want { format: v.get("format").map(String::from), access, backing: true, data: true, ..Want::default() };
+        let node = open(file, &want).map_err(|e| e.to_string())?;
+        all.push(Drive { id: id.clone(), file: file.into(), cache, node, setup, disk: None, flash: false, named: false, over: Vec::new() });
+        Ok(match alone {
+            "virtio" => Some(Alone::Virtio(id)),
+            "pflash" => Some(Alone::Flash(unit, id)),
+            _ => None,
+        })
+    }
+
+    /// One with a name, for a device or for another over it. `tree` is what `blockdev-add` takes, already looked at.
+    pub fn add(&self, tree: &Object) -> Result<(), String> {
+        let id = tree.get("node-name").and_then(Json::text).ok_or("'node-name' must be specified for the root node")?;
+        let mut over = Vec::new();
+        others(tree, &mut over);
+        let may = |all: &[Drive]| -> Result<(), String> {
+            if all.iter().any(|d| d.id == id) {
+                return Err(format!("Duplicate nodes with node-name='{id}'"));
+            }
+            over.iter().find_map(|n| Some((n, why_in_use(all, n)?))).map_or(Ok(()), |(n, why)| Err(format!("Node '{n}' is in use: {why}")))
+        };
+        let names = {
+            let all = self.all();
+            may(&all)?;
+            Names(all.iter().map(|d| (d.id.clone(), d.node.clone())).collect())
+        };
+        let access = Access { write: true, ..Access::default() };
+        let want = Want { access, backing: true, data: true, names: Arc::new(names), ..Want::default() };
+        // A file may keep whoever opens it waiting, and the others go on meanwhile.
+        let node = from_options(Flat::of_tree(tree).map_err(|e| e.to_string())?, &want).map_err(|e| e.to_string())?;
+        let mut all = self.all();
+        may(&all)?;
+        let cache = |key: &str| tree.get("cache").and_then(|c| c.get(key)) == Some(&Json::Bool(true));
+        let cache = match (cache("no-flush"), cache("direct")) {
+            (true, _) => Cache::Unsafe,
+            (_, true) => Cache::None,
+            _ => Cache::Writeback,
+        };
+        let file = node.file().name().to_string();
+        all.push(Drive { id: id.into(), file, cache, node, setup: Setup::default(), disk: None, flash: false, named: true, over });
+        Ok(())
+    }
+    fn remove(&self, id: &str) -> Result<(), String> {
+        let mut all = self.all();
+        let at = all.iter().position(|d| d.named && d.id == id).ok_or_else(|| format!("Failed to find node with node-name='{id}'"))?;
+        let above = all.iter().any(|o| o.over.iter().any(|n| n == id));
+        if above || all[at].disk.is_some() || all[at].flash {
+            return Err(format!("Node {id} is in use"));
+        }
+        let d = all.remove(at);
+        drop(all);
+        if d.node.writable() { d.node.close().map_err(|e| e.to_string()) } else { Ok(()) }
+    }
+    /// The name of the drive and that of its node, as the events tell them.
+    pub fn names(&self, id: &str) -> [Option<String>; 2] {
+        let named = self.all().iter().any(|d| d.named && d.id == id);
+        if named { [None, Some(id.into())] } else { [Some(id.into()), None] }
+    }
+
+    /// Whether a device may have it.
+    pub fn is_free(&self, id: &str) -> Result<(), String> {
+        let all = self.all();
+        match all.iter().find(|d| d.id == id) {
+            None => Err(format!("Property 'virtio-blk-device.drive' can't find value '{id}'")),
+            Some(d) if d.disk.is_some() || d.flash => Err(format!("Drive '{id}' is already in use by another block device")),
+            Some(d) if d.node.writable() && let Some(why) = why_in_use(&all, id) => Err(format!("Drive '{id}' is in use: {why}")),
+            Some(_) => Ok(()),
+        }
+    }
+    /// For a flash, that has it from now on.
+    pub fn node(&self, id: &str) -> Result<Arc<dyn Node>, String> {
+        let mut all = self.all();
+        let d = all.iter_mut().find(|d| d.id == id).ok_or_else(|| format!("Property 'cfi.pflash01.drive' can't find value '{id}'"))?;
+        if d.disk.is_some() || std::mem::replace(&mut d.flash, true) {
+            return Err(format!("Drive '{id}' is already in use by another block device"));
+        }
+        Ok(d.node.clone())
+    }
+    /// Its device asks this drive from now on. Nothing is done until `go`.
+    pub fn join(&self, id: &str, machine: &Arc<Machine>, slot: &Arc<Slot>, told: impl Fn(&str, &Trouble) + Send + Sync + 'static) -> Result<(), String> {
+        self.is_free(id)?;
+        let mut all = self.all();
+        let Some(d) = all.iter_mut().find(|d| d.id == id) else { return Ok(()) };
+        let name = d.id.clone();
+        let told: Told = Box::new(move |t| told(&name, t));
+        let disk = Disk::new(Some(d.node.clone()), d.setup, told).map_err(|e| e.to_string())?;
+        disk.hold(Duration::ZERO);
+        disk.join(machine, slot);
+        d.disk = Some(disk);
+        Ok(())
+    }
+
+    pub fn go(&self) {
+        self.all().iter().filter_map(|d| d.disk.as_ref()).for_each(Disk::go);
+    }
+    /// What was kept by an error is done again.
+    pub fn again(&self) {
+        self.all().iter().filter_map(|d| d.disk.as_ref()).for_each(Disk::again);
+    }
+    /// With the processors stopped: nothing new begins. The names of those that did not end what they had under way.
+    pub fn hold(&self, most: Duration) -> Vec<String> {
+        self.all().iter().filter(|d| d.disk.as_ref().is_some_and(|k| !k.hold(most))).map(|d| d.id.clone()).collect()
+    }
+    /// With nothing under way: what the images have is on their drives.
+    pub fn flush(&self) -> Result<(), String> {
+        self.all().iter().filter(|d| d.node.writable()).try_for_each(|d| d.node.flush().map_err(|e| format!("the drive {}: {e}", d.id)))
+    }
+    /// Before the program ends: everything is in the images.
+    pub fn close(&self) {
+        for late in self.hold(Duration::from_secs(30)) {
+            eprintln!("the drive {late} does not end what it had under way");
+        }
+        // First those that are over others.
+        for d in self.all().iter().rev().filter(|d| d.node.writable()) {
+            if let Err(e) = d.node.flush().and_then(|()| d.node.close()) {
+                eprintln!("the drive {}: {e}", d.id);
+            }
+        }
+    }
+}
+
+impl Drive {
+    fn told(&self) -> Result<Object, String> {
+        let image = info::image(&*self.node).map_err(|e| e.to_string())?;
+        let depth = std::iter::successors(self.node.backing(), |n| n.backing()).count() as u64;
+        let mut out = Object::new()
+            .with("file", self.file.as_str())
+            .with("ro", !self.node.writable())
+            .with("drv", self.node.format())
+            .with("backing_file_depth", depth)
+            .with("active", true)
+            .with("encrypted", image.has("encrypted"))
+            .with("detect_zeroes", "off")
+            .with("write_threshold", 0);
+        if self.named {
+            out.set("node-name", self.id.as_str().into());
+        }
+        // Nobody slows it down.
+        for limit in ["bps", "bps_rd", "bps_wr", "iops", "iops_rd", "iops_wr"] {
+            out.set(limit, 0.into());
+        }
+        if let Some(name) = image.get("backing-filename") {
+            out.set("backing_file", name.clone());
+        }
+        let through = matches!(self.cache, Cache::Writethrough | Cache::Directsync);
+        let cache = [("writeback", !through), ("direct", self.cache.direct()), ("no-flush", self.cache == Cache::Unsafe)];
+        Ok(out.with("cache", object(cache.map(|(k, v)| (k, v.into())))).with("image", image))
+    }
+}
+
+/// Of a machine without drives this is true; what those that there are do is not told yet.
+fn if_none(e: &Engine, answer: Json) -> Result<Json, Fault> {
+    if e.drives.all().is_empty() { Ok(answer) } else { Err("what the drives of this machine do is not told yet".into()) }
+}
+fn empty(_: &Engine, _: &Object) -> Result<Json, Fault> {
+    Ok(Json::List(Vec::new()))
+}
+
+pub const ORDERS: &[Order<Engine>] = &[
+    Order::new(orders::QUERY_BLOCK, |e, _| {
+        let one = |d: &Drive| -> Result<Json, Fault> {
+            let of = [("device", if d.named { "" } else { d.id.as_str() }.into()), ("type", "unknown".into()), ("removable", false.into()), ("locked", false.into()), ("inserted", d.told()?.into())];
+            Ok(object(of))
+        };
+        e.drives.all().iter().filter(|d| !d.named || d.disk.is_some()).map(one).collect::<Result<_, _>>().map(Json::List)
+    }),
+    Order::new(orders::BLOCKDEV_ADD, |e, a| {
+        e.drives.add(a)?;
+        Ok(nothing())
+    }),
+    Order::new(orders::BLOCKDEV_DEL, |e, a| {
+        e.drives.remove(text(a, "node-name"))?;
+        Ok(nothing())
+    }),
+    Order::new(orders::QUERY_NAMED_BLOCK_NODES, |e, _| Ok(e.drives.all().iter().map(|d| Ok(d.told()?.into())).collect::<Result<_, String>>().map(Json::List)?)),
+    Order::lacking(orders::QUERY_BLOCKSTATS, "a machine with drives refuses it", |e, _| if_none(e, Json::List(Vec::new()))),
+    Order::lacking(orders::X_DEBUG_QUERY_BLOCK_GRAPH, "a machine with drives refuses it", |e, _| if_none(e, object([("nodes", Json::List(Vec::new())), ("edges", Json::List(Vec::new()))]))),
+    // Nothing of this is begun by this program yet.
+    Order::new(orders::QUERY_BLOCK_JOBS, empty),
+    Order::new(orders::QUERY_JOBS, empty),
+    Order::new(orders::QUERY_BLOCK_EXPORTS, empty),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_wrong_in_a_drive_is_said() {
+        let at = tempfile::tempdir().unwrap();
+        let path = at.path().join("d");
+        std::fs::write(&path, [0; 4096]).unwrap();
+        let path = path.display();
+        let all = Drives::default();
+        let one = |text: &str| all.open(&Values::of(text, None));
+        assert_eq!(one(&format!("file={path},format=raw,if=virtio")), Ok(Some(Alone::Virtio("virtio0".into()))));
+        assert_eq!(one(&format!("file={path},format=raw,if=none,id=a,readonly=on")), Ok(None));
+        assert_eq!(one(&format!("file={path},format=raw,if=pflash,unit=1,readonly=on")), Ok(Some(Alone::Flash(Some(1), "pflash2".into()))));
+        assert!(all.node("pflash2").is_ok() && all.node("pflash2").is_err() && all.is_free("pflash2").is_err() && all.node("x").is_err());
+        for (text, wanted) in [
+            ("if=none", "a drive without file is not there yet"),
+            ("if=none,file=x,cache=y", "invalid cache option 'y'"),
+            ("if=none,file=x,werror=y", "'y' invalid write error action"),
+            ("if=none,file=x,id=a", "Duplicate ID 'a' for drive"),
+            ("if=none,unit=1,file=x", "unit is only for if=pflash"),
+            ("if=x,file=x", "unsupported bus type 'x'"),
+        ] {
+            assert_eq!(one(text), Err(wanted.into()), "{text}");
+        }
+        assert!(all.is_free("a").is_ok() && all.is_free("b").is_err());
+    }
+}
