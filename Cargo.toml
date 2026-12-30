@@ -8,6 +8,14 @@ edition = "2024"
 license = "Apache-2.0"
 publish = false
 
+# A move grew until it did not fit in the stack of its thread, and ended the service. What is large is kept apart, with `Box::pin`.
+[workspace.lints.clippy]
+large_futures = "warn"
+
+# The names of the functions are a third of the programs, and nobody reads them: what fails says its file and its line.
+[profile.release]
+strip = "symbols"
+
 [profile.dev]
 debug = "line-tables-only"
 
@@ -16,6 +24,13 @@ debug = "line-tables-only"
 opt-level = 2
 # Its tests simulate thousands of clusters.
 [profile.dev.package.oxhive-ha]
+opt-level = 2
+# And of drives that fail, with what they encrypt.
+[profile.dev.package.oxhive-cluster]
+opt-level = 2
+[profile.dev.package.oxhive-balance]
+opt-level = 2
+[profile.dev.package.oxhive-store]
 opt-level = 2
 [profile.dev.package.oxhive-placement]
 opt-level = 2
@@ -33,6 +48,11 @@ opt-level = 3
 [profile.dev.package.lz4_flex]
 opt-level = 3
 [profile.dev.package.sha2]
+opt-level = 3
+# Each password is slow to check on purpose: without this, seconds.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
 opt-level = 3
 # The pictures of the screens of the machines.
 [profile.dev.package.jpeg-encoder]
