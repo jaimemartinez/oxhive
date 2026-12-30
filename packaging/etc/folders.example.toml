@@ -1,8 +1,8 @@
 # Folders of this node that machines may see from inside. Nothing else can be shared.
 # Copy it to /etc/oxhive/folders.toml, owned by root and writable by nobody else, install the
-# package virtiofsd, check it with `sudo /usr/lib/oxhive/oxhive-folders check` and run
-# `sudo systemctl enable --now oxhive-folders`.
-# After a change: sudo systemctl restart oxhive-folders
+# package virtiofsd, check it with `/usr/lib/oxhive/oxhive-folders check` and run
+# `systemctl enable --now oxhive-folders`.
+# After a change: systemctl restart oxhive-folders
 
 # The only user that is served.
 user = "oxhive"
