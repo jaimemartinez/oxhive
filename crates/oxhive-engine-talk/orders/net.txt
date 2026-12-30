@@ -1,0 +1,40 @@
+# Net. ../build.rs says how this is written.
+# The names, types and marks are those that a QEMU 10.0 answers to query-qmp-schema; how wide a number is, and what is early, was asked of it too.
+order announce-self { initial: int, max: int, rounds: int, step: int, interfaces?: [str], id?: str }
+UserNetdevAdd = { hostname?: str, restrict?: bool, ipv4?: bool, ipv6?: bool, ip?: str, net?: str, host?: str, tftp?: str, bootfile?: str, dhcpstart?: str, dns?: str,
+    dnssearch?: [{ str: str }], domainname?: str, ipv6-prefix?: str, ipv6-prefixlen?: int, ipv6-host?: str, ipv6-dns?: str, smb?: str, smbserver?: str,
+    hostfwd?: [{ str: str }], guestfwd?: [{ str: str }], tftp-server-name?: str }
+TapNetdevAdd = { ifname?: str, fd?: str, fds?: str, script?: str, downscript?: str, br?: str, helper?: str, sndbuf?: u64, vnet_hdr?: bool, vhost?: bool,
+    vhostfd?: str, vhostfds?: str, vhostforce?: bool, queues?: u32, poll-us?: u32 }
+L2tpv3NetdevAdd = { src: str, dst: str, srcport?: str, dstport?: str, ipv6?: bool, udp?: bool, cookie64?: bool, counter?: bool, pincounter?: bool, txcookie?: u64,
+    rxcookie?: u64, txsession: u32, rxsession?: u32, offset?: u32 }
+NetdevAdd = { id: str, type: (none nic user tap l2tpv3 socket stream dgram vde bridge hubport netmap vhost-user vhost-vdpa), by type (nic { netdev?: str,
+    macaddr?: str, model?: str, addr?: str, vectors?: u32 }, user UserNetdevAdd, tap TapNetdevAdd, l2tpv3 L2tpv3NetdevAdd, socket { fd?: str, listen?: str,
+    connect?: str, mcast?: str, localaddr?: str, udp?: str }, stream { addr: Addr, server?: bool, reconnect?: int@deprecated, reconnect-ms?: int },
+    dgram { local?: Addr, remote?: Addr }, vde { sock?: str, port?: u16, group?: str, mode?: u16 }, bridge { br?: str, helper?: str }, hubport { hubid: i32,
+    netdev?: str }, netmap { ifname: str, devname?: str }, vhost-user { chardev: str, vhostforce?: bool, queues?: int }, vhost-vdpa { vhostdev?: str, vhostfd?: str,
+    queues?: int, x-svq?: bool@unstable }) }
+order netdev_add NetdevAdd early
+order netdev_del { id: str } early
+order request-ebpf { id: (rss) } -> { object: str }
+RxFilter = { name: str, promiscuous: bool, multicast: (normal none all), unicast: (normal none all), vlan: (normal none all), broadcast-allowed: bool,
+    multicast-overflow: bool, unicast-overflow: bool, main-mac: str, vlan-table: [int], unicast-table: [str], multicast-table: [str] }
+order query-rx-filter { name?: str } -> [RxFilter]
+order query-rocker { name: str } -> { name: str, id: int, ports: int }
+KeyInfo = { priority: int, tbl-id: int, in-pport?: int, tunnel-id?: int, vlan-id?: int, eth-type?: int, eth-src?: str, eth-dst?: str, ip-proto?: int, ip-tos?: int,
+    ip-dst?: str }
+RockerOfDpaFlow = { cookie: int, hits: int, key: KeyInfo, mask: { in-pport?: int, tunnel-id?: int, vlan-id?: int, eth-src?: str, eth-dst?: str, ip-proto?: int,
+    ip-tos?: int }, action: { goto-tbl?: int, group-id?: int, tunnel-lport?: int, vlan-id?: int, new-vlan-id?: int, out-pport?: int } }
+order query-rocker-of-dpa-flows { name: str, tbl-id?: u32 } -> [RockerOfDpaFlow]
+RockerOfDpaGroup = { id: int, type: int, vlan-id?: int, pport?: int, index?: int, out-pport?: int, group-id?: int, set-vlan-id?: int, pop-vlan?: int,
+    group-ids?: [int], set-eth-src?: str, set-eth-dst?: str, ttl-check?: int }
+order query-rocker-of-dpa-groups { name: str, type?: u8 } -> [RockerOfDpaGroup]
+order query-rocker-ports { name: str } -> [{ name: str, enabled: bool, link-up: bool, speed: int, duplex: (half full), autoneg: (off on) }]
+order set_link { name: str, up: bool }
+event FAILOVER_NEGOTIATED { device-id: str }
+event NETDEV_STREAM_CONNECTED { netdev-id: str, addr: Addr }
+event NETDEV_STREAM_DISCONNECTED { netdev-id: str }
+event NETDEV_VHOST_USER_CONNECTED { netdev-id: str, chardev-id: str }
+event NETDEV_VHOST_USER_DISCONNECTED { netdev-id: str }
+event NIC_RX_FILTER_CHANGED { name?: str, path: str }
+event UNPLUG_PRIMARY { device-id: str }
