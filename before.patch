@@ -1,0 +1,18 @@
+diff --git a/crates/oxhive-vm/src/manager/arrive.rs b/crates/oxhive-vm/src/manager/arrive.rs
+index b70b68c0..2405be07 100644
+--- a/crates/oxhive-vm/src/manager/arrive.rs
++++ b/crates/oxhive-vm/src/manager/arrive.rs
+@@ -1122,12 +1122,7 @@ impl Manager {
+                 }
+                 // The node behind can only be removed once nobody uses it.
+                 None if note.whole.contains(&i) => {
+-                    // RULE: whoever did it before may have been cut before writing it down, or not have heard the answer. Asked for again it fails,
+-                    // and would for ever: the machine would never have its disks, nor let its backup go.
+-                    let nodes = q.ask("query-named-block-nodes", Some(json!({ "flat": true }))).await?;
+-                    if nodes.as_array().context("QEMU does not say what it has open")?.iter().any(|n| n["node-name"] == node(i)) {
+-                        q.ask("blockdev-del", Some(json!({ "node-name": node(i) }))).await?;
+-                    }
++                    q.ask("blockdev-del", Some(json!({ "node-name": node(i) }))).await?;
+                     // QEMU does not say whether the drive refused it when the mark was taken away. Once this note goes nobody would try again.
+                     let file = live.watched.lock().unwrap().get(&i).cloned();
+                     let kept = match file {
