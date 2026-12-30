@@ -111,6 +111,14 @@ pub(super) fn held_by(path: &Path, ranks: usize, rank: impl Fn(&str) -> usize, u
     Ok(held)
 }
 
+/// Whether it leaves for later the note of which of its places are in use. After a power cut one of those may name a piece whose
+/// data never got there (packaging/trial/arrive-qemu.py), so none of ours is of this kind.
+#[cfg(test)]
+pub(super) fn is_lazy(path: &Path) -> bool {
+    let mut head = [0; 88];
+    File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok() && head.starts_with(b"QFI\xfb") && u32_at(&head, 4) >= 3 && u64_at(&head, 80) & 1 != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

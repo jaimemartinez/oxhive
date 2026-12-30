@@ -11,6 +11,7 @@ reset_after_secs = 120.0     # healthy time after which failures are forgotten
 health_interval_secs = 5.0
 health_timeout_secs = 3.0
 health_failures = 3          # consecutive failures to consider it hung
+slow_secs = 120.0            # the same, for one that does not answer but is seen to work
 start_grace_secs = 30.0      # time allowed for the first answer
 stop_grace_secs = 15.0       # time for a clean shutdown before killing
 
