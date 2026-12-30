@@ -1,0 +1,89 @@
+# Long works with disks, and several at once. ../build.rs says how this is written.
+# The names, types and marks are those that a QEMU 10.0 answers to query-qmp-schema; how wide a number is, and what is early, was asked of it too.
+BlockCommit = { job-id?: str, device: str, base-node?: str, base?: str@deprecated, top-node?: str, top?: str@deprecated, backing-file?: str,
+    backing-mask-protocol?: bool, speed?: int, on-error?: (report ignore enospc stop auto), filter-node-name?: str, auto-finalize?: bool, auto-dismiss?: bool }
+order block-commit BlockCommit early
+order block-job-cancel { device: str, force?: bool } early
+Type = (commit stream mirror backup create amend snapshot-load snapshot-save snapshot-delete)
+order block-job-change { id: str, type: Type, by type (mirror { copy-mode: (background write-blocking) }) }
+order block-job-complete { device: str } early
+order block-job-dismiss { id: str } early
+order block-job-finalize { id: str } early
+order block-job-pause { device: str } early
+order block-job-resume { device: str } early
+order block-job-set-speed { device: str, speed: int } early
+Status = (undefined created running paused ready standby waiting pending aborting concluded null)
+BlockJob = { type: Type, device: str, len: int, offset: int, busy: bool, paused: bool, speed: int, io-status: (ok failed nospace), ready: bool, status: Status,
+    auto-finalize: bool, auto-dismiss: bool, error?: str, by type (mirror { actively-synced: bool }) }
+order query-block-jobs -> [BlockJob] early
+BlockStream = { job-id?: str, device: str, base?: str, base-node?: str, backing-file?: str, backing-mask-protocol?: bool, bottom?: str, speed?: int,
+    on-error?: (report ignore enospc stop auto), filter-node-name?: str, auto-finalize?: bool, auto-dismiss?: bool }
+order block-stream BlockStream early
+LuksOptions = { state: (active inactive), new-secret?: str, old-secret?: str, keyslot?: int, iter-time?: int, secret?: str }
+BlockdevAmend = { job-id: str, node-name: str, options: { driver: Driver, by driver (luks LuksOptions, qcow2 { encrypt?: { format: (qcow luks),
+    by format (luks LuksOptions) } }) }, force?: bool }
+order x-blockdev-amend BlockdevAmend early is unstable
+XPerf = { use-copy-range?: bool, max-workers?: int, max-chunk?: int, min-cluster-size?: u64 }
+BlockdevBackup = { job-id?: str, device: str, sync: (top full none incremental bitmap), speed?: int, bitmap?: str, bitmap-mode?: (on-success never always),
+    compress?: bool, on-source-error?: (report ignore enospc stop auto), on-target-error?: (report ignore enospc stop auto), auto-finalize?: bool,
+    auto-dismiss?: bool, filter-node-name?: str, discard-source?: bool, x-perf?: XPerf@unstable, target: str }
+order blockdev-backup BlockdevBackup early
+LuksOptionsInfo = { key-secret?: str, cipher-alg?: CipherAlg, cipher-mode?: (ecb cbc xts ctr), ivgen-alg?: (plain plain64 essiv),
+    ivgen-hash-alg?: (md5 sha1 sha224 sha256 sha384 sha512 ripemd160 sm3), hash-alg?: (md5 sha1 sha224 sha256 sha384 sha512 ripemd160 sm3), iter-time?: int,
+    file?: BlockdevRef, header?: BlockdevRef, size: u64, preallocation?: (off metadata falloc full) }
+LuksEncryptInfo = { key-secret?: str, cipher-alg?: CipherAlg, cipher-mode?: (ecb cbc xts ctr), ivgen-alg?: (plain plain64 essiv),
+    ivgen-hash-alg?: (md5 sha1 sha224 sha256 sha384 sha512 ripemd160 sm3), hash-alg?: (md5 sha1 sha224 sha256 sha384 sha512 ripemd160 sm3), iter-time?: int }
+EncryptInfo = { format: (qcow luks), by format (qcow { key-secret?: str }, luks LuksEncryptInfo) }
+Qcow2Options = { file: BlockdevRef, data-file?: BlockdevRef, data-file-raw?: bool, extended-l2?: bool, size: u64, version?: (v2 v3), backing-file?: str,
+    backing-fmt?: Driver, encrypt?: EncryptInfo, cluster-size?: u64, preallocation?: (off metadata falloc full), lazy-refcounts?: bool, refcount-bits?: int,
+    compression-type?: (zlib zstd) }
+RbdOptions = { location: RbdBlockdevAdd, size: u64, cluster-size?: u64, encrypt?: { format: (luks luks2 luks-any), by format (luks { key-secret: str,
+    cipher-alg?: CipherAlg }, luks2 { key-secret: str, cipher-alg?: CipherAlg }) } }
+VmdkOptions = { file: BlockdevRef, size: u64, extents?: [BlockdevRef],
+    subformat?: (monolithicSparse monolithicFlat twoGbMaxExtentSparse twoGbMaxExtentFlat streamOptimized), backing-file?: str,
+    adapter-type?: (ide buslogic lsilogic legacyESX), hwversion?: str, toolsversion?: str, zeroed-grain?: bool }
+Options = { driver: Driver, by driver (file { filename: str, size: u64, preallocation?: (off metadata falloc full), nocow?: bool, extent-size-hint?: u64 },
+    gluster { location: GlusterBlockdevAdd, size: u64, preallocation?: (off metadata falloc full) }, luks LuksOptionsInfo, nfs { location: NfsBlockdevAdd,
+    size: u64 }, parallels { file: BlockdevRef, size: u64, cluster-size?: u64 }, qcow { file: BlockdevRef, size: u64, backing-file?: str, encrypt?: EncryptInfo },
+    qcow2 Qcow2Options, qed { file: BlockdevRef, size: u64, backing-file?: str, backing-fmt?: Driver, cluster-size?: u64, table-size?: int }, rbd RbdOptions,
+    ssh { location: SshBlockdevAdd, size: u64 }, vdi { file: BlockdevRef, size: u64, preallocation?: (off metadata falloc full) }, vhdx { file: BlockdevRef,
+    size: u64, log-size?: u64, block-size?: u64, subformat?: (dynamic fixed), block-state-zero?: bool }, vmdk VmdkOptions, vpc { file: BlockdevRef, size: u64,
+    subformat?: (dynamic fixed), force-size?: bool }) }
+order blockdev-create { job-id: str, options: Options } early
+BlockdevMirror = { job-id?: str, device: str, target: str, replaces?: str, sync: (top full none incremental bitmap), speed?: int, granularity?: u32, buf-size?: int,
+    on-source-error?: (report ignore enospc stop auto), on-target-error?: (report ignore enospc stop auto), filter-node-name?: str,
+    copy-mode?: (background write-blocking), auto-finalize?: bool, auto-dismiss?: bool }
+order blockdev-mirror BlockdevMirror early
+DriveBackup = { job-id?: str, device: str, sync: (top full none incremental bitmap), speed?: int, bitmap?: str, bitmap-mode?: (on-success never always),
+    compress?: bool, on-source-error?: (report ignore enospc stop auto), on-target-error?: (report ignore enospc stop auto), auto-finalize?: bool,
+    auto-dismiss?: bool, filter-node-name?: str, discard-source?: bool, x-perf?: XPerf@unstable, target: str, format?: str, mode?: (existing absolute-paths) }
+order drive-backup DriveBackup early is deprecated
+DriveMirror = { job-id?: str, device: str, target: str, format?: str, node-name?: str, replaces?: str, sync: (top full none incremental bitmap),
+    mode?: (existing absolute-paths), speed?: int, granularity?: u32, buf-size?: int, on-source-error?: (report ignore enospc stop auto),
+    on-target-error?: (report ignore enospc stop auto), unmap?: bool, copy-mode?: (background write-blocking), auto-finalize?: bool, auto-dismiss?: bool }
+order drive-mirror DriveMirror early
+order job-cancel { id: str }
+order job-complete { id: str }
+order job-dismiss { id: str }
+order job-finalize { id: str }
+order job-pause { id: str }
+order job-resume { id: str }
+order query-jobs -> [{ id: str, type: Type, status: Status, current-progress: int, total-progress: int, error?: str }]
+order snapshot-delete { job-id: str, tag: str, devices: [str] }
+order snapshot-load { job-id: str, tag: str, vmstate: str, devices: [str] }
+order snapshot-save { job-id: str, tag: str, vmstate: str, devices: [str] }
+TransactionType = (abort block-dirty-bitmap-add block-dirty-bitmap-remove block-dirty-bitmap-clear block-dirty-bitmap-enable block-dirty-bitmap-disable
+    block-dirty-bitmap-merge blockdev-backup blockdev-snapshot blockdev-snapshot-internal-sync blockdev-snapshot-sync drive-backup@deprecated)
+Action = { type: TransactionType, by type (abort { data: {} }, block-dirty-bitmap-add { data: BlockDirtyBitmapAdd }, block-dirty-bitmap-remove { data: { node: str,
+    name: str } }, block-dirty-bitmap-clear { data: { node: str, name: str } }, block-dirty-bitmap-enable { data: { node: str, name: str } },
+    block-dirty-bitmap-disable { data: { node: str, name: str } }, block-dirty-bitmap-merge { data: { node: str, target: str, bitmaps: [BlockDirtyBitmapOrStr] } },
+    blockdev-backup { data: BlockdevBackup }, blockdev-snapshot { data: { node: str, overlay: str } }, blockdev-snapshot-internal-sync { data: { device: str,
+    name: str } }, blockdev-snapshot-sync { data: BlockdevSnapshotSync }, drive-backup { data: DriveBackup }) }
+order transaction { actions: [Action], properties?: { completion-mode?: (individual grouped) } }
+BlockJobCancelledEvent = { type: Type, device: str, len: int, offset: int, speed: int }
+event BLOCK_JOB_CANCELLED BlockJobCancelledEvent
+event BLOCK_JOB_COMPLETED { type: Type, device: str, len: int, offset: int, speed: int, error?: str }
+event BLOCK_JOB_ERROR { device: str, operation: (read write), action: (ignore report stop) }
+event BLOCK_JOB_PENDING { type: Type, id: str }
+event BLOCK_JOB_READY BlockJobCancelledEvent
+event JOB_STATUS_CHANGE { id: str, status: Status }
