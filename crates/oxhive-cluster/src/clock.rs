@@ -6,6 +6,11 @@ use std::time::Duration;
 pub struct Moment(Duration);
 
 impl Moment {
+    #[cfg(test)]
+    pub fn since_the_beginning(d: Duration) -> Self {
+        Self(d)
+    }
+
     pub fn plus(self, d: Duration) -> Self {
         Self(self.0.saturating_add(d))
     }

@@ -26,18 +26,30 @@ impl Manager {
         if s.secure_boot {
             return self.tools.secure.as_ref().ok_or_else(|| Error::bad(qemu::NO_SECURE_BOOT));
         }
-        if s.arch() == Arch::Aarch64 {
-            return self.tools.arm.uefi.as_ref().ok_or_else(|| Error::bad(self.tools.arm.missing().unwrap_or_default()));
+        if s.arch().is_arm() {
+            return self.tools.arm.firmware(s.arch()).ok_or_else(|| Error::bad(self.tools.arm.missing(s.arch()).unwrap_or_default()));
         }
         self.tools.uefi.as_ref().ok_or_else(|| Error::bad("Cannot find the QEMU UEFI firmware on this machine"))
     }
 
+    /// The UEFI variables of a machine that has none yet.
+    pub(super) fn new_vars(&self, s: &Settings) -> Result<Vec<u8>> {
+        let mut vars = qemu::template(&self.firmware(s)?.1)?;
+        // Without them it still starts all that was signed until 2026.
+        if s.secure_boot && let Err(e) = secure_keys::add(&mut vars) {
+            eprintln!("Warning: a new machine is left without the certificates of Secure Boot of 2023: {e:#}");
+        }
+        Ok(vars)
+    }
+
     /// How a machine runs here, from what the node prefers to the last resort.
     pub(super) fn accel_of(&self, s: &Settings) -> Vec<String> {
-        match s.arch() {
-            Arch::X86_64 => self.accel.clone(),
-            Arch::Aarch64 => crate::arm::accel(&self.accel),
+        let mut accel = crate::arm::accel(s.arch(), &self.accel);
+        // There a machine is told to be the processor of the node or another one, and QEMU cannot change that when it finds no KVM.
+        if s.arch().is_arm() && accel.len() > 1 && accel[0] == "kvm" && !Path::new("/dev/kvm").exists() {
+            accel.remove(0);
         }
+        accel
     }
 
     /// Leaves the firmware ready for a machine that is about to start.
@@ -45,15 +57,15 @@ impl Manager {
         if s.firmware != Firmware::Uefi {
             return Ok(());
         }
-        let (code, template) = self.firmware(s)?;
+        let (code, _) = self.firmware(s)?;
         // Those of ARM have a memory for each, of a whole size.
         let join = cfg!(target_os = "linux") && s.arch() == Arch::X86_64;
         let vars = qemu::vars_path(dir);
-        let old = match std::fs::read(&vars) {
+        let old = match qemu::read_vars(dir) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             b => Some(b?),
         };
-        let new = qemu::flash(old.clone(), &std::fs::read(code)?, &qemu::template(template)?, join);
+        let new = qemu::flash(old.clone(), &std::fs::read(code)?, &self.new_vars(s)?, join);
         if old.as_ref() != Some(&new) {
             write_atomic(&vars, &new)?;
         }
@@ -62,10 +74,11 @@ impl Manager {
 
     /// Whoever creates, starts or receives a machine asks here through `check_security`.
     fn check_arch(&self, s: &Settings) -> Result<()> {
-        match self.tools.arm.missing() {
-            Some(why) if s.arch() == Arch::Aarch64 => Err(Error::bad(why)),
-            _ => Ok(()),
-        }
+        let missing = match s.arch() {
+            Arch::X86_64 => self.tools.missing(),
+            a => self.tools.arm.missing(a),
+        };
+        missing.map_or(Ok(()), |why| Err(Error::bad(why)))
     }
 
     /// Says what is missing before there is a machine that cannot start.
@@ -91,7 +104,42 @@ impl Manager {
     /// Whether it has already started, so what is installed may depend on them.
     pub(super) fn security_fixed(&self, id: u32) -> bool {
         let dir = self.vm_dir(id);
-        qemu::vars_path(&dir).exists() || tpm::state_path(&dir).exists()
+        qemu::vars_path(&dir).exists() || self.entry(id).map_or_else(|_| tpm::state_path(&dir).exists(), |e| self.has_tpm_state(&e.vm()))
+    }
+
+    /// Whether what it trusts ends with the certificates of 2011. Null if it is not known, or without Secure Boot.
+    pub(super) fn old_keys(&self, e: &Entry, vm: &Vm) -> Option<bool> {
+        if !vm.settings.secure_boot {
+            return None;
+        }
+        let dir = self.vm_dir(vm.id);
+        let of = std::fs::metadata(qemu::vars_path(&dir)).and_then(|m| Ok((m.modified()?, m.len()))).ok()?;
+        let mut seen = e.keys.lock().unwrap();
+        // It is asked for each second, and it hardly ever changes.
+        if seen.as_ref().is_none_or(|(at, _)| *at != of) {
+            *seen = Some((of, secure_keys::is_old(&qemu::read_vars(&dir).ok()?)));
+        }
+        seen.as_ref().map(|s| s.1)
+    }
+
+    /// Adds the certificates of 2023 to a machine that already has its variables, and keeps the ones of before in a file.
+    /// Only when a person asks for it: what the TPM measures changes, and BitLocker asks for its recovery key.
+    pub async fn renew_keys(&self, id: u32) -> Result<()> {
+        let e = self.entry(id)?;
+        let _op = self.turn_of(&e).await?;
+        e.require_stopped()?;
+        self.require_free(&e)?;
+        if !e.vm().settings.secure_boot {
+            return Err(Error::bad("Secure Boot is off in this machine"));
+        }
+        let path = qemu::vars_path(&self.vm_dir(id));
+        let old = qemu::vars_if_any(&self.vm_dir(id))?.ok_or_else(|| Error::conflict("This machine has not started yet: it will have the new certificates when it does"))?;
+        let mut new = old.clone();
+        if !secure_keys::add(&mut new).map_err(|e| Error::conflict(format!("The certificates were not added: {e:#}")))? {
+            return Err(Error::conflict("This machine already has the certificates of 2023, or it does not trust those of Microsoft"));
+        }
+        write_atomic(&free_name(&path), &old)?;
+        Ok(write_atomic(&path, &new)?)
     }
 
     /// The only way to change them after the first start. Nothing is destroyed: the TPM keeps its
@@ -129,16 +177,16 @@ impl Manager {
     }
 
     pub(super) async fn keep_security(&self, vm: &Vm, snapshot: &str) -> Result<()> {
-        self.write_security(vm, snapshot, &self.security_now(vm)?)
+        self.write_security(vm, snapshot, &self.security_now(vm).await?)
     }
 
     /// What goes with a snapshot, by the name of its file.
-    pub(super) fn security_now(&self, vm: &Vm) -> Result<Vec<(&'static str, Vec<u8>)>> {
+    pub(super) async fn security_now(&self, vm: &Vm) -> Result<Vec<(&'static str, Vec<u8>)>> {
         let mut all = vec![];
         if vm.settings.tpm {
             let dir = self.vm_dir(vm.id);
-            all.extend(tpm::read(&dir)?.map(|state| ("tpm", state)));
-            all.extend(std::fs::read(qemu::vars_path(&dir)).ok().map(|vars| (Self::kept_vars(&vm.settings), vars)));
+            all.extend(self.tpm_state(vm).await?.map(|state| ("tpm", state)));
+            all.extend(qemu::vars_if_any(&dir)?.map(|vars| (Self::kept_vars(&vm.settings), vars)));
         }
         Ok(all)
     }
@@ -177,7 +225,7 @@ impl Manager {
         let dir = self.vm_dir(id);
         if let Some(state) = state {
             tpm::settle(&dir).await;
-            tpm::write(&dir, &state)?;
+            self.set_tpm_state(&self.entry(id)?.vm(), state).await?;
         }
         if let Some(vars) = vars {
             write_atomic(&qemu::vars_path(&dir), &vars)?;
@@ -190,6 +238,39 @@ impl Manager {
 mod tests {
     use super::super::backup::tests::Lab;
     use super::*;
+
+    #[test]
+    fn what_a_machine_writes_is_read_up_to_a_size() {
+        let dir = std::env::temp_dir().join(format!("oxhive-sizes-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("tpm")).unwrap();
+        let grow = |file: &Path, size: u64| std::fs::File::create(file).unwrap().set_len(size).unwrap();
+        let (vars, state, log) = (qemu::vars_path(&dir), tpm::state_path(&dir), dir.join("qemu.log"));
+        assert!(qemu::vars_if_any(&dir).unwrap().is_none() && tpm::read(&dir).unwrap().is_none() && end_of(&log).is_empty());
+        grow(&vars, qemu::MAX_VARS);
+        grow(&state, tpm::LARGEST);
+        assert_eq!(qemu::read_vars(&dir).unwrap().len() as u64, qemu::MAX_VARS);
+        assert_eq!(tpm::read(&dir).unwrap().unwrap().len() as u64, tpm::LARGEST);
+        // They take no room, and nobody has the memory for them.
+        grow(&vars, 1 << 40);
+        grow(&state, 1 << 40);
+        assert_eq!(qemu::vars_if_any(&dir).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert!(tpm::read(&dir).is_err());
+        let screen = reach::screen(&dir);
+        std::fs::write(&screen, b"<html>").unwrap();
+        assert!(reach::picture(&screen).is_err(), "it is not a picture");
+        std::fs::write(&screen, b"\x89PNG\r\n\x1a\nrest").unwrap();
+        assert_eq!(reach::picture(&screen).unwrap().len(), 12);
+        grow(&screen, 1 << 40);
+        assert!(reach::picture(&screen).is_err());
+        // Of a log, the last lines that are whole.
+        std::fs::write(&log, "short\n").unwrap();
+        assert_eq!(end_of(&log), b"short\n");
+        let line = format!("{}\n", "x".repeat(99));
+        std::fs::write(&log, line.repeat(10_000) + "last\n").unwrap();
+        let end = end_of(&log);
+        assert!(end.len() <= 256 << 10 && end.starts_with(line.as_bytes()) && end.ends_with(b"x\nlast\n"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// The lab, with firmware and programs that exist even where the real ones do not.
     async fn lab(tools: impl FnOnce(&mut Tools)) -> Lab {
@@ -273,6 +354,38 @@ mod tests {
         }
         let aside = ["old", "old-2", "old-3"].map(|n| std::fs::read_to_string(lab.0.vm_dir(100).join(format!("efi-vars.{n}.fd"))).unwrap());
         assert_eq!(aside, ["keys", "plain", "later"]);
+    }
+
+    /// Needs the firmware with the keys of Microsoft (package ovmf).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_certificates_of_2023_are_in_a_new_machine_and_in_an_old_one_only_if_asked() {
+        let lab = lab(|t| t.secure = Tools::find(None).unwrap().secure).await;
+        let (m, e) = (&lab.0, lab.0.entry(100).unwrap());
+        let Some((_, template)) = m.tools.secure.clone() else { return };
+        let on = Settings { firmware: Firmware::Uefi, secure_boot: true, memory_mib: 128, ..e.vm().settings };
+        m.update(100, on.clone(), false).await.unwrap();
+        assert_eq!(m.view(100).unwrap().old_keys, None, "it has no variables yet");
+        assert!(m.renew_keys(100).await.unwrap_err().message.contains("has not started yet"));
+        assert!(!secure_keys::is_old(&m.new_vars(&on).unwrap()));
+
+        // One of before. Its start changes nothing of what it trusts.
+        let old = std::fs::read(&template).unwrap();
+        if !secure_keys::is_old(&old) {
+            return;
+        }
+        let (dir, path) = (m.vm_dir(100), qemu::vars_path(&m.vm_dir(100)));
+        std::fs::write(&path, &old).unwrap();
+        m.prepare_firmware(&on, &dir).unwrap();
+        let ready = std::fs::read(&path).unwrap();
+        assert!(ready.starts_with(&old) && m.view(100).unwrap().old_keys == Some(true));
+
+        m.renew_keys(100).await.unwrap();
+        let new = std::fs::read(&path).unwrap();
+        assert_eq!((new.len(), &new[old.len()..], m.view(100).unwrap().old_keys), (ready.len(), &ready[old.len()..], Some(false)));
+        assert_eq!(std::fs::read(dir.join("efi-vars.old.fd")).unwrap(), ready);
+        assert!(m.renew_keys(100).await.unwrap_err().message.contains("already has the certificates"));
+        m.set_security(100, false, false).await.unwrap();
+        assert!(m.renew_keys(100).await.unwrap_err().message.contains("Secure Boot is off") && m.view(100).unwrap().old_keys.is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]

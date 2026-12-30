@@ -103,7 +103,7 @@ fn peer(s: &UnixStream) -> Result<(u32, u32)> {
 }
 
 /// `text`, together with an open file.
-fn send_with(s: &UnixStream, text: &[u8], fd: RawFd) -> Result<()> {
+pub fn send_with(s: &UnixStream, text: &[u8], fd: RawFd) -> Result<()> {
     let io = [IoSlice::new(text)];
     // SAFETY: the buffer has room and alignment for one header with one descriptor, and
     // everything it points at outlives the call.
@@ -165,11 +165,31 @@ fn hand_over(name: &str, pid: u32, leash: &Leash) -> Result<()> {
     Ok(())
 }
 
+/// What keeps the TPM of the machine writes beside its disks, so it ends with it. `None` if there is none.
+fn hand_over_tpm(leash: &Leash) -> Result<Option<u32>> {
+    let mut s = match UnixStream::connect(crate::tpm::ASKS) {
+        Ok(s) => s,
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => return Ok(None),
+        Err(e) => return Err(e).context("what keeps the TPM does not listen"),
+    };
+    s.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let (pid, user) = peer(&s)?;
+    // SAFETY: no preconditions.
+    ensure!(user == unsafe { libc::geteuid() }, "another user keeps the TPM");
+    send_with(&s, crate::tpm::keeper::TIE, leash.theirs.as_raw_fd())?;
+    let mut b = [0];
+    s.read_exact(&mut b).context("what keeps the TPM does not answer")?;
+    ensure!(b == crate::tpm::keeper::YES, "what keeps the TPM does not take the pipe");
+    Ok(Some(pid))
+}
+
 struct Guard {
     pid: u32,
     until: u64,
     fuse: Fuse,
     leash: Leash,
+    /// That of what keeps its TPM.
+    tpm: Option<Leash>,
     listener: UnixListener,
     /// Readable once QEMU ends.
     qemu: OwnedFd,
@@ -184,13 +204,21 @@ impl Guard {
         let fuse = Fuse::new()?;
         let leash = Leash::new()?;
         hand_over(name, pid, &leash)?;
+        let tpm = Leash::new()?;
+        let keeper = hand_over_tpm(&tpm)?;
         // A guard that ended without cleaning leaves its own.
         let _ = std::fs::remove_file("guard.sock");
         let listener = UnixListener::bind("guard.sock").context("cannot listen")?;
         // Until the last line a failure leaves the machine as it was.
         fuse.set(until)?;
-        leash.tie(pid)?;
-        Ok(Self { pid, until, fuse, leash, listener, qemu })
+        if let Some(keeper) = keeper {
+            tpm.tie(keeper)?;
+        }
+        if let Err(e) = leash.tie(pid) {
+            tpm.untie()?;
+            return Err(e);
+        }
+        Ok(Self { pid, until, fuse, leash, tpm: keeper.map(|_| tpm), listener, qemu })
     }
 
     fn serve(mut self) -> Result<()> {
@@ -232,6 +260,7 @@ impl Guard {
             }
             Ask::Release => {
                 self.leash.untie()?;
+                self.tpm.as_ref().map_or(Ok(()), Leash::untie)?;
                 self.fuse.set(0)?;
                 let _ = std::fs::remove_file("guard.sock");
             }
