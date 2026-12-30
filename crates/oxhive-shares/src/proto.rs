@@ -81,6 +81,9 @@ pub enum Holds {
 pub struct Found {
     pub bytes: u64,
     pub holds: Holds,
+    /// Whether its server says that it confirms what is only in its memory.
+    #[serde(default)]
+    pub cache: Option<bool>,
     /// Of what was read. To erase it, it has to be given back, and what is there has to be still the same.
     pub seal: String,
 }
@@ -105,7 +108,13 @@ pub enum Ask {
     /// What is in a drive of blocks, without changing it. It does not stay connected.
     Examine { what: What, password: Option<Secret> },
     /// `force` leaves behind a server that does not answer, with whatever was still open there.
-    Disconnect { name: String, force: bool },
+    Disconnect {
+        name: String,
+        force: bool,
+        /// Somebody said that its server loses nothing of what it confirms, so it does not matter that it went away.
+        #[serde(default)]
+        keeps: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -126,6 +135,12 @@ pub struct Share {
     pub folder: PathBuf,
     pub state: State,
     pub problem: Option<String>,
+    /// The last time that its server went away and came back, in seconds since 1970.
+    #[serde(default)]
+    pub broke: Option<u64>,
+    /// Whether its server says that it confirms what is only in its memory. None if it does not say it.
+    #[serde(default)]
+    pub cache: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -145,6 +160,8 @@ pub enum Why {
     Absent,
     /// Something has files open there.
     Busy,
+    /// It left, but its server had gone away and come back since it was connected.
+    Unsure,
     Failed,
 }
 
@@ -285,7 +302,7 @@ mod tests {
         let ask = Ask::Connect { name: "nas".into(), what: smb("m", "ana"), password: Some(Secret("hunter2".into())), erase: None, take: false };
         assert!(!format!("{ask:?}").contains("hunter2"));
         // Nor is there a place for it in what is answered.
-        let s = Share { name: "nas".into(), what: smb("m", "ana"), folder: "/x".into(), state: State::Waiting, problem: None };
+        let s = Share { name: "nas".into(), what: smb("m", "ana"), folder: "/x".into(), state: State::Waiting, problem: None, broke: None, cache: None };
         assert!(!serde_json::to_string(&s).unwrap().contains("password"));
         for bad in [r#"{"op":"look","x":1}"#, r#"{"op":"connect","name":"a","what":{"kind":"nfs","server":"n","path":"/","options":"suid"},"password":null}"#, r#"{"op":"mount"}"#] {
             assert!(serde_json::from_str::<Ask>(bad).is_err(), "{bad}");
