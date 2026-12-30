@@ -134,7 +134,7 @@ try {
     await tick(p, "marta");
     await p.press("Add a role");
     await p.write("Role", "doors");
-    await p.write("Over", "Machines with a tag");
+    await p.write("Over", "Machines and containers with a tag");
     await p.write("Tag", "shop");
     await p.shot("people-group.png", "dialog");
     await p.press("Continue");
@@ -225,7 +225,7 @@ try {
     await p.press("Roles…");
     await p.press("Add a role");
     await p.write("Role", "makers");
-    await p.write("Over", "Machines with a tag");
+    await p.write("Over", "Machines and containers with a tag");
     await p.press("Continue");
     const empty = await said(() => p.closed(3));
     p.check("without a tag it says what is missing", /Write a tag/.test(empty), empty);
@@ -278,8 +278,11 @@ try {
     await p.shot("people-audit.png");
     await p.write("User", "marta");
     await p.key("Enter");
-    await sleep(1000);
-    const rows = await p.js(`return [...document.querySelectorAll("main [role=row], main tr")].map((r) => clean(r.innerText)).slice(1)`);
+    let rows = [];
+    for (let i = 0; i < 60 && !(rows.length && rows.every((r) => r.includes("marta"))); i++) {
+      await sleep(500);
+      rows = await p.js(`return [...document.querySelectorAll("main [role=row], main tr")].map((r) => clean(r.innerText)).slice(1)`);
+    }
     say("       of marta:", JSON.stringify(rows.slice(0, 6)));
     p.check("only hers are left", rows.length > 1 && rows.every((r) => r.includes("marta")), JSON.stringify(rows));
     p.check("what she was not allowed is there", rows.some((r) => r.includes("Refused")), JSON.stringify(rows));
@@ -335,7 +338,11 @@ try {
     await p.see("The log cannot be written", 30);
     await p.shot("people-audit-full.png");
     rmSync(join(log, "full"));
-    p.check("with room again, it goes on", (await call(p, "PUT", "/users/ana", { access: { role: "viewer", vms: [] }, disabled: false })).status < 300);
+    // The log looks at its drive again every two seconds, not at each request: four leave room for a slow server.
+    let back;
+    const freed = Date.now();
+    while ((back = await call(p, "PUT", "/users/ana", { access: { role: "viewer", vms: [] }, disabled: false })).status >= 300 && Date.now() - freed < 4000) await new Promise((r) => setTimeout(r, 250));
+    p.check(`with room again, it goes on (${Date.now() - freed} ms)`, back.status < 300, JSON.stringify(back));
     say("       and then:", verify().text);
   });
 

@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
 
@@ -42,6 +42,27 @@ pub(crate) fn hold_alone(file: &File) -> io::Result<()> {
         }
     }
     Err(io::ErrorKind::WouldBlock.into())
+}
+
+/// The same file with this number, which the program that follows inherits. Nobody else may have it.
+pub(super) fn place(fd: OwnedFd, number: i32) -> io::Result<OwnedFd> {
+    if fd.as_raw_fd() == number {
+        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::empty())?;
+        return Ok(fd);
+    }
+    // SAFETY: what had that number, if anything, is ours and is not used again.
+    if unsafe { libc::dup2(fd.as_raw_fd(), number) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: it was just made, and has no other owner.
+    Ok(unsafe { OwnedFd::from_raw_fd(number) })
+}
+
+/// For the program, of what was inherited.
+pub(super) fn leave_open(fd: i32) -> Result<()> {
+    // SAFETY: the same.
+    ensure!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } == 0, io::Error::last_os_error());
+    Ok(())
 }
 
 /// Opens an interface that already exists and belongs to us, as QEMU would.
@@ -118,13 +139,14 @@ const ABSENT: u32 = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
 const NAMESPACES: u32 = (libc::CLONE_NEWNS | libc::CLONE_NEWCGROUP | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC | libc::CLONE_NEWUSER | libc::CLONE_NEWPID | libc::CLONE_NEWNET) as u32;
 
 /// Same number on every architecture; some are newer than the library.
-const NEW_CALLS: [i64; 13] = [
+const NEW_CALLS: [i64; 15] = [
     424, // pidfd_send_signal
     428, 429, 430, 431, 432, 433, // open_tree, move_mount, fsopen, fsconfig, fsmount, fspick
     434, 438, // pidfd_open, pidfd_getfd
     442, // mount_setattr
     452, // fchmodat2
     463, 466, // setxattrat, removexattrat
+    467, 469, // open_tree_attr, file_setattr
 ];
 
 /// Never needed by a program that is already running, or able to reach other processes and
@@ -138,6 +160,8 @@ const DENIED: &[i64] = &[
     libc::SYS_bpf, libc::SYS_perf_event_open, libc::SYS_userfaultfd, libc::SYS_keyctl, libc::SYS_add_key, libc::SYS_request_key,
     libc::SYS_init_module, libc::SYS_finit_module, libc::SYS_delete_module, libc::SYS_kexec_load, libc::SYS_reboot, libc::SYS_swapon, libc::SYS_swapoff,
     libc::SYS_name_to_handle_at, libc::SYS_open_by_handle_at, libc::SYS_quotactl, libc::SYS_acct, libc::SYS_syslog,
+    // The dates of a file, which say here whether it changed, and which process goes first at the drive.
+    libc::SYS_utimensat, libc::SYS_ioprio_set, #[cfg(target_arch = "x86_64")] libc::SYS_utime, #[cfg(target_arch = "x86_64")] libc::SYS_utimes, #[cfg(target_arch = "x86_64")] libc::SYS_futimesat,
     #[cfg(target_arch = "x86_64")] libc::SYS_chmod, #[cfg(target_arch = "x86_64")] libc::SYS_chown, #[cfg(target_arch = "x86_64")] libc::SYS_lchown,
 ];
 
@@ -187,19 +211,48 @@ fn filter(pid: u32, inet: bool, usb: bool) -> Vec<libc::sock_filter> {
     by_argument(&mut f, libc::SYS_ioctl, 1, &[0x8901, 0x8902, 0x5412], DENY, ALLOW);
     // F_SETOWN, F_SETSIG and F_SETOWN_EX.
     by_argument(&mut f, libc::SYS_fcntl, 1, &[8, 10, 15], DENY, ALLOW);
-    let domains: &[u32] = if inet { &[libc::AF_INET as u32, libc::AF_INET6 as u32] } else { &[] };
+    // The NAT of a machine speaks these and no other: the rest would only bring more of the kernel within reach.
+    let protocols: &[u32] = &[0, libc::IPPROTO_TCP as u32, libc::IPPROTO_UDP as u32, libc::IPPROTO_ICMP as u32, libc::IPPROTO_ICMPV6 as u32];
     // Without AF_UNIX: Landlock does not stop anyone from connecting to the control socket of
     // another machine before version 9. Those it needs are handed over already open.
-    if usb {
+    let other = if usb {
         // The library that QEMU uses for them does not start without this one, where the kernel says to
         // everybody what is plugged in. Nothing can be sent to the kernel through it.
-        let count = domains.len() as u8;
-        f.extend([equal(libc::SYS_socket as u32, 0, count + 6), load(arg(0))]);
-        f.extend(domains.iter().enumerate().map(|(i, d)| equal(*d, count - 1 - i as u8 + 3, 0)));
-        f.extend([equal(libc::AF_NETLINK as u32, 0, 3), load(arg(2)), equal(libc::NETLINK_KOBJECT_UEVENT as u32, 0, 1), end(ALLOW), end(DENY)]);
+        vec![equal(libc::AF_NETLINK as u32, 0, 3), load(arg(2)), equal(libc::NETLINK_KOBJECT_UEVENT as u32, 0, 1), end(ALLOW), end(DENY)]
     } else {
-        by_argument(&mut f, libc::SYS_socket, 0, domains, ALLOW, DENY);
+        vec![end(DENY)]
+    };
+    let mut socket = vec![load(arg(0))];
+    if inet {
+        let (skip, count) = (other.len() as u8, protocols.len() as u8);
+        socket.extend([equal(libc::AF_INET as u32, skip + 1, 0), equal(libc::AF_INET6 as u32, skip, 0)]);
+        socket.extend(other);
+        socket.push(load(arg(2)));
+        socket.extend(protocols.iter().enumerate().map(|(i, p)| equal(*p, count - i as u8, 0)));
+        socket.extend([end(DENY), end(ALLOW)]);
+    } else {
+        socket.extend(other);
     }
+    f.push(equal(libc::SYS_socket as u32, 0, socket.len() as u8));
+    f.extend(socket);
+    // Nor the programs that a socket may carry, nor what the kernel would do by itself with what goes through it (TCP_ULP).
+    // SO_ATTACH_BPF, SO_ATTACH_REUSEPORT_CBPF, SO_ATTACH_REUSEPORT_EBPF and SO_ATTACH_FILTER. The library of USB asks for the last one,
+    // to hear only of USB.
+    let programs: &[u32] = if usb { &[50, 51, 52] } else { &[50, 51, 52, 26] };
+    let count = programs.len() as u8;
+    f.extend([
+        equal(libc::SYS_setsockopt as u32, 0, 10 + count),
+        load(arg(1)),
+        equal(libc::IPPROTO_TCP as u32, 0, 4),
+        load(arg(2)),
+        equal(31, 0, 1),
+        end(DENY),
+        end(ALLOW),
+        equal(libc::SOL_SOCKET as u32, 0, count + 2),
+        load(arg(2)),
+    ]);
+    f.extend(programs.iter().enumerate().map(|(i, p)| equal(*p, count - 1 - i as u8, u8::from(i + 1 == programs.len()))));
+    f.extend([end(DENY), end(ALLOW)]);
     by_argument(&mut f, libc::SYS_kill, 0, &[pid], ALLOW, DENY);
     by_argument(&mut f, libc::SYS_tgkill, 0, &[pid], ALLOW, DENY);
     by_argument(&mut f, libc::SYS_prlimit64, 0, &[0, pid], ALLOW, DENY);
