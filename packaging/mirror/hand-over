@@ -1,0 +1,19 @@
+#!/bin/sh
+# hand-over usual|ours: who puts the mirror together when the node starts. The usual tools have to do it when Oxhive goes away, or when a
+# version comes back that did not know how: without this, the node would not start again.
+conf=/etc/mdadm/mdadm.conf
+[ -f /etc/oxhive/mirror.json ] || exit 0
+id=$(sed -n 's/.*"mirror" *: *"\([0-9a-f:]*\)".*/\1/p' /etc/oxhive/mirror.json)
+[ -n "$id" ] || exit 1
+case $1 in
+    usual) new="ARRAY /dev/md0 metadata=1.2 UUID=$id" ;;
+    ours) new="ARRAY <ignore> UUID=$id" ;;
+    *) exit 2 ;;
+esac
+mark=/var/lib/oxhive-mirror/in-the-start
+now=$(sha256sum </usr/lib/oxhive/oxhive-mirror)
+if grep -qxF "$new" "$conf" 2>/dev/null && { [ "$1" = usual ] || [ "$now" = "$(cat $mark 2>/dev/null)" ]; }; then exit 0; fi
+{ grep -v "UUID=$id" "$conf" 2>/dev/null; echo "$new"; } >"$conf.oxhive"
+sync "$conf.oxhive" && mv "$conf.oxhive" "$conf"
+update-initramfs -u -k all >&2
+mkdir -p -m 0700 "${mark%/*}" && echo "$now" >$mark

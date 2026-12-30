@@ -85,6 +85,31 @@ async fn ends_the_machine_at_its_deadline_and_not_before() {
     lab.ends_in(3_000).await.expect("it goes on after its deadline");
     assert!(now() >= told.until && now() < told.until + 2_000, "{} ms late", now() - told.until);
     assert!(ask(&lab.dir, Ask::Status).await.unwrap().is_none());
+    let wrote = std::fs::read_to_string(lab.dir.join(LOG)).unwrap();
+    assert!(wrote.lines().count() == 2 && wrote.lines().last().unwrap().contains("nobody has moved its deadline"), "{wrote}");
+}
+
+/// Its log is not written each time that it is renewed, but it says why each guard ended.
+#[tokio::test]
+async fn it_writes_down_what_it_was_asked_and_how_it_ended() {
+    let mut lab = Lab::guarded(now() + 60_000).await;
+    for i in 0..5 {
+        ask(&lab.dir, Ask::Extend { until: now() + 60_000 + i * 100 }).await.unwrap().unwrap();
+    }
+    ask(&lab.dir, Ask::Release).await.unwrap().unwrap();
+    attach(&lab.dir, "oxhive-7", lab.qemu.id(), now() + 60_000).await.unwrap();
+    lab.qemu.kill().unwrap();
+    lab.ends_in(3_000).await.unwrap();
+    let read = || std::fs::read_to_string(lab.dir.join(LOG)).unwrap();
+    for _ in 0..100 {
+        if read().lines().count() >= 5 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let wrote = read();
+    let what = ["it guards process", "it is asked to let go", "it let go of process", "it guards process", "not because of its deadline"];
+    assert!(wrote.lines().count() == what.len() && wrote.lines().zip(what).all(|(l, w)| l.contains(w)), "{wrote}");
 }
 
 #[tokio::test]
