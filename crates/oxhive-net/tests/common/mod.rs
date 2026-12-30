@@ -8,6 +8,8 @@ use std::collections::HashMap;
 pub enum Body {
     /// (protocol, source port, destination port)
     Ip(&'static str, u16, u16),
+    /// The same over IPv6, where a ping is `icmpv6`.
+    Ip6(&'static str, u16, u16),
     Arp { mac: String },
     /// What a machine says when it wakes up on another node.
     Announce,
@@ -21,6 +23,8 @@ pub struct Frame {
     pub oif: String,
     pub mac: String,
     pub ip: String,
+    /// Card and address where it goes, for those tests where it matters.
+    pub to: Option<(String, String)>,
     pub body: Body,
     pub state: &'static str,
 }
@@ -62,6 +66,15 @@ fn number(ip: &str) -> u32 {
 }
 
 pub fn in_block(ip: &str, block: &str) -> bool {
+    if ip.contains(':') || block.contains(':') {
+        if !(ip.contains(':') && block.contains(':')) {
+            return false;
+        }
+        let (base, len) = block.split_once('/').unwrap_or((block, "128"));
+        let bits = |s: &str| format!("{:0128b}", u128::from_be_bytes(s.parse::<std::net::Ipv6Addr>().unwrap().octets()));
+        let len = len.parse::<usize>().unwrap();
+        return bits(ip)[..len] == bits(base)[..len];
+    }
     let (base, len) = block.split_once('/').unwrap_or((block, "32"));
     let size = 1u64 << (32 - len.parse::<u32>().unwrap());
     let (ip, base) = (u64::from(number(ip)), u64::from(number(base)));
@@ -177,9 +190,10 @@ fn rule(t: &[String], f: &Frame) -> Option<Vec<String>> {
         Body::Ip(..) => "ip",
         Body::Arp { .. } => "arp",
         Body::Announce => "0x8035",
-        Body::Other => "ip6",
+        Body::Other | Body::Ip6(..) => "ip6",
     };
     let is_ip = matches!(f.body, Body::Ip(..));
+    let six = if let Body::Ip6(p, ..) = f.body { Some(p) } else { None };
     while i < t.len() {
         let next = |n: usize| t.get(i + n).map_or("", String::as_str);
         let ok = match (next(0), next(1), next(2)) {
@@ -212,6 +226,14 @@ fn rule(t: &[String], f: &Frame) -> Option<Vec<String>> {
                 i += 2;
                 check(&mut i, is_ip.then_some(&f.ip), &block)
             }
+            ("ether", "daddr", _) => {
+                i += 2;
+                check(&mut i, f.to.as_ref().map(|t| t.0.as_str()), &exact)
+            }
+            ("ip", "daddr", _) => {
+                i += 2;
+                check(&mut i, f.to.as_ref().filter(|_| is_ip).map(|t| t.1.as_str()), &block)
+            }
             ("ip", "protocol", _) => {
                 i += 2;
                 let p = if let Body::Ip(p, ..) = f.body { Some(p) } else { None };
@@ -220,10 +242,31 @@ fn rule(t: &[String], f: &Frame) -> Option<Vec<String>> {
             (proto @ ("tcp" | "udp"), way @ ("dport" | "sport"), _) => {
                 i += 2;
                 let port = match f.body {
-                    Body::Ip(p, s, d) if p == proto => Some(if way == "dport" { d } else { s }.to_string()),
+                    Body::Ip(p, s, d) | Body::Ip6(p, s, d) if p == proto => Some(if way == "dport" { d } else { s }.to_string()),
                     _ => None,
                 };
                 check(&mut i, port.as_deref(), &ports)
+            }
+            ("ip6", "saddr", _) => {
+                i += 2;
+                check(&mut i, six.map(|_| f.ip.as_str()), &block)
+            }
+            ("ip6", "daddr", _) => {
+                i += 2;
+                check(&mut i, f.to.as_ref().filter(|_| six.is_some()).map(|t| t.1.as_str()), &block)
+            }
+            ("ip6", "nexthdr", "58") => {
+                i += 3;
+                six == Some("icmpv6")
+            }
+            // A ping is longer than any of the messages between neighbours that are let through.
+            ("ip6", "length", _) => {
+                i += 2;
+                check(&mut i, six.map(|_| "64"), &exact)
+            }
+            ("icmpv6", "type", _) => {
+                i += 2;
+                check(&mut i, six.filter(|p| *p == "icmpv6").map(|_| "echo-request"), &exact)
             }
             ("ether", "vmap", _) => panic!("vmap without a field"),
             // Nothing here is ever too much; the kernel is asked about that in tests/netns.rs.
@@ -236,6 +279,10 @@ fn rule(t: &[String], f: &Frame) -> Option<Vec<String>> {
             (field @ ("iifname" | "oifname"), "vmap", _) => {
                 i += 1;
                 return vmap(t, &mut i, if field == "iifname" { &f.iif } else { &f.oif });
+            }
+            ("ct", "state", "{") => {
+                i += 2;
+                check(&mut i, Some(f.state), &exact)
             }
             ("ct", "state", "vmap") => {
                 i += 2;

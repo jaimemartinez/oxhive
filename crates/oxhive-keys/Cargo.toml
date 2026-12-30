@@ -1,0 +1,15 @@
+[package]
+name = "oxhive-keys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Keys of the encrypted disks of machines, always kept wrapped"
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+getrandom = "0.3"
+oxhive-backup = { path = "../oxhive-backup" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = "1"
