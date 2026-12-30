@@ -1,0 +1,27 @@
+// Own
+//! What all the parts of the engine speak: what a [`Device`] is, its [`state!`], and the [`Machine`] that holds them. README.md says how to write a device.
+#![deny(unsafe_code)]
+
+pub mod clock;
+pub mod device;
+pub mod keep;
+pub mod machine;
+pub mod memory;
+pub mod packet;
+pub mod state;
+#[cfg(feature = "trials")]
+pub mod trial;
+pub mod words;
+
+pub use device::{Answer, Area, Cx, Device, Input, Letters, Lines, Opt, Options, Parity, Pieces, Request, Reset, Shape, Shared, Tell, inputs, lights, signals};
+pub use keep::{Kind, Made};
+pub use machine::{Back, Door, Finds, Machine, Outside, Setup, Shown, Sink, Slot, Spent, Token};
+pub use memory::{Beyond, Lent, Memory, Part};
+pub use packet::{Cut, Cutting, Frame, Packet, Takes, Work};
+pub use state::{Buffer, State, Value};
+pub use words::{Ask, Fifo, Ns, Order, Place, Refused, Size, Space, Window};
+
+/// What a device does wrong is caught before it leaves its lock, so what is inside is always whole.
+pub(crate) fn lock<T: ?Sized>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
