@@ -53,6 +53,25 @@ fn good(certs: &Certs) -> String {
 }
 
 #[test]
+fn a_certificate_near_its_end_is_told_to_the_alerts() {
+    let (d, days) = (Folder::new(), |n: i64| NOW + n * DAY);
+    let certs = d.certs(true, &[]);
+    let told = |clock: i64| certs.notices(clock).pop().map(|n| (n["title"].as_str().unwrap().to_string(), n["critical"] == true));
+    assert_eq!(told(NOW), None, "there is none yet");
+    d.put(&signed(days(-300), days(90)));
+    certs.refresh(NOW).unwrap();
+    assert_eq!((told(NOW), told(days(76))), (None, None));
+    assert_eq!(told(days(80)), Some(("The certificate of the page ends in 10 days".into(), false)));
+    assert_eq!(told(days(90)), Some(("The certificate of the page has expired".into(), true)));
+    certs.trouble(Some("the key is another one"));
+    assert!(certs.notices(days(80))[0]["detail"].as_str().unwrap().ends_with("without a restart. The last time: the key is another one."));
+    // One of seven days is not always about to end.
+    d.put(&signed(NOW, days(7)));
+    certs.refresh(NOW).unwrap();
+    assert_eq!((told(days(5)), told(days(6)).is_some()), (None, true));
+}
+
+#[test]
 fn without_encryption_only_on_this_machine() {
     for a in ["127.0.0.1:80", "[::1]:80"] {
         check_plain(a.parse().unwrap(), false).unwrap();
@@ -185,7 +204,7 @@ async fn running(own: bool, limits: Limits) -> Running {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, stopped) = watch::channel(false);
-    let task = tokio::spawn(Server::new(certs.clone(), app, limits).unwrap().run(listener, stopped));
+    let task = tokio::spawn(Server::new(certs.clone(), Door::new(app, limits, Proxies::default())).unwrap().run(listener, stopped));
     Running { addr, certs, stop, task, folder }
 }
 
@@ -320,4 +339,77 @@ async fn finishes_what_it_is_answering_before_closing() {
     assert!(out.ends_with("done"), "{out}");
     tokio::time::timeout(Duration::from_secs(5), r.task).await.expect("an idle connection does not hold it up").unwrap();
     assert!(TcpStream::connect(r.addr).await.is_err());
+}
+
+#[test]
+fn a_certificate_that_cannot_be_written_is_used_and_stays_the_same() {
+    let f = Folder::new();
+    // Where the key is written before it has its name there is a folder.
+    let taken = f.0.join("tls/key.tmp");
+    std::fs::create_dir_all(&taken).unwrap();
+    let certs = f.certs(false, &[]);
+    assert!(certs.refresh(NOW).unwrap());
+    let first = good(&certs);
+    assert!(!certs.refresh(NOW + DAY).unwrap());
+    assert_eq!(good(&certs), first);
+    assert!(!f.0.join("tls/key.pem").exists() && !f.0.join("tls/cert.pem").exists());
+    std::fs::remove_dir(taken).unwrap();
+    assert!(!certs.refresh(NOW + DAY).unwrap());
+    // Written now, so another start has the same one.
+    let next = f.certs(false, &[]);
+    next.refresh(NOW + DAY).unwrap();
+    assert_eq!(good(&next), first);
+}
+
+/// The port without TLS of a server with those limits. The request says who the server thinks that asks.
+async fn plain_one(limits: Limits, trusted: &str) -> (SocketAddr, watch::Sender<bool>) {
+    let app = Router::new().route("/", axum::routing::get(async |s: Secured, ConnectInfo(a): ConnectInfo<SocketAddr>| format!("{} {}", s.0, a.ip())));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (addr, (stop, stopped)) = (listener.local_addr().unwrap(), watch::channel(false));
+    let proxies = Proxies::new(trusted.split(',').filter(|t| !t.is_empty()).map(|t| t.parse().unwrap()).collect());
+    tokio::spawn(plain(listener, Arc::new(Door::new(app, limits, proxies)), None, stopped));
+    (addr, stop)
+}
+
+async fn ask(addr: SocketAddr, more: &str) -> String {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(format!("GET / HTTP/1.1\r\nHost: node\r\nConnection: close\r\n{more}\r\n").as_bytes()).await.unwrap();
+    rest(&mut s).await
+}
+
+#[tokio::test]
+async fn the_port_without_encryption_has_limits_too() {
+    let limits = Limits { idle: Duration::from_millis(1500), open: (1, 3), ..LIMITS };
+    let (addr, _stop) = plain_one(limits, "").await;
+    let mut quiet = vec![];
+    for first in [&b""[..], b"GET / HTTP/1.1\r\nHost: ", b"GET / HTTP/1.1\r\nHost: node\r\n\r\n"] {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(first).await.unwrap();
+        quiet.push(s);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // One more than there may be is hung up on, and the others have the time that there is for a request.
+    let mut one = TcpStream::connect(addr).await.unwrap();
+    assert_eq!(tokio::time::timeout(Duration::from_millis(500), rest(&mut one)).await.unwrap(), "");
+    for s in &mut quiet {
+        tokio::time::timeout(Duration::from_secs(5), rest(s)).await.unwrap();
+    }
+    assert!(ask(addr, "").await.ends_with("false 127.0.0.1"));
+    let long = format!("X-Long: {}\r\n", "a".repeat(1 << 20));
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let _ = s.write_all(format!("GET / HTTP/1.1\r\nHost: node\r\n{long}\r\n").as_bytes()).await;
+    // It may close before reading them all, which is an error here.
+    let mut out = vec![];
+    let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out)).await.unwrap();
+    assert!(!String::from_utf8_lossy(&out).contains(" 200 "), "headers without an end");
+}
+
+#[tokio::test]
+async fn only_the_proxies_of_the_list_say_who_asks() {
+    let told = "X-Forwarded-For: 203.0.113.9, 198.51.100.7\r\n";
+    let (addr, _stop) = plain_one(LIMITS, "").await;
+    assert!(ask(addr, told).await.ends_with("false 127.0.0.1"));
+    assert!(ask(addr, "Forwarded: for=198.51.100.7\r\n").await.ends_with("false 127.0.0.1"));
+    let (addr, _stop) = plain_one(LIMITS, "127.0.0.1").await;
+    assert!(ask(addr, told).await.ends_with("false 198.51.100.7"));
 }

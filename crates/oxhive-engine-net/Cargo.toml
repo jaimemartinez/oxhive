@@ -1,0 +1,12 @@
+[package]
+name = "oxhive-engine-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "What a network card of the engine is joined to: taps, sockets, hubs, filters and records of packets, and the sums and pieces of a packet"
+publish.workspace = true
+
+[dependencies]
+oxhive-engine-base = { path = "../oxhive-engine-base" }
+libc = "0.2"
+rustix = { version = "1", features = ["event", "fs", "net", "pipe", "thread"] }
