@@ -8,14 +8,14 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 const NONCE: usize = 24;
 const PREFIX: &str = "oxhive-recovery";
 const SHORTEST: usize = 12;
 
-type Key = Zeroizing<[u8; 32]>;
+pub type Key = Zeroizing<[u8; 32]>;
 
 pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
     let mut b = [0; N];
@@ -23,7 +23,7 @@ pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
     Ok(b)
 }
 
-pub(crate) fn hex(b: &[u8]) -> String {
+pub fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -85,6 +85,11 @@ impl Secret {
     /// Reads the single line of a file, which others must not be able to read and which must be
     /// outside the `repos`: beside the data, a key protects nothing and is lost with it.
     pub fn from_file(path: &Path, repos: &[&Path]) -> Result<Self> {
+        Self::from_file_outside(path, &real(repos))
+    }
+
+    /// The same for who knows already where the repositories really are, without looking at their drives.
+    pub fn from_file_outside(path: &Path, repos: &[PathBuf]) -> Result<Self> {
         let at = path.display();
         let f = File::open(path).with_context(|| format!("cannot read the key file {at}"))?;
         outside(path, repos)?;
@@ -104,9 +109,13 @@ impl Secret {
     }
 }
 
-pub(crate) fn outside(path: &Path, repos: &[&Path]) -> Result<()> {
+fn real(repos: &[&Path]) -> Vec<PathBuf> {
+    repos.iter().filter_map(|r| r.canonicalize().ok()).collect()
+}
+
+fn outside(path: &Path, repos: &[PathBuf]) -> Result<()> {
     let real = path.canonicalize()?;
-    let inside = repos.iter().any(|r| r.canonicalize().is_ok_and(|r| real.starts_with(r)));
+    let inside = repos.iter().any(|r| real.starts_with(r));
     ensure!(!inside, "{} is inside the repository: keep it somewhere else", path.display());
     Ok(())
 }
@@ -137,7 +146,7 @@ impl RecoveryKey {
     /// Writes the key to a new file that only its owner can read.
     pub fn save(&self, path: &Path, repos: &[&Path]) -> Result<()> {
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        outside(parent, repos)?;
+        outside(parent, &real(repos))?;
         let mut o = OpenOptions::new();
         o.write(true).create_new(true);
         #[cfg(unix)]
@@ -177,7 +186,65 @@ impl RecoveryKey {
     }
 
     fn wrapping(&self) -> XChaCha20Poly1305 {
-        cipher(&Zeroizing::new(blake3::derive_key("oxhive-backup v2 recovery key", &*self.0)))
+        cipher(&self.derive("oxhive-backup v2 recovery key"))
+    }
+
+    /// A key for one use, which says nothing about this one nor those of other uses.
+    pub fn derive(&self, purpose: &str) -> Key {
+        Zeroizing::new(blake3::derive_key(purpose, &*self.0))
+    }
+}
+
+impl Confirmed {
+    pub fn key(&self) -> &RecoveryKey {
+        &self.0
+    }
+}
+
+/// The same way of keeping a key wrapped, for keys that are not of a repository.
+pub mod wrap {
+    use super::*;
+
+    pub fn new_key() -> Result<Key> {
+        Ok(Zeroizing::new(random()?))
+    }
+
+    /// `name` says what it is, and has to be the same to open it.
+    pub fn close(with: &Key, name: &str, plain: &[u8]) -> Result<String> {
+        Ok(hex(&seal(&cipher(with), name.as_bytes(), plain)?))
+    }
+
+    pub fn open(with: &Key, name: &str, stored: &str) -> Result<Key> {
+        let stored = unhex(stored).context("it is damaged")?;
+        let plain = Zeroizing::new(unseal(&cipher(with), name.as_bytes(), &stored).map_err(|_| anyhow!("it is of another key, or damaged"))?);
+        Ok(Zeroizing::new(plain[..].try_into().context("it is damaged")?))
+    }
+
+    /// Wrapped with a passphrase.
+    #[derive(Clone, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct ByPassphrase {
+        memory_kib: u32,
+        passes: u32,
+        salt: String,
+        key: String,
+    }
+
+    impl ByPassphrase {
+        pub fn new(secret: &Secret, cost: Cost, name: &str, key: &Key) -> Result<Self> {
+            let Secret::Passphrase(p) = secret else { bail!("that is a recovery key: choose a passphrase of your own") };
+            let salt: [u8; 16] = random()?;
+            let sealed = seal(&stretch(p, &salt, cost)?, name.as_bytes(), &**key)?;
+            Ok(Self { memory_kib: cost.memory_kib, passes: cost.passes, salt: hex(&salt), key: hex(&sealed) })
+        }
+
+        pub fn open(&self, secret: &Secret, name: &str) -> Result<Key> {
+            let Secret::Passphrase(p) = secret else { bail!("that is a recovery key, not the passphrase") };
+            let (salt, stored) = (unhex(&self.salt).context("it is damaged")?, unhex(&self.key).context("it is damaged")?);
+            let with = stretch(p, &salt, Cost { memory_kib: self.memory_kib, passes: self.passes })?;
+            let plain = Zeroizing::new(unseal(&with, name.as_bytes(), &stored).map_err(|_| anyhow!("that is not the passphrase"))?);
+            Ok(Zeroizing::new(plain[..].try_into().context("it is damaged")?))
+        }
     }
 }
 
@@ -224,6 +291,12 @@ impl Header {
     pub fn set_recovery(&mut self, keys: &Keys, recovery: &Confirmed) -> Result<()> {
         self.recovery = keys.by_recovery(recovery)?;
         Ok(())
+    }
+
+    pub fn read(bytes: &[u8]) -> Result<Self> {
+        let h: Self = serde_json::from_slice(bytes)?;
+        ensure!(h.format == crate::repo::ENCRYPTED, "unknown format");
+        Ok(h)
     }
 
     pub fn unlock(&self, secret: &Secret) -> Result<Keys> {
@@ -277,6 +350,11 @@ impl Keys {
     }
 
     /// `kind` is the folder, so that a file is not valid in another one either.
+    /// What opens them may be another passphrase.
+    pub fn same(&self, other: &Keys) -> bool {
+        *self.main == *other.main
+    }
+
     pub fn seal_record(&self, kind: &str, id: &str, plain: &[u8]) -> Result<Vec<u8>> {
         seal(&self.records, format!("{kind}/{id}").as_bytes(), plain)
     }
