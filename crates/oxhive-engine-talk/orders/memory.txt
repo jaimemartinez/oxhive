@@ -1,0 +1,48 @@
+# The memory, that of CXL, and copies of it in a file. ../build.rs says how this is written.
+# The names, types and marks are those that a QEMU 10.0 answers to query-qmp-schema; how wide a number is, and what is early, was asked of it too.
+order balloon { value: int }
+order query-balloon -> { actual: int }
+CxlAddDynamicCapacity = { path: str, host-id: u16, selection-policy: (free contiguous prescriptive enable-shared-access), region: u8, tag?: str,
+    extents: [{ offset: u64, len: u64 }] }
+order cxl-add-dynamic-capacity CxlAddDynamicCapacity is unstable
+order cxl-inject-correctable-error { path: str, type: (cache-data-ecc mem-data-ecc crc-threshold retry-threshold cache-poison-received mem-poison-received physical) }
+CxlInjectDramEvent = { path: str, log: (informational warning failure fatal), flags: u8, dpa: u64, descriptor: u8, type: u8, transaction-type: u8, channel?: u8,
+    rank?: u8, nibble-mask?: u32, bank-group?: u8, bank?: u8, row?: u32, column?: u16, correction-mask?: [u64] }
+order cxl-inject-dram-event CxlInjectDramEvent
+CxlInjectGeneralMediaEvent = { path: str, log: (informational warning failure fatal), flags: u8, dpa: u64, descriptor: u8, type: u8, transaction-type: u8,
+    channel?: u8, rank?: u8, device?: u32, component-id?: str }
+order cxl-inject-general-media-event CxlInjectGeneralMediaEvent
+CxlInjectMemoryModuleEvent = { path: str, log: (informational warning failure fatal), flags: u8, type: u8, health-status: u8, media-status: u8,
+    additional-status: u8, life-used: u8, temperature: i16, dirty-shutdown-count: u32, corrected-volatile-error-count: u32, corrected-persistent-error-count: u32 }
+order cxl-inject-memory-module-event CxlInjectMemoryModuleEvent
+order cxl-inject-poison { path: str, start: u64, length: u64 }
+CxlInjectUncorrectableErrorsType = (cache-data-parity cache-address-parity cache-be-parity cache-data-ecc mem-data-parity mem-address-parity mem-be-parity
+    mem-data-ecc reinit-threshold rsvd-encoding poison-received receiver-overflow internal cxl-ide-tx cxl-ide-rx)
+order cxl-inject-uncorrectable-errors { path: str, errors: [{ type: CxlInjectUncorrectableErrorsType, header: [u32] }] }
+CxlReleaseDynamicCapacity = { path: str, host-id: u16, removal-policy: (tag-based prescriptive), forced-removal?: bool, sanitize-on-release?: bool, region: u8,
+    tag?: str, extents: [{ offset: u64, len: u64 }] }
+order cxl-release-dynamic-capacity CxlReleaseDynamicCapacity is unstable
+Dump = { status: (none active completed failed), completed: int, total: int }
+order query-dump -> Dump
+Format = (elf kdump-zlib kdump-lzo kdump-snappy kdump-raw-zlib kdump-raw-lzo kdump-raw-snappy win-dmp)
+order dump-guest-memory { paging: bool, protocol: str, detach?: bool, begin?: int, length?: int, format?: Format }
+order query-dump-guest-memory-capability -> { formats: [Format] }
+order query-hv-balloon-status-report -> { committed: int, available: int }
+Memdev = { id?: str, size: int, merge: bool, dump: bool, prealloc: bool, share: bool, reserve?: bool, host-nodes: [int], policy: (default preferred bind interleave) }
+order query-memdev -> [Memdev] early
+DimmMemoryDevice = { data: { id?: str, addr: int, size: int, slot: int, node: int, memdev: str, hotplugged: bool, hotpluggable: bool } }
+MemoryDevice = { type: (dimm nvdimm virtio-pmem virtio-mem sgx-epc hv-balloon), by type (dimm DimmMemoryDevice, nvdimm DimmMemoryDevice,
+    virtio-pmem { data: { id?: str, memaddr: int, size: int, memdev: str } }, virtio-mem { data: { id?: str, memaddr: int, requested-size: int, size: int,
+    max-size: int, block-size: int, node: int, memdev: str } }, sgx-epc { data: { id?: str, memaddr: int, size: int, node: int, memdev: str } },
+    hv-balloon { data: { id?: str, memaddr?: int, max-size: int, memdev?: str } }) }
+order query-memory-devices -> [MemoryDevice]
+order query-memory-size-summary -> { base-memory: int, plugged-memory?: int }
+order memsave { val: u64, size: u64, filename: str, cpu-index?: int }
+order pmemsave { val: u64, size: u64, filename: str }
+order x-query-ramblock -> { human-readable-text: str } is unstable
+order x-query-roms -> { human-readable-text: str } is unstable
+event BALLOON_CHANGE { actual: int }
+event DUMP_COMPLETED { result: Dump, error?: str }
+event HV_BALLOON_STATUS_REPORT { committed: int, available: int }
+event MEMORY_DEVICE_SIZE_CHANGE { id?: str, size: int, qom-path: str }
+event MEMORY_FAILURE { recipient: (hypervisor guest), action: (ignore inject fatal reset), flags: { action-required: bool, recursive: bool } }
