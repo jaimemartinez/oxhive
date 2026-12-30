@@ -1,0 +1,51 @@
+# Wraps the key of the encrypted disks with the TPM of the node, and opens it again for the VM manager,
+# which cannot touch the TPM. It keeps nothing, and does nothing until the manager asks.
+# Without it only the machines with encrypted disks wait, and only if the node opens them with its TPM.
+[Unit]
+Description=Oxhive key of the encrypted disks (TPM)
+Documentation=file:///usr/share/doc/oxhive/README.md
+After=local-fs.target
+# However many times it fell, or was started again by hand, it is not given up.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/lib/oxhive/oxhive-node seal
+Restart=on-failure
+RestartSec=5
+
+RuntimeDirectory=oxhive-seal
+RuntimeDirectoryMode=0755
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+# The device of the TPM may belong to another user.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+NoNewPrivileges=yes
+DevicePolicy=closed
+DeviceAllow=char-tpm rw
+InaccessiblePaths=-/var/lib/oxhive -/etc/oxhive
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# Never in the swap, nor in a dump.
+MemorySwapMax=0
+LimitCORE=0
+TasksMax=128
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target
