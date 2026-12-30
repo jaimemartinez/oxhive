@@ -1,0 +1,59 @@
+# Moving a machine to another node. ../build.rs says how this is written.
+# The names, types and marks are those that a QEMU 10.0 answers to query-qmp-schema; how wide a number is, and what is early, was asked of it too.
+order calc-dirty-rate { calc-time: int, calc-time-unit?: (second millisecond), sample-pages?: int, mode?: (page-sampling dirty-ring dirty-bitmap) }
+order x-colo-lost-heartbeat is unstable
+order query-colo-status -> { mode: (none primary secondary), last-mode: (none primary secondary), reason: (none request error processing) }
+DirtyRate = { dirty-rate?: int, status: (unstarted measuring measured), start-time: int, calc-time: int, calc-time-unit: (second millisecond), sample-pages: int,
+    mode: (page-sampling dirty-ring dirty-bitmap), vcpu-dirty-rate?: [{ id: int, dirty-rate: int }] }
+order query-dirty-rate { calc-time-unit?: (second millisecond) } -> DirtyRate
+ChannelInfo = { channel-type: (main cpr), addr: { transport: (socket exec rdma file), by transport (socket Addr, exec { args: [str] }, rdma InetSocket,
+    file { filename: str, offset: u64 }) } }
+order migrate { uri?: str, channels?: [ChannelInfo], detach?: bool, resume?: bool }
+State = (none setup cancelling cancelled active postcopy-active postcopy-paused postcopy-recover-setup postcopy-recover completed failed colo pre-switchover device
+    wait-unplug)
+Ram = { transferred: int, remaining: int, total: int, duplicate: int, normal: int, normal-bytes: int, dirty-pages-rate: int, mbps: number, dirty-sync-count: int,
+    postcopy-requests: int, page-size: int, multifd-bytes: int, pages-per-second: int, precopy-bytes: int, downtime-bytes: int, postcopy-bytes: int,
+    dirty-sync-missed-zero-copy: int }
+Migrate = { status?: State, ram?: Ram, vfio?: { transferred: int }, xbzrle-cache?: { cache-size: int, bytes: int, pages: int, cache-miss: int,
+    cache-miss-rate: number, encoding-rate: number, overflow: int }, total-time?: int, expected-downtime?: int, downtime?: int, setup-time?: int,
+    cpu-throttle-percentage?: int, error-desc?: str, blocked-reasons?: [str], postcopy-blocktime?: int, postcopy-vcpu-blocktime?: [int], socket-address?: [Addr],
+    dirty-limit-throttle-time-per-round?: int, dirty-limit-ring-full-time?: int }
+order query-migrate -> Migrate
+Capability = (xbzrle rdma-pin-all auto-converge zero-blocks@deprecated events postcopy-ram x-colo@unstable release-ram return-path pause-before-switchover multifd
+    dirty-bitmaps postcopy-blocktime late-block-activate x-ignore-shared@unstable validate-uuid background-snapshot zero-copy-send postcopy-preempt switchover-ack
+    dirty-limit mapped-ram)
+MigrateCapability = { capability: Capability, state: bool }
+order query-migrate-capabilities -> [MigrateCapability]
+order migrate-continue { state: State }
+order migrate-incoming { uri?: str, channels?: [ChannelInfo], exit-on-error?: bool }
+BlockBitmapMapping = { node-name: str, alias: str, bitmaps: [{ name: str, alias: str, transform?: { persistent?: bool } }] }
+MigrateParameters = { announce-initial?: int, announce-max?: int, announce-rounds?: int, announce-step?: int, throttle-trigger-threshold?: int,
+    cpu-throttle-initial?: int, cpu-throttle-increment?: int, cpu-throttle-tailslow?: bool, tls-creds?: str, tls-hostname?: str, tls-authz?: str,
+    max-bandwidth?: int, avail-switchover-bandwidth?: int, downtime-limit?: int, x-checkpoint-delay?: int@unstable, multifd-channels?: int, xbzrle-cache-size?: int,
+    max-postcopy-bandwidth?: int, max-cpu-throttle?: int, multifd-compression?: (none zlib zstd), multifd-zlib-level?: int, multifd-qatzip-level?: int,
+    multifd-zstd-level?: int, block-bitmap-mapping?: [BlockBitmapMapping], x-vcpu-dirty-limit-period?: int@unstable, vcpu-dirty-limit?: int,
+    mode?: (normal cpr-reboot cpr-transfer), zero-page-detection?: (none legacy multifd), direct-io?: bool }
+order query-migrate-parameters -> MigrateParameters
+order migrate-pause at-once
+order migrate-recover { uri: str } at-once
+order migrate-set-capabilities { capabilities: [MigrateCapability] }
+MigrateSetParameters = { announce-initial?: u64, announce-max?: u64, announce-rounds?: u64, announce-step?: u64, throttle-trigger-threshold?: u8,
+    cpu-throttle-initial?: u8, cpu-throttle-increment?: u8, cpu-throttle-tailslow?: bool, tls-creds?: StrOrNull, tls-hostname?: StrOrNull, tls-authz?: StrOrNull,
+    max-bandwidth?: u64, avail-switchover-bandwidth?: u64, downtime-limit?: u64, x-checkpoint-delay?: u32@unstable, multifd-channels?: u8, xbzrle-cache-size?: u64,
+    max-postcopy-bandwidth?: u64, max-cpu-throttle?: u8, multifd-compression?: (none zlib zstd), multifd-zlib-level?: u8, multifd-qatzip-level?: u8,
+    multifd-zstd-level?: u8, block-bitmap-mapping?: [BlockBitmapMapping], x-vcpu-dirty-limit-period?: u64@unstable, vcpu-dirty-limit?: u64,
+    mode?: (normal cpr-reboot cpr-transfer), zero-page-detection?: (none legacy multifd), direct-io?: bool }
+order migrate-set-parameters MigrateSetParameters
+order migrate-start-postcopy
+order migrate_cancel
+order query-migrationthreads -> [{ name: str, thread-id: int }] is deprecated
+order xen-colo-do-checkpoint
+order xen-load-devices-state { filename: str }
+order query-xen-replication-status -> { error: bool, desc?: str }
+order xen-save-devices-state { filename: str, live?: bool }
+order xen-set-global-dirty-log { enable: bool }
+order xen-set-replication { enable: bool, primary: bool, failover?: bool }
+event COLO_EXIT { mode: (none primary secondary), reason: (none request error processing) }
+event MIGRATION { status: State }
+event MIGRATION_PASS { pass: int }
+event VFIO_MIGRATION { device-id: str, qom-path: str, device-state: (stop running stop-copy resuming running-p2p pre-copy pre-copy-p2p) }
