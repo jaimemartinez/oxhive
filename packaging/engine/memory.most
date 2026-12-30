@@ -1,0 +1,6 @@
+# The most KiB that a machine at rest may take beyond its guest: what each one of 40 writes, and what one alone takes. memory.py reads it.
+# Whoever raises a figure says why here, in the same commit. When it goes down, the figure goes down with it.
+# The last rise is only lent: when what brought it is out, `engine` goes back to 786 measured or less, and `start` to 593.
+# program  each  alone  why
+start      715   3370   measured 681 and 3206 on 2026-12-30: the heap, the stacks, and 168 of addresses that are put in place at the start. They were 92. Of the rise, some 40 look to be a table of the ciphers (aws-lc, kObjects); whose the rest is has not been measured
+engine     900   5390   measured 855 and 5130 on 2026-12-30: as start, and 420 of such addresses. They were 288, 112 of them the description of QMP. The rise as in start
