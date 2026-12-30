@@ -101,6 +101,9 @@ impl Server {
 
     /// Once nothing is under way.
     async fn log(&self, filter: &str) -> Vec<Value> {
+        // Whoever looked at a console no longer does: by itself that takes longer to be known.
+        self.tasks.audit.end_watched(0);
+        let mut left = vec![];
         for _ in 0..1500 {
             let (status, v) = self.call(&self.admin, "GET", &format!("/audit?limit=500&{filter}"), None).await;
             assert_eq!(status, 200, "{v}");
@@ -108,9 +111,10 @@ impl Server {
             if items.iter().all(|e| e["result"] != "running") {
                 return items;
             }
+            left = items.into_iter().filter(|e| e["result"] == "running").collect();
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        panic!("something does not end");
+        panic!("something does not end: {left:?}");
     }
 
     async fn texts(&self, filter: &str) -> Vec<String> {
@@ -247,16 +251,27 @@ async fn no_secret_reaches_it() {
         "rules": [{ "group": "staff", "access": { "role": "viewer", "vms": [100, 101] } }, { "group": "ops", "access": { "role": "viewer", "vms": null } }] }));
     assert_eq!(s.call(&s.admin, "PUT", "/oidc", company(format!("https://x:{MARK}@idp.example"))).await.0, 400);
     assert_eq!(s.call(&s.admin, "PUT", "/oidc", company("https://idp.example".into())).await.0, 204);
+    let revision = s.call(&s.admin, "GET", "/oidc", None).await.1["revision"].as_str().unwrap().to_string();
+    assert_eq!(s.call(&s.admin, "PUT", "/oidc?revision=0", company("https://other.example".into())).await.0, 409, "somebody else changed it");
+    // Only the secret, which is never shown: it is another one all the same.
+    let at = format!("/oidc?revision={revision}");
+    let mut other = company("https://idp.example".into()).unwrap();
+    other["client_secret"] = json!("another");
+    assert_eq!(s.call(&s.admin, "PUT", &at, Some(other)).await.0, 204);
+    assert_eq!(s.call(&s.admin, "PUT", &at, company("https://idp.example".into())).await.0, 409, "the secret changed");
     let set = &s.log("action=company.change&result=ok").await[0]["fields"];
     assert_eq!((&set["rules.*.access.vms"], &set["issuer"], &set["client_secret"]), (&json!(["100, 101", null]), &json!("https://idp.example"), &json!(true)));
 
-    let everything = json!({
+    let mut everything = json!({
         "password": MARK, "current": MARK, "new": MARK, "code": MARK, "recovery": MARK, "token": MARK, "secret": MARK, "reason": MARK, "user": MARK, "key": MARK,
         "guest": guest, "intent": { "networks": [MARK] }, "revision": MARK, "from": MARK, "to": MARK, "service": MARK, "id": { "x": MARK }, "name": { "x": MARK },
-        "order": MARK, "machine": MARK, "restart": MARK, "accept_risk": MARK, "limit": MARK,
+        "order": MARK, "machine": MARK, "restart": MARK, "accept_risk": MARK, "accept_stops": MARK, "leave": [MARK], "stop": [MARK], "accept_power_cut": MARK, "limit": MARK,
         "client_secret": MARK, "ca": MARK, "issuer": format!("https://x:{MARK}@x"),
         "settings": { "password": MARK, "name": { "x": MARK } }, "disks": [{ "password": MARK }], "networks": [{ "password": MARK, "forwards": [MARK] }], "access": { "secret": MARK },
     });
+    for name in ["how", "thing", "part", "anyway", "on", "fast"] {
+        everything[name] = json!(MARK);
+    }
     for (method, path, _) in RULES.iter().filter(|r| r.1 != "/logout") {
         let url = path.replace("{token}", &format!("oxh_{MARK}")).replace("{id}", "100").replace("{index}", "0").replace("{slot}", "9").replace("{action}", "none").replace("{place}", "first");
         let url = url.replace(['{', '}'], "");
@@ -270,10 +285,21 @@ async fn no_secret_reaches_it() {
     }
     audit_api::from_command(&Audit::new(s.data.join("other")), "cli.passwd", &[("name", "admin".into())], || Ok(())).unwrap();
 
+    // Words that nobody knows are not written, and the known ones are.
+    s.call(&s.admin, "POST", "/setup/parts", Some(json!({ "part": "networks", "to": "sideways" }))).await;
+    let asked = s.log("action=node.part").await;
+    assert!(asked.iter().any(|e| e["fields"]["part"] == "networks" && e["fields"]["to"] == "(not known)"), "{asked:?}");
+
     // High availability is not running here, but what was asked is kept all the same.
     s.call(&s.admin, "PUT", "/ha/machines/100", Some(json!({ "order": 7 }))).await;
     let asked = s.log("action=ha.protect").await;
     assert!(asked.iter().any(|e| e["fields"]["order"] == 7), "{asked:?}");
+    s.call(&s.admin, "POST", "/ha/machines/100/move", Some(json!({ "to": 2, "restart": true }))).await;
+    let asked = s.log("action=ha.move").await;
+    assert!(asked.iter().any(|e| e["fields"]["to"] == 2 && e["fields"]["restart"] == true), "{asked:?}");
+    s.call(&s.admin, "POST", "/ha/maintenance", Some(json!({ "plan": "x", "accept_stops": true, "stop": [101, 102] }))).await;
+    let asked = s.log("action=ha.maintenance").await;
+    assert!(asked.iter().any(|e| e["fields"]["accept_stops"] == true && e["fields"]["stop"].to_string().contains("101")), "{asked:?}");
     // Asked for by its name: the calls above fill more than a page.
     let changed = Value::from(s.log("action=user.update&result=ok").await).to_string();
     assert!(changed.contains("\"password\":true"), "it does say that the password was changed");
@@ -285,6 +311,53 @@ async fn no_secret_reaches_it() {
             assert!(!text.contains(secret.as_str()), "{place}: {}", text.split('\n').find(|l| l.contains(secret.as_str())).unwrap());
         }
     }
+}
+
+/// Anything can be typed or pasted in those fields: only what is known to be what it says is written.
+#[tokio::test]
+async fn what_is_asked_about_the_traffic_is_written_once_it_is_known() {
+    let s = Server::new().await;
+    s.machine(100, "web").await;
+    for (from, to, service) in [("vm-100", "192.0.2.9", "tcp/443"), ("vm-999", "correct horse", "hunter2"), ("web", "192.0.2.9 x", "tcp/443 x")] {
+        assert_ne!(s.call(&s.admin, "POST", "/networks/try", Some(json!({ "from": from, "to": to, "service": service }))).await.0, 200);
+    }
+    assert_eq!(s.texts("action=network.try").await, [
+        "admin could not follow a packet from (not known) to (not known) on (not known)",
+        "admin could not follow a packet from (not known) to (not known) on (not known)",
+        "admin could not follow a packet from vm-100 to 192.0.2.9 on tcp/443",
+    ]);
+    for body in [json!({ "machine": 100, "network": MARK, "seconds": 10, "mib": 1 }), json!({ "machine": MARK, "network": [MARK], "seconds": MARK, "mib": MARK, "whole": MARK })] {
+        s.call(&s.admin, "POST", "/networks/captures", Some(body)).await;
+    }
+    s.call(&s.admin, "DELETE", &format!("/networks/captures/{MARK}"), None).await;
+    for (method, body) in [("GET", None), ("PUT", Some(json!({ "on": MARK }))), ("PUT", Some(json!({ "on": true }))), ("DELETE", None)] {
+        s.call(&s.admin, method, &format!("/networks/seen/{MARK}"), body).await;
+    }
+    assert_eq!(s.texts("action=traffic.history").await, ["admin could not look at what was seen on (not known)"]);
+    assert_eq!(s.log("action=traffic.capture").await[1]["fields"]["machine"], 100);
+    assert!(!s.written().contains(MARK));
+}
+
+#[tokio::test]
+async fn who_changed_the_same_is_only_said_to_whoever_may_know() {
+    let s = Server::new().await;
+    s.machine(100, "web").await;
+    let eva = s.user("eva", "administrator", json!([100])).await;
+    let shown = s.call(&s.admin, "GET", "/vms/100", None).await.1["settings"].clone();
+    let with = |field: &str, v: Value| { let mut b = shown.clone(); b[field] = v; b["seen"] = shown.clone(); Some(b) };
+    assert_eq!(s.done(&s.admin, "PUT", "/vms/100", with("cores", json!(2))).await["state"], "ok");
+    assert_eq!(s.done(&eva, "PUT", "/vms/100", with("note", json!("hers"))).await["state"], "ok");
+    s.log("").await;
+    assert_eq!(s.log("action=vm.update").await.iter().map(|e| e["fields"]["changed"].clone()).collect::<Vec<_>>(), [json!(["note"]), json!(["cores"])]);
+
+    let clash = async |who: &str, field: &str, v: Value| { let (status, b) = s.call(who, "PUT", "/vms/100", with(field, v)).await; assert_eq!(status, 409, "{b}"); b["clashes"][0].clone() };
+    // She has only that machine: the log is not for her, except what she did.
+    let (c, own) = (clash(&eva, "cores", json!(3)).await, clash(&eva, "note", json!("other")).await);
+    assert_eq!((&c["theirs"], c.get("by"), c.get("at")), (&json!(2), None, None), "{c}");
+    assert_eq!((&own["by"], &own["yours"]), (&json!("eva"), &json!(true)), "{own}");
+    let (own, c) = (clash(&s.admin, "cores", json!(3)).await, clash(&s.admin, "note", json!("other")).await);
+    assert_eq!((&own["by"], &own["yours"], &c["by"], &c["yours"]), (&json!("admin"), &json!(true), &json!("eva"), &json!(false)), "{own} {c}");
+    assert!(c["at"].as_u64().is_some());
 }
 
 #[tokio::test]
@@ -478,9 +551,9 @@ fn the_command_line_is_recorded_or_refused() {
     assert_eq!(saved(), before);
 
     let head = audit.head();
-    assert!(audit_api::verify_command(&data.join("audit"), Some(head.clone())).unwrap());
+    assert!(audit_api::verify_command(&data.join("audit"), Some(head.clone()), None).unwrap());
     let other = audit_api::parse_head(&format!("{}:{}", head.seq, "0".repeat(12))).unwrap();
-    assert!(!audit_api::verify_command(&data.join("audit"), Some(other)).unwrap());
+    assert!(!audit_api::verify_command(&data.join("audit"), Some(other), None).unwrap());
     for bad in ["", "12", "x:000000000000", "1:abc", "1:zzzzzzzzzzzz"] {
         assert!(audit_api::parse_head(bad).is_err(), "{bad}");
     }
