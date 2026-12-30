@@ -1,0 +1,9 @@
+[package]
+name = "oxhive-engine-tables"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "What a machine of the engine says of itself to its firmware and its guest: ACPI, SMBIOS and device trees"
+publish.workspace = true
+
+[dependencies]
