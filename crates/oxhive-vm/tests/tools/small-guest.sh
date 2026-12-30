@@ -2,16 +2,18 @@
 # Builds a disc with a Linux that has only a shell, on port 7000 of its first network card.
 #   small-guest.sh KERNEL MODULE... OUTPUT.iso
 # The modules are loaded in that order (libahci, ahci, virtio_mem, if the kernel does not have them inside).
-# It needs busybox (static), eject, cpio, grub-pc-bin and genisoimage. It downloads nothing.
+# It needs busybox (static), eject, flock, cpio, grub-pc-bin and genisoimage. It downloads nothing.
 set -euo pipefail
 kernel=$1 out=${*: -1} modules=("${@:2:$#-2}")
 dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
 root=$dir/root disc=$dir/disc
 mkdir -p "$root"/{bin,proc,sys,dev,mnt,modules} "$disc"
 cp "$(command -v busybox)" "$root/bin/busybox"
-# The only one that can lock the disc. With its libraries.
-cp "$(command -v eject)" "$root/bin/eject"
-ldd "$(command -v eject)" | grep -o '/[^ ]*' | while read -r l; do mkdir -p "$root$(dirname "$l")"; cp -L "$l" "$root$l"; done
+# The only ones that can lock the disc, and a file. With their libraries.
+for p in eject flock; do
+  cp "$(command -v $p)" "$root/bin/$p"
+  ldd "$(command -v $p)" | grep -o '/[^ ]*' | while read -r l; do mkdir -p "$root$(dirname "$l")"; cp -L "$l" "$root$l"; done
+done
 n=0; for m in "${modules[@]}"; do cp "$m" "$root/modules/$((n++)).ko"; done
 cat > "$root/init" <<'X'
 #!/bin/busybox sh
