@@ -21,6 +21,14 @@ pub(crate) fn settings(before: Option<&Settings>, after: &mut Settings) -> Resul
     }
     check_protection(before, after)?;
     check_networks(before.as_slice(), after)?;
+    // It opens one more part of the kernel, which is of all the machines of the node.
+    if after.nested == Some(true) && !before.is_some_and(Settings::nests) {
+        also(VmConfigure, What::Node).map_err(|e| Error { message: "Only an administrator of the whole node can let a machine run others inside it".into(), ..e })?;
+    }
+    // In one that there is, what counts is what it has: see `card_address.rs`.
+    if before.is_none() && after.networks.iter().any(|c| c.hardware_address.as_ref().is_some_and(|a| !a.is_empty())) {
+        super::card_address::may_choose()?;
+    }
     if before.is_none() && after.folders.is_some() {
         return Err(Error::bad("Create the machine first, and then give it folders of the node"));
     }
@@ -48,6 +56,10 @@ pub(super) fn whole_machine(made: &mut Vm) -> Result<()> {
     }
     if less {
         note(PROTECTED, true);
+    }
+    if made.settings.nests() {
+        made.settings.nested = Some(false);
+        note(NOT_NESTED, true);
     }
     // Whoever makes them anywhere may use all of its networks.
     if makes_anywhere() { Ok(()) } else { settings(None, &mut made.settings) }
@@ -104,6 +116,13 @@ pub(super) fn brought(id: u32, now: &Settings, then: &Settings) -> Vec<Brought> 
         };
         has(what, &needs);
     }
+    // Somebody chose it, and somebody took it away since.
+    for c in then.networks.iter() {
+        let was = now.networks.iter().find(|n| n.slot == c.slot).and_then(|n| n.mac.as_ref());
+        if let Some(m) = c.mac.as_ref().filter(|m| m.is_chosen() && was != Some(m)) {
+            has(format!("a card with the hardware address {}", m.address), &[(VmConfigure, What::Node)]);
+        }
+    }
     if let Some(iso) = then.iso.as_ref().filter(|i| now.iso.as_ref() != Some(i)) {
         has(format!("the disc {iso}"), &[own]);
     }
@@ -111,6 +130,9 @@ pub(super) fn brought(id: u32, now: &Settings, then: &Settings) -> Vec<Brought> 
         if !now.folders.iter().flatten().any(|n| n.name == f.name && (n.write || !f.write)) {
             has(format!("the folder {} of the node{}", f.name, if f.write { ", to write in it" } else { "" }), &[(FolderShare, What::Node)]);
         }
+    }
+    if then.nests() && !now.nests() {
+        has("other virtual machines inside it".into(), &[(VmConfigure, What::Node)]);
     }
     if then.cores > now.cores {
         has(format!("{} processors instead of {}", then.cores, now.cores), &[own]);
@@ -130,21 +152,58 @@ pub(super) fn not_theirs(all: &[Brought]) -> Vec<String> {
 }
 
 const PROTECTED: &str = "protected";
+const NOT_NESTED: &str = "not_nested";
 
 /// What the task that made one says, besides its number in the record.
 pub(crate) fn made(id: u32) -> Option<String> {
     note("new", id);
-    noted(PROTECTED).then(|| "Its network cards come protected and without fixed addresses: somebody who may configure the whole node can change that".into())
+    protected()
+}
+
+pub(crate) fn protected() -> Option<String> {
+    let less = [(PROTECTED, "Its network cards come protected and without fixed addresses"), (NOT_NESTED, "It cannot run other virtual machines inside it")];
+    let less: Vec<_> = less.into_iter().filter(|(n, _)| noted(n)).map(|(_, said)| said).collect();
+    (!less.is_empty()).then(|| format!("{}: somebody who may configure the whole node can change that", less.join(". ")))
+}
+
+/// What an action does besides its own work, such as starting the machine that it restores, takes the
+/// permission of doing it apart. Nothing of the action is begun without it.
+pub(crate) fn also(p: Permission, over: What) -> Result<()> {
+    if asking().is_none_or(|me| me.access.may(p, over)) {
+        return Ok(());
+    }
+    Err(Error { status: axum::http::StatusCode::FORBIDDEN, message: format!("Your role does not allow this: it needs \u{201c}{}\u{201d}", p.about().text) })
+}
+
+/// The same, with what they can do without it.
+pub(crate) fn also_or(p: Permission, over: What, instead: &str) -> Result<()> {
+    also(p, over).map_err(|e| Error { message: format!("{}. {instead}", e.message), ..e })
+}
+
+/// Each of these is asked when it is ordered and again when its turn comes.
+pub(crate) fn returning(id: u32) -> Result<()> {
+    also_or(VmPower, What::Machine(id), "You can return to its disks, with the machine off")
+}
+
+pub(crate) fn starting_restored(id: u32) -> Result<()> {
+    also_or(VmPower, What::Machine(id), "You can restore it without starting it")
+}
+
+pub(crate) fn running_new() -> Result<()> {
+    also_or(VmPower, What::Node, "You can restore it as a new machine that is off")
+}
+
+/// A container goes on its networks with whoever could have given them to it, as a machine does.
+pub(super) fn joining(s: &BoxSettings) -> Result<()> {
+    // Its volumes are not what changes.
+    if asking().is_none() { Ok(()) } else { check_reach(None, &BoxSettings { mounts: vec![], ..s.clone() }) }
 }
 
 pub(super) fn container(ask: &Ask, now: impl Fn(u32) -> Option<BoxSettings>) -> Result<()> {
-    let Some(me) = asking() else { return Ok(()) };
-    let need = |p: Permission, what: What| {
-        if me.access.may(p, what) {
-            return Ok(());
-        }
-        Err(Error { status: axum::http::StatusCode::FORBIDDEN, message: format!("Your role does not allow this: it needs \u{201c}{}\u{201d}", p.about().text) })
-    };
+    if asking().is_none() {
+        return Ok(());
+    }
+    let need = also;
     let over = |p, id: &u32| need(p, What::Machine(*id));
     // Every order by its name and never the rest of them together: a new one does not compile until somebody decides who may give it.
     match ask {
@@ -159,7 +218,7 @@ pub(super) fn container(ask: &Ask, now: impl Fn(u32) -> Option<BoxSettings>) -> 
         Ask::Logs { id, .. } => over(VmConsole, id),
         Ask::TermOpen { id, .. } | Ask::TermRead { id, .. } | Ask::TermWrite { id, .. } | Ask::TermSize { id, .. } | Ask::TermClose { id, .. } => over(VmTerminal, id),
         Ask::Systems {} | Ask::Pull { .. } | Ask::PullCancel {} | Ask::ImageDelete { .. } => need(ImagesManage, What::Node),
-        Ask::VolumeCreate { .. } | Ask::VolumeDelete { .. } => need(StorageManage, What::Node),
+        Ask::VolumeCreate { .. } | Ask::VolumeGrow { .. } | Ask::VolumeDelete { .. } => need(StorageManage, What::Node),
         Ask::Snapshot { id, .. } | Ask::SnapshotDelete { id, .. } | Ask::Rollback { id, .. } => over(VmSnapshot, id),
         Ask::Copy { .. } => need(VmClone, What::Node),
         Ask::BackupBegin { id } | Ask::BackupDisk { id, .. } | Ask::BackupEnd { id } => over(VmBackup, id),
@@ -232,6 +291,42 @@ mod tests {
         }
         // The node itself, with the same function.
         m.create(None, with(cards()[1].clone()), vec![]).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_who_has_the_node_lets_a_machine_run_others() {
+        let lab = Lab::new().await;
+        let m = &lab.0;
+        let plain = || with(json!([]));
+        let nests = |on: bool| Settings { nested: Some(on), ..plain() };
+        let has = |id| m.view(id).unwrap().settings().nests();
+        m.update(100, nests(false), false).await.unwrap();
+        refused(as_whoever(ana(), m.create(None, nests(true), vec![])).await);
+        refused(as_whoever(ana(), m.update(100, nests(true), false)).await);
+        refused(as_whoever(ana(), m.update(100, nests(true), true)).await);
+        refused(as_whoever(ana(), m.change(100, nests(true))).await);
+        assert!(!has(100));
+        // Who has the node gives it, and who has the machine keeps it, also without saying it, and takes it away.
+        m.update(100, nests(true), false).await.unwrap();
+        for same in [nests(true), plain()] {
+            as_whoever(ana(), m.update(100, Settings { cores: 2, ..same }, false)).await.unwrap();
+            assert!(has(100));
+        }
+        // What is made from it does not have it with her.
+        let copy = || serde_json::from_value::<NewClone>(json!({ "name": "copy" })).unwrap();
+        m.set_template(100, true).await.unwrap();
+        assert!(!has(as_whoever(ana(), m.clone_vm(100, copy())).await.unwrap()));
+        assert!(has(m.clone_vm(100, copy()).await.unwrap()));
+        m.set_template(100, false).await.unwrap();
+        m.backup(100, false).await.unwrap();
+        let backup = lab.newest().await["id"].as_str().unwrap().to_string();
+        assert!(!has(as_whoever(ana(), m.restore_backup(backup, None, false, vec![])).await.unwrap()));
+        as_whoever(ana(), m.update(100, nests(false), false)).await.unwrap();
+        // It would come back with the memory of before.
+        as_whoever(ana(), async {
+            let lost = |now: bool, then: bool| not_theirs(&brought(100, &nests(now), &nests(then))).len();
+            assert_eq!([lost(false, true), lost(true, true), lost(true, false)], [1, 0, 0]);
+        }).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -332,6 +427,60 @@ mod tests {
         }));
     }
 
+    /// Without any route in between: an action that starts a machine besides its own work.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_an_action_starts_takes_the_permission_to_start() {
+        let lab = Lab::new().await;
+        let m = &lab.0;
+        let bob = |more: &[Permission]| {
+            let access = crate::access::Rights::only(&[&[VmView, VmSnapshot, VmPutBack, VmRestore, AvailabilityManage][..], more].concat());
+            Some(Arc::new(Identity { user: "bob".into(), access, session: Some("s".into()), token: None }))
+        };
+        m.backup(100, false).await.unwrap();
+        let backup = lab.newest().await["id"].as_str().unwrap().to_string();
+        let lacks = |e: Error| assert!(e.status == 403 && e.message.contains("Start, stop and pause"), "{}", e.message);
+        lacks(as_whoever(bob(&[]), m.snapshot_return(100, "s")).await.unwrap_err());
+        lacks(as_whoever(bob(&[]), m.put_back(backup.clone(), vec![], true)).await.unwrap_err());
+        lacks(as_whoever(bob(&[]), m.run_backup(backup.clone(), None, false, vec![], true, true)).await.unwrap_err());
+        assert!(m.entries().len() == 1 && m.entry(100).unwrap().restored.read().unwrap().is_none(), "nothing was begun");
+        // With it, there is only what is missing of the machine itself.
+        assert_eq!(as_whoever(bob(&[VmPower]), m.snapshot_return(100, "s")).await.unwrap_err().status, 409);
+        // What starts nothing is as it was.
+        let new = as_whoever(bob(&[]), m.run_backup(backup.clone(), None, false, vec![], false, true)).await.unwrap();
+        assert!(m.entry(new).unwrap().runtime().is_none());
+        as_whoever(bob(&[]), m.put_back(backup, vec![], false)).await.unwrap();
+    }
+
+    #[test]
+    fn what_a_container_takes_of_the_node_is_of_who_has_the_node() {
+        let with = |protocols: Value, limit: Value| serde_json::from_value::<BoxSettings>(json!({ "name": "c", "cpu": 100, "memory_mib": 64, "disk_gib": 1, "networks": [], "protocols": protocols, "connection_limit": limit })).unwrap();
+        let (usual, any, old) = (with(json!("usual"), json!(null)), with(json!("any"), json!(5000)), with(json!(null), json!(null)));
+        let run = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        run.block_on(as_whoever(ana(), async {
+            let change = |from: &BoxSettings, to: &BoxSettings| container(&Ask::Update { id: 100, settings: to.clone() }, |_| Some(from.clone()));
+            refused(change(&usual, &any));
+            refused(change(&usual, &with(json!("any"), json!(null))));
+            refused(change(&usual, &with(json!("usual"), json!(4_000_000))));
+            // What it has it keeps, and less of it needs nobody.
+            for (from, to) in [(&any, &any), (&any, &usual), (&old, &usual), (&old, &old), (&old, &with(json!("any"), json!(null)))] {
+                change(from, to).unwrap();
+            }
+        }));
+        container(&Ask::Update { id: 100, settings: any }, |_| Some(usual.clone())).unwrap();
+    }
+
+    #[test]
+    fn a_container_joins_its_networks_with_who_could_have_given_them() {
+        let one = |networks: Value, mounts: Value| serde_json::from_value::<BoxSettings>(json!({ "name": "c", "cpu": 100, "memory_mib": 64, "disk_gib": 1, "networks": networks, "mounts": mounts })).unwrap();
+        let fixed = one(json!([{ "mode": "named", "network": "lan", "address": "192.0.2.9" }]), json!([]));
+        joining(&fixed).unwrap();
+        let run = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        run.block_on(as_whoever(ana(), async {
+            refused(joining(&fixed));
+            joining(&one(json!([{ "mode": "named", "network": "lan" }]), json!([{ "volume": "v", "path": "/x" }]))).unwrap();
+        }));
+    }
+
     /// Every order that the module knows, against what is written here, for somebody with one container and for
     /// somebody with nothing. One that is missing here is a failure, and one without a judge does not compile.
     #[test]
@@ -345,7 +494,7 @@ mod tests {
             ("TermOpen", json!({ "id": 100, "rows": 1, "cols": 1 }), "ynn"), ("TermRead", json!({ "id": 100, "term": "t", "at": 0 }), "ynn"), ("TermWrite", json!({ "id": 100, "term": "t", "data": "" }), "ynn"),
             ("TermSize", json!({ "id": 100, "term": "t", "rows": 1, "cols": 1 }), "ynn"), ("TermClose", json!({ "id": 100, "term": "t" }), "ynn"),
             ("Images", json!({}), "nnn"), ("Systems", json!({}), "nnn"), ("Pull", json!({ "reference": "x" }), "nnn"), ("PullCancel", json!({}), "nnn"), ("ImageDelete", json!({ "image": "x" }), "nnn"),
-            ("Volumes", json!({}), "nnn"), ("VolumeCreate", json!({ "name": "v", "size_gib": 1 }), "nnn"), ("VolumeDelete", json!({ "name": "v" }), "nnn"),
+            ("Volumes", json!({}), "nnn"), ("VolumeCreate", json!({ "name": "v", "size_gib": 1 }), "nnn"), ("VolumeGrow", json!({ "name": "v", "size_gib": 2 }), "nnn"), ("VolumeDelete", json!({ "name": "v" }), "nnn"),
             ("Snapshot", json!({ "id": 100, "name": "s" }), "ynn"), ("SnapshotDelete", json!({ "id": 100, "name": "s" }), "ynn"), ("Rollback", json!({ "id": 100, "name": "s" }), "ynn"), ("Copy", json!({ "id": 100, "name": "d" }), "nnn"),
             ("BackupBegin", json!({ "id": 100 }), "ynn"), ("BackupDisk", json!({ "id": 100, "index": 0 }), "ynn"), ("BackupEnd", json!({ "id": 100 }), "ynn"),
             ("RestoreBegin", json!({ "saved": { "settings": plain, "image": oxhive_box::proto::Origin::default() }, "sizes": [] }), "nnn"), ("RestoreDisk", json!({ "id": 100, "index": 0 }), "nnn"), ("RestoreEnd", json!({ "id": 100, "good": true }), "nnn"),
