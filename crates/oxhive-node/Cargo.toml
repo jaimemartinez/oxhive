@@ -6,6 +6,9 @@ license.workspace = true
 description = "Reads what only root can about the node, for the VM manager: the health of its drives and the messages of its services"
 publish.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
