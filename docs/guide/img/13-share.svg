@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 226" width="720" height="226" role="img" aria-labelledby="title desc">
+<title id="title">What each machine gets of a node with 4 cores</title>
+<desc id="desc">When all three machines ask for all they can use, the critical one gets 2.7 cores, the normal one 0.7, the background one 0.17, and Oxhive keeps 0.4. When only the background one asks, it gets the whole node.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<rect class="paper" x=".5" y=".5" width="719" height="225" rx="8"/>
+<text class="b" x="24" y="71">All three ask</text>
+<rect class="run" x="170" y="44" width="356.2" height="42" rx="4"/>
+<text class="mid" x="348.1" y="70">db, critical: 2.7 cores</text>
+<rect class="keep" x="526.2" y="44" width="89.7" height="42" rx="4"/>
+<text class="mid" x="571.05" y="70">shop: 0.7</text>
+<rect class="net" x="615.9" y="44" width="22.1" height="42" rx="4"/>
+<rect class="iron" x="638" y="44" width="52" height="42" rx="4"/>
+<text class="mid" x="618.5" y="30">reports: 0.17</text>
+<path class="axis" d="M626.95 34V44"/>
+<text class="end" x="686" y="112">Oxhive: 0.4</text>
+<path class="axis" d="M664.0 86v12"/>
+<text class="b" x="24" y="157">Only reports asks</text>
+<rect class="net" x="170" y="130" width="520" height="42" rx="4"/>
+<text class="mid" x="430" y="156">reports, background: the whole node</text>
+<path class="axis" d="M170 180v8"/>
+<text class="soft mid" x="170" y="206">0</text>
+<path class="axis" d="M300 180v8"/>
+<text class="soft mid" x="300" y="206">1</text>
+<path class="axis" d="M430 180v8"/>
+<text class="soft mid" x="430" y="206">2</text>
+<path class="axis" d="M560 180v8"/>
+<text class="soft mid" x="560" y="206">3</text>
+<path class="axis" d="M690 180v8"/>
+<text class="soft mid" x="690" y="206">4</text>
+<text class="soft" x="24" y="206">Cores</text>
+</svg>
