@@ -85,8 +85,9 @@ fn found(v: &Value) -> Result<Vec<Found>> {
             name: tidy(m["name"].as_str().unwrap_or("without a name"), 80),
             place: Some(tidy(node, 80)),
             running: m["status"] == "running",
-            cores: m["maxcpu"].as_f64().unwrap_or(0.) as u32,
-            memory_mib: m["maxmem"].as_u64().unwrap_or(0) >> 20,
+            cores: m["maxcpu"].as_f64().map(|n| n as u32).filter(|n| *n > 0),
+            memory_mib: m["maxmem"].as_u64().map(|n| n >> 20),
+            note: None,
             why_not: match m["type"].as_str() {
                 Some("qemu") => None,
                 Some("lxc") => Some("It is a container and not a machine".into()),
@@ -133,7 +134,7 @@ fn option<'a>(all: &'a [(String, String)], key: &str) -> Option<&'a str> {
 }
 
 /// The definition of one, as qm.conf(5) says.
-fn detail(v: &Value) -> Result<Detail> {
+pub(super) fn detail(v: &Value) -> Result<Detail> {
     let all = v.as_object().context("it does not answer like Proxmox VE")?;
     let number = |key: &str, usual: u64| text(v, key).and_then(|t| parts(&t.replace("current=", "")).0.parse::<u64>().ok()).unwrap_or(usual);
     let mut d = Detail {
@@ -141,6 +142,7 @@ fn detail(v: &Value) -> Result<Detail> {
         memory_mib: number("memory", 512),
         uefi: v["bios"] == "ovmf",
         windows: v["ostype"].as_str().is_some_and(|o| o.starts_with('w')),
+        os: v["ostype"].as_str().and_then(crate::systems::called).map(|r| r.id.clone()),
         ..Default::default()
     };
     if text(v, "arch").is_some_and(|a| a != "x86_64") {
@@ -162,12 +164,14 @@ fn detail(v: &Value) -> Result<Detail> {
                 continue;
             }
             let bytes = option(&options, "size").and_then(size);
-            disks.push(((kind, n), Disk { name: key.clone(), size: bytes, bus: if kind == "virtio" { Bus::Virtio } else { Bus::Sata }, there: Some(tidy(&volume, 120)) }));
+            // Without `scsihw` it is an old LSI Logic, as qm.conf(5) says.
+            let was = if kind == "scsi" { tidy(&text(v, "scsihw").unwrap_or_else(|| "lsi".into()), 30) } else { kind.into() };
+            disks.push(((kind, n), Disk { name: key.clone(), size: bytes, bus: Bus::Sata, was, file: None, there: Some(tidy(&volume, 120)) }));
         }
         if let Some(n) = place(key, "net") {
             let (_, options) = parts(value);
-            let model = options.iter().find(|(k, _)| ["virtio", "e1000", "e1000e", "rtl8139", "vmxnet3"].contains(&k.as_str()));
-            d.cards.push((n, Card { model: model.map(|m| tidy(&m.0, 20)), address: model.map(|m| tidy(&m.1, 20)), network: option(&options, "bridge").map(|b| tidy(b, 40)) }));
+            let model = options.iter().find(|(k, _)| ["virtio", "e1000", "e1000e", "rtl8139", "vmxnet3", "vmxnet", "e1000-82540em", "e1000-82544gc", "e1000-82545em", "i82551", "i82557b", "i82559er", "ne2k_isa", "ne2k_pci", "pcnet"].contains(&k.as_str()));
+            d.cards.push((n, Card { model: model.map(|m| tidy(&m.0, 20)), address: model.map(|m| tidy(&m.1, 20)), network: option(&options, "bridge").map(|b| tidy(b, 40)), port_group: None }));
         }
         for (kind, what) in [("hostpci", "A device of its node (PCI)"), ("usb", "A USB device"), ("serial", "A serial port"), ("parallel", "A parallel port"), ("virtiofs", "A folder of its node"), ("unused", "A disk that is not connected")] {
             if place(key, kind).is_some() {
@@ -190,6 +194,7 @@ fn detail(v: &Value) -> Result<Detail> {
     let first: Vec<&str> = first.split(';').collect();
     disks.sort_by_key(|((kind, n), d)| (first.iter().position(|f| *f == d.name).unwrap_or(usize::MAX), *kind != "virtio", *kind, *n));
     d.disks = disks.into_iter().map(|(_, d)| d).collect();
+    d.settle_buses();
     d.cards.sort_by_key(|c| c.0);
     if all.contains_key("parent") {
         left.push("Its snapshots".into());
@@ -216,6 +221,12 @@ mod tests {
         assert_eq!((d.cores, d.memory_mib, d.uefi, d.secure_boot, d.tpm, d.windows), (4, 4096, true, true, true, true));
         assert_eq!(d.disks.iter().map(|d| (d.name.as_str(), d.size)).collect::<Vec<_>>(), [("scsi1", Some(528 << 10)), ("scsi0", Some(32 << 30))]);
         assert_eq!(d.cards.iter().map(|c| c.1.network.as_deref().unwrap()).collect::<Vec<_>>(), ["vmbr0", "vmbr1"]);
+        assert_eq!((d.card(), d.cards[1].1.model.as_deref()), (None, Some("e1000")), "by the first one");
+        assert!(d.changes().iter().any(|c| c.contains("VirtIO") && c.contains("as they were there")), "{:?}", d.changes());
+        for (old, here) in [("e1000", "Intel e1000,"), ("e1000e", "Intel e1000e"), ("rtl8139", "RTL8139"), ("ne2k_pci", "RTL8139"), ("vmxnet3", "vmxnet3")] {
+            let d = detail(&json!({ "scsi0": "x:y,size=1G", "net0": format!("{old}=BC:24:11:00:00:02,bridge=vmbr1") })).unwrap();
+            assert!(d.card().is_some() && d.changes().iter().any(|c| c.contains(here)), "{old}");
+        }
         assert_eq!(d.left.len(), 4, "{:?}", d.left);
         assert!(d.why_not.is_none() && d.give);
         // As the version 9 writes the memory, and with what it takes when nothing is said.
@@ -227,7 +238,7 @@ mod tests {
     #[test]
     fn what_comes_from_outside_does_not_get_out_of_its_place() {
         let f = found(&json!([{ "vmid": 1, "name": "<b>\u{202e}x\n", "node": "../../x", "type": "qemu", "maxcpu": -4, "maxmem": 1u64 << 30 }, { "name": "nothing" }, { "vmid": 2, "type": "lxc" }])).unwrap();
-        assert_eq!((f.len(), f[0].name.as_str(), f[0].cores, f[0].memory_mib), (2, "<b>x", 0, 1024));
+        assert_eq!((f.len(), f[0].name.as_str(), f[0].cores, f[0].memory_mib), (2, "<b>x", None, Some(1024)));
         assert_eq!(url_part(f[0].place.as_deref().unwrap()), "..%2F..%2Fx");
         assert!(f[0].why_not.is_none() && f[1].why_not.is_some());
         let d = detail(&json!({ "cores": 4_000_000_000u64, "sockets": 9, "scsi0": "x,size=99999999999999T", "scsi1": ",,,=,size=", "net0": "=" })).unwrap();

@@ -40,6 +40,10 @@ fn read(name: &str, text: &str) -> Module {
             m.exports.extend(list(l.split('}').next().unwrap()).into_iter().map(|x| x.1));
             continue;
         }
+        if line.starts_with("export default ") {
+            m.exports.insert("default".into());
+            continue;
+        }
         let (exported, rest) = line.strip_prefix("export ").map_or((false, line), |r| (true, r));
         let rest = rest.strip_prefix("async ").unwrap_or(rest);
         let Some(rest) = ["function* ", "function ", "const ", "let ", "class "].iter().find_map(|k| rest.strip_prefix(k)) else {
@@ -94,6 +98,27 @@ fn every_module_can_be_loaded() {
     for name in all.keys() {
         assert!(routes.contains(&format!("(\"/{name}\"")) && routes.contains(&format!("include_str!(\"../ui/{name}\")")), "{name} is not served");
     }
+}
+
+/// What puts a text in the page as something else than text.
+const NOT_TEXT: [&str; 9] = ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "createContextualFragment", "srcdoc", "eval(", "new Function", "javascript:"];
+
+fn not_text(text: &str) -> Vec<&'static str> {
+    NOT_TEXT.into_iter().filter(|w| text.contains(w)).collect()
+}
+
+#[test]
+fn what_is_shown_is_always_text() {
+    let mut seen = 0;
+    for f in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("ui")).unwrap() {
+        let path = f.unwrap().path();
+        if path.extension().is_some_and(|e| e == "js" || e == "html") {
+            assert_eq!(not_text(&std::fs::read_to_string(&path).unwrap()), Vec::<&str>::new(), "{}", path.display());
+            seen += 1;
+        }
+    }
+    assert!(seen > 40);
+    assert_eq!(not_text("el.innerHTML = name;"), ["innerHTML"]);
 }
 
 #[test]
