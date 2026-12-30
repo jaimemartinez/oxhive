@@ -13,6 +13,8 @@ pub struct Selection {
     pub newest: Option<usize>,
     /// Allows copying from an encrypted repository to one that is not.
     pub decrypt: bool,
+    /// Those that need not be locked, as they are replaced by newer ones all the time: it would only fill the place.
+    pub loose: Option<fn(&Backup) -> bool>,
 }
 
 /// Progress of the backup being copied, in bytes of its disks.
@@ -59,7 +61,7 @@ impl Repo {
     /// missing chunks. It never deletes anything. The marks that stop the rules go too. `progress` can cancel by failing; calling this
     /// again goes on from there.
     pub fn sync(&self, to: &Repo, what: &Selection, progress: &mut dyn FnMut(Step) -> Result<()>) -> Result<Synced> {
-        ensure!(self.dir.canonicalize()? != to.dir.canonicalize()?, "the source and the destination are the same repository");
+        ensure!(!self.is(to)?, "the source and the destination are the same repository");
         ensure!(
             !self.encrypted() || to.encrypted() || what.decrypt,
             "the destination is not encrypted, and the source is: that must be allowed explicitly (--decrypt)"
@@ -75,13 +77,14 @@ impl Repo {
             match self.record(&id) {
                 Ok(r) => from.push(r),
                 Err(_) if !self.has(&id)? => {}
+                Err(e) if self.is_away(&e) => return Err(e),
                 Err(e) => out.failed.push((id, e)),
             }
         }
         from.sort_by(|(a, _), (b, _)| (b.created, &b.id).cmp(&(a.created, &a.id)));
         let copies: HashMap<String, Backup> = to.ids()?.iter().filter_map(|id| to.record(id).ok()).map(|(b, o)| (o, b)).collect();
         let known = to.usable()?;
-        let mut c = Copy { from: self, w: Writer { repo: to, known, listed: true, new: vec![], batch: batch()?, added: 0, again: 0 }, names: HashMap::new() };
+        let mut c = Copy { from: self, w: Writer { repo: to, known, listed: true, new: vec![], batch: batch()?, added: 0, again: 0, loose: false }, names: HashMap::new() };
         for (b, origin) in &from {
             if !c.same_names()
                 && let Some(copy) = copies.get(origin)
@@ -105,9 +108,13 @@ impl Repo {
                 out.already += 1;
                 continue;
             }
+            let loose = what.loose.is_some_and(|f| f(b));
+            c.w.loose = loose;
+            to.at.loose(c.w.batch, loose);
             let before = c.w.added;
             let disks = match c.disks(b, progress)? {
                 Ok(d) => d,
+                Err(e) if self.is_away(&e) => return Err(e),
                 Err(e) => {
                     out.failed.push((b.id.clone(), e));
                     continue;
@@ -133,9 +140,16 @@ impl Repo {
                 bail!("the destination has another backup called {id}");
             }
             let made = Backup { format: to.format(), id, disks, added: c.w.added - before, origin: Some(origin.clone()), ..b.clone() };
+            let locked = if loose { None } else { to.keep(&made.disks)? };
             locks.1.check()?;
-            to.guard_new(&made.id, until)?;
-            to.write_record(&made)?;
+            // An earlier version of this program goes by the first one, and the place by the second.
+            to.guard_new(&made.id, until.max(locked))?;
+            to.write_record(&made, loose)?;
+            if locked.is_some() {
+                let there = to.at.locked_until(&Self::record_name(&made.id)?)?;
+                // The two clocks may round in another way.
+                ensure!(there.map(|t| t + 60) >= locked, "the copy {} was made, but the place does not lock it any more", made.id);
+            }
             out.copied.push(made);
         }
         (out.added, out.again) = (c.w.added, c.w.again);
@@ -199,7 +213,7 @@ impl Copy<'_> {
                         let data = match self.from.load(&id) {
                             Ok(data) if data.len() as u64 == end - start => data,
                             Ok(_) => return Ok(Err(anyhow::anyhow!("{} is damaged at {start}", d.name))),
-                            Err(e) => return Ok(Err(e.context(format!("{} is damaged at {start}", d.name)))),
+                            Err(e) => return Ok(Err(self.from.wrong(e, format!("{} is damaged at {start}", d.name)))),
                         };
                         self.w.put(&data).context("cannot write to the destination")?
                     }
