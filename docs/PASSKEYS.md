@@ -22,6 +22,8 @@ Browsers use them only over HTTPS with a certificate that they accept, and at a 
 works too. Each passkey is for the name where it was added: with two names, add one at each. A proxy in front
 has to pass on the `Host` that the browser asked for, and `X-Forwarded-Proto`.
 
+An administrator can [require a second factor](ACCESS.md#the-rules) of everybody: whoever has none sets up a passkey or an app at their next sign-in.
+
 Where they do not work, the page does not offer them, and whoever has them as second factor writes a recovery code.
 
 ## What does not get around them
@@ -54,5 +56,5 @@ gets in with the password alone until the next update.
 
 ## What was tried
 
-It has been tried with a device made for the tests, and in a real Chrome with the simulated one that Chrome brings, alone and
-after the password or the company account. Not yet with a real one, such as a security key or a phone.
+It has been tried with a device made for the tests, and in a real Chrome with the simulated one that Chrome brings, alone,
+after the password or the company account, and to set up a second factor that is required. Not yet with a real one, such as a security key or a phone.

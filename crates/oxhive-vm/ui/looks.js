@@ -1,14 +1,14 @@
 // Clean room: since when the backups of a machine look encrypted by an attack, and starting one
 // of them without network.
 
-import { api, ask, attempt, btn, bytes, date, field, h, openDialog, plural, run, state } from "./lib.js";
+import { api, ask, attempt, btn, bytes, date, field, h, openDialog, plural, redraw, run, state } from "./lib.js";
 import { copiedField, readCopied, readyStorage } from "./storage.js";
 import { can, everywhere } from "./users.js";
 
 const SIGNS = { strong: ["failed", "Looks like an attack"], some: ["busy", "Something unusual"], none: ["", "No signs in what was looked at"] };
 
 /** For whoever cannot take the protections off: what a new machine or container loses. */
-export const comesProtected = () => !everywhere("administrator", "vm-configure") && h("p", { class: "muted" }, "Its network cards come protected and without fixed addresses. Somebody who may configure the whole node can change that.");
+export const comesProtected = () => !everywhere("administrator", "vm-configure") && h("p", { class: "muted" }, "Its network cards come protected and without fixed addresses, and it cannot run other virtual machines inside it. Somebody who may configure the whole node can change that.");
 
 const post = (path, body) => run(path, { method: "POST", body });
 
@@ -26,7 +26,7 @@ export const isolatedNotes = (vm) => (!vm.isolated ? [] : [h("li", {}, h("p", {}
     "", { why: vm.status === "stopped" ? null : "Shut the machine down first" })))]);
 
 /** Machines whose rule deletes nothing until somebody looks. */
-export const heldNotes = (S, nameOf) => Object.entries(S.backups.held ?? {}).map(([id, x]) => h("li", {}, h("div", { class: "line" },
+export const heldNotes = (S, nameOf) => Object.entries(S.backups.held ?? {}).map(([id, x]) => h("li", { "data-key": id }, h("div", { class: "line" },
   h("span", { class: "grow" }, x.backup ? `The backup of ${nameOf(Number(id)) ?? `machine ${id}`} of ${date(x.created)} looks like an attack. None of its backups is deleted by its rule until somebody decides.` : `${x.reasons.join(". ")}.`),
   Number(id) > 0 && Number(id) <= 1_000_000 && h("a", { class: "btn", href: `${S.link}/backups/signs/${id}` }, "Look"))));
 
@@ -39,8 +39,8 @@ export function looksPage(S, id) {
   const numbers = (c) => (c ? `${bytes(c.changed)} of ${bytes(c.data)} changed; of that, ${bytes(c.random)} looks random and ${bytes(c.turned)} was readable before.` : null);
   const one = (i, v) => {
     const l = i.look, b = { ...i, name: name() };
-    return h("li", { class: l?.signs === "strong" ? "strong" : "" }, h("div", { class: "line" }, h("b", { class: "grow" }, date(i.created)), l ? state(...SIGNS[l.signs]) : h("span", { class: "muted" }, "Not looked at yet"),
-      everywhere("operator", "vm-restore") && btn("Start without network…", () => isolate(b, S), "plain"), can("operator", "vm-files", id) && h("a", { class: "btn plain", href: `${S.link}/backups/${i.id}/files` }, "Browse files")),
+    return h("li", { class: l?.signs === "strong" ? "strong" : "", "data-key": i.id }, h("div", { class: "line" }, h("b", { class: "grow" }, date(i.created)), l ? state(...SIGNS[l.signs]) : h("span", { class: "muted" }, "Not looked at yet"),
+      everywhere("operator", "vm-restore") && everywhere("operator", "vm-power") && btn("Start without network…", () => isolate(b, S), "plain"), can("operator", "vm-files", id) && h("a", { class: "btn plain", href: `${S.link}/backups/${i.id}/files` }, "Browse files")),
     v.since?.id === i.id && h("p", {}, h("b", {}, "The signs begin here.")),
     v.before?.id === i.id && h("p", {}, h("b", {}, "The last one before the signs. "), "That does not mean that nobody had entered yet."),
     l?.reasons.length > 0 && h("ul", {}, l.reasons.map((r) => h("li", {}, `${r}.`))),
@@ -54,9 +54,9 @@ export function looksPage(S, id) {
     const key = JSON.stringify(v);
     if (key === seen) return;
     seen = key;
-    notes.replaceChildren(...(v.held ? [h("li", {}, h("p", {}, `${v.held.backup ? `Since the backup of ${date(v.held.created)}, no` : "No"} backup of this machine is deleted by its rule: ${v.held.reasons.join(". ")}.`),
-      can("administrator", "vm-delete-backups", id) && h("div", { class: "tools" }, btn("It is not an attack…", () => ask("It is not an attack", "The rule deletes old backups of this machine again after the next automatic one. If you are not sure, leave it as it is: it only takes space.", "Delete by the rule again", () => post(`${url}/accept`)))))] : []));
-    out.replaceChildren(...(v.items.length ? v.items.map((i) => one(i, v)) : [h("li", {}, "This machine has no verified backup.")]));
+    redraw(notes, v.held ? [h("li", {}, h("p", {}, `${v.held.backup ? `Since the backup of ${date(v.held.created)}, no` : "No"} backup of this machine is deleted by its rule: ${v.held.reasons.join(". ")}.`),
+      can("administrator", "vm-delete-backups", id) && h("div", { class: "tools" }, btn("It is not an attack…", () => ask("It is not an attack", "The rule deletes old backups of this machine again after the next automatic one. If you are not sure, leave it as it is: it only takes space.", "Delete by the rule again", () => post(`${url}/accept`)))))] : []);
+    redraw(out, v.items.length ? v.items.map((i) => one(i, v)) : [h("li", {}, "This machine has no verified backup.")]);
   }
   return {
     el: [h("header", { class: "head" }, h("div", { class: "grow" }, title, detail), h("div", { class: "tools" }, look, h("a", { class: "btn", href: `${S.link}/backups` }, "Back"))),
