@@ -72,6 +72,7 @@ impl Client {
     pub(super) async fn hand_over(&mut self, cmd: &str, args: Option<Value>) -> Result<Option<Value>> {
         let (Some(mut a), Some(sockets)) = (args.clone(), &mut self.sockets) else { return Ok(args) };
         let unix = |uri: &Value| uri.as_str().and_then(|u| u.strip_prefix("unix:")).map(String::from);
+        let mut name = NAME.to_string();
         let fd: OwnedFd = match cmd {
             "nbd-server-start" if a["addr"]["type"] == "unix" => {
                 let path = PathBuf::from(a["addr"]["data"]["path"].as_str().context("no path")?);
@@ -82,11 +83,20 @@ impl Client {
             }
             "blockdev-add" if a["driver"] == "nbd" && a["server"]["type"] == "unix" => {
                 let path = a["server"]["path"].as_str().context("no path")?.to_string();
+                let size = crate::confine::relay::size_of(&a);
                 let fd = match a.as_object_mut().and_then(|o| o.remove("reconnect-delay")).and_then(|s| s.as_u64()) {
-                    Some(wait) => crate::confine::relay::start(Path::new(&path), wait)?,
+                    Some(wait) => crate::confine::relay::start(Path::new(&path), wait, size)?,
                     None => connect(&path)?,
                 };
                 a["server"] = json!({ "type": "fd", "str": NAME });
+                fd
+            }
+            "blockdev-add" if a["file"]["driver"] == "nbd" && a["file"]["server"]["type"] == "unix" => {
+                let wait = a["file"].as_object_mut().and_then(|o| o.remove("reconnect-delay")).and_then(|s| s.as_u64()).unwrap_or(0);
+                // QEMU says it later, and it is the only way of knowing which one it has open.
+                name = a["file"]["server"]["path"].as_str().context("no path")?.into();
+                let fd = crate::confine::relay::start(Path::new(&name), wait, crate::confine::relay::Size::Exact)?;
+                a["file"]["server"] = json!({ "type": "fd", "str": name });
                 fd
             }
             "migrate" | "migrate-incoming" => {
@@ -95,20 +105,16 @@ impl Client {
                 if cmd == "migrate" { connect(&path)? } else { connected_later(Path::new(&path))? }
             }
             // The interface of a network, which it has no permission to open.
-            "netdev_add" if a["type"] == "tap" || a["type"] == "bridge" => {
-                let name = |k: &str| a[k].as_str().map(String::from);
-                let wanted = match (name("ifname"), name("br")) {
-                    (Some(n), _) => Wanted::Tap(n),
-                    (_, Some(b)) => Wanted::Bridge(b),
-                    _ => return Ok(Some(a)),
-                };
+            "netdev_add" if a["type"] == "tap" => {
+                let Some(name) = a["ifname"].as_str() else { return Ok(Some(a)) };
+                let wanted = Wanted::Tap(name.into());
                 a = json!({ "type": "tap", "id": a["id"], "fd": NAME });
                 let opened = crate::manager::apart(Duration::from_secs(15), move || crate::confine::launcher::obtain(&wanted)).await;
                 opened.context("the network does not answer")?.context("cannot open the interface of the network")?
             }
             _ => return Ok(Some(a)),
         };
-        self.send_with("getfd", json!({ "fdname": NAME }), &fd).await?;
+        self.send_with("getfd", json!({ "fdname": name }), &fd).await?;
         self.reply().await?.map_err(|e| anyhow!("QEMU did not take the socket: {e}"))?;
         Ok(Some(a))
     }

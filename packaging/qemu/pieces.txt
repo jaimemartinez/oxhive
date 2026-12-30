@@ -1,0 +1,40 @@
+# What pieces.sh prints of the source of QEMU, to write patches against it: FILE alone, all of it; FILE
+# and an expression, from each line that it finds until the end of that function or table.
+host/include/i386/host/cpuinfo.h
+util/cpuinfo-i386.c
+host/include/i386/host/crypto/aes-round.h
+host/include/i386/host/crypto/clmul.h
+target/arm/tcg/crypto_helper.c
+include/tcg/tcg-opc.h
+include/fpu/softfloat-types.h ^typedef struct float_status
+fpu/softfloat.c ^static inline bool can_use_fpu
+fpu/softfloat.c ^(float64_gen2|float64_muladd|float64_add|float64_mul|float64_div)
+fpu/softfloat.c ^(static|float64).*(f64_is_zon|f64_addsubmul|f64_div|float64_gen2|float64_muladd|hard_f64|float64_add|float64_mul)
+target/arm/cpu.h ^typedef struct CPUArchState
+target/arm/tcg/translate.h ^typedef struct DisasContext
+target/arm/tcg/translate-a64.c ^(static|TRANS|void|TCGv).*(AES|SHA1|SHA256|PMULL|gvec_op[234]|gvec_fpst|fp_access_check|fp3_scalar|fmadd|FMADD|do_fp3|FADD|read_fp_[ds]reg|write_fp_[ds]reg|clear_vec_high|trans_SVC|trans_ERET|gen_exception|aarch64_tr_|gen_goto_tb|gen_mrs|gen_sysreg|handle_sys)
+target/arm/tcg/helper-a64.c ^void HELPER\(exception_return\)
+target/arm/helper.c ^(static|void).*(arm_cpu_do_interrupt|cpsr_write_from_spsr|arm_log_exception)
+target/arm/tcg/hflags.c ^(static|void).*(rebuild_hflags|HELPER\(rebuild_hflags)
+target/arm/vfp_fpscr.c
+target/arm/tcg/vfp_helper.c ^(static|uint|void|float|dh_ctype|#define).*(VFP_BINOP|VFP_HELPER|muladd|fpscr|fpcr|fpsr)
+target/arm/tcg/vec_helper.c ^(static|#define|void).*(float64_|DO_3OP|DO_MULADD|clear_tail|gvec_fadd)
+accel/tcg/cputlb.c ^(static|void|bool).*(tlb_flush|tlb_mmu_flush|tlb_mmu_resize|victim_tlb_hit|mmu_lookup1|tlb_fill|tlb_set_page_full|get_page_addr_code)
+target/arm/helper.c ^(static|void|int).*(ttbr|vmsa_tcr|tlbmask|aa64_va_parameters)
+target/arm/tcg/tlb-insns.c
+target/arm/tcg/tlb_helper.c ^(static|bool|void).*(arm_cpu_tlb_fill|arm_deliver_fault)
+target/arm/ptw.c ^(static|bool).*(get_phys_addr|S1_ptw|get_S1prot|arm_ldq_ptw|ptw_attrs)
+include/hw/core/cpu.h ^typedef (struct|union) CPUTLB
+accel/tcg/tb-maint.c
+accel/tcg/cputlb.c ^(static|void|int|bool).*(tlb_add_large_page|tlb_n_|tlb_window|tlb_set_dirty|tlb_reset_dirty|notdirty_write|flush_all_helper)
+accel/tcg/cpu-exec.c ^(static|const void|void|int).*(tb_lookup|lookup_tb_ptr|cpu_exec_loop|cpu_handle_exception|cpu_tb_exec)
+tcg/i386/tcg-target.h
+tcg/i386/tcg-target-has.h
+tcg/i386/tcg-target-con-set.h
+tcg/i386/tcg-target-opc.h.inc
+tcg/i386/tcg-target.c.inc ^#define (OPC_|P_)
+tcg/i386/tcg-target.c.inc ^(static|int|void).*(tcg_out_opc|tcg_out_vex|tcg_out_modrm|tcg_out_mov|tcg_out_ld|tcg_out_st|tcg_out_vec_op|tcg_can_emit_vec_op|tcg_expand_vec_op|prepare_host_addr|tcg_target_op_def|tcg_target_init|tcg_out_call|tcg_out_branch|tcg_out_dup)
+include/tcg/tcg-op-gvec-common.h
+tcg/tcg-op-gvec.c ^(static|void).*(expand_3_vec|expand_3_ool|tcg_gen_gvec_3|gvec_3_ptr|check_size_align)
+tcg/tcg-op-vec.c ^(static|void|int|bool).*(tcg_can_emit_vecop_list|do_op3|vec_gen|tcg_gen_mov_vec|ldst)
+tests/tcg/aarch64/Makefile.target
