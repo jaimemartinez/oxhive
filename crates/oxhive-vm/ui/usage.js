@@ -1,7 +1,7 @@
 // What a machine or a node used over an hour, a day, a week, a month or a year. Four charts with
 // one cursor. The line is the average of each stretch of time and the band reaches its highest.
 
-import { api, btn, bytes, h, pct, save, saved, svg, usedOf } from "./lib.js";
+import { api, btn, bytes, h, pct, redraw, save, saved, svg, usedOf } from "./lib.js";
 
 const RANGES = [["hour", "Hour"], ["day", "Day"], ["week", "Week"], ["month", "Month"], ["year", "Year"]];
 /** How many points make a row of the table: 5 minutes, an hour, 6 hours, a day and a week. */
@@ -240,8 +240,8 @@ export function usagePanel(url, about) {
     if (nothing.dataset.is === now) return;
     nothing.dataset.is = now;
     const day = { day: "numeric", month: "short", year: "numeric" }, words = `Nothing was measured in the last ${range}.`;
-    nothing.replaceChildren(words, ...(f ? [` The last time was ${f.rough ? `around ${time(f.last, day)}` : time(f.last, { ...day, hour: "2-digit", minute: "2-digit" })}. `, btn(`Show the last ${f.range}`, () => { choose(f.range); choice.querySelector("[aria-pressed=true]").focus(); }, "plain offer")]
-      : older?.done && range !== "year" ? [" Nor before, in the year that is kept."] : []));
+    redraw(nothing, [words, ...(f ? [` The last time was ${f.rough ? `around ${time(f.last, day)}` : time(f.last, { ...day, hour: "2-digit", minute: "2-digit" })}. `, btn(`Show the last ${f.range}`, () => { choose(f.range); choice.querySelector("[aria-pressed=true]").focus(); }, "plain offer")]
+      : older?.done && range !== "year" ? [" Nor before, in the year that is kept."] : [])]);
   }
   const grid = h("div", { class: "charts" }, []), sheet = h("div", { class: "scroll sheet", tabindex: 0, role: "region", "aria-label": "Use as a table", hidden: true }), note = h("p", { class: "muted" }), source = h("details", { class: "source" }, h("summary", {}, "About these numbers"), note);
   pick();
