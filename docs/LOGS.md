@@ -19,7 +19,7 @@
 | The modules | `DATA/logs/NAME.log`, written by themselves | 10 MiB and 3 older copies for each one (`[log]` of the supervisor) |
 | The services with root and the supervisor | The journal of systemd, read through [`oxhive-node`](DRIVES.md#how-it-is-read) | That of the journal |
 | QEMU, for each machine | `DATA/vms/ID/qemu.log` | Begins again on each start |
-| What was done | The activity, which is on its own page too | The last 200 tasks |
+| What was done | The tasks, which are on their own page too | The last 200 tasks |
 
 Nothing is copied to another place, so there is nothing more to limit or to delete.
 
@@ -27,7 +27,7 @@ Nothing is copied to another place, so there is nothing more to limit or to dele
   they do not write the time. The supervisor writes down beside it, in `NAME.times`, how long the file was at each
   moment. A line is at most ten seconds older than what the page says, and usually one. Without a
   supervisor, or for what QEMU says, it is the last time that the file was written.
-- **By machine.** Its own log of QEMU, its tasks, and the messages that name it by its number or its name.
+- **By machine or container.** What QEMU said of the machine, its tasks, and the messages that name it by its number or its name.
 - **Only problems** takes what says that it is a warning or an error, by its words: the modules do not mark
   them in any other way. It may leave some out.
 - What could not be read is said above the list.
