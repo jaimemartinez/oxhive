@@ -1,0 +1,81 @@
+rule	part	test	what it does not show, or more about it
+1	all devices	whoever_goes_around_is_found	In the laws: registers are put over the memory and moved while the device works. The addresses are those that the orders happen to write; each part points its own ones there on purpose too
+2	all devices	whoever_goes_around_is_found	The same, begun by a timer, a line, a message and an answer
+3	base	what_is_asked_is_answered_once	Taken out, put back to an earlier state and reset, with a request under way. That a late answer changes no memory of the guest is of each drive: see their rows
+4	base	devices_come_and_go_while_others_are_used	Not run under a checker of threads yet
+4	base, under a checker of threads	missing	-
+7	base, memory	it_never_goes_out	-
+7	base, areas	accesses_of_any_width_and_across_edges	-
+7	base, the last address	the_last_address_of_all	-
+7	serial	it_keeps_the_laws	By the orders of the laws, not by a list of lengths
+8	base	what_is_not_a_state_is_refused	-
+8	serial	it_keeps_the_laws	By the orders of the laws
+13	all devices	a_row_without_an_end_is_found	In the laws: the same is written without rest and nobody answers
+13	serial	when_nobody_takes_them_they_wait	-
+22	base	what_is_not_a_state_is_refused	-
+22	serial	what_makes_no_sense_is_refused	-
+25	base	memory_that_is_closed_to_the_devices	What a device locks is closed to all that works by itself. The windows of each chipset are of its part
+1	AHCI	it_does_not_reach_registers	-
+2	AHCI	what_nobody_wants_any_more	The answer of a drive. It has no timer
+3	AHCI	what_nobody_wants_any_more	In the controller. That whoever serves the drive leaves the memory before it says that it forgot is of `oxhive-engine-disk`
+7	AHCI and the bus master of IDE	any_room_for_an_answer	-
+8	AHCI and the bus master of IDE	any_room_for_an_answer	And the laws, with a guest that knows the commands
+9	AHCI	what_the_guest_wrote_is_read_once	The change is made between two steps, and not by another processor in the middle of one
+9	IDE	the_table_is_read_once	The same
+12	AHCI and the bus master of IDE	any_room_for_an_answer	-
+13	AHCI	no_row_without_an_end	-
+13	IDE	it_keeps_the_laws_with_a_guest_that_knows_it	One command for each cable
+22	AHCI and IDE	it_keeps_the_laws_with_a_guest_that_knows_it	By the states that the laws change
+1	IDE	it_does_not_reach_registers	-
+2	IDE	what_nobody_wants_any_more	-
+3	IDE	what_nobody_wants_any_more	-
+3	kvm	a_processor_comes_and_goes	A processor is taken out while the other one runs, 20 times. That it was asked for something at that moment is not made on purpose
+3	flash	what_was_on_its_way_is_asked_again	Each kind of reset, and another state, with a write that has no answer
+4	kvm	the_memory_changes_while_it_runs	Also under the checker of threads, with all the others of guests.rs: nothing found. It does not see what the kernel and the guest do
+4	flash, with its thread	a_variable_is_old_or_new_after_a_power_cut	Also under the checker of threads: nothing found
+7	kvm	no_length_of_the_kernel_is_believed	What the guest writes gets to the devices whole, by the base
+7	flash	it_keeps_the_laws	By the orders of the laws
+7	fw_cfg	it_keeps_the_laws	By the orders of the laws
+7	linux	a_header_that_lies_ends_nothing	-
+8	kvm	a_state_that_is_not_its_own_is_refused	-
+8	flash	what_does_not_fit_in_a_piece_is_an_error	-
+8	fw_cfg	it_keeps_the_laws	By the orders of the laws
+10	kvm	a_bell_rings_without_coming_out	The bell alone: before it is there, and after it is taken away. The rings are of the queues
+11	kvm	no_length_of_the_kernel_is_believed	The bytes of a port. Those of memory and of a failure inside are cut in the same place, without a test of their own
+13	kvm	smis_without_rest_take_no_memory	-
+13	flash	what_waits_has_an_end	-
+13	fw_cfg	a_row_without_an_end_is_found	By the laws
+22	kvm	a_state_that_is_not_its_own_is_refused	2000 states with one bit changed: refused or taken, without a panic. The machine is not run with them
+22	flash	it_keeps_the_laws	By the laws
+22	fw_cfg	what_makes_no_sense_is_refused	-
+25	kvm	an_smi_has_memory_of_its_own	The local APIC of the kernel put over the memory of SMM
+25	q35, all its windows	missing	The trial is written (no_window_goes_over_the_memory_of_smm) and has not run to its end yet
+25	flash	only_who_is_in_smm_gives_orders	-
+27	kvm	a_guest_that_knows_of_hyper_v	What a guest leaves when it ends is told as five numbers, never as text
+7	orders	an_empty_machine_with_qtest_and_qmp	Of the order that writes the memory in a file, with addresses and lengths up to the last one. The numbers of the other orders are looked at by the next row
+7	orders, every number	keys_go_down_and_values_are_what_they_should	Each size of number has its limits in the tables of the orders, and what is outside is refused before an order sees it
+8	orders	each_kind_of_bad_order	-
+8	character devices, Telnet	telnet_is_taken_out_of_what_comes	Orders of Telnet cut at any byte are only read, not tried one by one
+13	character devices	what_waits_for_whoever_does_not_read_has_an_end	-
+20	orders, what is sent	whoever_does_not_read_stops_nobody_and_fills_nothing	-
+20	orders, what comes	long_orders_wait_alone	One of up to 64 MiB of text may wait beside the one that is carried out
+20	orders, before the capabilities	nothing_long_before_the_capabilities	-
+20	character devices	what_waits_for_whoever_does_not_read_has_an_end	TLS and websocket are not there yet
+21	character devices	writing_nothing_is_no_fault	-
+13	the moment of a disk	copies_that_are_late_have_an_end	In oxhive-blocks, with a target that does not answer
+24	orders, drives	a_device_goes_to_what_keeps_a_moment_and_back	The rest is in oxhive-blocks: nothing_is_guessed_for_a_machine
+7	orders, bitmaps	what_was_written_since_a_moment	Lengths and places come from the disks, which look at them before
+22	orders and character devices	missing	They have no state that moves yet
+6	tables of the firmware	what_cannot_be_a_table_is_refused	They come from who starts the machine, not from the guest: a file with a length that is not its own
+7	tables of the firmware	many_processors_change_of_form	Numbers that do not fit in the older form. Texts and sizes of SMBIOS: what_does_not_fit_goes_in_the_new_one_with_all_its_texts
+7	SMBIOS	what_is_asked_wrong_is_said	The numbers of the command line; the guest gives none
+8	models of processor	whatever_is_asked_answers	Any leaf and subleaf that a guest asks for
+8	tables of the firmware	missing	A guest writes the registers that the DSDT names; whoever has them looks at them
+1	PCI and boards	no_device_reaches_a_register	A list of addresses, its own registers, those of a bridge, of the chips and of the processors among them, by a timer, by an answer and by the message of an interrupt
+2	PCI and boards	no_device_reaches_a_register	The same test
+3	PCI and boards	an_answer_to_what_was_forgotten_does_nothing	Twelve kinds of request and six ways: taken out, function reset, reset from the port above, slot without power, machine reset, moved. The card is one of the test: that each device forgets is in its own rows
+7	PCI and boards	it_keeps_the_laws	By the orders of the laws, that write any bytes in the configuration and in the tables
+8	PCI and boards	it_keeps_the_laws	By the orders of the laws
+13	PCI and boards	it_keeps_the_laws	The laws run the trial of rows without an end for each one. They ask nobody and keep no rows: the places of a bridge and the messages of a table are of a fixed number
+22	PCI and boards	what_cannot_be_is_refused	A state of other sizes or of another device. Any bytes are in the laws
+25	PCI and boards	what_is_locked_stays_locked	Each page of the memory of SMM of both machines, against the windows of the chipset, a BAR, the windows of a bridge and a device by itself
