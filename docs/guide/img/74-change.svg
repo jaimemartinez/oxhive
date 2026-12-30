@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 330" width="720" height="330" role="img" aria-labelledby="title desc">
+<title id="title">How a change of the node is made</title>
+<desc id="desc">First you see the exact change and accept it. The node writes down how it was, makes the change and looks at the result. If the change can cut the way to the node it waits for you. If you confirm it, it stays. If nobody does in three minutes, it is undone.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<defs>
+  <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip" d="M0 0l10 5-10 5z"/></marker>
+  <symbol id="well" viewBox="0 0 12 12"><circle cx="6" cy="6" r="5"/></symbol>
+  <symbol id="careful" viewBox="0 0 12 12"><path d="M6 .8 11.6 11H.4z"/></symbol>
+</defs>
+<rect class="paper" x=".5" y=".5" width="719" height="329" rx="8"/>
+<text class="b" x="24" y="40">You</text>
+<text class="b" x="24" y="214">The node</text>
+<rect class="plain" x="24" y="56" width="190" height="72" rx="8"/>
+<text x="44" y="86">See the exact change,</text>
+<text x="44" y="106">and accept it</text>
+<rect class="iron" x="24" y="230" width="190" height="72" rx="8"/>
+<text x="44" y="260">Writes how it was,</text>
+<text x="44" y="280">and makes the change</text>
+<path class="go" d="M119 128V228" marker-end="url(#tip)"/>
+<rect class="plain" x="264" y="56" width="190" height="72" rx="8"/>
+<text x="284" y="86">Try to enter, with</text>
+<text x="284" y="106">another connection</text>
+<rect class="iron" x="264" y="230" width="190" height="72" rx="8"/>
+<text x="284" y="260">Waits 3 minutes,</text>
+<text x="284" y="280">counting</text>
+<path class="go" d="M214 266H262" marker-end="url(#tip)"/>
+<path class="go" d="M359 230V130" marker-end="url(#tip)"/>
+<rect class="keep" x="506" y="56" width="190" height="72" rx="8"/>
+<use href="#well" class="ok" x="522" y="79" width="12" height="12"/>
+<text x="544" y="90">It works: keep it</text>
+<text class="soft" x="544" y="110">It stays</text>
+<rect class="plain" x="506" y="230" width="190" height="72" rx="8"/>
+<use href="#careful" class="warn" x="522" y="253" width="12" height="12"/>
+<text x="544" y="264">Nobody says so</text>
+<text class="soft" x="544" y="284">It is undone</text>
+<path class="go" d="M454 92H504" marker-end="url(#tip)"/>
+<path class="go" d="M454 266H504" marker-end="url(#tip)"/>
+</svg>
