@@ -9,7 +9,7 @@ It needs QEMU, KVM and binutils, and takes about half an hour. The last two case
 time and would notice another one doing it; besides, the processes are counted from outside. What
 this cannot try is what a disk loses in a power cut, a network drive, or a host that is suspended.
 """
-import http.client, json, os, re, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time, uuid
+import collections, http.client, json, os, re, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time, uuid
 
 BIN = os.path.abspath(sys.argv[1])
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -62,6 +62,16 @@ def qemus(vm):
     return [(p, cwd) for p, cwd, cmd in processes() if "qemu-system" in cmd[0] and f"oxhive-{vm}" in cmd]
 
 
+def machine(cmd):
+    """Name of the machine that this process is, if it is one. A QEMU of a node that only opens disks or says what it knows is not: it is
+    called so, and it is made without any machine inside. All the rest count, also what this trial does not know."""
+    if not cmd or "qemu-system" not in cmd[0] or "-name" not in cmd[:-1]:
+        return None
+    name = cmd[cmd.index("-name") + 1]
+    kind = cmd[cmd.index("-machine") + 1] if "-machine" in cmd[:-1] else ""
+    return None if name.startswith("oxhive-helper-") and kind.split(",")[0] == "none" else name
+
+
 def worked(pid):
     """Time that the processors of a guest have run, which stands still while it is paused."""
     times = []
@@ -85,6 +95,7 @@ class Watch(threading.Thread):
     def __init__(self):
         super().__init__(daemon=True)
         self.two, self.end, self.looks, self.moves, self.before, self.left = [], False, 0, 0, {}, {}
+        self.names = set()
 
     def leftover(self, l):
         """The newest one is the target of the new move. Of the others, the one that waits is the one
@@ -128,14 +139,17 @@ class Watch(threading.Thread):
         """If it had stopped looking, what it did not see would mean nothing."""
         assert self.is_alive(), "nobody was watching"
         assert not self.two, self.two[:3]
+        missed = {f"oxhive-{vm}" for vm in disk_of} - self.names
+        assert not missed, f"it never saw {missed}"
 
     def run(self):
         while not self.end:
             count = {}
             for p, cwd, cmd in processes():
-                # Also one that only says its version.
-                if "qemu-system" in cmd[0] and "-name" in cmd:
-                    count.setdefault(cmd[cmd.index("-name") + 1], []).append((p, cwd, "-incoming" in cmd))
+                load.saw(p, cwd, cmd)
+                if name := machine(cmd):
+                    count.setdefault(name, []).append((p, cwd, "-incoming" in cmd))
+            self.names |= count.keys()
             for name, l in count.items():
                 # What is not `-incoming` runs, or did: two of those are never right.
                 if len(l) > 1 and (sum(not i for _, _, i in l) > 1 or len(l) > 3 or self.pair(l)):
@@ -202,6 +216,102 @@ class Disk(threading.Thread):
                 if time.time() - t > 0.5:
                     say(f"  (the disk took {time.time() - t:.1f} s for one write)")
                 time.sleep(0.2)
+
+
+# In a process of its own: in this one it would also wait for the other threads. How long each turn took, and of processor.
+PACE = """
+import time
+while True:
+    began, mine = time.perf_counter(), time.process_time()
+    sum(range(200_000))
+    print(time.perf_counter() - began, time.process_time() - mine, flush=True)
+    time.sleep(0.5)
+"""
+
+
+class Load(threading.Thread):
+    """What this computer had to do, to tell apart a product that is slow from a computer that is. A fixed piece of work is timed all the
+    time: how much longer it takes than at its best is what any program waits here for the processor."""
+    TICKS = os.sysconf("SC_CLK_TCK")
+    # With the same programs, in the computers where all goes well it is between 1 and 1.6, and where the leases run out, from 5 to 10.
+    TOO_SLOW = 3
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.lock, self.of, self.helpers = threading.Lock(), {}, {}
+        self.best, self.late, self.slow, self.mine, self.pace = None, [], [], 0, None
+        self.unfit = []
+        self.last = self.now()
+
+    def saw(self, p, cwd, cmd):
+        """Each time that the processes are looked at: what each one is, and how long the helpers live."""
+        what = os.path.basename(cmd[0])
+        if "qemu-system" in what:
+            what = "machine" if machine(cmd) else "helper" if "-name" in cmd else "question to QEMU"
+        node = next((n.name for n in list(nodes) if (cwd + "/").startswith(n.dir + "/")), "")
+        with self.lock:
+            # One that is about to become another has the number of that one.
+            self.of.setdefault(p, ["", 0, 0])[0] = f"{node} {what}"
+            if what == "helper" and "-name" in cmd:
+                self.helpers.setdefault((p, node, cmd[cmd.index("-name") + 1].removeprefix("oxhive-helper-")), [time.time(), 0])[1] = time.time()
+
+    @staticmethod
+    def now():
+        """Of all the processors: total, idle and what the computer below kept for others. In ticks."""
+        with open("/proc/stat") as f:
+            v = [int(x) for x in f.readline().split()[1:9]]
+        return time.time(), sum(v), v[3] + v[4], v[7]
+
+    @staticmethod
+    def pressure():
+        try:
+            with open("/proc/pressure/cpu") as f:
+                return re.search(r"avg60=(\S+)", f.read()).group(1)
+        except OSError:
+            return "?"
+
+    def run(self):
+        self.pace = pace = subprocess.Popen([sys.executable, "-I", "-c", PACE], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+        for line in pace.stdout:
+            whole, own = map(float, line.split())
+            with self.lock:
+                self.best = min(self.best or own, own)
+                self.late.append(whole / self.best)
+                self.slow.append(own / self.best)
+                known = list(self.of)
+            for p in known:
+                try:
+                    v = open(f"/proc/{p}/stat").read().rsplit(")", 1)[1].split()
+                    used = int(v[11]) + int(v[12])
+                except (OSError, IndexError):
+                    continue
+                with self.lock:
+                    self.of[p][2] = used
+
+    def told(self, what):
+        """Since the last time that it was asked."""
+        with self.lock:
+            (t, whole, idle, stolen), self.last = self.last, self.now()
+            took, whole, idle, stolen = self.last[0] - t, max(self.last[1] - whole, 1), self.last[2] - idle, self.last[3] - stolen
+            by = collections.Counter()
+            for v in self.of.values():
+                by[v[0]] += (v[2] - v[1]) / self.TICKS
+                v[1] = v[2]
+            late, slow = sorted(self.late), sorted(self.slow)
+            self.late, self.slow = [], []
+            # Those that ended, or that are still there.
+            lived = sorted((began, p, node, name, seen - began) for (p, node, name), (began, seen) in self.helpers.items())
+            self.helpers = {k: v for k, v in self.helpers.items() if time.time() - v[1] < 1}
+        at = lambda l, part: l[min(int(len(l) * part), len(l) - 1)] if l else 0
+        me, self.mine = time.process_time() - self.mine, time.process_time()
+        say(f"  load of {what}, {took:.0f} s with {os.cpu_count()} processors: {100 - 100 * idle / whole:.0f} % busy, {100 * stolen / whole:.0f} % kept by the computer below,",
+            f"queue {os.getloadavg()[0]:.1f}, waited for in the last minute {self.pressure()} %")
+        say(f"    the same work took {at(late, .5):.1f} times its best half of the times and {at(late, .95):.1f} in the worst 5 %; the processor itself was {at(slow, .5):.1f} and {at(slow, .95):.1f} times slower")
+        say("    processor, in seconds:", ", ".join(f"{k.strip()} {v:.0f}" for k, v in by.most_common(12) if v >= 1), f"and this trial {me:.0f}")
+        if at(late, .5) >= self.TOO_SLOW:
+            self.unfit.append(what)
+        if lived:
+            say("    helpers, and how long they lived:", ", ".join(f"{node} {name} at {b - BEGAN:.1f} for {s:.1f} s" for b, _, node, name, s in lived))
 
 
 # As root: a program that sees another boot and clocks that far behind, and runs as who asked for it.
@@ -372,6 +482,26 @@ class Node:
         return out
 
 
+def as_module(n, vm, what, order):
+    """What the high availability of a node asks its VM manager."""
+    with open(f"{n.dir}/ha/api.token") as f:
+        return n.raw("POST", f"/ha/machines/{vm}/{what}", order, {"authorization": f"Bearer {f.read().strip()}"})
+
+
+def questions():
+    """How long the manager of the machine takes to know whether it can be moved: a plan is made of these answers."""
+    if (n := where(100)) is None:
+        return
+    try:
+        for x in nodes:
+            if x is not n:
+                began = time.time()
+                s, v = as_module(n, 100, "can-move", {"identity": n.get("/ha")["here"]["100"]["identity"], "to": {"id": 0, "name": x.name}})
+                say(f"    whether 100 can go from {n.name} to {x.name} took {time.time() - began:.1f} s: {s} {v}")
+    except Exception as e:
+        say("    whether 100 can be moved could not be asked:", repr(e))
+
+
 def where(vm):
     l = qemus(vm)
     return next((n for n in nodes if l and (l[0][1] + "/").startswith(n.dir + "/")), None)
@@ -454,14 +584,15 @@ def would_notice():
 
 
 def guard(n, vm, pid):
-    """What the guard of a machine says, asked as the server does: until when, on the clock that it uses."""
+    """What the guard of a machine says, asked as the server does: until when, on the clock of this trial."""
     s = socket.socket(socket.AF_UNIX)
     s.settimeout(5)
     s.connect(f"{n.dir}/vms/{vm}/guard.sock")
     s.sendall(b'{"ask":"status"}\n')
     told = json.loads(s.makefile().readline())
     assert told["pid"] == pid, told
-    return told["until"] / 1000
+    # On a node that was cut off, that clock began again.
+    return told["until"] / 1000 + (n.back[0] if n.boots else 0)
 
 
 def boot():
@@ -683,6 +814,89 @@ def only_here():
     n.must("POST", "/vms/103/power/stop")
 
 
+def arriving():
+    """A machine that runs from a backup, and whose disks are not whole yet, is not protected, whoever asks, and no other node starts it."""
+    n = next(x for x in nodes if x is not where(100))
+    others = [x for x in nodes if x is not n]
+    create(n, 107, "source")
+    n.must("POST", "/vms/107/power/stop")
+    fill, at, mib = f"{ROOT}/fill", 64 << 20, 200
+    with open(fill, "wb") as f:
+        for _ in range(mib):
+            f.write(os.urandom(1 << 20))
+    chunks = f"{n.dir}/backups/chunks"
+    found = lambda root: {os.path.relpath(os.path.join(d, f), root) for d, _, fs in os.walk(root) for f in fs}
+    n.must("POST", "/vms/107/backups")
+    first = found(chunks)
+    known = {b["id"] for b in n.get("/backups")["items"]}
+    subprocess.run(["qemu-io", "-f", "qcow2", "-c", f"write -s {fill} {at} {mib}M", disk_of[107]], check=True, stdout=subprocess.DEVNULL)
+    n.must("POST", "/vms/107/backups")
+    [backup] = [b["id"] for b in n.get("/backups")["items"] if b["id"] not in known]
+    before = found(SHARED)
+    n.must("POST", f"/backups/{backup}/run", {"id": 108, "new_address": True, "locations": ["nas"]})
+    # What was not in the first backup cannot be read for now: its system starts, and its disk does not end arriving.
+    away = found(chunks) - first
+    assert away, "nothing would be missing"
+    def carry(a, b):
+        for f in away:
+            os.makedirs(os.path.dirname(f"{b}/{f}"), exist_ok=True)
+            os.rename(f"{a}/{f}", f"{b}/{f}")
+    carry(chunks, f"{ROOT}/away")
+    [disk] = [f"{SHARED}/{f}" for f in found(SHARED) - before if f.endswith(".qcow2")]
+    view = lambda: next(v for v in n.get("/vms") if v["id"] == 108)
+    on = lambda x: x.get("/ha")["here"].get("108")
+    mine = on(n)
+    assert view()["arriving"] and "still arriving" in mine["alone"], (view(), mine)
+
+    def order(x, what):
+        return as_module(x, 108, what, {"identity": mine["identity"], "epoch": 1 << 40, "until": int(time.clock_gettime(time.CLOCK_BOOTTIME) * 1000) + 60000})
+    # As the page does. It is written down, and its node refuses it, which is told.
+    n.insist("PUT", "/ha/machines/108", {"order": 0})
+    listed = lambda x: next((m for m in ha(x)["machines"] if m["id"] == 108), None)
+    told = until("it says why not", lambda: (lambda m: m and "still arriving" in m["text"] and m["text"])(listed(n)))
+    say("  ", told)
+    for what in ("mark", "extend", "start"):
+        s, v = order(n, what)
+        assert s == 409, (what, s, v)
+    for x in others:
+        s, v = order(x, "can-start")
+        assert s == 200 and v["yes"] is False, v
+        s, v = order(x, "start")
+        assert s == 409, (x.name, s, v)
+    def nobody():
+        assert not protected(108, others[0]) and not any(x.has(108) for x in others) and all(cwd.startswith(n.dir) for _, cwd in qemus(108))
+    for _ in range(20):
+        nobody()
+        assert view()["arriving"] and not on(n)["marked"] and qemus(108)
+        time.sleep(1)
+    # Its node dies: longer than it takes to start one that is protected.
+    n.power_cut()
+    for _ in range(45):
+        nobody()
+        assert not qemus(108)
+        time.sleep(1)
+    carry(f"{ROOT}/away", chunks)
+    n.start()
+    until("its disks are here", lambda: not view().get("arriving"))
+    until("and then it is protected", lambda: protected(108))
+    assert where(108) is n
+    disk_of[108] = disk
+    until("it writes", lambda: writes(108))
+    elsewhere(108, [x.name for x in others])
+    raw = f"{ROOT}/108.raw"
+    subprocess.run(["qemu-img", "convert", "-U", "-f", "qcow2", "-O", "raw", disk, raw], check=True)
+    with open(raw, "rb") as a, open(fill, "rb") as b:
+        a.seek(at)
+        assert a.read(mib << 20) == b.read(), "what arrived is not what was in the backup"
+    os.remove(raw)
+    # Now it is one more: its node dies again, and another one has it.
+    old, since = starts(108), time.time()
+    n.power_cut()
+    moved_once(108, n, old, since, 15)
+    n.start()
+    until("the old copy is given up", lambda: not n.has(108))
+
+
 def maintenance():
     """A node is emptied, moving its machines without stopping them."""
     n = where(100)
@@ -694,7 +908,7 @@ def maintenance():
             time.sleep(2)
             return False
         say("  plan:", [x["text"] for x in p["steps"]], p["risks"], p["warnings"])
-        s, v = n.call("POST", "/ha/maintenance", {"plan": p["id"], "accept_risk": True})
+        s, v = n.call("POST", "/ha/maintenance", {"plan": p["id"], "accept_risk": True, "accept_stops": True, "accept_power_cut": [x["id"] for x in p["stops"]]})
         say("  start:", s, v)
         return s == 204 and p
     until("maintenance begins", begin)
@@ -768,7 +982,7 @@ def move_cut():
             if s != 200 or p["blockers"] or any(x["how"] != "live" for x in p["steps"]):
                 time.sleep(2)
                 return False
-            return n.call("POST", "/ha/maintenance", {"plan": p["id"], "accept_risk": True})[0] == 204
+            return n.call("POST", "/ha/maintenance", {"plan": p["id"], "accept_risk": True, "accept_stops": True, "accept_power_cut": [x["id"] for x in p["stops"]]})[0] == 204
         until("maintenance begins", begin)
         there = until(point, lambda: next((x for x in nodes if os.path.exists(f"{x.dir}/stopped-at")), None))
         to = there if there is not n else next(x for x in nodes if x is not n and any("-incoming" in cmd and (cwd + "/").startswith(x.dir + "/") for _, cwd, cmd in processes()))
@@ -839,7 +1053,7 @@ def maintenance_off():
             return False
         say("  plan:", [x["text"] for x in p["steps"]], p["risks"], p["warnings"])
         assert all(x["how"] != "live" for x in p["steps"])
-        return n.call("POST", "/ha/maintenance", {"plan": p["id"], "accept_risk": True})[0] == 204
+        return n.call("POST", "/ha/maintenance", {"plan": p["id"], "accept_risk": True, "accept_stops": True, "accept_power_cut": [x["id"] for x in p["stops"]]})[0] == 204
     try:
         until("maintenance begins", begin)
         since = time.time()
@@ -867,7 +1081,7 @@ def node_shut_down():
     deadline = guard(n, 100, pid)
     r = subprocess.run([f"{BIN}/oxhive-vm", "--data", n.dir, "leave-with-node", "--now"], capture_output=True, text=True, timeout=120)
     say("  ", r.stdout.strip().replace("\n", " / "), r.stderr.strip())
-    assert not alive(pid) and boot() < deadline + 3 and r.returncode == 0
+    assert not alive(pid) and boot() < deadline + 3 and r.returncode == 0, (alive(pid), boot() - deadline, r.returncode)
     say(f"  its machines were off after {time.time() - since:.1f} s")
     new = moved_once(100, n, before, since)
     time.sleep(5)
@@ -876,17 +1090,21 @@ def node_shut_down():
     assert where(100) is new and starts(100) == before + 1
 
 
-ALL = [servers_killed, node_killed, node_frozen, servers_frozen, server_restarted, node_upgraded, node_shut_down, no_quorum, by_hand, only_here, maintenance, maintenance_off, move_cut, cut_everything]
+ALL = [servers_killed, node_killed, node_frozen, servers_frozen, server_restarted, node_upgraded, node_shut_down, no_quorum, by_hand, only_here, arriving, maintenance, maintenance_off, move_cut, cut_everything]
 nodes, disk_of = [], {}
-watch = Watch()
+watch, load = Watch(), Load()
 failed = True
 try:
+    with open("/proc/cpuinfo") as f:
+        say(next((l.split(":", 1)[1].strip() for l in f if l.startswith("model name")), "?"))
+    load.start()
     os.makedirs(SHARED)
     subprocess.run(["as", "--32", "-o", f"{ROOT}/w.o", f"{HERE}/writer.s"], check=True)
     subprocess.run(["ld", "-m", "elf_i386", "-Ttext", "0x7c00", "--oformat", "binary", "-o", f"{ROOT}/writer.bin", f"{ROOT}/w.o"], check=True)
     assert os.path.getsize(f"{ROOT}/writer.bin") == 512
     would_notice()
     say("the guest notices another one on its disk; it began at", int(BEGAN))
+    watch.start()
     for i in (1, 2, 3):
         nodes.append(Node(i, nodes[0] if nodes else None))
         say(nodes[-1].name, "answers")
@@ -897,13 +1115,14 @@ try:
                 pair(n, o)
     until("the cluster is well", lambda: all(ha(n)["problems"] == [] for n in nodes))
     all_vote()
-    watch.start()
     Quorum().start()
     Disk().start()
     create(nodes[0], 100, "writer")
     protect(nodes[0], 100)
     elsewhere(100, ["n2", "n3"])
     say("protected, and it could start on the other two")
+    load.told("what goes before")
+    questions()
     # In the order asked for, and as many times.
     chosen = [next(t for t in ALL if t.__name__ == a) for a in sys.argv[2:]] or ALL
     for t in chosen:
@@ -911,6 +1130,8 @@ try:
         until("all is well before", lambda: all(ha(n)["problems"] == [] for n in nodes) and protected(100), 180)
         time.sleep(8)
         t()
+        load.told(t.__name__)
+        questions()
         watch.check()
         for vm, d in disk_of.items():
             if os.path.exists(d):
@@ -920,7 +1141,10 @@ try:
     say("ALL GOOD:", ", ".join(t.__name__ for t in chosen))
 finally:
     watch.end = True
+    if load.pace:
+        load.pace.kill()
     if failed:
+        load.told("what failed")
         say("processes:", [(p, cwd, cmd[:4]) for p, cwd, cmd in processes()])
         for n in nodes:
             try:
@@ -945,4 +1169,7 @@ finally:
         time.sleep(0.3)
     if not (failed and os.environ.get("KEEP")):
         shutil.rmtree(ROOT, ignore_errors=True)
+if load.unfit:
+    say(f"THIS COMPUTER WAS TOO SLOW in: {', '.join(load.unfit)}. Each program waited there at least {load.TOO_SLOW} times what its work takes, so the times say nothing of the product,",
+        "and what failed may be of the computer: try the same version again on another one")
 sys.exit(failed)

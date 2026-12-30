@@ -1,0 +1,246 @@
+diff --git a/crates/oxhive-ha/src/driver.rs b/crates/oxhive-ha/src/driver.rs
+index 629e4bc2..b6492445 100644
+--- a/crates/oxhive-ha/src/driver.rs
++++ b/crates/oxhive-ha/src/driver.rs
+@@ -252,12 +252,7 @@ impl HttpDriver {
+         body["applied"] = json!(self.which.applied.load(Ordering::SeqCst));
+         let path = format!("/ha/machines/{id}/{what}");
+         match ask {
+-            Ask::CanStart { .. } => self.send("POST", &path, Some(body)).await.map(Got::Answer),
+-            Ask::CanMove { .. } => {
+-                // The other node has to answer too, and it may have much to do.
+-                let (status, body) = http(self.addr, "POST", &path, &self.token, Some(body), self.limit * 3).await.map_err(Failure::Unknown)?;
+-                read(status, &body).map(Got::Answer)
+-            }
++            Ask::CanStart { .. } | Ask::CanMove { .. } => self.send("POST", &path, Some(body)).await.map(Got::Answer),
+             Ask::Start { .. } => {
+                 // Its disks may be on a network drive, and nothing else about it can be asked meanwhile.
+                 let (status, body) = http(self.addr, "POST", &path, &self.token, Some(body), self.limit * 3).await.map_err(Failure::Unknown)?;
+diff --git a/crates/oxhive-vm/src/manager/ha.rs b/crates/oxhive-vm/src/manager/ha.rs
+index eb98bc48..b809886b 100644
+--- a/crates/oxhive-vm/src/manager/ha.rs
++++ b/crates/oxhive-vm/src/manager/ha.rs
+@@ -22,9 +22,6 @@ use super::ended::By;
+ const TURN: Duration = Duration::from_secs(4);
+ /// Less than `oxhive-ha` waits for an answer.
+ const LOOK: Duration = Duration::from_secs(4);
+-/// The same for a node that did not answer in time the last time: it may have much to do, and each question left halfway begins again
+-/// from nothing. Also less than `oxhive-ha` waits.
+-const LONG_LOOK: Duration = Duration::from_secs(12);
+ /// For the other nodes to hear of a machine that is going to be protected.
+ const TELL: Duration = Duration::from_secs(2);
+ 
+@@ -165,8 +162,6 @@ pub(super) struct Mine {
+     /// What its shared copy was made from the last time.
+     pub(super) copied: tokio::sync::Mutex<Option<String>>,
+     pub(super) told: known::Told,
+-    /// The nodes that did not say in time, the last time, whether it can go there.
+-    slow: Mutex<BTreeSet<String>>,
+ }
+ 
+ const LOCK_LONG: Duration = Duration::from_secs(300);
+@@ -626,11 +621,7 @@ impl Manager {
+             }
+             self.check_trip(id, &node, None, Some(super::migrate::Disks::Stay), true).await
+         };
+-        let slow = |change: &dyn Fn(&mut BTreeSet<String>) -> bool| self.entry(id).is_ok_and(|e| change(&mut e.ha.slow.lock().unwrap()));
+-        let limit = if slow(&|s| s.contains(&node)) { LONG_LOOK } else { LOOK };
+-        let r = tokio::time::timeout(limit, look).await;
+-        slow(&|s| if r.is_err() { s.insert(node.clone()) } else { s.remove(&node) });
+-        match r {
++        match tokio::time::timeout(LOOK, look).await {
+             Err(_) => no("The other node does not answer in time".into(), true),
+             Ok(Err(e)) => no(e.message, true),
+             Ok(Ok(v)) => {
+diff --git a/crates/oxhive-vm/src/manager/migrate.rs b/crates/oxhive-vm/src/manager/migrate.rs
+index 415573bf..701950cc 100644
+--- a/crates/oxhive-vm/src/manager/migrate.rs
++++ b/crates/oxhive-vm/src/manager/migrate.rs
+@@ -1547,11 +1547,17 @@ impl Manager {
+     // ---- Prior check ----
+ 
+     pub(super) async fn versions(&self, arch: Arch) -> anyhow::Result<((u64, u64), Vec<String>)> {
+-        let version = self.told_by_qemu(arch, "--version").await?;
++        let run = async |args: &[&str]| {
++            let mut cmd = Program::qemu(&self.tools.of(arch), Default::default());
++            cmd.args(args).kill_on_drop(true);
++            let out = tokio::time::timeout(Duration::from_secs(20), cmd.output()).await.map_err(|_| anyhow::anyhow!("QEMU does not answer"))??;
++            anyhow::Ok(String::from_utf8_lossy(&out.stdout).into_owned())
++        };
++        let version = run(&["--version"]).await?;
+         let number = version.split_whitespace().skip_while(|w| *w != "version").nth(1).unwrap_or_default();
+         let mut parts = number.split('.').map(|n| n.parse::<u64>().ok());
+         let (Some(Some(major)), Some(Some(minor))) = (parts.next(), parts.next()) else { bail!("cannot read the version of QEMU") };
+-        let machines = self.told_by_qemu(arch, "-machine help").await?.lines().filter_map(|l| l.split_whitespace().next()).map(Into::into).collect();
++        let machines = run(&["-machine", "help"]).await?.lines().filter_map(|l| l.split_whitespace().next()).map(Into::into).collect();
+         Ok(((major, minor), machines))
+     }
+ 
+@@ -1731,8 +1737,6 @@ impl Manager {
+ 
+     /// Everything on this side that prevents receiving the machine. Changes nothing.
+     async fn objections(&self, o: &Offer) -> Vec<String> {
+-        #[cfg(test)]
+-        tests::be_slow(&self.data).await;
+         let (vm, s) = (&o.vm, &o.vm.settings);
+         let mut no = vec![];
+         if let Err(e) = s.validate() {
+diff --git a/crates/oxhive-vm/src/manager/migrate/tests.rs b/crates/oxhive-vm/src/manager/migrate/tests.rs
+index 77dc8242..e9c299a5 100644
+--- a/crates/oxhive-vm/src/manager/migrate/tests.rs
++++ b/crates/oxhive-vm/src/manager/migrate/tests.rs
+@@ -292,16 +292,6 @@ struct Lab {
+     _room: Room,
+ }
+ 
+-/// Data folders of nodes that take this long to say whether a machine can come.
+-static SLOW: Mutex<BTreeMap<PathBuf, Duration>> = Mutex::new(BTreeMap::new());
+-
+-pub(super) async fn be_slow(data: &Path) {
+-    let long = SLOW.lock().unwrap().get(data).copied();
+-    if let Some(d) = long {
+-        tokio::time::sleep(d).await;
+-    }
+-}
+-
+ impl Lab {
+     /// Machine 100 on A, with two disks. All that goes to B crosses a wire that can be cut.
+     fn new() -> Self {
+diff --git a/crates/oxhive-vm/src/manager/migrate/tests/stay.rs b/crates/oxhive-vm/src/manager/migrate/tests/stay.rs
+index 14a79bea..f65ff859 100644
+--- a/crates/oxhive-vm/src/manager/migrate/tests/stay.rs
++++ b/crates/oxhive-vm/src/manager/migrate/tests/stay.rs
+@@ -588,46 +588,6 @@ fn two_nodes_that_an_nfs_server_takes_for_one_do_not_share_disks() {
+     NFS.lock().unwrap().retain(|(d, _)| *d != s.lab.a.data && *d != s.lab.b.data);
+ }
+ 
+-/// Maintenance does not begin until it is known where each machine can go.
+-#[test]
+-fn a_node_that_takes_long_to_answer_is_given_more_time() {
+-    let s = Shared::new();
+-    s.lab.start();
+-    let (m, data) = (s.lab.a.m(), s.lab.b.data.clone());
+-    let to = m.nodes.peer(&s.lab.b_print()).unwrap().name;
+-    let ask = || {
+-        let began = Instant::now();
+-        (s.lab.a.run(m.ha_can_move(VM, &to)), began.elapsed())
+-    };
+-    SLOW.lock().unwrap().insert(data.clone(), Duration::from_secs(6));
+-    let (v, took) = ask();
+-    assert!(v["yes"] == false && v["late"] == true && took < Duration::from_secs(6), "it is told soon: {v} {took:?}");
+-    let (v, took) = ask();
+-    assert!(v["yes"] == true && took >= Duration::from_secs(6), "{v} {took:?}");
+-    SLOW.lock().unwrap().insert(data.clone(), Duration::from_secs(60));
+-    assert!([ask(), ask()].iter().all(|(v, took)| v["late"] == true && *took < Duration::from_secs(15)), "it is not waited for without end");
+-    SLOW.lock().unwrap().remove(&data);
+-    assert_eq!(ask().0["yes"], true);
+-}
+-
+-/// Each start of QEMU may take seconds on a node with much to do.
+-#[test]
+-fn a_qemu_is_only_asked_once_what_it_always_says() {
+-    let s = Shared::new();
+-    let m = s.lab.b.m();
+-    let first = s.lab.b.run(m.versions(Default::default())).unwrap();
+-    // Now what it would say is known by what is kept.
+-    for (_, text) in m.queues.told.lock().unwrap().values_mut() {
+-        *text = text.replace("pc-q35", "pc-other").replace("version ", "version 9");
+-    }
+-    let again = s.lab.b.run(m.versions(Default::default())).unwrap();
+-    assert!(again.0 != first.0 && again.1.iter().any(|t| t.starts_with("pc-other")), "{again:?}");
+-    for ((_, _, size), _) in m.queues.told.lock().unwrap().values_mut() {
+-        *size += 1;
+-    }
+-    assert_eq!(s.lab.b.run(m.versions(Default::default())).unwrap(), first, "another program is asked again");
+-}
+-
+ #[test]
+ fn without_choosing_the_disks_only_travel_if_they_have_to() {
+     let s = Shared::new();
+diff --git a/crates/oxhive-vm/src/manager/processors.rs b/crates/oxhive-vm/src/manager/processors.rs
+index 0b833fc6..aabdff22 100644
+--- a/crates/oxhive-vm/src/manager/processors.rs
++++ b/crates/oxhive-vm/src/manager/processors.rs
+@@ -17,13 +17,7 @@ pub(super) struct Processors {
+     kin: Mutex<Option<Vec<String>>>,
+ }
+ 
+-/// Which program it is: when it is updated, it is another one.
+-pub(super) type Binary = (PathBuf, Option<SystemTime>, u64);
+-
+-pub(super) fn binary(program: &Path) -> Binary {
+-    let file = std::fs::metadata(program);
+-    (program.into(), file.as_ref().ok().and_then(|m| m.modified().ok()), file.map_or(0, |m| m.len()))
+-}
++type Binary = (PathBuf, Option<SystemTime>, u64);
+ 
+ pub(super) struct Asked {
+     pub(super) offered: Offered,
+@@ -49,7 +43,8 @@ impl Manager {
+     pub(super) async fn asked_processor(&self) -> anyhow::Result<Arc<Asked>> {
+         anyhow::ensure!(self.has_levels(), "this node does not have KVM, so its machines have a processor made by QEMU");
+         let mut asked = self.processors.asked.lock().await;
+-        let now = binary(&self.tools.system);
++        let file = std::fs::metadata(&self.tools.system);
++        let now = (self.tools.system.clone(), file.as_ref().ok().and_then(|m| m.modified().ok()), file.map_or(0, |m| m.len()));
+         if let Some((program, a)) = &*asked && *program == now {
+             return Ok(a.clone());
+         }
+diff --git a/crates/oxhive-vm/src/manager/queues.rs b/crates/oxhive-vm/src/manager/queues.rs
+index 76502800..3498398a 100644
+--- a/crates/oxhive-vm/src/manager/queues.rs
++++ b/crates/oxhive-vm/src/manager/queues.rs
+@@ -7,7 +7,6 @@
+ //! that type of machine. If one day it makes them as long, the machine goes.
+ 
+ use super::backup::Helper;
+-use super::processors::Binary;
+ use super::*;
+ 
+ const LONGEST: u64 = 1024;
+@@ -19,8 +18,6 @@ pub(super) const LOOKS: (u64, u64) = (11, 1);
+ pub(super) struct Queues {
+     /// By program and type of machine, whether it makes them long.
+     asked: tokio::sync::Mutex<BTreeMap<(String, String), bool>>,
+-    /// What each program said of itself, by what it was asked.
+-    pub(super) told: Mutex<BTreeMap<(PathBuf, &'static str), (Binary, String)>>,
+ }
+ 
+ /// The queue in which the length of that device is its own. In a network card a person may choose that of the first one.
+@@ -54,32 +51,14 @@ impl Entry {
+ }
+ 
+ impl Manager {
+-    /// What the QEMU of this node writes when it is asked that, which only changes with the program. To know whether a machine can come,
+-    /// another node asks every few seconds, and on a node with much to do each start of QEMU may take seconds.
+-    pub(super) async fn told_by_qemu(&self, arch: Arch, what: &'static str) -> anyhow::Result<String> {
+-        let tools = self.tools.of(arch);
+-        let (key, now) = ((tools.system.clone(), what), processors::binary(&tools.system));
+-        if let Some((program, text)) = self.queues.told.lock().unwrap().get(&key)
+-            && *program == now
+-        {
+-            return Ok(text.clone());
+-        }
+-        let mut cmd = Program::qemu(&tools, Default::default());
+-        cmd.args(what.split(' ')).kill_on_drop(true);
+-        let out = tokio::time::timeout(Duration::from_secs(20), cmd.output()).await.map_err(|_| anyhow::anyhow!("QEMU does not answer"))??;
+-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+-        // One that failed is asked again.
+-        if out.status.success() && !text.is_empty() {
+-            self.queues.told.lock().unwrap().insert(key, (now, text.clone()));
+-        }
+-        Ok(text)
+-    }
+-
+     /// Whether the QEMU of this node can go on with a machine of that type with long queues, made by that revision.
+     pub(super) async fn takes_long_queues(&self, arch: Arch, machine: &str, made_by: &str) -> anyhow::Result<bool> {
+         anyhow::ensure!(crate::model::is_safe_name(machine, 64), "invalid type of machine");
+         let tools = self.tools.of(arch);
+-        let version = self.told_by_qemu(arch, "--version").await?.lines().next().unwrap_or_default().trim().to_string();
++        let mut cmd = Program::qemu(&tools, Default::default());
++        cmd.arg("--version").kill_on_drop(true);
++        let out = tokio::time::timeout(Duration::from_secs(20), cmd.output()).await.context("QEMU does not answer")??;
++        let version = String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or_default().trim().to_string();
+         if version.ends_with(&format!(" {made_by}")) {
+             return Ok(true);
+         }
