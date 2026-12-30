@@ -5,6 +5,11 @@
 //! It is not in `oxhive-volumes` because they need opposite things: that one runs without network and
 //! with a view of the file systems of its own; this one has to be seen by the others and keeps passwords.
 
+#[cfg(not(test))]
+#[macro_use]
+#[path = "../../oxhive-supervisor/src/shared/say.rs"]
+mod say;
+
 pub mod client;
 pub mod proto;
 
@@ -14,3 +19,5 @@ pub mod block;
 pub mod mount;
 #[cfg(target_os = "linux")]
 pub mod serve;
+#[cfg(target_os = "linux")]
+pub mod wires;

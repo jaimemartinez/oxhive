@@ -4,10 +4,29 @@
 use super::*;
 use std::io::{Read, Write};
 
-/// Runs something inside, through a published port.
-fn inside(port: u16, line: &str) -> String {
+/// How to talk to the shell of the guest: a published port, or somewhere that it calls by itself.
+trait Door {
+    fn open(&self) -> std::io::Result<std::net::TcpStream>;
+}
+
+impl Door for u16 {
+    fn open(&self) -> std::io::Result<std::net::TcpStream> {
+        std::net::TcpStream::connect(("127.0.0.1", *self))
+    }
+}
+
+/// It does not wait.
+impl Door for &std::net::TcpListener {
+    fn open(&self) -> std::io::Result<std::net::TcpStream> {
+        let s = self.accept()?.0;
+        s.set_nonblocking(false)?;
+        Ok(s)
+    }
+}
+
+fn inside(door: impl Door, line: &str) -> String {
     for _ in 0..600 {
-        let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+        let Ok(mut s) = door.open() else {
             std::thread::sleep(Duration::from_millis(100));
             continue;
         };
@@ -33,8 +52,18 @@ fn port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
-fn memory(port: u16) -> u64 {
-    inside(port, "grep MemTotal /proc/meminfo | tr -dc 0-9").parse::<u64>().unwrap() / 1024
+fn memory(door: impl Door) -> u64 {
+    inside(door, "grep MemTotal /proc/meminfo | tr -dc 0-9").parse::<u64>().unwrap() / 1024
+}
+
+/// What Oxhive gave to QEMU is there for the guest a moment later, and not much later.
+fn seen(what: &str, mut f: impl FnMut() -> bool) {
+    let t = Instant::now();
+    while !f() {
+        assert!(t.elapsed() < Duration::from_secs(10), "the guest does not see {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    println!("seen after {} ms: {what}", t.elapsed().as_millis());
 }
 
 #[test]
@@ -61,7 +90,7 @@ fn a_real_guest_changes_while_it_runs_and_moves() {
     // A disk comes, is written, goes and comes back.
     let t = Instant::now();
     lab.a.run(m.add_disk(VM, NewDisk { size_gib: 1, ..Default::default() })).unwrap();
-    until("the disk is seen", || inside(p, "ls /sys/block").contains("vdb"));
+    seen("the disk", || inside(p, "ls /sys/block").contains("vdb"));
     took("disk added and seen", t);
     assert_eq!(inside(p, "cat /sys/block/vdb/serial"), "disk2");
     inside(p, "echo still here | dd of=/dev/vdb bs=512 seek=9 conv=sync; sync");
@@ -70,7 +99,7 @@ fn a_real_guest_changes_while_it_runs_and_moves() {
     took("disk detached", t);
     assert!(!inside(p, "ls /sys/block").contains("vdb"));
     lab.a.run(m.attach_disk(VM, 2, None)).unwrap();
-    until("the disk is seen again", || inside(p, "ls /sys/block").contains("vdb"));
+    seen("the disk again", || inside(p, "ls /sys/block").contains("vdb"));
     assert!(inside(p, "dd if=/dev/vdb bs=512 skip=9 count=1").contains("still here"));
 
     // A card, more processors and more memory, at once.
@@ -80,56 +109,62 @@ fn a_real_guest_changes_while_it_runs_and_moves() {
     let (t, before) = (Instant::now(), memory(p));
     println!("{:?}", lab.a.run(m.change(VM, s)).unwrap());
     took("processors, memory and card", t);
-    assert!(memory(p) >= before + 400, "{before} {}", memory(p));
-    assert_eq!(inside(p, "cat /sys/devices/system/cpu/present"), "0-2");
-    assert!(inside(p, "ls /sys/class/net").contains("eth1"));
+    seen("the memory", || memory(p) >= before + 400);
+    seen("the processors", || inside(p, "cat /sys/devices/system/cpu/present") == "0-2");
+    seen("the card", || inside(p, "ls /sys/class/net").contains("eth1"));
     inside(p, "for c in 1 2; do echo 1 > /sys/devices/system/cpu/cpu$c/online; done");
     assert!(e.vm().next.is_none());
     // Some goes back, never what it started with.
     let less = Settings { memory_mib: 640, ..e.vm().settings };
     lab.a.run(m.change(VM, less)).unwrap();
-    assert!(memory(p) < before + 200);
+    seen("that there is less memory", || memory(p) < before + 200);
 
     // Discs, and one that is not let go of.
     lab.a.run(m.set_disc(VM, Some("one.iso".into()), false)).unwrap();
-    until("the first disc is read", || inside(p, "head -c 3 /dev/sr0") == "111");
+    seen("the first disc", || inside(p, "head -c 3 /dev/sr0") == "111");
     inside(p, "eject -i on /dev/sr0");
     let said = lab.a.run(m.set_disc(VM, Some("two.iso".into()), false)).unwrap_err().message;
     println!("{said}");
     assert!(said.contains("by force"));
     assert_eq!((e.vm().settings.iso.as_deref(), inside(p, "head -c 3 /dev/sr0").as_str()), (Some("one.iso"), "111"), "nothing changed");
     lab.a.run(m.set_disc(VM, Some("two.iso".into()), true)).unwrap();
-    until("the second disc is read", || inside(p, "head -c 3 /dev/sr0") == "222");
+    seen("the second disc", || inside(p, "head -c 3 /dev/sr0") == "222");
     lab.a.run(m.set_disc(VM, None, true)).unwrap();
 
-    // It goes to the other node as it is now, and goes on changing there. Both nodes are this
-    // computer, so its port is opened again afterwards.
+    // It goes to the other node as it is now, and goes on changing there. Both nodes are this computer, so its port is
+    // closed before, and a confined QEMU can only open the ports it started with: until it is started again it is the guest who calls.
     let ports = |m: &Manager, to: Option<u16>| {
         let mut s = m.entry(VM).unwrap().vm().settings;
         let list: Vec<_> = to.iter().map(|h| json!({ "host": h, "guest": 7000 })).collect();
         s.networks[0].network = serde_json::from_value(json!({ "mode": "user", "forwards": list })).unwrap();
         s
     };
-    inside(p, "echo kept > /proof");
+    let calls = port();
+    inside(p, &format!("echo kept > /proof; setsid sh -c 'while :; do nc 10.0.2.2 {calls} -e /bin/sh; sleep 1; done' </dev/null >/dev/null 2>&1 &"));
     lab.a.run(m.change(VM, ports(&m, None))).unwrap();
     println!("{}", lab.a.run(m.migrate(VM, lab.fast_trip())).unwrap());
-    let (m, p) = (lab.b.m().clone(), port());
-    lab.b.run(m.change(VM, ports(&m, Some(p)))).unwrap();
-    assert_eq!(inside(p, "cat /proof; cat /sys/devices/system/cpu/online; ls /sys/class/net | tr '\\n' ' '"), "kept\n0-2\neth0 eth1 lo");
-    assert!(inside(p, "dd if=/dev/vdb bs=512 skip=9 count=1").contains("still here"));
+    // Not before: a call through the network of the source would be left halfway.
+    let called = std::net::TcpListener::bind(("127.0.0.1", calls)).unwrap();
+    called.set_nonblocking(true).unwrap();
+    let (m, p, door) = (lab.b.m().clone(), port(), &called);
+    assert_eq!(inside(door, "cat /proof; cat /sys/devices/system/cpu/online; ls /sys/class/net | tr '\\n' ' '"), "kept\n0-2\neth0 eth1 lo");
+    assert!(inside(door, "dd if=/dev/vdb bs=512 skip=9 count=1").contains("still here"));
     lab.b.run(m.detach_disk(VM, 2, false)).unwrap();
     let e = m.entry(VM).unwrap();
     let mut s = e.vm().settings;
     (s.cores, s.memory_mib) = (4, 1024);
     s.networks.pop();
     println!("{:?}", lab.b.run(m.change(VM, s)).unwrap());
-    assert_eq!((inside(p, "cat /sys/devices/system/cpu/present"), e.vm().settings.networks.len()), ("0-3".into(), 1));
-    assert!(memory(p) >= before + 400 && !inside(p, "ls /sys/class/net").contains("eth1"));
+    assert_eq!(e.vm().settings.networks.len(), 1);
+    seen("the fourth processor", || inside(door, "cat /sys/devices/system/cpu/present") == "0-3");
+    seen("the memory there", || memory(door) >= before + 400);
+    seen("that the card is gone", || !inside(door, "ls /sys/class/net").contains("eth1"));
     // And off and on, everything is where it was.
     lab.b.run(m.stop(VM)).unwrap();
     lab.b.run(m.attach_disk(VM, 2, None)).unwrap();
     std::fs::copy(&disc, lab.b.data.join("iso/guest.iso")).unwrap();
     lab.b.run(m.set_disc(VM, Some("guest.iso".into()), false)).unwrap();
+    lab.b.run(m.update(VM, ports(&m, Some(p)), false)).unwrap();
     lab.b.run(m.start(VM)).unwrap();
     assert!(inside(p, "dd if=/dev/vdb bs=512 skip=9 count=1").contains("still here"));
     lab.b.run(m.stop(VM)).unwrap();
