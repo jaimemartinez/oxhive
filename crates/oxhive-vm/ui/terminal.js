@@ -4,6 +4,7 @@
 //   place.append(t.el); t.write(bytes); t.focus(); t.reset(); t.stop();
 
 import { btn, h, icon } from "./lib.js";
+import { leaves } from "./screen-keys.js";
 import { Terminal } from "./terminal-core.js";
 
 const KEYS = { ArrowUp: "A", ArrowDown: "B", ArrowRight: "C", ArrowLeft: "D", Home: "H", End: "F" };
@@ -42,7 +43,7 @@ export function rgb(v) {
 
 export function createTerminal({ send, resize = () => {} }) {
   const list = h("div", { class: "lines" }), probe = h("span", { class: "probe", "aria-hidden": "true" }, "M".repeat(50));
-  const input = h("textarea", { class: "typing", "aria-label": "Terminal. What is typed goes to the machine", autocapitalize: "off", autocomplete: "off", autocorrect: "off", spellcheck: "false" });
+  const input = h("textarea", { class: "typing", "aria-label": "Terminal. What is typed goes to the machine. Ctrl+Alt leaves it", autocapitalize: "off", autocomplete: "off", autocorrect: "off", spellcheck: "false" });
   const view = h("div", { class: "term", role: "log", "aria-live": "off" }, probe, list, input);
   const term = new Terminal(80, 24, send);
   const nodes = new Map();
@@ -135,6 +136,7 @@ export function createTerminal({ send, resize = () => {} }) {
     const s = sequence(e, term.modes.appKeys);
     if (s !== null) { e.preventDefault(); e.stopPropagation(); say(s); }
   });
+  leaves(input);
   input.addEventListener("compositionstart", () => { composing = true; });
   input.addEventListener("compositionend", () => { composing = false; say(input.value); input.value = ""; });
   input.addEventListener("input", () => { if (composing) return; say(input.value.replace(/\n/g, "\r")); input.value = ""; });
