@@ -1,6 +1,7 @@
 //! What is asked and answered: one line of JSON each way, and one question per connection. The
 //! answer of a backup or a restore also carries the open disk.
 
+use crate::platform::Runs;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -37,8 +38,8 @@ pub enum Ask {
     Create { settings: Settings, image: String },
     Update { id: u32, settings: Settings },
     Delete { id: u32 },
-    /// `wires` are the cards on networks of `oxhive-net`, already made by it.
-    Start { id: u32, #[serde(default)] wires: Vec<Wire> },
+    /// `wires` are the cards on networks of `oxhive-net`, already made by it. With `apart` it has none of them, and starts all the same.
+    Start { id: u32, #[serde(default)] wires: Vec<Wire>, #[serde(default)] apart: bool },
     /// Asks it to end, and ends it by force after `seconds`.
     Stop { id: u32, seconds: u32 },
     Logs { id: u32, #[serde(default)] after: Option<u64> },
@@ -56,12 +57,15 @@ pub enum Ask {
     /// Which systems can be downloaded. It uses the internet.
     Systems {},
     /// Downloads an image. It uses the internet.
-    Pull { reference: String, #[serde(default)] user: String, #[serde(default)] password: String },
+    /// `platform` is one of `platform::parse`, and that of the node without it.
+    Pull { reference: String, #[serde(default)] user: String, #[serde(default)] password: String, #[serde(default, skip_serializing_if = "Option::is_none")] platform: Option<String> },
     PullCancel {},
     ImageDelete { image: String },
 
     Volumes {},
     VolumeCreate { name: String, size_gib: u64 },
+    /// Also while its container runs. Never smaller.
+    VolumeGrow { name: String, size_gib: u64 },
     VolumeDelete { name: String },
 
     Snapshot { id: u32, name: String },
@@ -246,6 +250,38 @@ pub struct Settings {
     /// Starts it again if it ends by itself.
     #[serde(default)]
     pub restart: bool,
+    /// What its programs may use of the network. One made before this was chosen has none, which is as `any`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocols: Option<Protocols>,
+    /// The most connections that each of its cards may have open at once. Without it, the usual of the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_limit: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Protocols {
+    /// TCP, UDP and ping, with IPv4 and IPv6. Only programs of 64 bits.
+    Usual,
+    /// Whatever the kernel of the node has, and programs of 32 bits too.
+    Any,
+}
+
+/// What came to the settings after the versions that refuse whatever they do not know. It is written beside them.
+const LATER: [&str; 2] = ["protocols", "connection_limit"];
+
+/// Takes it out of some settings that are going to be kept. Null if there is nothing.
+pub fn take_later(settings: &mut serde_json::Value) -> serde_json::Value {
+    let Some(s) = settings.as_object_mut() else { return serde_json::Value::Null };
+    let out: serde_json::Map<_, _> = LATER.iter().filter_map(|k| s.remove_entry(*k)).collect();
+    if out.is_empty() { serde_json::Value::Null } else { out.into() }
+}
+
+/// Puts it back. What this version does not know is lost, and nothing else.
+pub fn put_later(settings: &mut serde_json::Value, later: serde_json::Value) {
+    if let (Some(s), serde_json::Value::Object(l)) = (settings.as_object_mut(), later) {
+        s.extend(l.into_iter().filter(|(k, _)| LATER.contains(&k.as_str())));
+    }
 }
 
 fn tasks() -> u32 {
@@ -268,6 +304,9 @@ pub struct Origin {
     pub digest: String,
     pub kind: Kind,
     pub run: Recipe,
+    /// Like `linux/386`, only if it is not that of the node: an earlier version refuses it then, instead of starting it wrong.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
 }
 
 /// From the configuration of the image.
@@ -345,6 +384,26 @@ pub struct View {
     pub missing: Vec<String>,
     /// Changes that wait for the next start.
     pub pending: bool,
+    /// Hundredths of a processor and MiB of memory that it has while it runs, which may not be yet those
+    /// of its settings. An older module does not say it.
+    #[serde(default)]
+    pub has: Option<(u32, u64)>,
+    /// The process that stays with it ended alone since it started. How the container ends will not be known, because
+    /// only that one could know it.
+    #[serde(default)]
+    pub replaced: Option<Replaced>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Replaced {
+    /// When it was noticed the last time, in Unix seconds.
+    pub at: u64,
+    /// The console of a system could not be taken again: what it says there is lost until it starts again.
+    #[serde(default)]
+    pub console_lost: bool,
+    /// Why there is no other in its place yet. Meanwhile nobody keeps what the container writes, and one that writes much waits.
+    #[serde(default)]
+    pub missing: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -363,6 +422,27 @@ pub struct Usage {
     pub sent: u64,
     /// Used and size of its disk, as it sees it.
     pub disk: (u64, u64),
+    /// The same of each of its volumes. An older module does not measure them, which is not that they are empty.
+    #[serde(default)]
+    pub volumes: Option<BTreeMap<String, (u64, u64)>>,
+    /// How many of its programs the kernel has ended for lack of memory since it started, whether or not it
+    /// goes on without them. An older module does not say it.
+    #[serde(default)]
+    pub short: Option<u64>,
+    /// The connections of its card behind NAT. Missing if it has none, or nobody counts them.
+    #[serde(default)]
+    pub connections: Option<Connections>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Connections {
+    /// At most, at once.
+    pub limit: u32,
+    /// Those that could not begin because of it.
+    pub refused: u64,
+    /// Seconds since the last one that could not.
+    #[serde(default)]
+    pub ago: Option<u64>,
 }
 
 pub type Uses = BTreeMap<u32, Usage>;
@@ -376,6 +456,9 @@ pub struct Image {
     pub size: u64,
     pub pulled: u64,
     pub run: Recipe,
+    /// Like `linux/386`, only if it is not that of the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
     /// Containers made from it. They do not need it any more.
     #[serde(default)]
     pub boxes: Vec<u32>,
@@ -415,6 +498,9 @@ pub struct Status {
     pub free: u64,
     pub total: u64,
     pub pulling: Option<Pulling>,
+    /// For which processors it can have images, its own first.
+    #[serde(default)]
+    pub platforms: Vec<Runs>,
 }
 
 /// Bytes in base64, and where they end: what to ask for next.
@@ -527,6 +613,9 @@ impl Settings {
         within("Memory, in MiB,", self.memory_mib, 16, 1 << 20)?;
         within("The disk, in GiB,", self.disk_gib, 1, 16384)?;
         within("The limit of processes", self.tasks.into(), 16, 32768)?;
+        if let Some(l) = self.connection_limit {
+            within("The limit of open connections", l.into(), 100, 4_000_000)?;
+        }
         let texts = || self.command.iter().chain(self.env.iter().filter_map(|e| e.value.as_ref()));
         if self.command.len() > 256 || self.env.len() > 256 || texts().any(|t| t.contains('\0')) || texts().map(String::len).sum::<usize>() > 96 << 10 {
             return Err(refused("The command or its variables are too long, or have characters that cannot be used"));
