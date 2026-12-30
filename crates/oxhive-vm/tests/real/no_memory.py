@@ -148,6 +148,8 @@ told = []
 
 
 def trial():
+    # As the system does for the unit of the package, which asks for them. One where no unit does has them for nobody.
+    write("/sys/fs/cgroup/cgroup.subtree_control", "+cpu +memory")
     for g in (GROUP, f"{GROUP}/manager", PLAIN):
         os.mkdir(g)
     subprocess.run([BIN, "--data", f"{ROOT}/data", "passwd"], input=SECRET + "\n", text=True, check=True, stdout=subprocess.DEVNULL)

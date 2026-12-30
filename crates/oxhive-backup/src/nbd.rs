@@ -30,6 +30,30 @@ impl Address {
     }
 }
 
+/// What the server answered instead of doing it, in the numbers of the protocol.
+#[derive(Debug)]
+pub struct Refused(pub u32);
+
+impl Refused {
+    /// The drive that the disk is written to is full.
+    pub fn full(&self) -> bool {
+        self.0 == 28
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            28 => f.write_str("there is no space left for the disk"),
+            5 => f.write_str("the disk could not be read or written"),
+            108 => f.write_str("the backup cannot be read"),
+            n => write!(f, "QEMU reported error {n}"),
+        }
+    }
+}
+
+impl std::error::Error for Refused {}
+
 trait Stream: Read + Write + Send {}
 impl<T: Read + Write + Send> Stream for T {}
 
@@ -109,7 +133,7 @@ impl Client {
         ensure!(r[..4] == 0x6744_6698u32.to_be_bytes() && r[8..] == self.next.to_be_bytes(), "unexpected reply");
         match u32::from_be_bytes(r[4..8].try_into()?) {
             0 => Ok(()),
-            n => bail!("QEMU reported error {n}"),
+            n => Err(Refused(n).into()),
         }
     }
 
