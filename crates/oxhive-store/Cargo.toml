@@ -3,7 +3,7 @@ name = "oxhive-store"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Replicated blocks with checksums (experimental)"
+description = "Disks replicated across nodes, served to QEMU"
 publish.workspace = true
 
 [dependencies]
@@ -13,4 +13,14 @@ clap = { version = "4", features = ["derive", "env"] }
 getrandom = "0.3"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
 serde_json = "1"
+sha2 = "0.11"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }

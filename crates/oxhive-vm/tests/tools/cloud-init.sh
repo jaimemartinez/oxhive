@@ -37,10 +37,12 @@ from cloudinit.sources.DataSourceNoCloud import DataSourceNoCloud
 cfg = yaml.safe_load(open(sys.argv[1]))
 paths = helpers.Paths({"cloud_dir": "/tmp/cloud", "run_dir": "/tmp/run"})
 name = "ubuntu" if sys.argv[2] == "debian" else "rhel"
-distro = distros.fetch(name)(name, {"default_user": {"name": "image", "sudo": ["ALL=(ALL) NOPASSWD:ALL"], "lock_passwd": True}}, paths)
+distro = distros.fetch(name)(name, {"default_user": {"name": "image", "sudo": ["ALL=(ALL) ALL"], "groups": ["adm"], "shell": "/bin/bash", "lock_passwd": True}}, paths)
 users, _ = ug_util.normalize_users_groups(cfg, distro)
 who, about = ug_util.extract_default(users)
-assert who == "ana" and about.get("sudo"), users
+# What the image says of its user is not changed by what is there for others.
+assert who == "ana" and list(users) == ["ana"], users
+assert about["sudo"] == ["ALL=(ALL) ALL"] and about["groups"] in ("adm", ["adm"]) and about["shell"] == "/bin/bash" and about["lock_passwd"], users
 # The cards are looked at again on each start, and the user data is what says so.
 source = DataSourceNoCloud({}, distro, paths)
 on = lambda cfg: stages.update_event_enabled(source, cfg, EventType.BOOT, EventScope.NETWORK)

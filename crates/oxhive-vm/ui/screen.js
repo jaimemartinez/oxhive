@@ -1,11 +1,12 @@
 // The live screen of a machine: what is seen, the pointer, the keyboard and the fingers. The
 // connection and the drawing are in screen-worker.js. What the machine sends is only ever shown.
 
-import { btn, fail, h, icon, openDialog, save, saved, select } from "./lib.js";
+import { btn, bytes, fail, h, icon, openDialog, save, saved, select } from "./lib.js";
 import { showMenu } from "./widgets.js";
-import { COMBINATIONS, keyboard } from "./screen-keys.js";
+import { COMBINATIONS, keyboard, leaves } from "./screen-keys.js";
 import { lacks, menuDone, menuWaiting, isWindows, sizeHelper, toolsDisc } from "./guest-tools.js";
-import { guess, layouts, strokes } from "./screen-text.js";
+import { guess, layouts, strokes, writes } from "./screen-text.js";
+import { buttonOf, isAndroid, moments, phoneButtons, taking, unturned, upright, whenOf } from "./android.js";
 
 export const supported = typeof OffscreenCanvas !== "undefined" && typeof DecompressionStream !== "undefined" && "transferControlToOffscreen" in HTMLCanvasElement.prototype;
 const touch = matchMedia("(pointer: coarse)");
@@ -13,12 +14,15 @@ const REST = 30000;
 
 /** `fallback(why)` is called when there is no live screen. `vm()` gives the machine, or nothing. */
 export function liveScreen(at, { fallback, vm, own, text }) {
-  const canvas = h("canvas", { tabindex: 0, "aria-label": "Machine screen. Click it to type in the machine", role: "application" });
+  const canvas = h("canvas", { tabindex: 0, "aria-label": "Machine screen. What is typed goes to the machine. Ctrl+Alt leaves it", role: "application" });
   const veil = h("p", { class: "veil", role: "status" }, "Connecting…");
   const phone = h("textarea", { class: "sr", tabindex: -1, "aria-label": "Text for the machine", autocapitalize: "off", autocomplete: "off", autocorrect: "off", spellcheck: "false", enterkeyhint: "enter" });
   const pan = h("div", { class: "pan" }, canvas);
   const box = h("div", { class: "screen live" }, pan, veil, phone);
   const line = h("span", { class: "muted grow", role: "status" });
+  /** Its own hands answer: until then it is used as any other machine. */
+  const isPhone = () => st.turned !== null && st.turned !== undefined, turned = () => st.turned ?? 0;
+  const phoneBar = phoneButtons((name) => { say({ t: "button", name }); canvas.focus({ preventScroll: true }); }, () => say({ t: "turn", to: (turned() + 1) % 4 }));
   const bar = h("footer", {}, line), without = h("p", { class: "muted lacks", hidden: true });
   const strip = h("div", { class: "strip", hidden: true, role: "toolbar", "aria-label": "Keys for the machine" });
   const layoutKey = `screen.layout${at}`, fitKey = "screen.fit", followKey = "screen.follow";
@@ -42,38 +46,42 @@ export function liveScreen(at, { fallback, vm, own, text }) {
   const fits = () => saved(fitKey, "fit") === "fit";
   function place() {
     if (!size) return;
-    const W = box.clientWidth, H = box.clientHeight, d = devicePixelRatio || 1;
-    let k = fits() ? Math.min(W / size.w, H / size.h) : 1 / d;
+    const W = box.clientWidth, H = box.clientHeight, d = devicePixelRatio || 1, t = turned();
+    // As it is seen, which in a phone that is turned is not as it comes.
+    const [sw, sh] = t % 2 ? [size.h, size.w] : [size.w, size.h];
+    let k = fits() ? Math.min(W / sw, H / sh) : 1 / d;
     // Very close to its own points it is better sharp than one hair larger.
     const near = Math.round(k * d);
     if (near >= 1 && Math.abs(k * d - near) < 0.03) k = near / d;
     k *= zoom;
-    const w = size.w * k, hh = size.h * k;
+    const w = sw * k, hh = sh * k;
+    box.style.setProperty("--ratio", sw / sh);
     const most = (a, b) => Math.max(0, (a - b) / 2);
     shift.x = Math.min(most(w, W), Math.max(-most(w, W), shift.x));
     shift.y = Math.min(most(hh, H), Math.max(-most(hh, H), shift.y));
     const round = (v) => Math.round(v * d) / d;
-    Object.assign(canvas.style, { width: `${w}px`, height: `${hh}px`, transform: `translate(${round((W - w) / 2 + shift.x)}px, ${round((H - hh) / 2 + shift.y)}px)` });
+    Object.assign(canvas.style, { width: `${size.w * k}px`, height: `${size.h * k}px`, transform: `translate(${round((W - w) / 2 + shift.x)}px, ${round((H - hh) / 2 + shift.y)}px) ${upright(size.w * k, size.h * k, t)}` });
     const whole = Math.abs(k * d - Math.round(k * d)) < 0.001;
     canvas.classList.toggle("sharp", whole);
     larger.textContent = zoom > 1 ? "Whole" : "Larger";
   }
   /** On an upright phone the whole screen is too small to read: this fills the height, from the left. */
   const larger = btn("Larger", () => {
-    const tall = parseFloat(canvas.style.height) || 1;
+    const tall = canvas.getBoundingClientRect().height || 1;
     zoom = zoom > 1 ? 1 : Math.min(6, Math.max(2, box.clientHeight / tall));
     shift = { x: zoom > 1 ? 1e6 : 0, y: 0 };
     place();
   }, "touch larger");
-  // The keyboard of a phone covers the page without making it smaller.
-  const room = () => { el.style.setProperty("--seen", `${Math.floor(visualViewport.height)}px`); if (phoneOn) scrollTo(0, 0); };
+  /** With its keyboard, a phone has room for little more than the screen and its keys. */
+  const room = () => { if (phoneOn && document.activeElement === phone) setTimeout(() => (document.documentElement.classList.contains("low") ? strip : bar).scrollIntoView({ block: "end" }), 50); };
   let asked = "", later, checks, deaf = false;
   /** By itself only where a desktop answers: the text screen of Linux keeps its rows, and a smaller window would hide the last ones. */
   const follows = () => { const v = saved(followKey, "auto"); return v === "on" || v !== "off" && st.tools === true; };
   /** The machine takes the size of the place where it is seen, if its card can. */
   function follow() {
     clearTimeout(later);
-    if (!mine() || st.resizes === false || !follows() || zoom !== 1 || touch.matches && !document.fullscreenElement) return;
+    // An Android has the size with which it was made.
+    if (!mine() || isAndroid(vm()) || st.resizes === false || !follows() || zoom !== 1 || touch.matches && !document.fullscreenElement) return;
     later = setTimeout(() => {
       const d = devicePixelRatio || 1, w = Math.floor(box.clientWidth * d) & ~7, hh = Math.floor(box.clientHeight * d) & ~1;
       if (w < 320 || hh < 200 || `${w} ${hh}` === asked) return;
@@ -100,6 +108,8 @@ export function liveScreen(at, { fallback, vm, own, text }) {
     }
   }
   document.addEventListener("visibilitychange", look);
+  // In some, the clock of the page stops while the device sleeps.
+  document.addEventListener("visibilitychange", tellClock);
 
   function veiled(text) {
     veil.textContent = text;
@@ -129,13 +139,20 @@ export function liveScreen(at, { fallback, vm, own, text }) {
     } else if (!mine()) {
       parts.push(`${who(st.control)} has the keyboard. You are only looking `, st.asking === st.you ? "(asked for it)" : btn("Ask for it", () => say({ t: "ask" }), "plain", { disabled: Boolean(st.asking) }));
     } else {
-      parts.push(st.relative ? "Click the screen to use its mouse. Esc gives it back" : touch.matches ? phoneOn ? "" : "Tap to click, hold for the other button, two fingers to scroll or enlarge" : "Click the screen to type in the machine");
+      parts.push(st.relative ? "Click the screen to use its mouse. Esc gives it back" : touch.matches ? phoneOn || isPhone() ? "" : "Tap to click, hold for the other button, two fingers to scroll or enlarge" : document.activeElement === canvas ? "Typing goes to the machine. Ctrl+Alt leaves it" : "Click the screen to type in the machine");
       if (users) parts.push(`. ${users} ${others.length > 1 ? "are" : "is"} looking too`);
     }
     line.replaceChildren(...parts);
     canvas.classList.toggle("only", !mine());
+    // Without the keyboard, Tab goes past it.
+    canvas.tabIndex = mine() ? 0 : -1;
     [keysButton, textButton, clipButton].forEach((b) => { b.disabled = !mine(); });
     clipButton.hidden = !st.tools;
+    phoneBar.hidden = !isPhone();
+    // There two fingers are of the machine.
+    larger.hidden = isPhone();
+    if (isPhone()) { canvas.style.cursor = "default"; zoom = 1; guess().then((l) => { layout ??= l; }); }
+    phoneBar.querySelectorAll("button").forEach((b) => { b.disabled = !mine(); });
   }
 
   worker.onerror = () => { stop(); fallback("The live screen does not work in this browser"); };
@@ -144,29 +161,34 @@ export function liveScreen(at, { fallback, vm, own, text }) {
     else if (d.t === "open") { open = true; asked = ""; ended = ""; if (exact) say({ t: "exact", on: true }); if (audio) say({ t: "sound", on: true }); say({ t: "show", on: live() }); if (!size) veiled("Waiting for the first picture…"); tell(); }
     else if (d.t === "closed") {
       open = false;
+      coming?.stop("The connection was cut before the file was whole");
       if (file) { file = null; fail(new Error("The connection was cut before the file was whole. Send it again")); }
       keys.release();
       if (on) veiled((vm()?.migration ? "It is moving to another node…" : ended) || (size ? "The connection was cut. Trying again…" : "Connecting…"));
       tell();
     } else if (d.t === "size") {
-      size = d; deaf = false; place(); openMenu(); veiled(""); box.style.setProperty("--ratio", d.w / d.h);
+      size = d; deaf = false; place(); openMenu(); veiled("");
       el.dispatchEvent(new CustomEvent("size", { detail: d }));
     } else if (d.t === "drawn") { stats.pictures++; stats.bytes += d.bytes; if (!veil.hidden) veiled(""); el.dispatchEvent(new CustomEvent("drawn", { detail: d })); }
     else if (d.t === "pointer") pointer(d);
     else if (d.t === "sound") play(d.sides);
     else if (d.t === "photo") download(d.blob);
+    else if (d.t === "piece") coming?.piece(d.b);
   };
   function said(m) {
     if (m.t === "state") {
-      const was = mine() && follows();
-      st = { you: m.you, control: m.control, asking: m.asking, relative: Boolean(m.relative), leds: Number(m.leds) || 0, resizes: m.resizes, tools: m.tools, files: Boolean(m.files), copied: Number(m.copied) || 0, people: Array.isArray(m.people) ? m.people.slice(0, 32).map((p) => ({ id: p.id, user: String(p.user).slice(0, 80) })) : [] };
+      const was = mine() && follows(), before = turned();
+      st = { you: m.you, control: m.control, asking: m.asking, relative: Boolean(m.relative), leds: Number(m.leds) || 0, resizes: m.resizes, tools: m.tools, files: Boolean(m.files), copied: Number(m.copied) || 0, turned: Number.isInteger(m.turned) ? m.turned & 3 : null, timed: Boolean(m.timed), people: Array.isArray(m.people) ? m.people.slice(0, 32).map((p) => ({ id: p.id, user: String(p.user).slice(0, 80) })) : [] };
       if (!st.relative && document.pointerLockElement === canvas) document.exitPointerLock();
       if (mine() && follows() && !was) follow();
+      if (turned() !== before) place();
+      tellClock();
       tell();
       notes();
-      if (st.copied && st.copied !== seenCopy) { seenCopy = st.copied; if (sharing() && document.activeElement === canvas && document.hasFocus()) take(); }
+      if (st.copied && st.copied !== seenCopy) { seenCopy = st.copied; theirs = true; known = null; if ((sharing() || Date.now() - copying < 2000) && document.activeElement === canvas && document.hasFocus()) take(); }
     } else if (m.t === "text") taken(String(m.text));
     else if (m.t === "file") filed(m);
+    else if (m.t === "files") { if (m.gone) coming?.stop("That file is not there any more"); else listed(Array.isArray(m.list) ? m.list : []); }
     else if (m.t === "none") {
       if (m.pictures) { stop(); fallback(String(m.why).slice(0, 300)); } else ended = String(m.why).slice(0, 300);
     } else if (m.t === "end") ended = String(m.why).slice(0, 300);
@@ -179,16 +201,20 @@ export function liveScreen(at, { fallback, vm, own, text }) {
   function pointer(d) {
     if (pointerUrl) URL.revokeObjectURL(pointerUrl);
     pointerUrl = null;
-    if (d.hidden) canvas.style.cursor = "none";
+    // An Android has no pointer, and whoever has a mouse wants to see it.
+    if (isPhone()) canvas.style.cursor = "default";
+    else if (d.hidden) canvas.style.cursor = "none";
     else if (!d.blob) canvas.style.cursor = "";
     else {
       pointerUrl = URL.createObjectURL(d.blob);
       canvas.style.cursor = `url(${pointerUrl}) ${d.x | 0} ${d.y | 0}, default`;
     }
   }
-  const where = (e) => {
-    const r = canvas.getBoundingClientRect(), to = (v, a, n) => Math.round(Math.min(1, Math.max(0, (v - a) / n)) * 65535);
-    return [to(e.clientX, r.left, r.width), to(e.clientY, r.top, r.height)];
+  /** From 0 to 65535 on each side: of the picture, or `seen` of what is seen. */
+  const where = (e, seen) => {
+    const r = canvas.getBoundingClientRect(), to = (v, a, n) => Math.min(1, Math.max(0, (v - a) / n));
+    const at = [to(e.clientX, r.left, r.width), to(e.clientY, r.top, r.height)];
+    return (seen ? at : unturned(...at, turned())).map((v) => Math.round(v * 65535));
   };
   // The guest counts the middle button before the right one.
   const bits = (b) => (b & 1) | (b & 4 ? 2 : 0) | (b & 2 ? 4 : 0);
@@ -205,6 +231,59 @@ export function liveScreen(at, { fallback, vm, own, text }) {
       push(bits(e.buttons), dx, dy);
     } else move(bits(e.buttons), ...where(e));
   }
+
+  // On an Android a finger is a finger, all that there are, and so is the mouse: some of its applications do nothing with one.
+  // The other button is Back, as in the programs that show a phone on a computer.
+  const touching = new Map();
+  // What is on the way here and from here may come late and together, so each moment says when it was.
+  let owes = 0;
+  const way = moments(), hour = (t) => [9, t, t >> 8, t >> 16, t >> 24];
+  function tellFingers() {
+    cancelAnimationFrame(owes);
+    owes = 0;
+    for (const [t, all] of way.take(st.timed)) raw(...(st.timed ? hour(t) : [7]), all.length, ...all.flatMap(([n, x, y]) => [n, x, x >> 8, y, y >> 8]));
+  }
+  function tellClock() { if (open && isPhone() && st.timed) raw(...hour(Math.floor(performance.now()))); }
+  const moved = (e) => way.add(whenOf(e, performance.now()), [...touching.values()]);
+  const directly = (e) => {
+    if (!isPhone() && !touching.size) return;
+    const known = touching.get(e.pointerId);
+    if (e.type === "pointerdown" && mine()) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (!phoneOn) canvas.focus({ preventScroll: true });
+      if (e.pointerType !== "touch" && e.button) { if (e.button === 2) say({ t: "button", name: "back" }); return; }
+      canvas.setPointerCapture(e.pointerId);
+      const used = new Set([...touching.values()].map((f) => f[0]));
+      let n = 0;
+      while (used.has(n)) n++;
+      if (n > 9) return;
+      touching.set(e.pointerId, [n, ...where(e, true)]);
+      moved(e);
+      tellFingers();
+      return;
+    }
+    e.stopImmediatePropagation();
+    if (!known) return;
+    if (e.type === "pointermove") {
+      // The browser joins those that came while it did something else.
+      const joined = touching.size === 1 ? e.getCoalescedEvents?.() ?? [] : [];
+      for (const one of joined.length ? joined : [e]) {
+        touching.set(e.pointerId, [known[0], ...where(one, true)]);
+        moved(one);
+      }
+      // Once for each picture that this screen can show.
+      owes ||= requestAnimationFrame(tellFingers);
+      return;
+    }
+    if (e.pointerType !== "touch" && e.type === "pointerup" && e.button) return;
+    if (owes) tellFingers();
+    touching.delete(e.pointerId);
+    moved(e);
+    tellFingers();
+    if (phoneOn) phone.focus({ preventScroll: true });
+  };
+  for (const t of ["pointerdown", "pointermove", "pointerup", "pointercancel"]) canvas.addEventListener(t, directly);
   canvas.addEventListener("pointermove", (e) => { if (e.pointerType !== "touch") mouse(e); });
   canvas.addEventListener("pointerdown", (e) => {
     if (e.pointerType === "touch") return;
@@ -224,10 +303,26 @@ export function liveScreen(at, { fallback, vm, own, text }) {
     for (let n = 0; Math.abs(rolled.y) >= 50 && n < 8; n++) { const b = rolled.y < 0 ? 8 : 16; rolled.y -= Math.sign(rolled.y) * Math.min(100, Math.abs(rolled.y)); st.relative ? push(buttons | b, 0, 0) : move(buttons | b, x, y); }
     for (let n = 0; Math.abs(rolled.x) >= 50 && n < 8; n++) { const b = rolled.x < 0 ? 32 : 64; rolled.x -= Math.sign(rolled.x) * Math.min(100, Math.abs(rolled.x)); st.relative ? push(buttons | b, 0, 0) : move(buttons | b, x, y); }
   }
+  let wheeled = [0, 0], wheeling = 0;
   canvas.addEventListener("wheel", (e) => {
     if (!mine()) return;
     e.preventDefault();
     const unit = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 300 : 1;
+    if (isPhone()) {
+      // Shift makes it go sideways, which some browsers do by themselves.
+      const side = e.shiftKey && !e.deltaX;
+      wheeled[0] += (side ? e.deltaY : e.deltaX) * unit;
+      wheeled[1] += (side ? 0 : e.deltaY) * unit;
+      const at = where(e, true);
+      wheeling ||= requestAnimationFrame(() => {
+        // 100 are a notch, and Android counts them to the right and up.
+        const parts = (v) => Math.max(-32767, Math.min(32767, Math.round(v * 2.56))), r = parts(wheeled[0]), u = -parts(wheeled[1]);
+        wheeling = 0;
+        wheeled = [0, 0];
+        raw(8, at[0], at[0] >> 8, at[1], at[1] >> 8, r, r >> 8, u, u >> 8);
+      });
+      return;
+    }
     roll(e.deltaX * unit, e.deltaY * unit, bits(e.buttons), ...where(e));
   }, { passive: false });
 
@@ -305,6 +400,50 @@ export function liveScreen(at, { fallback, vm, own, text }) {
 
   // ---- Keyboard ----
 
+  leaves(canvas);
+  // A button that is being pressed there has to stay until it is.
+  for (const e of ["focus", "blur"]) canvas.addEventListener(e, () => { if (!line.querySelector("button")) tell(); });
+  // An Android gets what is written and not the keys: it does not know which keyboard is in front of the person.
+  const written = writes(), swallowed = new Set();
+  let theirs = false, copying = 0;
+  const away = () => { theirs = false; };
+  addEventListener("blur", away);
+  document.addEventListener("paste", pasted);
+  function pasted(e) {
+    if (!isPhone() || !mine() || document.activeElement !== canvas) return;
+    const text = e.clipboardData?.getData("text/plain");
+    e.preventDefault();
+    if (!text) return note("There is no text in your clipboard");
+    if (text === known) return say({ t: "button", name: "paste" });
+    if (put(text) === false) return;
+    // It asks for the text before it can paste it.
+    setTimeout(() => say({ t: "button", name: "paste" }), 250);
+  }
+  canvas.addEventListener("keydown", (e) => {
+    if (!isPhone() || !mine() || e.isComposing) return;
+    const button = buttonOf(e);
+    if (button) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      swallowed.add(e.code);
+      if (!e.repeat) say({ t: "button", name: button });
+      return;
+    }
+    // It is only for our own keys: pressed in the machine too, it gets there by another way and in the middle of them.
+    if (e.code === "AltLeft") { e.preventDefault(); e.stopImmediatePropagation(); swallowed.add(e.code); return; }
+    const control = (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey;
+    // The browser says then what there is to paste, without asking. What was copied in the machine since the person came is pasted by the machine.
+    if (control && e.code === "KeyV" && !theirs) { e.stopImmediatePropagation(); swallowed.add(e.code); return; }
+    // And what is copied there comes here as well: it was asked for with that key.
+    if (control && (e.code === "KeyC" || e.code === "KeyX")) copying = Date.now();
+    const c = written(e, layout ?? "us");
+    if (c === null) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    swallowed.add(e.code);
+    if (c) say({ t: "write", text: c });
+  });
+  canvas.addEventListener("keyup", (e) => { if (swallowed.delete(e.code)) { e.preventDefault(); e.stopImmediatePropagation(); } });
   const keys = keyboard(canvas, (code, down) => { if (mine()) raw(1, code, down ? 1 : 0); }, { leds: () => st.leds });
   /** Between one key and the next, or slow guests lose some. */
   const pause = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -321,7 +460,18 @@ export function liveScreen(at, { fallback, vm, own, text }) {
     typing = null;
     return true;
   }
+  /** In pieces that one message can have. */
+  const writeAll = (text) => { const all = [...text]; while (all.length) say({ t: "write", text: all.splice(0, 60).join("") }); };
   async function typeDialog() {
+    if (isPhone()) {
+      const area = h("textarea", { name: "text", rows: 5, spellcheck: "false" });
+      openDialog("Type a text", [h("p", {}, "It is written where the cursor of the machine is. Not kept anywhere, nor written in the audit log."), h("label", {}, h("span", {}, "Text"), area)], "Type it", async (f) => {
+        if (f.get("text").length > 20000) throw new Error("Nothing was typed: it is too long. Copy it with the clipboard");
+        if (!mine()) throw new Error("You do not have the keyboard of the machine");
+        writeAll(f.get("text").replaceAll("\r\n", "\n"));
+      });
+      return area.focus();
+    }
     layout ??= await guess();
     const area = h("textarea", { name: "text", rows: 5, spellcheck: "false", autocapitalize: "off", autocomplete: "off" }), hide = h("input", { type: "checkbox", onchange: () => area.classList.toggle("hide", hide.checked) });
     openDialog("Type a text", [
@@ -350,7 +500,7 @@ export function liveScreen(at, { fallback, vm, own, text }) {
   const note = (text) => { line.textContent = text; setTimeout(tell, 4000); };
   function put(text) {
     if (!text) return note("There is no text in your clipboard");
-    if (new Blob([text]).size > 2 ** 20) return fail(new Error("It is longer than 1 MiB. Copy it as a file, or through the network"));
+    if (new Blob([text]).size > 2 ** 20) { fail(new Error("It is longer than 1 MiB. Copy it as a file, or through the network")); return false; }
     known = text;
     say({ t: "put", text });
     note("It is in the clipboard of the machine. Paste it there");
@@ -443,7 +593,13 @@ export function liveScreen(at, { fallback, vm, own, text }) {
     onFile();
   }
   const stopFile = btn("Cancel", () => { say({ t: "file-stop" }); file = null; note("The file was not sent"); }, "plain");
-  function onFile() { if (file) line.replaceChildren(`Sending ${file.f.name}, ${Math.floor((file.gone / Math.max(1, file.f.size)) * 100)}% `, stopFile); }
+  function onFile() {
+    if (!file) return;
+    const { f, gone } = file;
+    // The last byte of an application is not the end of it.
+    if (isPhone() && gone >= f.size && /\.apk$/i.test(f.name)) line.replaceChildren(`Installing ${f.name}…`);
+    else line.replaceChildren(`Sending ${f.name}, ${Math.floor((gone / Math.max(1, f.size)) * 100)}% `, stopFile);
+  }
   async function pump() {
     const x = file;
     if (!x?.wanted || x.reading) return;
@@ -466,9 +622,24 @@ export function liveScreen(at, { fallback, vm, own, text }) {
     if (m.why) { const name = file.f.name; file = null; tell(); return fail(new Error(`${name} was not sent. ${String(m.why).slice(0, 200)}`)); }
     file.wanted ||= Boolean(m.wanted);
     file.gone = Number(m.gone) || 0;
-    if (m.saved) { const name = file.f.name; file = null; return note(`${name} is in the machine, on its desktop or in its downloads`); }
+    if (m.saved) { const name = file.f.name; file = null; return note(isPhone() ? /\.apk$/i.test(name) ? `${name} is installed` : `${name} is in its downloads` : `${name} is in the machine, on its desktop or in its downloads`); }
     onFile();
     pump();
+  }
+  // ---- And out of an Android, one that the person chooses: it can give none by itself ----
+
+  let coming = null;
+  function listed(list) {
+    if (!list.length) return note("There is nothing in its downloads");
+    openDialog("Take a file out", [
+      h("p", {}, "These are in the downloads of the machine, the last ones first. It is kept in the downloads of this computer. If you do not trust the machine, do not open it."),
+      select("File", "name", list.map((f) => [String(f.name), `${f.name}, ${bytes(Number(f.size) || 0)}`])),
+    ], "Take it out", async (f) => {
+      if (coming) throw new Error("Another file is on its way");
+      const name = f.get("name");
+      coming = taking((at) => say({ t: "piece", name, at }), (part) => { line.textContent = `Taking ${name}, ${Math.floor(part * 100)}%`; });
+      coming.all.then((blob) => { download(blob, name); note(`${name} is in your downloads`); }, fail).finally(() => { coming = null; });
+    });
   }
   box.addEventListener("dragover", (e) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); box.classList.add("over"); } });
   box.addEventListener("dragleave", () => box.classList.remove("over"));
@@ -483,6 +654,7 @@ export function liveScreen(at, { fallback, vm, own, text }) {
     layout ??= await guess();
     if (/^delete/.test(e.inputType)) strokesNow([[/Forward/.test(e.inputType) ? "Delete" : "Backspace"]]);
     else if (e.inputType === "insertLineBreak" || e.inputType === "insertParagraph") strokesNow([["Enter"]]);
+    else if (e.data && isPhone()) writeAll(e.data);
     else if (e.data) {
       const { out, cannot } = strokes(e.data, layout, isWindows(vm()));
       if (out.length) strokesNow(out);
@@ -517,7 +689,7 @@ export function liveScreen(at, { fallback, vm, own, text }) {
     phoneOn = !phoneOn;
     strip.hidden = !phoneOn;
     el.classList.toggle("typing", phoneOn);
-    if (phoneOn) { strip.prepend(layoutButton); sayLayout(); }
+    if (phoneOn && !isPhone()) { strip.prepend(layoutButton); sayLayout(); }
     tell();
     phoneButton.setAttribute("aria-pressed", String(phoneOn));
     phone.value = "  ";
@@ -537,10 +709,10 @@ export function liveScreen(at, { fallback, vm, own, text }) {
   const fullButton = btn([icon("full"), "Full screen"], () => (document.fullscreenElement ? document.exitFullscreen() : full()));
   const onFull = () => { fullButton.lastChild.textContent = document.fullscreenElement === el ? "Leave full screen" : "Full screen"; if (!document.fullscreenElement) navigator.keyboard?.unlock?.(); place(); follow(); };
   document.addEventListener("fullscreenchange", onFull);
-  function download(blob) {
+  function download(blob, name = `${vm()?.settings.name ?? "machine"}-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-")}.png`) {
     if (!blob) return fail(new Error("The picture could not be saved"));
     const u = URL.createObjectURL(blob);
-    h("a", { href: u, download: `${vm()?.settings.name ?? "machine"}-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-")}.png` }).click();
+    h("a", { href: u, download: name }).click();
     setTimeout(() => URL.revokeObjectURL(u), 10000);
   }
   async function small() {
@@ -556,11 +728,12 @@ export function liveScreen(at, { fallback, vm, own, text }) {
       { label: "Fit in its place", on: fits(), run: pick(fitKey, "fit") },
       { label: "Point by point", on: !fits(), run: pick(fitKey, "own") },
       null,
-      { label: "The machine takes this size", on: follows() && st.resizes !== false, why: st.resizes === false && "The video card of this machine, or its driver, does not change size when it is asked to", run: pick(followKey, follows() ? "off" : "on") },
+      !isAndroid(vm()) && { label: "The machine takes this size", on: follows() && st.resizes !== false, why: st.resizes === false && "The video card of this machine, or its driver, does not change size when it is asked to", run: pick(followKey, follows() ? "off" : "on") },
       { label: "Always exact, even if it is slower", on: exact, run: () => { exact = !exact; say({ t: "exact", on: exact }); } },
       null,
       { label: "Sound", on: Boolean(audio), why: !vm()?.settings.screen?.sound && "It has no sound card (Hardware, Edit)", run: () => hear(!audio) },
       { label: "Send a file…", icon: "plus", why: !mine() ? "You do not have its keyboard" : !st.files && "The tools of its system do not answer inside", run: () => picker.click() },
+      isPhone() && { label: "Take a file out…", icon: "save", why: !mine() && "You do not have its keyboard", run: () => say({ t: "files" }) },
       { label: "Text console", icon: "log", run: text },
       own && { label: "Open in its own window", icon: "vm", run: own },
       document.pictureInPictureEnabled && { label: "Small, over other windows", icon: "camera", why: !size && "There is no picture yet", run: () => small().catch(fail) },
@@ -569,6 +742,8 @@ export function liveScreen(at, { fallback, vm, own, text }) {
   }, "square", { "aria-label": "More about the screen", title: "More about the screen", "aria-haspopup": "menu" });
   [textButton, clipButton, fullButton].forEach((b) => b.classList.add("slim"));
   fullButton.classList.add("full");
+  // Safari of an iPhone only has it for videos.
+  fullButton.hidden = !document.fullscreenEnabled;
   bar.append(phoneButton, keysButton, textButton, clipButton, fullButton, more, larger);
 
   function stop() {
@@ -579,14 +754,18 @@ export function liveScreen(at, { fallback, vm, own, text }) {
     clearTimeout(resting); clearTimeout(later); clearInterval(noting);
     worker.terminate();
     audio?.close();
+    coming?.stop("The screen was closed");
+    removeEventListener("blur", away);
+    document.removeEventListener("paste", pasted);
     seen.disconnect(); near.disconnect();
     document.removeEventListener("visibilitychange", look);
+    document.removeEventListener("visibilitychange", tellClock);
     document.removeEventListener("fullscreenchange", onFull);
     globalThis.visualViewport?.removeEventListener("resize", room);
     if (pointerUrl) URL.revokeObjectURL(pointerUrl);
   }
-  const el = h("div", { class: "view" }, box, strip, bar, without, picker);
-  if (globalThis.visualViewport) { visualViewport.addEventListener("resize", room); room(); }
+  const el = h("div", { class: "view" }, box, phoneBar, strip, bar, without, picker);
+  globalThis.visualViewport?.addEventListener("resize", room);
   tell();
   return {
     el, stats, say, stop, keys,
