@@ -1,0 +1,41 @@
+# The job that judges a tree of ours with the tests of QEMU: see sealed.sh. FAMILIES, PARTS, OF, TRIAL, NONE and NO-STATES are replaced by who sends it.
+name: judge
+on:
+  push:
+    branches: ['test/**']
+# The token of the job can do nothing: the repository is public.
+permissions: {}
+jobs:
+  judge:
+    name: judge ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: { part: [PARTS], families: [FAMILIES] }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - run: sudo chmod 666 /dev/kvm; grep -m1 'model name' /proc/cpuinfo
+      - name: our program
+        if: ${{ 'TRIAL' == '' }}
+        run: |
+          cargo build --release --locked -p oxhive-engine
+          mkdir -p ours
+          cp target/release/oxhive-engine ours/qemu-system
+          cargo build --release --locked -p oxhive-blocks --bins
+          for t in img io nbd; do cp target/release/oxhive-$t ours/qemu-$t; done
+          # The one for programs of Linux, when there is.
+          if [ -d crates/oxhive-engine-user ]; then cargo build --release --locked -p oxhive-engine-user && cp target/release/oxhive-engine-user ours/qemu-user; fi
+          grep -v '^#' docs/engine-specs/EQUALS.tsv 2>/dev/null | cut -f4 | sort -u > ours/names || true
+          [ ! -s ours/names ] || cargo test --release --locked $(ls crates | grep '^oxhive-engine' | sed 's/^/-p /') --no-fail-fast > ours/equals.log 2>&1 || true
+      - name: judge
+        env: { PART: '${{ matrix.part }}/OF', MINUTES: 35, CALIBRATE: 'TRIAL', EXPERIMENTS: 'NONE', STATES: 'NO-STATES' }
+        run: mkdir -p ours results; bash packaging/engine/sealed.sh ours results ${{ matrix.families }}
+      - if: always()
+        run: sudo chown -R "$USER" results; [ ! -e results/results.md ] || cat results/results.md >> "$GITHUB_STEP_SUMMARY"
+      # Only the results: nothing that was built from the source of QEMU leaves here.
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: 'results-${{ strategy.job-index }}', path: results }

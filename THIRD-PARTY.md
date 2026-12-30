@@ -8,6 +8,28 @@ The libraries inside Oxhive are under licences that ask for no more than their n
 - [`webpki-roots`](https://github.com/rustls/webpki-roots) 1.0.12, the root certificates that Mozilla trusts, with
   which the servers of the second place are checked, under CDLA-Permissive-2.0.
 
+## The lists of registers that GDB is given
+
+The 44 files of `gdb-xml` in [TAKE.tsv](docs/engine-specs/TAKE.tsv), from QEMU 10.0.16, are of the Free Software Foundation
+and of others that each one names, under the all-permissive licence of GNU (FSFAP): "Copying and distribution of this file,
+with or without modification, are permitted in any medium without royalty provided the copyright notice and this notice are
+preserved." Each one that is taken over keeps its two notices, also when it is changed. The six of that folder that say GPL
+are not here.
+
+## Programs that a machine runs, installed apart
+
+What the processor of a guest runs before its own system, and the ROMs of its cards, are separate programs. They come from
+the packages of Debian as they are, each with its own licence and notices in `/usr/share/doc`. They are not copied into this
+repository nor joined to any program of Oxhive: it only reads the file and puts its bytes in the memory of the guest.
+
+| Program | What for | Package of Debian | Licence | Source |
+|---|---|---|---|---|
+| SeaBIOS | The BIOS of a PC, and the ROM of its screens | `seabios` | LGPL, version 3 | [seabios.org](https://www.seabios.org/), `apt-get source seabios` |
+| OVMF, of EDK II | UEFI | `ovmf` | BSD-2-Clause-Patent, and those of the libraries inside of it | [tianocore/edk2](https://github.com/tianocore/edk2), `apt-get source edk2` |
+| iPXE | The ROMs of the network cards, to start from the network | `ipxe-qemu` | GPL, version 2 or later; parts also under its UBDL | [ipxe/ipxe](https://github.com/ipxe/ipxe), `apt-get source ipxe` |
+
+Whoever hands on a disc or a package that holds them hands on their source too, or says where it is, as those licences ask.
+
 ## The IJG terms of jpeg-encoder
 
 ```text
