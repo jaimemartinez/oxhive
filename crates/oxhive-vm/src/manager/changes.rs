@@ -13,7 +13,7 @@ use crate::tasks::now;
 use oxhive_backup::{Backup, Base, Repo};
 
 const MARK: &str = "oxhive-changes-";
-const FILE: &str = "changes.json";
+pub(super) const FILE: &str = "changes.json";
 const CHECK: u64 = 7 * 86400;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -116,7 +116,7 @@ impl Manager {
         noted_ranges(&out, size)
     }
 
-    /// The backup ended and is good: from now on the notes are those since it.
+    /// The backup ended: from now on the notes are those since it. If it is not good when it is read, they are forgotten.
     pub(super) async fn keep_notes(&self, e: &Entry, since: &Since, backup: &str) -> anyhow::Result<()> {
         let id = e.vm().id;
         if since.tag.is_empty() || self.noted(id).is_some_and(|n| n.distrust) {
@@ -126,6 +126,15 @@ impl Manager {
         let whole = since.old.as_ref().filter(|_| since.partial()).map_or_else(now, |o| o.whole);
         let n = Noted { backup: backup.into(), tag: since.tag.clone(), nodes: since.nodes.clone(), whole, distrust: false };
         write_atomic(&self.vm_dir(id).join(FILE), &serde_json::to_vec(&n)?)
+    }
+
+    /// What the next one took from a damaged backup would be damaged too: it reads everything.
+    pub(super) fn forget_notes(&self, id: u32) {
+        if self.noted(id).is_some_and(|n| !n.distrust)
+            && let Err(e) = std::fs::remove_file(self.vm_dir(id).join(FILE))
+        {
+            eprintln!("Warning: the next backup of machine {id} may take something from a damaged one: {e}");
+        }
     }
 
     pub(super) fn distrusted(&self, id: u32) -> bool {
