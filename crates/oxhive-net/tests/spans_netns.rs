@@ -79,7 +79,7 @@ fn tun(name: &str) -> File {
 
 /// Not a test: these are the programs that run inside the nodes and the machines.
 #[test]
-#[ignore]
+#[ignore = "only run by the others of this file"]
 fn helper() {
     let get = |k: &str| std::env::var(format!("OXTEST_{k}")).unwrap_or_default();
     let seconds = |s| Some(Duration::from_secs(s));
@@ -168,6 +168,8 @@ fn helper() {
             }
             println!("\nanswers {got}");
         }
+        "swallow" => swallow(&get("ADDR")),
+        "speed" => speed(&get("ADDR")),
         // Asks for an address over IPv6, and then renews it with whoever gave it.
         "dhcp6" => {
             let s = UdpSocket::bind("[::]:546").unwrap();
@@ -231,6 +233,8 @@ struct Lab {
     keys: Vec<Value>,
     /// The network also has IPv6.
     six: bool,
+    /// Of the card of machine 1.
+    limit: Option<u32>,
 }
 
 impl Drop for Lab {
@@ -250,7 +254,7 @@ impl Lab {
         let id = std::process::id();
         let dir = std::env::temp_dir().join(format!("{PREFIX}{id}"));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut lab = Lab { dir, id, modules: vec![], machines: vec![], others: vec![], place: vec![0], keys: vec![], six: false };
+        let mut lab = Lab { dir, id, modules: vec![], machines: vec![], others: vec![], place: vec![0], keys: vec![], six: false, limit: None };
         lab.add("wire");
         lab.ip("wire", "link add br0 type bridge");
         lab.ip("wire", "link set br0 up");
@@ -296,6 +300,31 @@ impl Lab {
 
     fn inside(&self, ns: &str, cmd: &[&str]) -> Output {
         run(&[&["ip", "netns", "exec", &self.ns(ns)][..], cmd].concat())
+    }
+
+    /// The node is left without its filter, and its service does not put it back: the tables with that name are now of somebody else.
+    fn open(&self, node: &str) {
+        // Since Linux 6.9 nobody else can delete them while they are of the service, which lets go of them when somebody is changing the networks.
+        let change = File::create(self.dir.join(node).join("lock")).unwrap();
+        change.lock().unwrap();
+        let gone = "delete table bridge oxhive_net; delete table inet oxhive_net";
+        wait("the service lets go of its filter", || self.inside(node, &["nft", &format!("{gone}; add table bridge oxhive_net; add table inet oxhive_net")]).status.success());
+        drop(change);
+        // It looks at it several times each second.
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(self.is_open(node), "it touched the filter of somebody else");
+    }
+
+    fn is_open(&self, node: &str) -> bool {
+        let t = self.inside(node, &["nft", "list", "table", "bridge", "oxhive_net"]);
+        t.status.success() && !String::from_utf8_lossy(&t.stdout).contains("chain")
+    }
+
+    /// Without those of somebody else, the service puts its own.
+    fn close(&self, node: &str) {
+        assert!(self.is_open(node), "it had its filter all the time");
+        assert!(self.inside(node, &["nft", "delete table bridge oxhive_net; delete table inet oxhive_net"]).status.success());
+        wait("the service puts the filter back by itself", || String::from_utf8_lossy(&self.inside(node, &["nft", "list", "table", "bridge", "oxhive_net"]).stdout).contains("chain"));
     }
 
     fn serve(&mut self, i: usize, again: bool) {
@@ -345,7 +374,7 @@ impl Lab {
 
     /// Gives a node its ports and returns the interface of each machine.
     fn plug(&self, i: usize, vms: &[usize]) -> Vec<String> {
-        let card = |vm: &usize| json!({ "vm": vm, "network": "red", "mac": mac(*vm), "ips": [format!("10.9.0.{vm}")], "running": true });
+        let card = |vm: &usize| json!({ "vm": vm, "network": "red", "mac": mac(*vm), "ips": [format!("10.9.0.{vm}")], "running": true, "limit": self.limit.filter(|_| *vm == 1) });
         let (status, r) = self.call(i, "PUT", "/v1/vm/ports", json!({ "vms": vms, "cards": vms.iter().map(card).collect::<Vec<_>>() }));
         assert_eq!(status, 200, "{r}");
         r.as_array().unwrap().iter().map(|p| p["tap"].as_str().unwrap_or_else(|| panic!("{r}")).to_string()).collect()
@@ -447,6 +476,28 @@ impl Lab {
     }
 }
 
+fn swallow(addr: &str) {
+    for s in TcpListener::bind(addr).unwrap().incoming() {
+        std::thread::spawn(move || std::io::copy(&mut s.unwrap(), &mut std::io::sink()));
+    }
+}
+
+/// Mbit per second that arrive, once it has settled.
+fn speed(addr: &str) {
+    let mut s = TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_secs(2)).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    // What waits in this end is little, and it is the same at the beginning and at the end.
+    rustix::net::sockopt::set_socket_send_buffer_size(&s, 128 << 10).unwrap();
+    let (buf, start, mut sent) = (vec![7; 16 << 10], Instant::now(), 0);
+    while start.elapsed() < Duration::from_secs(6) {
+        s.write_all(&buf).unwrap();
+        if start.elapsed() > Duration::from_secs(2) {
+            sent += buf.len();
+        }
+    }
+    println!("speed {}", sent as f64 * 8.0 / 4e6);
+}
+
 fn contains(all: &[u8], part: &[u8]) -> bool {
     all.windows(part.len()).any(|w| w == part)
 }
@@ -498,7 +549,7 @@ fn a_network_between_three_nodes() {
     lab.ip("vm1", "addr add 10.9.0.1/24 dev eth0");
     assert!(lab.pings(1, 3, &[]));
     // Nor get in, if a node lets them out: this one has lost its filter.
-    assert!(lab.inside("b", &["nft", "delete table bridge oxhive_net; delete table inet oxhive_net"]).status.success());
+    lab.open("b");
     lab.ip("vm2", "addr flush dev eth0");
     lab.ip("vm2", "addr add 10.9.0.1/24 dev eth0");
     let false_ip = lab.seen("vm3", "eth0", "ether src 52:54:00:00:00:02", || assert!(!lab.pings(2, 3, &[])));
@@ -510,6 +561,7 @@ fn a_network_between_three_nodes() {
     lab.ip("vm2", &format!("link set eth0 address {}", mac(2)));
     lab.ip("vm2", "addr flush dev eth0");
     lab.ip("vm2", "addr add 10.9.0.2/24 dev eth0");
+    lab.close("b");
     lab.plug(1, &[2]);
     wait("the filter is back", || lab.pings(2, 3, &[]));
 
@@ -643,8 +695,7 @@ fn ipv6_between_three_nodes() {
     lab.ip("vm2", "addr del 2001:db8:9::bad/128 dev eth0");
 
     // Node b loses its filter, and its machine says that it is machine 1. It does not get in.
-    let open = |lab: &Lab, n: &str| assert!(lab.inside(n, &["nft", "delete table bridge oxhive_net; delete table inet oxhive_net"]).status.success());
-    open(&lab, "b");
+    lab.open("b");
     lab.ip("vm2", &format!("addr add {}/128 dev eth0 nodad", six(1)));
     let lies = |lab: &Lab| {
         lab.seen("vm4", "eth0", "ether src 52:54:00:00:00:02 and ip6", || {
@@ -658,9 +709,11 @@ fn ipv6_between_three_nodes() {
     assert_eq!(got.len(), 24, "the address of machine 1 got in from node b: {got:02x?}");
     assert!(lab.pings6(4, &six(1), &[]) && lab.ip("vm4", &format!("-6 neigh show {}", six(1))).contains(&mac(1)));
     // Without the filter of node c it does: it was the filter that stopped it.
-    open(&lab, "c");
+    lab.open("c");
     assert!(lies(&lab).len() > 24, "the lie does not work even without a filter, so it proves nothing");
     lab.ip("vm2", &format!("addr del {}/128 dev eth0", six(1)));
+    lab.close("b");
+    lab.close("c");
     lab.plug(1, &[2]);
     lab.plug(2, &[4]);
     lab.ip("vm4", "-6 neigh flush dev eth0");
@@ -693,25 +746,68 @@ fn ipv6_between_three_nodes() {
     renews(&lab, "settled");
 
     // A client of others, that knows nothing of this.
-    if Path::new(NETWORKD).exists() {
-        lab.ip("vm3", "-6 addr flush dev eth0 scope global");
-        let dir = lab.dir.join("networkd");
-        std::fs::create_dir_all(dir.join("etc")).unwrap();
-        std::fs::create_dir_all(dir.join("netif")).unwrap();
-        std::fs::write(dir.join("etc/10-eth0.network"), "[Match]\nName=eth0\n[Network]\nIPv6AcceptRA=yes\nLinkLocalAddressing=ipv6\nKeepConfiguration=yes\n").unwrap();
-        let dir = dir.display();
-        let script = format!(
-            "mkdir -p /run/systemd/netif /run/systemd/network; mount --bind {dir}/netif /run/systemd/netif; chown systemd-network: {dir}/netif; \
-             mount --bind {dir}/etc /run/systemd/network; mount -t tmpfs none /run/dbus; \
-             i=/run/systemd/resolve.hook; if [ -d $i ]; then mount -t tmpfs none $i; chown systemd-network: $i; fi; \
-             mount -t tmpfs none /run/udev; mkdir /run/udev/data; for i in /sys/class/net/*/ifindex; do echo I:1 > /run/udev/data/n$(cat $i); done; \
-             mount -t tmpfs none /etc/systemd/network; mount -o remount,ro /sys; exec {NETWORKD}"
-        );
-        let client = Command::new("ip").args(["netns", "exec", &lab.ns("vm3"), "sh", "-ec", &script]).stdin(Stdio::null()).spawn().unwrap();
-        lab.others.push(client);
-        wait("systemd-networkd gets its address", || lab.ip("vm3", "-6 addr show dev eth0 scope global").contains(&six(3)));
-        wait("and it works", || lab.pings6(4, &six(3), &[]));
-    } else {
-        println!("Without systemd-networkd: not tried with it.");
+    assert!(Path::new(NETWORKD).exists(), "install systemd-networkd");
+    lab.ip("vm3", "-6 addr flush dev eth0 scope global");
+    let dir = lab.dir.join("networkd");
+    std::fs::create_dir_all(dir.join("etc")).unwrap();
+    std::fs::create_dir_all(dir.join("netif")).unwrap();
+    std::fs::write(dir.join("etc/10-eth0.network"), "[Match]\nName=eth0\n[Network]\nIPv6AcceptRA=yes\nLinkLocalAddressing=ipv6\nKeepConfiguration=yes\n").unwrap();
+    let dir = dir.display();
+    let script = format!(
+        "mkdir -p /run/systemd/netif /run/systemd/network; mount --bind {dir}/netif /run/systemd/netif; chown systemd-network: {dir}/netif; \
+         mount --bind {dir}/etc /run/systemd/network; mount -t tmpfs none /run/dbus; \
+         i=/run/systemd/resolve.hook; if [ -d $i ]; then mount -t tmpfs none $i; chown systemd-network: $i; fi; \
+         mount -t tmpfs none /run/udev; mkdir /run/udev/data; for i in /sys/class/net/*/ifindex; do echo I:1 > /run/udev/data/n$(cat $i); done; \
+         mount -t tmpfs none /etc/systemd/network; mount -o remount,ro /sys; exec {NETWORKD}"
+    );
+    let client = Command::new("ip").args(["netns", "exec", &lab.ns("vm3"), "sh", "-ec", &script]).stdin(Stdio::null()).spawn().unwrap();
+    lab.others.push(client);
+    wait("systemd-networkd gets its address", || lab.ip("vm3", "-6 addr show dev eth0 scope global").contains(&six(3)));
+    wait("and it works", || lab.pings6(4, &six(3), &[]));
+}
+
+/// The limit of a card goes with its machine to another node, and counts there from the beginning.
+#[test]
+#[ignore = "needs Linux, root, iproute2, nftables, ping and /dev/net/tun"]
+fn a_limit_goes_with_the_machine() {
+    let mut lab = Lab::new(&[0, 1, 2]);
+    lab.agree(&[0, 1, 2], None);
+    lab.limit = Some(20);
+    let taps = [lab.plug(0, &[1]), lab.plug(1, &[2]), lab.plug(2, &[3])];
+    for vm in 1..=3 {
+        lab.boot(vm, &taps[vm - 1][0]);
     }
+    for vm in [1, 3] {
+        let c = lab.helper(&format!("vm{vm}"), "swallow", &[("ADDR", &format!("10.9.0.{vm}:5432"))]).spawn().unwrap();
+        lab.others.push(c);
+    }
+    wait("a machine reaches another", || lab.pings(1, 3, &[]));
+    let speed = |lab: &Lab, from: usize, to: usize| {
+        let mut last = 0.0;
+        wait("it sends", || {
+            let o = lab.helper(&format!("vm{from}"), "speed", &[("ADDR", &format!("10.9.0.{to}:5432"))]).stdout(Stdio::piped()).output().unwrap();
+            let text = String::from_utf8_lossy(&o.stdout).into_owned();
+            text.split("speed ").nth(1).is_some_and(|s| { last = s.split_whitespace().next().unwrap().parse().unwrap(); true })
+        });
+        println!("{from} to {to}: {last} Mbit per second");
+        last
+    };
+    let limited = |lab: &Lab| for (from, to) in [(1, 3), (3, 1)] {
+        let s = speed(lab, from, to);
+        assert!((12.0..24.0).contains(&s), "{from} to {to} at {s}");
+    };
+    limited(&lab);
+    assert!(speed(&lab, 2, 3) > 40.0, "the others have none");
+
+    lab.agree(&[0, 1, 2], Some((1, 1)));
+    let b = lab.plug(1, &[2, 1]);
+    lab.halt(1);
+    lab.place[1] = 1;
+    lab.boot(1, &b[1]);
+    wait("it is reached at its new node", || lab.pings(3, 1, &[]));
+    lab.agree(&[0, 1, 2], None);
+    lab.plug(0, &[]);
+    limited(&lab);
+    let left = lab.inside("a", &["nft", "list", "ruleset"]);
+    assert!(!String::from_utf8_lossy(&left.stdout).contains("over the limit of its card"));
 }
