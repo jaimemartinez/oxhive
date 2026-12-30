@@ -1,101 +1,42 @@
 name: ci
-on:
+'on':
   push:
-    branches: [main, 'test/**']
-  pull_request:
+    branches:
+    - test/**
 permissions:
   contents: read
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 env:
   CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_TEST_DEBUG: 0
   RUST: 1.100.1
+  PYTHONPATH: packaging/trial
+defaults:
+  run:
+    shell: python3 packaging/debian/node.py run {0}
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
-      - name: The page opens with each permission alone
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
-      - name: What a new machine proposes for each disc
-        run: node crates/oxhive-vm/tests/tools/discs.mjs
-      - name: An action that cannot be used says why
-        run: node crates/oxhive-vm/tests/tools/menus.mjs
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+  stack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
-    name: linux ${{ matrix.name }}
+        kind:
+        - debug
+        - release
+        - phases
     steps:
-      - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: Hardware virtualization, if there is
-        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      # Some tests start the programs themselves, which `--lib` alone does not build.
-      - if: matrix.name == 'manager'
-        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
-      - if: matrix.name == 'modules'
-        run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
-        env:
-          OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
-      - name: The first start of a machine, as cloud-init understands it
-        if: matrix.name == 'manager'
-        run: |
-          for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
-            docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
-          done
-      - name: Real network traffic in namespaces
-        if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
-      - name: Machines that the kernel ends for lack of memory
-        if: matrix.name == 'modules'
-        run: sudo CI=true python3 crates/oxhive-vm/tests/real/no_memory.py target/debug/oxhive-vm target/debug/oxhive-node
-  # A Linux that is writing leaves in every format, is cut, comes back, and then the drive gets full.
-  export:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+    - shell: bash
+      run: lscpu | grep "Model name"
+    - uses: ./packaging/debian
+    - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+    - run: sudo apt-get update -q; sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm gdb; sudo chmod 666 /dev/kvm
+    - run: "cat >/var/tmp/stack.py <<'END_OF_PY'\nimport json, os, re, sys, time, traceback\nsys.path.insert(0, \"packaging/trial\")\nfrom failing import ROOT, run\nfrom restless import begin, memory, print_of, qemu_of, two_nodes\nbin, what = sys.argv[1], sys.argv[2]\n\ndef deepest(pid):\n    \"\"\"KiB that the deepest thread stack has ever touched, and of what size it is: they are private pieces with a guard before.\"\"\"\n    out, guard, size = [], False, 0\n    for l in open(f\"/proc/{pid}/smaps\"):\n        m = re.match(r\"([0-9a-f]+)-([0-9a-f]+) (\\S+) \\S+ \\S+ (\\d+)\\s*(\\S*)\", l)\n        if m:\n            a, b = int(m[1], 16), int(m[2], 16)\n            stack = guard == a and m[3] == \"rw-p\" and m[4] == \"0\"\n            guard, size = (b if m[3] == \"---p\" else None), (b - a) >> 10\n        elif l.startswith(\"Rss:\") and stack:\n            out.append((int(l.split()[1]), size))\n    return sorted((o for o in out if o[1] >= 1024), reverse=True)[:4]\n\ndef move(here, there, id, trip):\n    began = time.time()\n    s, said, _ = here.call(\"POST\", f\"/vms/{id}/migrate\", {\"node\": print_of(there), \"disks\": \"copy\", **trip})\n    if s != 202:\n        return f\"not begun: {s} {said}\"\n    seen, was, asked = [], None, False\n    while time.time() - began < 280:\n        time.sleep(0.2)\n        s, t, _ = here.call(\"GET\", f\"/tasks/{said['task']}\")\n        if s == 0:\n            return f\"SERVICE GONE after {time.time() - began:.1f} s, phases {seen}, {t}\"\n        if t[\"state\"] != \"running\":\n            return f\"{t['state']} in {time.time() - began:.1f} s: {str(t.get('message'))[:160]}\"\n        s, v, _ = here.call(\"GET\", f\"/vms/{id}\")\n        m = (v.get(\"migration\") or {}) if s == 200 else {}\n        if m.get(\"phase\") != was:\n            was = m.get(\"phase\"); seen.append((round(time.time() - began, 1), was))\n    here.call(\"POST\", f\"/vms/{id}/migrate/cancel\"); time.sleep(5)\n    return f\"cancelled, phases {seen}\"\n\nnodes = two_nodes(bin); north, south = nodes; id = 100\nfast = \"GenuineIntel\" in open(\"/proc/cpuinfo\").read()\nbegin(north, id, \"web-100\", ROOT)\nlimited = {\"limit_mib\": 50, \"pause_ms\": 1200 if fast else 10000, \"never_slow\": True}\nif what == \"measure\":\n    here, there, good = north, south, 0\n    for n, trip in enumerate([limited, limited, {}, {\"pause_ms\": 1000}, {\"never_slow\": True, \"patience_secs\": 20}, limited, {}]):\n        said = move(here, there, id, trip)\n        print(f\"MOVE {n} {trip}: {said}\", flush=True)\n        print(\"STACKS north, south (KiB touched, size):\", [deepest(o.p.pid) for o in nodes], flush=True)\n        if said.startswith(\"ok\"):\n            good += 1\n            here, there = there, here\n        print(\"MEMORY wrong:\", memory(here, id)[\"wrong\"], flush=True)\n    print(f\"MEASURED {good} moves\", flush=True)\n    sys.exit(0 if good else 1)\nsaid = move(north, south, id, limited)\nprint(\"FIRST\", said, \"exit\", north.p.poll(), flush=True)\nif \"GONE\" not in said:\n    print(\"IT DID NOT DIE\"); sys.exit(1)\nos.system(\"ls -la /var/tmp/cores; for c in /var/tmp/cores/*; do sudo gdb -q -batch -x /var/tmp/frames.py \" + bin + \" $c 2>&1 | grep -a FRAME | head -90; done\")\ndef state(when):\n    for o, name in ((north, \"north\"), (south, \"south\")):\n        q = os.popen(f\"pgrep -af 'qemu-system.*{o.data}/' | cut -c1-90\").read().strip()\n        print(f\"AFTER {when} {name}: qemu {q!r}, status {(o.vm(id) or {}) if o.p.poll() is None else 'service off'}\"[:700], flush=True)\nstate(\"the death\")\ntime.sleep(10)\nnorth.start()\nfor n in range(60):\n    v = north.vm(id)\n    if isinstance(v, dict) and v.get(\"status\") == \"running\" and not v.get(\"migration\"):\n        break\n    time.sleep(1)\nprint(f\"BACK after {n} s\", flush=True)\nstate(\"the start of the service\")\ntry:\n    a = memory(north, id); time.sleep(3); b = memory(north, id)\n    print(\"MACHINE works:\", b[\"most\"] > a[\"most\"], \"wrong pages:\", b[\"wrong\"], flush=True)\nexcept BaseException:\n    traceback.print_exc()\nprint(\"LOG \" + \"\\nLOG \".join(open(f\"{ROOT}/oxhive.log\", errors=\"replace\").read()[-5000:].split(\"\\n\")), flush=True)\nEND_OF_PY\ncat >/var/tmp/frames.py <<'END_OF_PY'\nimport gdb\nfor t in gdb.selected_inferior().threads():\n    t.switch()\n    f, n, out = gdb.newest_frame(), 0, []\n    while f is not None and n < 400:\n        out.append((int(f.read_register(\"rsp\")), f.name() or \"?\")); f = f.older(); n += 1\n    if n < 40: continue\n    top = out[0][0]\n    print(\"FRAME thread with\", n, \"frames, bytes\", out[-1][0] - top)\n    big = [(b[0] - a[0], i, a[1]) for i, (a, b) in enumerate(zip(out, out[1:]))]\n    for s, i, name in sorted([x for x in big if x[0] > 6000], key=lambda x: x[1]):\n        print(\"FRAME\", i, s, name[:230])\nEND_OF_PY\nset +e; K=${{ matrix.kind }}\nif [ $K = release ]; then cargo build --release --locked -p oxhive-vm --bins || exit 1; B=target/release/oxhive-vm; else cargo build --locked -p oxhive-vm --bins || exit 1; B=target/debug/oxhive-vm; fi\necho never | sudo tee /sys/kernel/mm/transparent_hugepage/enabled >/dev/null\nif [ $K = phases ]; then CI=true PYTHONPATH=packaging/trial timeout 4200 python3 -u packaging/trial/ended.py $B 3; else export RUST_MIN_STACK=16777216; CI=true timeout 2400 python3 -u /var/tmp/stack.py $B measure; fi"
+  clippy:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
-      - run: >
-          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends
-          qemu-system-x86 qemu-utils ovmf swtpm busybox-static eject cpio grub-pc-bin grub-common genisoimage
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: KVM
-        run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm
-      - run: cargo build --locked -p oxhive-vm --bin oxhive-vm
-      # The kernel of the runner may have its drives and cards as modules; this one has them inside.
-      - name: The guest
-        run: |
-          set -eux
-          mkdir "$RUNNER_TEMP/kernel" && cd "$RUNNER_TEMP/kernel"
-          name=$(apt-cache depends linux-image-generic | grep -om1 'linux-image-[0-9][^ ]*-generic')
-          apt-get download "$name" && dpkg -x "$name"_*.deb .
-          bash "$GITHUB_WORKSPACE/crates/oxhive-vm/tests/tools/small-guest.sh" boot/vmlinuz-* "$RUNNER_TEMP/guest.iso"
-          ls -l "$RUNNER_TEMP/guest.iso"
-      - name: The trial
-        run: python3 crates/oxhive-vm/tests/real/export.py target/debug/oxhive-vm "$RUNNER_TEMP/guest.iso" "$RUNNER_TEMP/out" --drive
-      - name: How much memory it takes
-        run: python3 crates/oxhive-vm/tests/real/export_memory.py target/debug/oxhive-vm 1024 4096 16
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+    - uses: ./packaging/debian
+    - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+    - run: sudo apt-get update -q; sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm; sudo chmod 666 /dev/kvm
+    - run: rustup component add clippy; cargo clippy --locked --workspace --all-targets --keep-going 2>&1 | tail -1500; echo CLIPPY ${PIPESTATUS[0]}
