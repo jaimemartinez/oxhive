@@ -1,0 +1,15 @@
+[package]
+name = "oxhive-engine-boards"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The machines of the engine: which parts each one has, and where"
+publish.workspace = true
+
+[dependencies]
+oxhive-engine-base = { path = "../oxhive-engine-base" }
+oxhive-engine-boot = { path = "../oxhive-engine-boot" }
+oxhive-engine-chips = { path = "../oxhive-engine-chips" }
+oxhive-engine-drives = { path = "../oxhive-engine-drives" }
+oxhive-engine-pci = { path = "../oxhive-engine-pci" }
+oxhive-engine-tables = { path = "../oxhive-engine-tables" }
