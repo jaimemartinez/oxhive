@@ -14,7 +14,7 @@ A single place works it out from the definition of the machine: `crates/oxhive-v
 | QEMU of a machine | Its disks, its UEFI variables, `screen.png` and what is in its folder `aside` | Its ISO, its initial configuration, the firmware, and the disks of the templates its own were made from |
 | QEMU that reads or writes disks for a backup, a restore or a migration | Those disks, if it has to write them | Those disks otherwise |
 | QEMU of a test restore | The temporary copy, like any other machine but without network or ISO | The same |
-| `qemu-img` | The disk it changes or creates | The images it reads |
+| `qemu-img`, with at most 4 GiB of memory | The disk it changes or creates | The images it reads. Creating a disk that is kept on several nodes, which reads nothing, is not confined |
 | `swtpm` | The folder `tpm` of its machine, where it can also create and delete | |
 
 Disks are named one by one, also those in a [storage location](STORAGE.md): the folder they are in, with
@@ -43,6 +43,9 @@ gives up what follows and then becomes the program, with the same process number
   limits or debugging for other processes, which matters because all the machines run as the same user;
   no namespaces, mounts, `io_uring`, changes of permissions or other calls that Landlock does not cover.
 - **QEMU's own filter**, with everything it can deny: `-sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny`.
+- **No memory that is written to and run at once**, nor made so later: `mmap` and `mprotect` with both, `shmat` and `personality` are refused. Whoever takes control of a program looks for that first,
+  to put a program of their own there. It is a hindrance and not a wall. The only exception is, in some nodes, the QEMU of [a machine that is translated](#a-machine-that-is-translated).
+  If an update brings a QEMU or a library that asks for such memory, the machine does not start and its error says that it was this. To be sure, start it once in a node with `--confinement off`.
 - `no_new_privs`, an empty environment, no inherited files, no core dumps (they hold the memory of the
   guest) and a limit of open files.
 
@@ -50,7 +53,10 @@ What a program would need sockets for is opened by somebody else and handed over
 launcher (control, TPM, network interfaces, the backup that a machine runs from); later, by the server, through the control socket
 (sharing disks for a backup, copying disks and memory to another node, the new file when a disk is
 moved to another location, and the disk, disc or network interface that is added while it runs; see [RUNNING.md](RUNNING.md)). So a running QEMU never needs permission to connect to anything, and it cannot take the interface or the control socket of another
-machine. The same goes for the [devices of the node](DEVICES.md): each one arrives open. The library that takes them does not start
+machine. A disk [kept on several nodes](REPLICATED.md) is a connection too, and it has to survive that the
+service behind it restarts: at the other end there is a small process of ours (`oxhive-vm relay`), which connects again and
+repeats what had no answer.
+The same goes for the [devices of the node](DEVICES.md): each one arrives open. The library that takes them does not start
 without listing `/dev/bus/usb`, so the QEMU of a machine can see which numbers there are, and cannot open any. The cards are the exception: QEMU opens them by their name, so the node of each one is within reach of its machine. Files that appear while it runs go in `aside`, which the server fills and empties.
 
 A machine that runs from its backup while its disks arrive cannot connect a second time to what reads
@@ -75,8 +81,63 @@ It is what was applied when it started, so it does not change until it is switch
 - `required`: machines and their helpers do not start unless it is full. The ones already running go on.
 - `off`: nothing is confined, for example with a QEMU installed in a way that this does not expect.
 
+### Two machines on one core
+
+With SMT, also called Hyper-Threading, each core of the processor runs two things at once, which share its caches and other parts. Some faults of
+processors let one of the two find out something of the other. `oxhive-vm serve --cores-apart` (or `OXHIVE_CORES_APART=true`) tells the kernel never to put two
+machines on the two halves of one core at the same moment: only threads of the same machine go together. It is off by default, because it
+costs: while a machine uses one half and has nothing for the other, that one waits. With the node full of machines of one processor it
+is as if SMT were off, and with machines of several processors it costs less. While there are free cores it costs little.
+`crates/oxhive-vm/tests/real/cores.py` measures it with programs that only calculate. On a runner of 4 processors, which is itself a machine of
+somebody else, machines of one processor did 9 % less work with the node full, and those of two processors 1 % less. Other programs and
+processors may lose more: measure yours.
+
+It counts for each machine from its next start, on nodes with full or available confinement, and the page of the machine says it. It needs Linux 5.14 or later, built with
+it as Debian does. It does not separate a machine from the kernel of the node, nor two that take turns on a core: that is of
+the mitigations of the kernel, which go on as they were. Containers are not separated.
+
 Before version 4 of Landlock (Linux 6.7), a machine with NAT can listen on any port of the node; that
 does not lower the level.
+
+## A machine that is translated
+
+Without KVM, QEMU translates each instruction of the guest: a machine for another processor than that of the node, an Intel or AMD one on a node with ARM too, and every machine of a node that
+has no `/dev/kvm`. QEMU says that faults of that use are not treated as faults of security, and that [nobody must rely on it](https://www.qemu.org/docs/master/system/security.html) to keep a
+guest inside. So what holds such a guest is only what is on this page. Oxhive says it when the machine is made, imported or moved: do not run in it something that you do not trust.
+
+It has no more files than the others, and it does not have `/dev/kvm`. QEMU has to write what it translates and then run it. Oxhive tells it to do so by two
+addresses (`split-wx=on`), so that no memory is written to and run by the same one, as in any other machine. Whoever controls that QEMU can still write by one what runs by the other: here it hinders less.
+
+Two addresses need shared memory, and that is only as fast if the kernel gives it huge pages. The kernel comes with `never` in
+`/sys/kernel/mm/transparent_hugepage/shmem_enabled`, and `oxhive.service` puts `advise` there when it starts: huge pages only for the programs that ask for them. It is a setting of the whole computer, so
+it is changed only where a machine is or may be translated: if there is no `/dev/kvm`, or if the QEMU for another processor is installed. It is not touched if it has another value, nor if
+the configuration of the node names it (`tmpfiles.d`, `sysfs.d`, rules of udev, units in `/etc/systemd/system` or the command line of the kernel): there `never` is what somebody wants. The log says what was
+changed, and it lasts until the node restarts. [How to put it back](guide/55-hardening.md#what-oxhive-changes-in-the-kernel).
+
+Where it cannot, as in a container, or where somebody wants another thing, the machine goes on with one address, not slower, and the log says it each time that one starts.
+
+We measured a machine for ARM on Debian 13, one address against two, in turns:
+
+| | With `never` | With `advise` |
+|---|---|---|
+| Compile, 14 times each (6 with `never`) | 7.5 % slower | 0.9 % slower |
+| Start Alpine from its disc, 16 times each (4 with `never`) | 8.6 % slower | 1.5 % slower |
+| Start a small Linux, 14 times each (6 with `never`) | 1.9 % slower | 1.3 % faster |
+
+Each column is of another server, and in each one both ways took turns. With `advise` those differences are inside of what changes from one time to the next. A shorter round before, on a third processor, gave 2.1, 1.8 and 2.9 % slower. A machine of Intel or AMD that is
+translated was not measured.
+
+## The published faults of QEMU
+
+A guest that is its own administrator can use a fault of a device to take control of its QEMU. Then this page is what is left, so it is better not to have the fault. **10.0.16 is the least that we
+recommend in Debian 13**: it corrects those published in 2026 of the screen (CVE-2026-77913 and 97889), of USB (17588 and 111819), of the shared rings of folders
+(135813 and 135062), of a network card (128868), of the disks served to others (125683, 124559 and 126657) and of the firmware of a machine (81627). That of `backports` is another version,
+from which a machine that is on does not come back.
+
+**How it should be** names the machines that run an older one. Updating the package is not enough: a machine goes on with the QEMU that it started with, so each one has to be shut down and started, or moved
+to a node that has the new one.
+
+No image is opened by guessing its format, which is how one that somebody brings could pass for another kind: whoever calls says it, and a test looks at every place that does.
 
 ## Containers
 
@@ -89,6 +150,14 @@ Images are downloaded and unpacked by other processes without privileges.
 the user of every QEMU: a confined one cannot reach it, because it cannot open local sockets, but one
 that is not confined could.
 
+## The folder of the backups
+
+When the backups are on a drive of their own, a process apart uses it (`oxhive-vm keep-folder`), because
+[that drive may hang](PROTECTION.md#when-the-drive-hangs). It gives up the rest of the node by itself before it reads anything: with
+Landlock it only has that folder, and no network. It also has the filter of system calls of QEMU. It needs Linux 5.19 to be
+closed in the folder, because a finished file goes from one folder to another; before that, only the filter is left, and the log says so.
+It never has a key.
+
 ## Folders of the node
 
 A machine that sees [folders of the node](FOLDERS.md) shares its memory with the `virtiofsd` of each one, which has walls of its
@@ -98,7 +167,9 @@ that starts them, `oxhive-folders`, has root and answers the user that runs Oxhi
 ## What it does not protect
 
 - **The kernel and KVM.** A flaw there gives control of the node, whatever this says. Keep the kernel
-  up to date.
+  up to date: **How it should be** says when the one in use is older than the installed one, and which machines run a QEMU
+  from before the last update. A new machine cannot run others inside (`nested`), which leaves out a part of KVM that has had
+  many flaws, and the kernel does not drive its cards (`vhost=off`).
 - **The processor.** Leaks between machines that share it (Spectre and similar) are up to the kernel.
 - **The same user for all the machines.** Permissions of files do not separate them; Landlock and the
   filter of system calls do. Names, sizes and dates of files can still be asked for by whoever guesses
@@ -107,13 +178,13 @@ that starts them, `oxhive-folders`, has root and answers the user that runs Oxhi
   node by writing their name in its own disk and waiting for the next start.
 - **The network, with NAT.** QEMU makes the connections of the guest, so it reaches whatever the node
   reaches, including services that listen only on 127.0.0.1. That is also so without any flaw in
-  QEMU: the guest finds them at 10.0.2.2. QEMU 8.2 can only forbid it together with the internet. Machines on Oxhive networks have no connections of their own, only their card.
+  QEMU: the guest finds them at 10.0.2.2. QEMU 8.2 can only forbid it together with the internet. Machines on Oxhive networks have no connections of their own, only their card. It speaks TCP, UDP and ICMP, and no
+  other protocol of the kernel.
 - **The server that listens to it.** The control protocol and the disks it shares are read by
   Oxhive, which is not confined.
 - **Using up the node.** The processor is shared out and the memory of each process has a ceiling, also if somebody controls
-  it ([how](RESOURCES.md)). The disk and the network have no limits yet.
-- **Cards connected to a bridge** need a helper that runs as root. The launcher runs it before giving
-  anything up, which is not possible under `oxhive.service`.
+  it ([how](RESOURCES.md)). The limits of its disks are inside QEMU, so they
+  do not stop whoever controls it, and the network has none.
 
 With NAT, the names that the guest asks for go to the DNS servers of `/etc/resolv.conf`. If that file
 is not a link and is replaced while a machine runs, its guest cannot resolve names until it is

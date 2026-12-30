@@ -10,7 +10,9 @@ use anyhow::{Context, Result, bail};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind};
+use sysinfo::Signal;
+#[cfg(not(target_os = "linux"))]
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 pub const MISSING: &str = if cfg!(target_os = "linux") {
     "This node cannot provide a TPM: install the package swtpm and restart Oxhive"
@@ -42,7 +44,7 @@ pub fn state_path(vm_dir: &Path) -> PathBuf {
 /// `None` if it has never been started. swtpm replaces the file in a single step, so this also
 /// works while it runs.
 pub fn read(vm_dir: &Path) -> Result<Option<Vec<u8>>> {
-    match std::fs::read(state_path(vm_dir)) {
+    match crate::manager::read_up_to(&state_path(vm_dir), LARGEST) {
         Ok(b) => Ok(Some(b)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).context("cannot read the state of the TPM"),
@@ -63,15 +65,28 @@ pub fn private_folder(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Its process, if the PID is still that of the swtpm of this machine.
-fn process(vm_dir: &Path) -> Option<(System, Pid)> {
-    let pid = Pid::from_u32(std::fs::read_to_string(vm_dir.join("tpm.pid")).ok()?.trim().parse().ok()?);
+fn process(vm_dir: &Path) -> Option<u32> {
+    let pid = std::fs::read_to_string(vm_dir.join("tpm.pid")).ok()?.trim().parse().ok()?;
+    let (name, cwd) = name_and_folder(pid)?;
+    let here = std::fs::canonicalize(vm_dir).ok()?;
+    let ours = name.starts_with("swtpm") && cwd.and_then(|d| std::fs::canonicalize(d).ok()) == Some(here);
+    ours.then_some(pid)
+}
+
+/// It is asked every second for each machine that has one.
+#[cfg(target_os = "linux")]
+fn name_and_folder(pid: u32) -> Option<(String, Option<PathBuf>)> {
+    Some((crate::process::look(pid)?.name, std::fs::read_link(format!("/proc/{pid}/cwd")).ok()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn name_and_folder(pid: u32) -> Option<(String, Option<PathBuf>)> {
+    let pid = Pid::from_u32(pid);
     let mut sys = System::new();
     let kind = ProcessRefreshKind::nothing().with_cwd(UpdateKind::Always);
     sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, kind);
     let p = sys.process(pid)?;
-    let here = std::fs::canonicalize(vm_dir).ok()?;
-    let ours = p.name().to_string_lossy().starts_with("swtpm") && p.cwd().and_then(|d| std::fs::canonicalize(d).ok()) == Some(here);
-    ours.then_some((sys, pid))
+    Some((p.name().to_string_lossy().into_owned(), p.cwd().map(PathBuf::from)))
 }
 
 pub fn alive(vm_dir: &Path) -> bool {
@@ -87,9 +102,9 @@ pub async fn settle(vm_dir: &Path) {
 async fn end(vm_dir: &Path, signals: &[Option<Signal>]) {
     for signal in signals.iter().copied() {
         for i in 0..40 {
-            let Some((sys, pid)) = process(vm_dir) else { return };
-            if let (0, Some(s), Some(p)) = (i, signal, sys.process(pid)) {
-                p.kill_with(s);
+            let Some(pid) = process(vm_dir) else { return };
+            if let (0, Some(s)) = (i, signal) {
+                crate::process::send(pid, s);
             }
             tokio::time::sleep(STEP).await;
         }
@@ -170,9 +185,9 @@ pub async fn start(swtpm: &Path, vm_dir: &Path, confine: Mode) -> Result<Started
         // It writes its PID once it is already listening. Connecting to find out would end it.
         while !std::fs::read_to_string(&pid).is_ok_and(|t| t.trim().parse::<u32>().is_ok()) {
             if child.try_wait()?.is_some() {
-                let text = String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default()).trim().to_string();
+                let text = String::from_utf8_lossy(&crate::manager::end_of(&log)).trim().to_string();
                 let hint = if text.contains("ermission denied") { ". If AppArmor confines swtpm, allow it to use the data folder" } else { "" };
-                bail!("the TPM did not start: {text}{hint}");
+                bail!("the TPM did not start: {}{hint}", crate::confine::explained(&text));
             }
             tokio::time::sleep(STEP).await;
         }

@@ -1,0 +1,34 @@
+#!/bin/sh
+# Asks the kernel for huge pages in the shared memory of the programs that ask for them, which the QEMU of a translated machine needs to
+# write what it translates by one address and run it by another without being slower (docs/CONFINEMENT.md). It is a setting of the whole
+# computer, so it is changed only from `never`, only where a machine is or may be translated, and only if nobody has written another
+# wish. Run by oxhive.service when it starts. Where it does not do it, each machine that is translated says so when it starts.
+set -u
+f=/sys/kernel/mm/transparent_hugepage/shmem_enabled
+
+grep -qsF "[never]" "$f" || exit 0
+
+# Without KVM all of them are. With it, those for another processor, for which QEMU is another program.
+case $(uname -m) in
+    x86_64) others="aarch64 arm" ;;
+    aarch64) others="x86_64" ;;
+    *) others= ;;
+esac
+may=
+[ -e /dev/kvm ] || may=1
+for a in $others; do
+    [ ! -x "/usr/bin/qemu-system-$a" ] || may=1
+done
+[ -n "$may" ] || exit 0
+
+# Whoever wrote `never` wants it. Where an administrator of Debian would write it, and what the kernel was started with.
+if grep -qs transparent_hugepage_shmem= /proc/cmdline || grep -rqs shmem_enabled /etc/tmpfiles.d /run/tmpfiles.d /usr/local/lib/tmpfiles.d /usr/lib/tmpfiles.d \
+    /etc/sysfs.conf /etc/sysfs.d /etc/udev/rules.d /etc/systemd/system /etc/rc.local; then
+    echo "The kernel gives no huge pages to shared memory, and the configuration of this computer names that setting: it stays as it is"
+    exit 0
+fi
+
+if { echo advise >"$f"; } 2>/dev/null; then
+    echo "The kernel now gives huge pages to the shared memory of the programs that ask for them ($f: advise)"
+fi
+exit 0
