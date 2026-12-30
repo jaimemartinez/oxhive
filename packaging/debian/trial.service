@@ -1,0 +1,17 @@
+# Runs the steps of a trial inside of the node (packaging/debian/inside.py).
+[Unit]
+Description=Steps of a trial
+Wants=network-online.target
+After=network-online.target dev-virtio\x2dports-trial.device multi-user.target
+[Service]
+ExecStart=/usr/bin/python3 -B /usr/local/lib/trial/inside.py
+# What a step leaves running goes on, and nothing of the trial has the limits of a service.
+KillMode=process
+TasksMax=infinity
+LimitNOFILE=524288
+LimitMEMLOCK=infinity
+# If the node has no memory left, whoever tells it is not the one to end. The steps do not have this.
+OOMScoreAdjust=-900
+Restart=always
+[Install]
+WantedBy=graphical.target

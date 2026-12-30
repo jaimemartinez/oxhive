@@ -1,0 +1,16 @@
+# Where the VM manager asks what goes by the card of a machine. What looks at it only starts when somebody asks, and
+# ends by itself half a minute after the last question.
+[Unit]
+Description=Oxhive traffic of machines
+Documentation=file:///usr/share/doc/oxhive/README.md
+Before=oxhive.service
+
+[Socket]
+ListenStream=/run/oxhive-trace/vm.sock
+# Who is answered is decided by the service, for each connection.
+SocketMode=0666
+DirectoryMode=0755
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

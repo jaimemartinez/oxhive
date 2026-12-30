@@ -20,6 +20,10 @@ Each module has a `name`, a `command` and, if needed, `args`, `env` and `health_
   every `failed_retry_secs`. After `reset_after_secs` of good health, the past is forgotten.
   Any exit we did not ask for counts as a failure, even with code 0.
 - **Hangs.** If `health_url` stops returning `200` several times in a row, it is restarted.
+  One that uses the processor, reads or writes meanwhile is slow, and not hung: `silent_since` says since
+  when, and it is restarted if that lasts `slow_secs`. While one of its threads waits for a drive it is not
+  restarted at all, because it could not end either. `oxhive-cluster` and `oxhive-ha` do not get that time:
+  the protected machines of the node depend on them.
   While the whole server is stopped waiting for memory (Linux, `/proc/pressure/memory`) it is given up to five
   minutes: a new process would not answer either.
 - **Stop.** `--supervised` is added at launch; stopping means closing standard input. After
@@ -41,6 +45,9 @@ Modules receive the data folder (`--data`) in `OXHIVE_DATA`.
   ignores it is orphaned: a new supervisor does not adopt it.
 - If it is started with more priority than usual (`Nice=-10` in the unit), only `oxhive-cluster` and
   `oxhive-ha` keep it. They are known by the name of their program.
+- If systemd hands over the control group (`Delegate=` and `DelegateSubgroup=manager`), those two go in one of their own,
+  `first`, before anything else. If it cannot be made they start in `manager`, and the log says so. With `OXHIVE_WITHOUT_FIRST=1`
+  in the environment they always do.
 - Configuration changes require restarting `oxhive`.
 - With systemd, use `KillMode=process`; with any other value, systemd would also kill the VMs.
 - On Windows, if something starts `oxhive` inside a *job object* that kills its processes when
