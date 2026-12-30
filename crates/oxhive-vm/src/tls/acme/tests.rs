@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::tls::tests::Folder;
-use crate::tls::{LIMITS, Options, Server};
+use crate::proxies::Proxies;
+use crate::tls::{Door, LIMITS, Options, Server};
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
 use axum::body::to_bytes;
 use axum::extract::{Request, State};
@@ -174,7 +175,7 @@ impl Fake {
         let (stop, stopped) = watch::channel(false);
         let this = Arc::new(Self { url: format!("https://localhost:{}", l.local_addr().unwrap().port()), ca: folder.0.join("cert.pem"), book: Default::default(), _stop: stop, _folder: folder });
         let app = Router::new().fallback(|State(f): State<Arc<Fake>>, r: Request| async move { f.reply(r).await }).with_state(this.clone());
-        tokio::spawn(Server::new(certs, app, LIMITS).unwrap().run(l, stopped));
+        tokio::spawn(Server::new(certs, Door::new(app, LIMITS, Proxies::default())).unwrap().run(l, stopped));
         this
     }
 
@@ -349,7 +350,7 @@ impl Node {
         let certs = certs(&folder, authority(fake, false, plain)).await;
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (at, (stop, stopped)) = (l.local_addr().unwrap(), watch::channel(false));
-        tokio::spawn(Server::new(certs.clone(), Router::new().route("/", get(async || "hello")), LIMITS).unwrap().run(l, stopped));
+        tokio::spawn(Server::new(certs.clone(), Door::new(Router::new().route("/", get(async || "hello")), LIMITS, Proxies::default())).unwrap().run(l, stopped));
         let mut b = fake.book();
         (b.tls, b.plain) = (Some(at), plain);
         drop(b);
@@ -594,6 +595,11 @@ async fn each_failure_says_how_far_it_got() {
     let mut told = Told::default();
     other.acme.as_ref().unwrap().get(&mut told).await.unwrap_err();
     assert_eq!(told.step, "listen");
+    // An address of the examples, copied as it was.
+    let example = Authority::new("https://192.0.2.1/dir", false, None, None, None, &NAMES.map(String::from)).unwrap();
+    let mut told = Told::default();
+    let e = certs(&folder, example).await.acme.as_ref().unwrap().get(&mut told).await.unwrap_err();
+    assert!(told.step == "address" && e.to_string().starts_with("192.0.2.1 is not allowed"), "{} {e}", told.step);
     // Nobody is there.
     let gone = taken.local_addr().unwrap();
     drop(taken);
