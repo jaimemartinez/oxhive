@@ -3,23 +3,27 @@ use crate::key::{Confirmed, Cost, Header, Keys, Secret, hex, random};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use crate::far::{FLYING, HANDS, LANES};
+use crate::term::{Cleaned, Terms};
 use std::collections::{HashMap, HashSet, VecDeque};
-use crate::place::{CHUNKS, Folder, Held, Lock, Place, place, refused};
+use crate::apart::{Apart, Through, no_answer};
+use crate::place::{CHUNKS, Folder, Folders, Held, Lock, Place, place};
+#[cfg(test)]
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const CHUNK: usize = 1 << 20;
 const PLAIN: u32 = 1;
-const ENCRYPTED: u32 = 2;
-const MARK: &str = "format.json";
+pub(crate) const ENCRYPTED: u32 = 2;
+pub(crate) const MARK: &str = "format.json";
 /// Without the wrapped key not even the passphrase opens anything, so there are two copies.
-const SPARE: &str = "format.copy.json";
-const DIRS: [&str; 6] = ["chunks", "backups", "verified", "guards", "tmp", "damaged"];
+pub(crate) const SPARE: &str = "format.copy.json";
 /// Of all the damaged pieces of a backup, those that its result names: with a drive that dies they may be a million.
 const NAMED: usize = 16;
+/// For how long this system can believe that a file of a network drive is still there. Linux does for a second with SMB.
+const REMEMBERED: Duration = Duration::from_millis(1500);
 const RAW: u8 = 0;
 const LZ4: u8 = 1;
 
@@ -38,7 +42,7 @@ impl Id {
         blake3::Hash::from_bytes(self.0).to_hex().to_string()
     }
 
-    fn parse(name: &str) -> Option<Self> {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
         blake3::Hash::from_hex(name.as_bytes()).ok().map(|h| Self(*h.as_bytes()))
     }
 }
@@ -118,17 +122,24 @@ pub struct Listed {
     pub origin: String,
     /// What keeps it from being deleted.
     pub guard: Guard,
+    /// Until when nobody can delete it, whatever key they have, as whoever keeps it says. `guard` counts it too.
+    pub locked: Option<u64>,
 }
 
 #[derive(Debug)]
 pub struct Damage {
     pub disk: String,
     pub offset: u64,
+    /// It is the list of its pieces, so nothing of the disk can be read.
+    pub list: bool,
 }
 
 #[derive(Debug)]
 pub struct Report {
     pub damage: Vec<Damage>,
+    /// Those that were read well.
+    pub(crate) read: HashSet<Id>,
+    pub(crate) rest_at: Option<u64>,
 }
 
 type Read<'a> = Box<dyn FnMut(u64, &mut [u8]) -> Result<()> + Send + 'a>;
@@ -219,27 +230,38 @@ pub struct Repo {
     pub(crate) keys: Option<Keys>,
     indexes: Mutex<HashMap<Id, Vec<u8>>>,
     records: Mutex<HashMap<String, Vec<u8>>>,
+    pub(crate) terms: Mutex<Terms>,
 }
 
 fn header(at: &dyn Place, name: &str) -> Result<Header> {
-    let h: Header = serde_json::from_slice(&at.read(name)?)?;
-    ensure!(h.format == ENCRYPTED, "unknown format");
-    Ok(h)
+    Header::read(&at.read(name)?)
 }
 
 impl Repo {
     /// Opens an unencrypted repository, creating it if the folder is missing or empty.
     pub fn open(dir: &Path) -> Result<Self> {
         ensure!(!dir.is_file(), "what leaves for another place must be encrypted");
-        fs::create_dir_all(dir).map_err(|e| refused(dir, dir, e))?;
-        if dir.join(MARK).exists() {
-            return Self::open_existing(dir, None);
+        Self::open_at(dir, Box::new(Folder::new(dir)))
+    }
+
+    /// The same, with its folder in the hands of another process.
+    pub fn open_through(dir: &Path, at: &Arc<Apart>) -> Result<Self> {
+        Self::open_at(dir, Box::new(Through(at.clone())))
+    }
+
+    fn of(dir: &Path, at: Box<dyn Place>, keys: Option<Keys>) -> Self {
+        Self { dir: dir.to_path_buf(), at, keys, indexes: Default::default(), records: Default::default(), terms: Default::default() }
+    }
+
+    fn open_at(dir: &Path, at: Box<dyn Place>) -> Result<Self> {
+        at.folders(Folders::Itself)?;
+        if at.exists(MARK).map_err(|e| at.refused(MARK, e))? {
+            return Self::existing_at(dir, at, None);
         }
-        ensure!(!dir.join("backups").exists(), "{} has backups but no format.json", dir.display());
-        let repo = Self { dir: dir.to_path_buf(), at: Box::new(Folder(dir.into())), keys: None, indexes: Default::default(), records: Default::default() };
-        for d in DIRS {
-            fs::create_dir_all(dir.join(d)).map_err(|e| refused(dir, dir, e))?;
-        }
+        let old = at.list("backups");
+        ensure!(old.is_err_and(|e| e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == ErrorKind::NotFound)), "{} has backups but no format.json", dir.display());
+        let repo = Self::of(dir, at, None);
+        repo.at.folders(Folders::All)?;
         repo.at.write(MARK, &serde_json::to_vec(&serde_json::json!({ "format": PLAIN }))?)?;
         Ok(repo)
     }
@@ -248,7 +270,14 @@ impl Repo {
     /// probably a drive that is not mounted. `secret` says whether it has to be encrypted, so
     /// nobody can put an unencrypted one in its place and receive the next backups.
     pub fn open_existing(dir: &Path, secret: Option<&Secret>) -> Result<Self> {
-        let at = place(dir)?;
+        Self::existing_at(dir, place(dir)?, secret)
+    }
+
+    pub fn open_existing_through(dir: &Path, at: &Arc<Apart>, secret: Option<&Secret>) -> Result<Self> {
+        Self::existing_at(dir, Box::new(Through(at.clone())), secret)
+    }
+
+    pub(crate) fn existing_at(dir: &Path, at: Box<dyn Place>, secret: Option<&Secret>) -> Result<Self> {
         let spare = || at.exists(SPARE);
         let format = match at.read(MARK) {
             Ok(b) => serde_json::from_slice::<serde_json::Value>(&b).ok().and_then(|v| v["format"].as_u64()),
@@ -256,7 +285,7 @@ impl Repo {
                 bail!("{} is not a backup repository: is its drive connected?", dir.display())
             }
             Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) if e.kind() == ErrorKind::PermissionDenied && !at.far() => return Err(refused(dir, &dir.join(MARK), e)),
+            Err(e) if e.kind() == ErrorKind::PermissionDenied && !at.far() => return Err(at.refused(MARK, e)),
             Err(e) => return Err(e).with_context(|| format!("cannot read {MARK} in {}", dir.display())),
         };
         let encrypted = format == Some(ENCRYPTED.into()) || (format.is_none() && spare()?);
@@ -267,14 +296,15 @@ impl Repo {
             (false, None) => None,
             (false, Some(_)) => bail!("{} is not encrypted, but a key was given for it", dir.display()),
             (true, None) => bail!("{} is encrypted: its passphrase or its recovery key is needed", dir.display()),
-            (true, Some(secret)) => match header(&*at, MARK).context("damaged format.json").and_then(|h| h.unlock(secret)) {
+            (true, Some(secret)) => match header(&*at, MARK).map_err(|e| if no_answer(&e) { e } else { e.context("damaged format.json") }).and_then(|h| h.unlock(secret)) {
                 Ok(keys) => Some(keys),
                 // Whoever created it ended before the last step. In a folder it is said, below, and a
                 // person can look at the files first.
                 Err(_) if at.far() && !at.exists(MARK)? => {
                     let (h, bytes) = (header(&*at, SPARE)?, at.read(SPARE)?);
                     let keys = h.unlock(secret)?;
-                    at.write(MARK, &bytes)?;
+                    // Whoever creates it may be doing it now. Twice, it would look like something written over.
+                    ensure!(at.write_new(MARK, &bytes)?, "somebody else has just changed what is there: try again");
                     Some(keys)
                 }
                 Err(_) if header(&*at, SPARE).and_then(|h| h.unlock(secret)).is_ok() => {
@@ -285,18 +315,21 @@ impl Repo {
         };
         // One that came through the network only has the folders of what was sent. If this is not
         // allowed to write here, whoever tries later is told.
-        if !at.far() {
-            for d in DIRS {
-                let _ = fs::create_dir(dir.join(d));
-            }
-        }
-        Ok(Self { dir: dir.to_path_buf(), at, keys, indexes: Default::default(), records: Default::default() })
+        at.folders(Folders::Missing)?;
+        Ok(Self::of(dir, at, keys))
     }
 
     /// Creates an encrypted repository, never over another one. Without the passphrase and
     /// without the recovery key nobody can ever read it, hence the proof that it was kept.
     pub fn create_encrypted(dir: &Path, passphrase: &Secret, recovery: &Confirmed, cost: Cost) -> Result<Self> {
-        let at = place(dir)?;
+        Self::create_at(dir, place(dir)?, passphrase, recovery, cost)
+    }
+
+    pub fn create_encrypted_through(dir: &Path, at: &Arc<Apart>, passphrase: &Secret, recovery: &Confirmed, cost: Cost) -> Result<Self> {
+        Self::create_at(dir, Box::new(Through(at.clone())), passphrase, recovery, cost)
+    }
+
+    fn create_at(dir: &Path, at: Box<dyn Place>, passphrase: &Secret, recovery: &Confirmed, cost: Cost) -> Result<Self> {
         for f in [MARK, SPARE] {
             ensure!(!at.exists(f)?, "there is already a repository in {}", dir.display());
         }
@@ -310,20 +343,14 @@ impl Repo {
             // Where the storage does not decide which one was first, the last one is.
             std::thread::sleep(if cfg!(debug_assertions) { Duration::from_millis(300) } else { Duration::from_secs(3) });
             ensure!(at.read(SPARE)? == bytes, other);
-            let repo = Self { dir: dir.to_path_buf(), at, keys: Some(keys), indexes: Default::default(), records: Default::default() };
-            repo.write_header(&header)?;
+            // The other one is written already: again, it would look like a change where nothing is forgotten.
+            let repo = Self::of(dir, at, Some(keys));
+            // Whoever looked at it meanwhile has finished it already.
+            ensure!(repo.at.write_new(MARK, &bytes)?, other);
             return Ok(repo);
         }
-        fs::create_dir_all(dir).map_err(|e| refused(dir, dir, e))?;
-        // Fails if it exists, so of two at once only one goes on.
-        fs::create_dir(dir.join("backups")).map_err(|e| match e.kind() {
-            ErrorKind::AlreadyExists => anyhow::anyhow!("{} is already in use", dir.display()),
-            _ => refused(dir, dir, e),
-        })?;
-        for d in DIRS {
-            fs::create_dir_all(dir.join(d)).map_err(|e| refused(dir, dir, e))?;
-        }
-        let repo = Self { dir: dir.to_path_buf(), at, keys: Some(keys), indexes: Default::default(), records: Default::default() };
+        at.folders(Folders::New)?;
+        let repo = Self::of(dir, at, Some(keys));
         repo.write_header(&header)?;
         Ok(repo)
     }
@@ -345,6 +372,16 @@ impl Repo {
 
     pub fn encrypted(&self) -> bool {
         self.keys.is_some()
+    }
+
+    /// Bytes that are free where it is, if it is in the hands of another process.
+    pub fn free(&self) -> Result<Option<u64>> {
+        Ok(self.at.free()?)
+    }
+
+    /// Whether the two are the same one.
+    pub(crate) fn is(&self, other: &Repo) -> Result<bool> {
+        Ok(self.at.real()? == other.at.real()?)
     }
 
     /// The copy goes first: at any moment at least one of the two is whole.
@@ -426,7 +463,11 @@ impl Repo {
         if first.1.is_err() && self.far() { Ok(read()?) } else { Ok(first) }
     }
 
-    fn unpack(&self, id: &Id, mut stored: Vec<u8>) -> Result<Vec<u8>> {
+    pub(crate) fn has_keys(&self, k: &Keys) -> bool {
+        self.keys.as_ref().is_some_and(|o| o.same(k))
+    }
+
+    pub(crate) fn unpack(&self, id: &Id, mut stored: Vec<u8>) -> Result<Vec<u8>> {
         if let Some(k) = &self.keys {
             stored = k.open_chunk(&id.0, &stored)?;
         }
@@ -439,10 +480,15 @@ impl Repo {
         Ok(data)
     }
 
-    /// In order, and many at once if they are far. `each` can stop it.
-    pub(crate) fn load_all<T: Copy + Sync>(&self, all: &[(T, Id)], each: &mut dyn FnMut(T, Id, Result<Vec<u8>>) -> Result<()>) -> Result<()> {
+    /// In order, and many at once if they are far. `each` can stop it. With `drive`, not from what this system remembers.
+    pub(crate) fn load_all<T: Copy + Sync>(&self, all: &[(T, Id)], drive: bool, each: &mut dyn FnMut(T, Id, Result<Vec<u8>>) -> Result<()>) -> Result<()> {
         if !self.far() {
-            return all.iter().try_for_each(|(t, id)| each(*t, *id, self.load(id)));
+            return all.iter().try_for_each(|(t, id)| {
+                if drive {
+                    self.at.refresh(&Self::chunk_name(id));
+                }
+                each(*t, *id, self.load(id))
+            });
         }
         // What the last ones took says how many fit at once.
         let mut size = CHUNK;
@@ -463,13 +509,25 @@ impl Repo {
         })
     }
 
-    /// Far away, not being able to read is not being damaged.
-    fn is_away(&self, e: &anyhow::Error) -> bool {
-        self.far() && e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() != ErrorKind::NotFound)
+    /// Far away, not being able to read is not being damaged. Nor is a drive that does not answer.
+    pub(crate) fn is_away(&self, e: &anyhow::Error) -> bool {
+        no_answer(e) || self.far() && e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() != ErrorKind::NotFound)
+    }
+
+    /// What is wrong, unless it is only that the place does not answer.
+    pub(crate) fn wrong(&self, e: impl Into<anyhow::Error>, what: String) -> anyhow::Error {
+        let e = e.into();
+        if self.is_away(&e) { e } else { e.context(what) }
+    }
+
+    /// It could not be read, which is not that it is damaged: another computer may have just deleted it, and a network drive go on
+    /// saying for `REMEMBERED` that it is there.
+    fn may_be_gone(&self, e: &anyhow::Error) -> bool {
+        !self.is_away(e) && !self.far() && e.downcast_ref::<std::io::Error>().is_some()
     }
 
     /// The lists of chunks of far away are remembered: each copy needs those of all the backups.
-    fn load_index(&self, id: &Id) -> Result<Vec<u8>> {
+    pub(crate) fn load_index(&self, id: &Id) -> Result<Vec<u8>> {
         if !self.far() {
             return self.load(id);
         }
@@ -488,7 +546,7 @@ impl Repo {
     pub(crate) fn index(&self, disk: &Disk) -> Result<Vec<Id>> {
         let mut ids = Vec::new();
         for id in &disk.index {
-            let block = self.load_index(id).with_context(|| format!("the index of {} is damaged", disk.name))?;
+            let block = self.load_index(id).map_err(|e| self.wrong(e, format!("the index of {} is damaged", disk.name)))?;
             ids.extend(block.as_chunks::<32>().0.iter().map(|c| Id(*c)));
         }
         ensure!(ids.len() as u64 == disk.size.div_ceil(CHUNK as u64), "the index of {} is incomplete", disk.name);
@@ -507,7 +565,7 @@ impl Repo {
 
     /// A record never changes, so one of far away is only read once.
     fn read_record(&self, id: &str) -> Result<Vec<u8>> {
-        let read = || self.at.read(&Self::record_name(id)?).with_context(|| format!("backup {id} does not exist"));
+        let read = || self.at.read(&Self::record_name(id)?).map_err(|e| self.wrong(e, format!("backup {id} does not exist")));
         if !self.far() {
             return read();
         }
@@ -542,9 +600,10 @@ impl Repo {
     }
 
     /// Everything the backup needs must be safely on disk already.
-    pub(crate) fn write_record(&self, b: &Backup) -> Result<()> {
+    pub(crate) fn write_record(&self, b: &Backup, loose: bool) -> Result<()> {
         self.records.lock().unwrap().remove(&b.id);
-        self.at.write(&Self::record_name(&b.id)?, &self.record_bytes(b)?)
+        let (name, bytes) = (Self::record_name(&b.id)?, self.record_bytes(b)?);
+        if loose { self.at.write_loose(&name, &bytes) } else { self.at.write(&name, &bytes) }
     }
 
     fn record_bytes(&self, b: &Backup) -> Result<Vec<u8>> {
@@ -563,9 +622,12 @@ impl Repo {
     /// As it was written. One that cannot be understood says nothing.
     fn verified(&self, id: &str) -> Result<Option<Verified>> {
         let mut b = match self.at.read(&format!("verified/{id}.json")) {
-            // Far away, not knowing it is not that nobody read it.
-            Err(e) if self.far() && e.kind() != ErrorKind::NotFound => return Err(e.into()),
-            Err(_) => return Ok(None),
+            // Not knowing it is not that nobody read it.
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                let e = anyhow::Error::new(e);
+                return if self.far() || self.is_away(&e) { Err(e) } else { Ok(None) };
+            }
             Ok(b) => b,
         };
         if let Some(k) = &self.keys {
@@ -600,6 +662,11 @@ impl Repo {
         Ok(ids)
     }
 
+    /// Until when nobody can delete that backup, as whoever keeps it says.
+    pub(crate) fn locked_until(&self, id: &str) -> Result<Option<u64>> {
+        Ok(self.at.locked_until(&Self::record_name(id)?)?.filter(|t| *t > self.at.now()))
+    }
+
     pub(crate) fn has(&self, id: &str) -> Result<bool> {
         Ok(self.at.exists(&Self::record_name(id)?)?)
     }
@@ -607,17 +674,29 @@ impl Repo {
     /// Newest first, and apart, the ids whose record cannot be read.
     pub fn list(&self) -> Result<(Vec<Listed>, Vec<String>)> {
         let (mut good, mut bad): (Vec<Listed>, _) = (vec![], vec![]);
-        for id in self.ids()? {
-            match self.record(&id) {
-                Ok((backup, origin)) => {
-                    let verified = self.verified(&id)?;
-                    let guard = self.guard(&id).unwrap_or(Guard { unreadable: true, ..Default::default() });
-                    good.push(Listed { backup, verified, origin, guard });
+        let mut ids = self.ids()?;
+        for last in [false, true] {
+            let mut again = vec![];
+            for id in ids {
+                match self.record(&id) {
+                    Ok((backup, origin)) => {
+                        let verified = self.verified(&id)?;
+                        let mut guard = self.guard(&id).unwrap_or(Guard { unreadable: true, ..Default::default() });
+                        let locked = self.locked_until(&id)?;
+                        guard.until = guard.until.max(locked);
+                        good.push(Listed { backup, verified, origin, guard, locked });
+                    }
+                    // Deleted while we were listing.
+                    Err(_) if !self.has(&id)? => {}
+                    Err(e) if !last && self.may_be_gone(&e) => again.push(id),
+                    Err(_) => bad.push(id),
                 }
-                // Deleted while we were listing.
-                Err(_) if !self.has(&id)? => {}
-                Err(_) => bad.push(id),
             }
+            if again.is_empty() {
+                break;
+            }
+            std::thread::sleep(REMEMBERED);
+            ids = again;
         }
         let named: HashSet<Id> = good.iter().filter_map(|l| l.verified.as_ref()).flat_map(|v| &v.pieces).copied().collect();
         let gone = self.gone(&named)?;
@@ -644,7 +723,15 @@ impl Repo {
                 Ok(disks) => disks.into_iter().for_each(|(a, b)| set.extend(a.into_iter().chain(b))),
                 // Deleted since they were listed: it needs nothing any more.
                 Err(_) if !self.has(&id)? => {}
-                Err(e) if strict => return Err(e.context(Unclear(id))),
+                Err(e) if strict => {
+                    if self.may_be_gone(&e) {
+                        std::thread::sleep(REMEMBERED);
+                        if !self.has(&id)? {
+                            continue;
+                        }
+                    }
+                    return Err(e.context(Unclear(id)));
+                }
                 Err(_) => {}
             }
         }
@@ -661,10 +748,10 @@ impl Repo {
     pub fn create_protected(&self, meta: Meta, sources: Vec<Source>, protect: Option<u64>, progress: &mut dyn FnMut(u64) -> Result<()>) -> Result<Backup> {
         ensure!(safe(&meta.owner), "invalid owner");
         ensure!(protect.is_none_or(|p| p <= LONGEST), "a backup can be protected for ten years at most");
-        let _lock = self.shared()?;
+        let lock = self.shared()?;
         // Asking one by one would take too long if it is far.
         let known = if self.far() { self.usable()? } else { self.referenced(false)? };
-        let mut w = Writer { repo: self, known, listed: self.far(), new: vec![], batch: batch()?, added: 0, again: 0 };
+        let mut w = Writer { repo: self, known, listed: self.far(), new: vec![], batch: batch()?, added: 0, again: 0, loose: false };
         let (mut read, mut disks) = (0, vec![]);
         let mut buf = vec![0; CHUNK];
         for mut s in sources {
@@ -701,6 +788,7 @@ impl Repo {
             disks.push(Disk { name: s.name, size: s.size, index });
         }
         w.sync()?;
+        let locked = self.keep(&disks)?;
         let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let created = at.as_secs();
         let mut b = Backup { format: self.format(), id: String::new(), created, meta, disks, read, added: w.added, origin: None };
@@ -713,8 +801,9 @@ impl Repo {
             if self.has(&b.id)? {
                 continue;
             }
+            lock.check()?;
             // Before the record: there is no moment in which it exists without its protection.
-            self.guard_new(&b.id, protect.map(|p| steady() + p))?;
+            self.guard_new(&b.id, protect.map(|p| steady() + p).max(locked))?;
             if self.write_new_record(&b)? {
                 return Ok(b);
             }
@@ -733,10 +822,15 @@ impl Repo {
     /// says since when the rest was not read.
     pub fn verify_new(&self, id: &str, before: &str, progress: &mut dyn FnMut(u64) -> Result<()>) -> Result<Report> {
         let good = self.verified(before)?.filter(|v| v.damaged == 0);
-        self.verify_after(id, good.map(|v| (before, v.rest_at.unwrap_or(v.at))), progress)
+        let read = good.and_then(|v| {
+            let ids = self.get(before).and_then(|b| b.disks.iter().map(|d| self.index(d)).collect::<Result<Vec<_>>>()).ok()?;
+            Some((ids.into_iter().flatten().collect(), Some(v.rest_at.unwrap_or(v.at))))
+        });
+        self.verify_after(id, read, progress)
     }
 
-    fn verify_after(&self, id: &str, before: Option<(&str, u64)>, progress: &mut dyn FnMut(u64) -> Result<()>) -> Result<Report> {
+    /// `before` are pieces that need not be read, and since when.
+    pub(crate) fn verify_after(&self, id: &str, before: Option<(HashSet<Id>, Option<u64>)>, progress: &mut dyn FnMut(u64) -> Result<()>) -> Result<Report> {
         let _lock = self.shared()?;
         // From there, and not from what is remembered.
         self.forget();
@@ -746,32 +840,29 @@ impl Repo {
         // Damaged ones that nobody has been told about, and those that were.
         let (mut found, mut pieces) = (HashSet::new(), vec![]);
         let mut told: Option<(Instant, Duration)> = None;
-        let (mut seen, mut again): (HashSet<Id>, HashSet<Id>) = Default::default();
-        let mut rest_at = None;
-        if let Some((before, at)) = before
-            && let Ok(ids) = self.get(before).and_then(|b| b.disks.iter().map(|d| self.index(d)).collect::<Result<Vec<_>>>())
-        {
-            // That result may be from before one of them was found damaged.
-            (seen, rest_at) = (ids.into_iter().flatten().filter(|id| !aside.contains(id)).collect(), Some(at));
-        }
+        let mut again = HashSet::new();
+        let (mut seen, rest_at) = before.unwrap_or_default();
+        // That result may be from before one of them was found damaged.
+        seen.retain(|id| !aside.contains(id));
         for d in &b.disks {
+            d.index.iter().for_each(|id| self.at.refresh(&Self::chunk_name(id)));
             let ids = match self.index(d) {
                 Ok(ids) => ids,
                 Err(e) if self.is_away(&e) => return Err(e.context("the repository cannot be read now, so nothing is said of this backup")),
                 Err(_) => {
-                    damage.push(Damage { disk: d.name.clone(), offset: 0 });
+                    damage.push(Damage { disk: d.name.clone(), offset: 0, list: true });
                     found.extend(&d.index);
                     pieces.extend(self.condemn(&b, &mut found)?);
                     continue;
                 }
             };
             let wanted: Vec<((u64, u64), Id)> = chunks(d.size).zip(ids).filter(|(_, id)| *id != Id::ZERO && seen.insert(*id)).collect();
-            self.load_all(&wanted, &mut |(start, end), id, data| {
+            self.load_all(&wanted, true, &mut |(start, end), id, data| {
                 match data {
                     Err(e) if self.is_away(&e) => return Err(e.context("the repository cannot be read now, so nothing is said of this backup")),
                     Ok(data) if data.len() as u64 == end - start => {}
                     _ => {
-                        damage.push(Damage { disk: d.name.clone(), offset: start });
+                        damage.push(Damage { disk: d.name.clone(), offset: start, list: false });
                         again.insert(id);
                         found.insert(id);
                         // The first one at once. Telling goes over the lists of all the backups, so if there
@@ -791,12 +882,13 @@ impl Repo {
         }
         pieces.extend(self.condemn(&b, &mut found)?);
         pieces.truncate(NAMED);
-        self.write_verified(id, &Verified { at: now(), damaged: damage.len() as u64, rest_at, shared_with: None, pieces })?;
+        let there = self.write_verified(id, &Verified { at: now(), damaged: damage.len() as u64, rest_at, shared_with: None, pieces })?;
+        ensure!(there, "backup {id} was deleted while it was read");
         if damage.is_empty() {
             // Another check may have found something after it was read here, and told this backup
             // before that result was written over it.
             let mut mine: HashSet<Id> = b.disks.iter().flat_map(|d| d.index.iter().copied()).collect();
-            mine.extend(seen);
+            mine.extend(&seen);
             let mut lost = HashSet::new();
             for id in self.gone(&mine)? {
                 if !aside.contains(&id) || !self.at.exists(&Self::chunk_name(&id))? {
@@ -805,15 +897,22 @@ impl Repo {
             }
             ensure!(!self.tell(&b, &lost, None)?, "another check found it damaged while it was read");
         }
-        Ok(Report { damage })
+        Ok(Report { damage, read: seen, rest_at })
     }
 
-    fn write_verified(&self, id: &str, v: &Verified) -> Result<()> {
+    /// False if the backup was deleted meanwhile: then nobody would take this away.
+    fn write_verified(&self, id: &str, v: &Verified) -> Result<bool> {
         let mut bytes = serde_json::to_vec(v)?;
         if let Some(k) = &self.keys {
             bytes = k.seal_record("verified", id, &bytes)?;
         }
-        self.at.write(&format!("verified/{id}.json"), &bytes)
+        let name = format!("verified/{id}.json");
+        self.at.write(&name, &bytes)?;
+        let there = self.has(id)?;
+        if !there {
+            let _ = self.at.remove(&name);
+        }
+        Ok(there)
     }
 
     /// Sets aside those of `found` that are really damaged, and tells all the backups that have them.
@@ -871,6 +970,11 @@ impl Repo {
         Ok(self.list_if_any("damaged")?.iter().filter_map(|(n, _)| Id::parse(n)).collect())
     }
 
+    /// Of these pieces that were put back, how many were found damaged again.
+    pub fn lost_again(&self, back: &HashSet<Id>) -> Result<usize> {
+        Ok(self.gone(back)?.len())
+    }
+
     /// Of these, the ones that were set aside and nobody has written again.
     fn gone(&self, of: &HashSet<Id>) -> Result<HashSet<Id>> {
         let mut out = HashSet::new();
@@ -888,7 +992,15 @@ impl Repo {
     fn set_aside(&self, id: &Id) -> bool {
         let bad = self.load(id).is_err_and(|e| !self.is_away(&e));
         if bad {
-            self.at.set_aside(&Self::chunk_name(id), &id.hex());
+            let name = Self::chunk_name(id);
+            self.at.set_aside(&name, &id.hex());
+            // Somebody may have put it back in between, and then it is the good one that was moved.
+            if !self.far()
+                && let Ok(b) = self.at.read(&format!("damaged/{}", id.hex()))
+                && self.unpack(id, b.clone()).is_ok()
+            {
+                return self.at.write(&name, &b).is_err();
+            }
         }
         bad
     }
@@ -897,11 +1009,16 @@ impl Repo {
     pub fn restore(&self, disk: &Disk, write: &mut dyn FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
         let _lock = self.shared()?;
         let wanted: Vec<((u64, u64), Id)> = chunks(disk.size).zip(self.index(disk)?).filter(|(_, id)| *id != Id::ZERO).collect();
-        self.load_all(&wanted, &mut |(start, end), _, data| {
-            let data = data.with_context(|| format!("{} is damaged at {start}", disk.name))?;
+        self.load_all(&wanted, false, &mut |(start, end), _, data| {
+            let data = data.map_err(|e| self.wrong(e, format!("{} is damaged at {start}", disk.name)))?;
             ensure!(data.len() as u64 == end - start, "{} is damaged at {start}", disk.name);
             write(start, &data)
         })
+    }
+
+    /// Bytes of the disk that `restore` writes.
+    pub fn data_in(&self, disk: &Disk) -> Result<u64> {
+        Ok(chunks(disk.size).zip(self.index(disk)?).filter(|(_, id)| *id != Id::ZERO).map(|((start, end), _)| end - start).sum())
     }
 
     /// A small file kept as a disk.
@@ -918,23 +1035,48 @@ impl Repo {
     /// Deletes the chunks nobody uses and returns the bytes freed, or `None` if the repository
     /// is in use: then nothing is touched and the next cleanup will do it.
     pub fn clean(&self) -> Result<Option<u64>> {
+        Ok(self.clean_told()?.map(|c| c.freed))
+    }
+
+    /// The same, and it says too what nobody uses and cannot be deleted yet.
+    pub fn clean_told(&self) -> Result<Option<Cleaned>> {
         self.present()?;
         let Some(lock) = self.at.lock(Lock::Clean)? else { return Ok(None) };
         // Before deleting anything: with a single unreadable backup we cannot know what is unused.
         let used = self.referenced(true)?;
-        let mut freed = 0;
+        let mut done = Cleaned::default();
         let stored = self.stored()?;
+        let held = self.held_pieces()?;
         self.at.cleaning()?;
         for (id, size) in stored {
-            if !used.contains(&id) {
-                lock.check()?;
-                self.at.remove(&Self::chunk_name(&id))?;
-                freed += size;
+            if used.contains(&id) {
+                continue;
             }
+            let name = Self::chunk_name(&id);
+            let until = match held(&id) {
+                None => {
+                    lock.check()?;
+                    match self.at.remove(&name) {
+                        // Nobody had written down that it was locked.
+                        Err(e) if e.kind() == ErrorKind::PermissionDenied && self.far() => match self.at.locked_until(&name)?.filter(|t| *t > self.at.now()) {
+                            None => return Err(e.into()),
+                            until => until,
+                        },
+                        gone => {
+                            gone?;
+                            done.freed += size;
+                            continue;
+                        }
+                    }
+                }
+                until => until,
+            };
+            done.held += size;
+            done.until = done.until.max(until);
         }
         self.at.sweep()?;
         self.clean_guards()?;
-        Ok(Some(freed))
+        Ok(Some(done))
     }
 
     /// Bytes that deleting these backups would free: those of what nothing else uses. `None` while
@@ -978,13 +1120,15 @@ impl Repo {
 pub(crate) struct Writer<'a> {
     pub repo: &'a Repo,
     pub known: HashSet<Id>,
-    /// For copies: `known` was compared with the files that exist, and the remains of a previous
-    /// attempt are used if they read back well.
+    /// For copies: `known` was compared with the files that exist. What an attempt that failed left in a folder is written
+    /// again even if it reads back well: after an error the system can show what the drive never got, and say yes to the next sync.
     pub listed: bool,
     pub new: Vec<String>,
     pub batch: u64,
     pub added: u64,
     pub again: usize,
+    /// What it writes need not be locked.
+    pub loose: bool,
 }
 
 pub(crate) fn batch() -> Result<u64> {
@@ -994,19 +1138,14 @@ pub(crate) fn batch() -> Result<u64> {
 impl Writer<'_> {
     /// It is there and may be used. Verification sets the damaged ones aside.
     fn has(&self, id: &Id) -> Result<bool> {
-        Ok(self.known.contains(id) && (self.listed || self.repo.at.exists(&Repo::chunk_name(id))?))
+        let name = Repo::chunk_name(id);
+        Ok(self.known.contains(id) && (self.listed || self.repo.at.exists(&name)? || self.repo.at.waits(self.batch, &name)))
     }
 
     pub fn put(&mut self, data: &[u8]) -> Result<Id> {
         let id = self.repo.name(data);
         let name = Repo::chunk_name(&id);
         if self.has(&id)? {
-            return Ok(id);
-        }
-        // Far away they arrive whole or not at all.
-        if self.listed && !self.repo.far() && self.repo.load(&id).is_ok() {
-            self.new.push(name);
-            self.known.insert(id);
             return Ok(id);
         }
         let packed = lz4_flex::block::compress(data);
@@ -1024,8 +1163,17 @@ impl Writer<'_> {
 
     pub fn sync(&mut self) -> Result<()> {
         self.again += self.repo.at.settle(self.batch, &self.new)?;
+        if !self.loose {
+            self.repo.just_written(&self.new)?;
+        }
         self.new.clear();
         Ok(())
+    }
+}
+
+impl Drop for Writer<'_> {
+    fn drop(&mut self) {
+        self.repo.at.forget(self.batch);
     }
 }
 

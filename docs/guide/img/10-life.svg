@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 352" width="720" height="352" role="img" aria-labelledby="title desc">
+<title id="title">The states of a machine and what takes it from one to another</title>
+<desc id="desc">Off, a machine is only its disk. Start makes it run. Shut down asks its system to end. Pause stops it with its memory in use, and Resume goes on. Suspend writes its memory to the drive and switches it off, and Resume takes it on from there. Restart and Reset leave it running. Force stop switches it off at once from running or paused, and loses what was not written.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<defs>
+  <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip" d="M0 0l10 5-10 5z"/></marker>
+  <marker id="tip-bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip-bad" d="M0 0l10 5-10 5z"/></marker>
+</defs>
+<rect class="paper" x=".5" y=".5" width="719" height="351" rx="8"/>
+<rect class="plain" x="24" y="130" width="150" height="64" rx="8"/>
+<text class="b mid" x="99" y="158">Off</text>
+<text class="soft mid" x="99" y="178">only its disk</text>
+<rect class="run" x="285" y="130" width="150" height="64" rx="8"/>
+<text class="b mid" x="360" y="158">Running</text>
+<text class="soft mid" x="360" y="178">memory in use</text>
+<rect class="run hang" x="546" y="130" width="150" height="64" rx="8"/>
+<text class="b mid" x="621" y="158">Paused</text>
+<text class="soft mid" x="621" y="178">memory in use</text>
+<path class="go" d="M174 146H285" marker-end="url(#tip)"/>
+<text class="mid" x="229" y="137">Start</text>
+<path class="go" d="M285 178H174" marker-end="url(#tip)"/>
+<text class="mid" x="229" y="198">Shut down</text>
+<path class="go" d="M435 146H546" marker-end="url(#tip)"/>
+<text class="mid" x="490" y="137">Pause</text>
+<path class="go" d="M546 178H435" marker-end="url(#tip)"/>
+<text class="mid" x="490" y="198">Resume</text>
+<path class="go" d="M330 130V92H390V130" marker-end="url(#tip)"/>
+<text class="mid" x="360" y="62">Restart: its system closes everything, and it starts again</text>
+<text class="mid" x="360" y="82">Reset: the button, at once</text>
+<path class="cut" d="M335 194V232H99V194" marker-end="url(#tip-bad)"/>
+<path class="cut" d="M621 194V232H335"/>
+<text class="mid" x="229" y="252">Force stop: the plug, at once.</text>
+<text class="mid" x="229" y="270">What was not written is lost</text>
+<rect class="keep" x="285" y="280" width="150" height="58" rx="8"/>
+<text class="b mid" x="360" y="305">Suspended</text>
+<text class="soft mid" x="360" y="325">memory on the drive</text>
+<path class="go" d="M385 194V280" marker-end="url(#tip)"/>
+<path class="go" d="M415 280V194" marker-end="url(#tip)"/>
+<text x="449" y="262">Suspend, and Resume takes it on</text>
+</svg>

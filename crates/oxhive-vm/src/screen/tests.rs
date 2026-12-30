@@ -116,6 +116,22 @@ async fn asks_for_pictures_only_while_somebody_can_take_them() {
     assert!(p.news(true).marks.is_some());
 }
 
+#[tokio::test]
+async fn whoever_uses_it_does_not_wait_for_the_last_picture() {
+    let s = Screen::default();
+    let (ana, mut qemu) = open(&s, "ana").await;
+    ana.news(false);
+    assert!(qemu.take(3).await.is_empty(), "nobody can take any");
+    assert!(ana.key(30, true));
+    assert_eq!(qemu.take(3).await.len(), 1);
+    // And the next one, with that one still here.
+    qemu.dot(1, 1, 9).await;
+    assert_eq!(qemu.take(3).await.len(), 1);
+    qemu.dot(2, 1, 9).await;
+    qemu.take(3).await;
+    assert!(ana.news(true).marks.is_some_and(|m| m.any()));
+}
+
 #[tokio::test(start_paused = true)]
 async fn one_types_and_the_others_look() {
     let s = Screen::default();
@@ -438,4 +454,129 @@ async fn it_sounds_only_for_whoever_listens() {
     assert_eq!((ana.news(false).sounds.len(), ben.news(false).sounds.len()), (0, MAX_SOUNDS), "what is late is left");
     drop(ben);
     assert_eq!(q.take(1).await, [[1, 1]], "QEMU stops telling it");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_hands_of_an_android_only_obey_whoever_has_it() {
+    let s = Screen::default();
+    let (ours, theirs) = tokio::io::duplex(1 << 16);
+    let (port, inside) = tokio::io::duplex(1 << 16);
+    let qemu = tokio::spawn(serve(theirs));
+    let ana = s.enter("ana", async || Ok(Wires { screen: Box::new(ours), tools: Some(door([port])) })).await.unwrap();
+    let _q = qemu.await.unwrap();
+    let ben = join(&s, "ben").await;
+    let soon = || tokio::time::sleep(Duration::from_millis(20));
+    let (mut r, mut w) = tokio::io::split(inside);
+    w.write_all(&tools::tests::here(true, false)).await.unwrap();
+    soon().await;
+    let one = [1, 0, 0, 0x80, 0xff, 0xff];
+    assert!(!ana.button(4) && !ana.touch(&one, None) && ana.news(false).state.unwrap()["turned"].is_null(), "it is no Android");
+    w.write_all(&tools::tests::turned(3)).await.unwrap();
+    soon().await;
+    assert_eq!(ana.news(false).state.unwrap()["turned"], 3);
+    let mut b = vec![0; 1 << 16];
+    let _ = r.read(&mut b).await.unwrap();
+    assert!(!ben.button(4) && !ben.write("a") && !ben.turn(1) && !ben.touch(&one, None));
+    assert!(!ana.touch(&[], None) && !ana.touch(&[2, 0, 0, 0, 0, 0], Some(1)) && !ana.touch(&[11; 56], Some(1)) && !ana.write("") && !ana.write(&"a".repeat(MAX_WRITTEN + 1)));
+    assert!(!ben.files() && !ben.piece_of("a", 0) && !ana.piece_of("../a", 0));
+    assert!(ana.button(4) && ana.write("ñ") && ana.turn(5) && ana.touch(&one, Some(u32::MAX)) && ana.scroll(1, 2, 0, -256) && ana.files());
+    w.write_all(&[tools::tests::there("3 a.txt\n"), tools::tests::there("4 b.txt\n")].concat()).await.unwrap();
+    soon().await;
+    assert!(ben.news(false).taken.is_none());
+    assert!(matches!(ana.news(false).taken, Some(Taken::Files(f)) if f == [("a.txt".to_string(), 3)]), "what nobody asked for is not taken");
+    assert!(ana.piece_of("a.txt", 0));
+    // Whoever leaves takes the fingers away.
+    drop(ana);
+    let want = [tools::button(4), tools::write("ñ"), tools::turn(1), tools::touch(0, &one), tools::scroll(1, 2, 0, -256), tools::files(), tools::piece("a.txt", 0), tools::touch(0, &[0])].concat();
+    let mut got = vec![0; want.len()];
+    tokio::time::timeout(Duration::from_secs(5), r.read_exact(&mut got)).await.unwrap().unwrap();
+    untimed(&mut got);
+    assert_eq!(got, want);
+}
+
+/// Takes away the moment that each finger has, and gives them.
+fn untimed(all: &mut [u8]) -> Vec<i64> {
+    let (mut k, mut out) = (0, vec![]);
+    while k + 36 <= all.len() {
+        if all[k + 12..k + 16] == 1005u32.to_le_bytes() {
+            out.push(i64::from_le_bytes(all[k + 28..k + 36].try_into().unwrap()));
+            all[k + 28..k + 36].fill(0);
+        }
+        k += 8 + u32::from_le_bytes(all[k + 4..k + 8].try_into().unwrap()) as usize;
+    }
+    out
+}
+
+/// With an Android whose hands answer, and what reaches them.
+async fn hands(s: &Screen) -> (Place, Fake, ReadHalf<DuplexStream>, WriteHalf<DuplexStream>) {
+    let (ours, theirs) = tokio::io::duplex(1 << 16);
+    let (port, inside) = tokio::io::duplex(1 << 10);
+    let qemu = tokio::spawn(serve(theirs));
+    let ana = s.enter("ana", async || Ok(Wires { screen: Box::new(ours), tools: Some(door([port])) })).await.unwrap();
+    let q = qemu.await.unwrap();
+    let (mut r, mut w) = tokio::io::split(inside);
+    w.write_all(&[tools::tests::here(true, false), tools::tests::turned(0)].concat()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut b = vec![0; 1 << 10];
+    let n = r.read(&mut b).await.unwrap();
+    let clock = tools::touch(0, &[]);
+    assert!({ untimed(&mut b[..n]); b[..n].ends_with(&clock) }, "our clock is told before any finger");
+    (ana, q, r, w)
+}
+
+#[tokio::test(start_paused = true)]
+async fn fingers_that_arrive_together_keep_when_they_moved() {
+    let s = Screen::default();
+    let (ana, _q, mut r, _w) = hands(&s).await;
+    ana.clock(5000);
+    // A throw of 200 ms, of which nothing arrives until its end. Its clock is the one of the computer, that is why it is waited for so.
+    std::thread::sleep(Duration::from_millis(230));
+    for i in 0..=10u8 {
+        assert!(ana.touch(&[1, 0, 0, i, 0, 0], Some(5010 + u32::from(i) * 20)));
+    }
+    // It says to be in the future, and that is not believed.
+    assert!(ana.touch(&[0], Some(9000)));
+    let mut got = vec![0; 11 * tools::touch(0, &[1, 0, 0, 0, 0, 0]).len() + tools::touch(0, &[0]).len()];
+    tokio::time::timeout(Duration::from_secs(5), r.read_exact(&mut got)).await.unwrap().unwrap();
+    let at = untimed(&mut got);
+    assert!(at.len() == 12 && at[..11].windows(2).all(|w| w[1] - w[0] == 20) && at[10] <= at[11] && at[11] <= clock(), "{at:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_finger_that_could_not_be_said_to_leave_does_not_become_the_next_one() {
+    let s = Screen::default();
+    let (ana, _q, mut r, _w) = hands(&s).await;
+    let one = |y: u8| [1, 0, 0, 0, 0, y];
+    // The machine reads nothing, until no more fits.
+    let mut told = 0;
+    while ana.touch(&one(9), None) {
+        told += 1;
+        tokio::task::yield_now().await;
+        assert!(told < 1000);
+    }
+    assert!(!ana.touch(&[0], None), "it does not fit");
+    let mut all = vec![];
+    let mut b = vec![0; 1 << 16];
+    while let Ok(n) = tokio::time::timeout(Duration::from_millis(100), r.read(&mut b)).await {
+        all.extend(&b[..n.unwrap()]);
+    }
+    untimed(&mut all);
+    assert_eq!(all, [tools::touch(0, &one(9)).repeat(told), tools::touch(0, &[0])].concat(), "it is told as soon as it can be");
+    assert!(ana.touch(&one(1), None), "and then the next one");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_fingers_of_whoever_gives_the_keyboard_do_not_stay() {
+    let s = Screen::default();
+    let (ana, _q, mut r, _w) = hands(&s).await;
+    let ben = join(&s, "ben").await;
+    let one = [1, 0, 0, 0, 0, 9];
+    assert!(ana.touch(&one, None));
+    ben.ask();
+    assert!(ana.answer(true) && !ana.touch(&[0], None) && ben.touch(&one, None));
+    let want = [tools::touch(0, &one), tools::touch(0, &[0]), tools::touch(0, &one)].concat();
+    let mut got = vec![0; want.len()];
+    tokio::time::timeout(Duration::from_secs(5), r.read_exact(&mut got)).await.unwrap().unwrap();
+    untimed(&mut got);
+    assert_eq!(got, want);
 }
