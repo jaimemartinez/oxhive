@@ -11,6 +11,7 @@ axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
 curve25519-dalek = { version = "5", default-features = false }
 getrandom = "0.3"
+oxhive-front = { path = "../oxhive-front" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_path_to_error = "0.1"
@@ -24,4 +25,4 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 tower = { version = "0.5", features = ["util"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-rustix = { version = "1", features = ["thread"] }
+rustix = { version = "1", features = ["net", "thread"] }
