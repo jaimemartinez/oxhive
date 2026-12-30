@@ -1,0 +1,187 @@
+# What a person can order in the monitor: the names and what they take are those of the monitor of QEMU 10.0 (docs/engine-specs/hmp.md), and the texts are ours.
+#
+#   NAME,OTHER ARGUMENT... | early | only ARCHITECTURE... = ORDER OF QMP # what it does
+#
+# An argument is a name, with `?` if it may be left out, and `:` and what it is if it is not a text: `size` (in MiB if it says nothing), `yes` (on or off), `i32` and `i64` (an expression), `format` and `index` (a dot and a number).
+# `-f:force` is an option of one letter and what QMP calls it, and `-f=format` one with a value. `early`: also before the machine is made. With an order of QMP it is that order, and its answer is written for a person.
+help,? name? | early # This help, or that of one order
+info item? | early # How something is
+quit,q | early = quit # Ends the program, and the machine with it
+exit_preconfig | early = x-exit-preconfig # Makes the machine
+commit device # Puts what a disk has of its own in the one below it
+block_resize device size:size | early = block_resize # Another size for a disk
+block_stream device speed:size? base? | early = block-stream # Brings to a disk what it takes from those below it
+block_job_set_speed device speed:size | early = block-job-set-speed # How fast a job may go
+block_job_cancel -f:force device | early = block-job-cancel # Stops a job
+block_job_complete device | early = block-job-complete # Ends a job that is ready
+block_job_pause device | early = block-job-pause # Holds a job
+block_job_resume device | early = block-job-resume # Goes on with a job
+eject -f:force device = eject # Takes the disc out
+drive_del id # Takes a disk away
+change device -f target arg? read-only-mode? # Another disc in a drive
+screendump filename -f=format device? head:i32? = screendump # Keeps the screen in a file
+logfile filename # Where what happens is written
+trace-event name option:yes vcpu:i32? # Follows something that happens, or not
+trace-file op? arg? # The file of what is followed
+log items # What is written of what happens
+savevm name? # Keeps the machine as it is, in its disks
+loadvm name # Goes back to how it was
+delvm name # Forgets how it was
+one-insn-per-tb option? # Only for processors that are translated
+stop,s = stop # The machine stands still
+cont,c = cont # The machine goes on
+system_wakeup = system_wakeup # Wakes the guest that sleeps
+gdbserver device? # Waits for a debugger
+x /format:format? addr:i64 # Shows the memory as the processor sees it
+xp /format:format? addr:i64 # Shows the memory of the machine
+gpa2hva addr:i64 # Where in the program an address of the machine is
+gpa2hpa addr:i64 # Where in this computer an address of the machine is
+gva2gpa addr:i64 # Where in the machine an address of the processor is
+print,p /format:format? val:i64 # Reckons
+i /format:format? addr:i32 index:index? # Reads a port
+o /format:format? addr:i32 val:i32 # Writes in a port
+sendkey keys hold-time:i32? # Presses keys, as ctrl-alt-f1
+sync-profile op? # Measures the locks
+system_reset = system_reset # Starts the machine again
+system_powerdown = system_powerdown # Asks the guest to turn itself off
+sum start:i32 size:i32 # Adds up a piece of the memory, in 16 bits
+device_add device # Puts a device in
+device_del id = device_del # Asks for a device to be taken out
+cpu index:i32 # The processor that the others look at
+mouse_move dx dy dz? # Moves the mouse
+mouse_button button_state:i32 # Its buttons: 1 left, 2 right, 4 middle
+mouse_set index:i32 # Which mouse moves
+wavcapture path audiodev freq:i32? bits:i32? nchannels:i32? # Keeps the sound in a file
+stopcapture n:i32 # No longer keeps it
+memsave val:i64 size:i32 filename # Keeps memory in a file, as the processor sees it
+pmemsave val:i64 size:i32 filename = pmemsave # Keeps memory of the machine in a file
+boot_set bootdevice # From what it starts the next time
+nmi = inject-nmi # An interrupt that the guest cannot refuse
+ringbuf_write device data = ringbuf-write # Puts text in a character device that keeps it
+ringbuf_read device size:i32 = ringbuf-read # Takes it out
+announce_self interfaces? id? # Tells the network where the machine is
+migrate -d -r:resume uri = migrate # Moves the machine
+migrate_cancel = migrate_cancel # Leaves it here
+migrate_continue state = migrate-continue # Goes on with a move that waits
+migrate_incoming uri = migrate-incoming # Waits for a machine
+migrate_recover uri = migrate-recover # Goes on with a move that was cut
+migrate_pause = migrate-pause # Holds a move
+migrate_set_capability capability state:yes # How it is moved
+migrate_set_parameter parameter value # How it is moved
+migrate_start_postcopy = migrate-start-postcopy # The rest of the memory goes behind
+x_colo_lost_heartbeat = x-colo-lost-heartbeat # The other one of two does not answer
+client_migrate_info protocol hostname port:i32? tls-port:i32? cert-subject? # Where whoever looks at it has to go
+dump-guest-memory -p -d -w -z -l -s -R filename begin:i64? length:i64? # Keeps the memory for whoever looks for a fault
+dump-skeys filename | only s390x = dump-skeys # Keeps the keys of the memory
+migration_mode mode:i32 | only s390x # How the guest is told of a move
+snapshot_blkdev -n device snapshot-file? format? # What is written from now on goes to another file
+snapshot_blkdev_internal device name # A copy inside of the disk
+snapshot_delete_blkdev_internal device name id? # Forgets it
+drive_mirror -n -f device target format? # Keeps a copy that follows the disk
+drive_backup -n -f -c device target format? # A copy of the disk as it is now
+drive_add -n pci_addr opts # A new disk
+pcie_aer_inject_error -a -c id error_status header0:i32? header1:i32? header2:i32? header3:i32? prefix0:i32? prefix1:i32? prefix2:i32? prefix3:i32? # A fault of PCI Express
+netdev_add netdev | early # A new network
+netdev_del id | early = netdev_del # Takes it away
+object_add object | early # A new object
+object_del id | early = object-del # Takes it away
+hostfwd_add arg1 arg2? # Lets in to a port of the guest
+hostfwd_remove arg1 arg2? # No longer
+balloon value:size = balloon # How much memory the guest should have
+set_link name up:yes = set_link # Plugs or unplugs a network card
+watchdog_action action = watchdog-set-action # What is done when the guest does not answer
+nbd_server_start -a -w uri | early # Shows disks by the network
+nbd_server_add -w device name? | early # One more
+nbd_server_remove -f name | early # One less
+nbd_server_stop | early = nbd-server-stop # None
+mce -b cpu_index:i32 bank:i32 status:i64 mcg_status:i64 addr:i64 misc:i64 | only i386 x86_64 # A fault of the hardware
+getfd fdname | early # Takes an open file from whoever gives orders
+closefd fdname | early = closefd # Closes it
+block_set_io_throttle device bps:i64 bps_rd:i64 bps_wr:i64 iops:i64 iops_rd:i64 iops_wr:i64 | early = block_set_io_throttle # How much a disk may do
+set_password protocol password -d=display connected? = set_password # The password of a screen
+expire_password protocol time -d=display = expire_password # Until when it is good
+chardev-add args # A new character device
+chardev-change id args # Another one in its place
+chardev-remove id = chardev-remove # Takes it away
+chardev-send-break id = chardev-send-break # A break in its line
+qemu-io -d device command # An order of qemu-io for a disk
+qom-list path? | early # What is under a place of the tree
+qom-get path property | early = qom-get # A property
+qom-set -j path property value | early # Changes it; with -j it is JSON
+replay_break icount:i64 # Only for processors that are translated
+replay_delete_break # Only for processors that are translated
+replay_seek icount:i64 # Only for processors that are translated
+calc_dirty_rate -r -b second:i64 sample_pages_per_GB:i64? # Measures how fast the memory changes
+set_vcpu_dirty_limit dirty-rate:i64 cpu-index:i64? = set-vcpu-dirty-limit # How fast a processor may change it
+cancel_vcpu_dirty_limit cpu-index:i64? = cancel-vcpu-dirty-limit # As fast as it can
+dumpdtb filename = dumpdtb # Keeps the tree that the guest is given
+xen-event-inject port:i32 | only i386 x86_64 = xen-event-inject # Rings a channel of Xen
+xen-event-list | only i386 x86_64 = xen-event-list # The channels of Xen
+info version | early = query-version # The version
+info network # The networks and who is in them
+info chardev | early = query-chardev # The character devices
+info block -n -v device? = query-block # The disks
+info blockstats = query-blockstats # What they have done
+info block-jobs = query-block-jobs # What is being done with them
+info registers -a vcpu:i32? # What the processor has
+info lapic apic-id:i32? | only i386 x86_64 # The controller of interrupts of a processor
+info cpus = query-cpus-fast # The processors
+info history | early # What was ordered
+info irq = x-query-irq # How many interrupts there were
+info pic = x-query-interrupt-controllers # The controllers of interrupts
+info pci = query-pci # What there is in PCI
+info tlb | only i386 x86_64 sh4 sh4eb sparc sparc64 ppc ppc64 xtensa xtensaeb m68k # Where each page is
+info mem | only i386 x86_64 riscv32 riscv64 # Which memory the guest uses
+info mtree -f -d -o -D # What is at each address
+info jit = x-query-jit # Only for processors that are translated
+info opcount = x-query-opcount # Only for processors that are translated
+info sync-profile -m -n max:i32? # What the locks cost
+info kvm = query-kvm # Whether there is KVM
+info numa = x-query-numa # The nodes and their processors
+info usb = x-query-usb # What there is in USB
+info usbhost # What this computer has in USB
+info capture # What sound is kept
+info snapshots # What was kept of the machine
+info status | early = query-status # Whether it runs
+info mice = query-mice # The mice
+info vnc = query-vnc # Who looks by VNC
+info spice = query-spice # Who looks by Spice
+info name | early = query-name # Its name
+info uuid | early = query-uuid # Its number
+info usernet # What the network of the user has open
+info migrate = query-migrate # How the move goes
+info migrate_capabilities = query-migrate-capabilities # How it is moved
+info migrate_parameters = query-migrate-parameters # How it is moved
+info balloon = query-balloon # How much memory the guest has
+info qtree -b # The devices
+info qdm # The kinds of devices
+info qom-tree path? | early # All the tree
+info roms = x-query-roms # What it has only to read
+info trace-events name? vcpu:i32? # What can be followed
+info tpm = query-tpm # The TPM
+info memdev | early = query-memdev # The memory that has a name
+info memory-devices = query-memory-devices # The memory that was plugged in
+info iothreads | early = query-iothreads # The threads of the disks
+info rocker name = query-rocker # That switch
+info rocker-ports name = query-rocker-ports # That switch
+info rocker-of-dpa-flows name tbl_id:i32? # That switch
+info rocker-of-dpa-groups name type:i32? # That switch
+info skeys addr:i64 | only s390x # The key of an address
+info cmma addr:i64 count:i64? | only s390x # What the guest says of its memory
+info dump = query-dump # How the keeping of the memory goes
+info ramblock = x-query-ramblock # The memory of the program
+info hotpluggable-cpus | early = query-hotpluggable-cpus # The processors that can be put in
+info vm-generation-id = query-vm-generation-id # What tells the guest that it is a copy
+info memory_size_summary = query-memory-size-summary # How much memory it has
+info sev | only i386 x86_64 = query-sev # Whether its memory is ciphered
+info replay = query-replay # Only for processors that are translated
+info dirty_rate = query-dirty-rate # How fast the memory changes
+info vcpu_dirty_limit = query-vcpu-dirty-limit # How fast each processor may change it
+info sgx | only i386 x86_64 = query-sgx # The enclaves
+info stats target names? provider? # What is counted
+info virtio | early = x-query-virtio # The devices of VirtIO
+info virtio-status path | early = x-query-virtio-status # One of them
+info virtio-queue-status path queue:i32 | early = x-query-virtio-queue-status # A queue of it
+info virtio-vhost-queue-status path queue:i32 | early = x-query-virtio-vhost-queue-status # A queue of one that is outside
+info virtio-queue-element path queue:i32 index:i32? | early = x-query-virtio-queue-element # What is in a queue
+info cryptodev | early = query-cryptodev # Who ciphers for the guest
