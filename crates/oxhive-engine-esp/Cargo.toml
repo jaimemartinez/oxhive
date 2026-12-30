@@ -1,0 +1,18 @@
+[package]
+name = "oxhive-engine-esp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The SCSI controllers of the engine with an NCR 53C9x: am53c974, dc390 and the one of the boards that are not PCs"
+publish.workspace = true
+
+[features]
+trials = ["oxhive-engine-base/trials", "oxhive-engine-drives/trials", "oxhive-engine-pci/trials"]
+
+[dependencies]
+oxhive-engine-base = { path = "../oxhive-engine-base" }
+oxhive-engine-drives = { path = "../oxhive-engine-drives" }
+oxhive-engine-pci = { path = "../oxhive-engine-pci" }
+
+[dev-dependencies]
+oxhive-engine-base = { path = "../oxhive-engine-base", features = ["trials"] }

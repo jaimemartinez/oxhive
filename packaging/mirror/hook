@@ -1,0 +1,10 @@
+#!/bin/sh
+# What the node needs to put its mirror together before its system is there. See docs/ISO.md.
+[ "$1" != prereqs ] || { echo mdadm; exit 0; }
+set -e
+. /usr/share/initramfs-tools/hook-functions
+# Without that line the usual tools do it, as in a node that no longer has Oxhive.
+grep -qs '^ARRAY <ignore> UUID=' /etc/mdadm/mdadm.conf && [ -f /etc/oxhive/mirror.json ] && [ -x /usr/lib/oxhive/oxhive-mirror ] || exit 0
+copy_exec /usr/lib/oxhive/oxhive-mirror
+copy_file config /etc/oxhive/mirror.json
+manual_add_modules raid1

@@ -2,6 +2,7 @@
 
 import { isArm } from "./arm.js";
 import { field, h, openDialog, run, select } from "./lib.js";
+import { ofMachine } from "./together.js";
 
 const muted = (text) => h("p", { class: "muted" }, text);
 const onOff = (label, name, on, missing) => {
@@ -55,29 +56,32 @@ export function followFirmware(content) {
 // ---- After the installation ----
 
 export const editSecurity = (vm, node) => {
-  const s = vm.settings;
+  const s = vm.settings, keep = ofMachine(vm);
   return openDialog(`Firmware security of ${s.name}`, [
     onOff("Secure Boot", "secure_boot", s.secure_boot, node.security.secure_boot_missing),
     onOff("TPM 2.0", "tpm", s.tpm, node.security.tpm_missing), ...reasons(node.security),
-    h("p", {}, "If the system encrypts its disk with BitLocker or similar, it will ask for the recovery key after either change. Have it at hand, or suspend the encryption first from inside the machine."),
+    ...(vm.old_keys ? [select("Certificates of 2023", "certificates_2023", [["", "Leave it with those of 2011"], ["on", "Add them"]], ""), muted(OLD_KEYS)] : []),
+    h("p", {}, "If the system encrypts its disk with BitLocker or similar, it will ask for the recovery key after any of these changes. Have it at hand, or suspend the encryption first from inside the machine."),
     muted("Changing Secure Boot resets the UEFI variables, including the boot order; with it on, a system that is not signed does not start. Turning the TPM off keeps what it stores, in case it is turned on again."),
     field(`Type ${s.name} to confirm`, "confirm", { autocomplete: "off" }),
   ], "Change", async (f) => {
     if (f.get("confirm") !== s.name) throw new Error("The name does not match");
     const read = (name) => (f.has(name) ? f.get(name) === "on" : s[name]);
-    await run(`${vm.url}/security`, { method: "PUT", body: { secure_boot: read("secure_boot"), tpm: read("tpm") } });
+    await keep((q) => run(`${vm.url}/security${q}`, { method: "PUT", body: { secure_boot: read("secure_boot"), tpm: read("tpm"), ...(f.get("certificates_2023") === "on" && { certificates_2023: true }) } }));
   }, { danger: true });
 };
 
+const OLD_KEYS = "This machine trusts only the certificates of Microsoft of 2011. What it has goes on starting, but a disc or an update signed since they expired in 2026 may not. Adding those of 2023 keeps the old ones.";
 const levels = { full: "Full", partial: "Partial", none: "None" };
 /** How the QEMU of a running machine is confined, and why not more. */
 export const confinementLines = (vm) => (vm.confinement ? [["Confinement", [
   h("span", { class: vm.confinement.level === "full" ? "" : "error" }, levels[vm.confinement.level]),
+  vm.confinement.cores_apart && h("small", {}, "No other machine runs on its cores at the same time"),
   vm.confinement.missing.map((m) => h("small", {}, m))]]] : []);
 
 /** Rows for the hardware panel. */
 export const securityLines = (vm) => (vm.settings.firmware !== "uefi" || isArm(vm.settings) ? [] : [
-  ["Secure Boot", vm.settings.secure_boot ? ["On", shortForSecure(vm.settings) && h("small", { class: "error" }, shortForSecure(vm.settings))].filter(Boolean) : "Off"],
+  ["Secure Boot", vm.settings.secure_boot ? ["On", shortForSecure(vm.settings) && h("small", { class: "error" }, shortForSecure(vm.settings)), vm.old_keys && h("small", {}, "With the certificates of 2011 only: see Firmware security")].filter(Boolean) : "Off"],
   ["TPM 2.0", vm.tpm_lost ? h("span", { class: "error" }, "Stopped: restart the machine") : vm.settings.tpm ? "On" : "Off"]]);
 
 // ---- Copies ----
