@@ -10,6 +10,7 @@ use crate::manager::write_atomic;
 use crate::model::is_safe_name;
 use crate::remote::{Attend, PROTOCOL, Remote};
 use anyhow::{Context, bail};
+use oxhive_store::node::Places;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -193,6 +194,9 @@ impl Link {
         let mut line = vec![];
         (&mut self.0).take(MAX_LINE).read_until(b'\n', &mut line).await.map_err(broken)?;
         if line.last() != Some(&b'\n') {
+            if line.len() as u64 == MAX_LINE {
+                bail!("the other node said something of more than {MAX_LINE} bytes, which is the most that is taken");
+            }
             bail!("the other node cut the connection");
         }
         serde_json::from_slice(&line).map_err(|_| anyhow::anyhow!("the other node said something that this version does not understand"))
@@ -360,7 +364,8 @@ impl Nodes {
     {
         self.door.opened(listener.local_addr()?);
         let acceptor = self.acceptor()?;
-        let room = Arc::new(tokio::sync::Semaphore::new(256));
+        // Only for those who have not said yet who they are.
+        let (room, places) = (Arc::new(tokio::sync::Semaphore::new(256)), Arc::new(Places::default()));
         loop {
             let place = room.clone().acquire_owned().await?;
             let Ok((tcp, _)) = listener.accept().await else {
@@ -369,12 +374,14 @@ impl Nodes {
             };
             let (acceptor, handle, peers) = (acceptor.clone(), handle.clone(), self.peers.clone());
             let (remote, networks, door) = (self.remote.clone(), self.networks.clone(), self.door.clone());
+            let places = places.clone();
             tokio::spawn(async move {
-                let _place = place;
                 let _ = tcp.set_nodelay(true);
                 let Ok(Ok(tls)) = tokio::time::timeout(CONNECT, acceptor.accept(tcp)).await else { return };
                 let seen = tls.get_ref().1.peer_certificates().and_then(|c| c.first()).map(|c| fingerprint(c));
                 let peer = peers.read().unwrap().iter().find(|p| Some(&p.fingerprint) == seen.as_ref()).cloned();
+                let Some(_taken) = seen.and_then(|s| places.take(&s)) else { return };
+                drop(place);
                 if peer.is_some() { door.arrived() }
                 let other = tls.get_ref().1.alpn_protocol().map(|p| if p == PROTOCOL { &remote.attend } else { &*networks }).map(|a| a.get().cloned());
                 if let (Some(peer), Some(attend)) = (peer.clone(), &other) {
@@ -412,6 +419,29 @@ mod tests {
             .await
         });
         address
+    }
+
+    #[tokio::test]
+    async fn a_node_with_many_connections_leaves_room_for_the_others() {
+        let ((a, da), (b, db), (c, dc)) = (node("a"), node("b"), node("c"));
+        let address = listen(&b).await;
+        let to_b = Peer { name: "b".into(), fingerprint: b.fingerprint.clone(), address: Some(address) };
+        for (n, name) in [(&a, "a"), (&c, "c")] {
+            b.pair(Peer { name: name.into(), fingerprint: n.fingerprint.clone(), address: None }).unwrap();
+        }
+        let wait = Duration::from_secs(10);
+        let mut all = vec![];
+        for _ in 0..Places::EACH {
+            let mut l = a.connect(&to_b).await.unwrap();
+            l.ask(&json!(1), wait).await.unwrap();
+            all.push(l);
+        }
+        assert!(match a.connect(&to_b).await { Ok(mut l) => l.ask(&json!(1), wait).await.is_err(), Err(_) => true });
+        assert_eq!(c.connect(&to_b).await.unwrap().ask(&json!(2), wait).await.unwrap(), json!(["c", 2]));
+        drop(all);
+        for d in [da, db, dc] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 
     /// Whoever reads why it failed does not know what the libraries call it.

@@ -10,6 +10,8 @@ use oxhive_volumes::client;
 use oxhive_volumes::proto::{Ask, Fault, MIB, Pool, State, Volume, Why, server_of};
 use std::io;
 
+/// How the name of the volume for the keys ends. Those of disks have a number in the middle.
+const KEYS: &str = "-keys";
 const CHANGE: Duration = Duration::from_secs(120);
 /// How old the free space may be for those who ask all the time.
 const RECENT: Duration = Duration::from_secs(2);
@@ -41,13 +43,13 @@ pub fn is_volume(path: &Path) -> bool {
 }
 
 /// QEMU does not guess it when the options are given one by one.
-pub(in crate::manager) fn driver_of(path: &Path) -> &'static str {
+pub(crate) fn driver_of(path: &Path) -> &'static str {
     if is_volume(path) { "host_device" } else { "file" }
 }
 
 /// What an image of this size can take up without snapshots. QEMU allocates from the start, so
 /// the end stays empty: there the node could look for marks of its own.
-fn room(bytes: u64) -> u64 {
+pub(super) fn room(bytes: u64) -> u64 {
     (bytes + bytes / 2048 + 64 * MIB).next_multiple_of(4 * MIB)
 }
 
@@ -74,8 +76,8 @@ fn as_io(e: Fault) -> io::Error {
 
 impl Site {
     /// Where a disk of this location is, from what its machine says.
-    pub(super) fn file(&self, file: &str) -> PathBuf {
-        let folder = if self.spec.pool.is_some() { self.spec.path.clone() } else { self.spec.path.join(FOLDER) };
+    pub(in crate::manager) fn file(&self, file: &str) -> PathBuf {
+        let folder = if self.spec.pool.is_some() || self.spec.replicated.is_some() { self.spec.path.clone() } else { self.spec.path.join(FOLDER) };
         folder.join(file.split('/').collect::<PathBuf>())
     }
 
@@ -104,7 +106,7 @@ impl Site {
         drop(lock);
         *self.volumes.recent.lock().unwrap() = Some((Instant::now(), s.free));
         let used = |f: &PathBuf| s.volumes.iter().find(|v| f.file_name().is_some_and(|n| n == v.name.as_str())).map(|v| v.used);
-        Ok(Space { free: s.free, total: s.total, files: files.iter().map(used).collect(), notes: s.warnings, volumes: s.volumes })
+        Ok(Space { free: s.free, total: s.total, files: files.iter().map(used).collect(), notes: s.warnings, volumes: s.volumes, several: None, left: None })
     }
 
     /// Asking a pool starts a program: too much for every step of a copy.
@@ -120,6 +122,9 @@ impl Site {
 
     /// Nothing if there is no answer.
     pub(super) async fn remove(&self, file: PathBuf, empty: When) -> Option<io::Result<()>> {
+        if let Some(id) = file.file_name().and_then(|n| n.to_str()).and_then(oxhive_store::api::Disk::parse) {
+            return self.remove_replicated(id).await;
+        }
         let Some((pool, volume)) = self.volume(&file) else {
             return aside(PATIENCE * 6, move || discard(&file, empty)).await;
         };
@@ -166,7 +171,7 @@ impl Manager {
         if let Some(s) = sites.iter().find(|x| x.spec.id == s.id || x.spec.path == s.folder) {
             return Err(Error::conflict(format!("That pool is already location {}", s.spec.name)));
         }
-        self.keep_location(Spec { name: name.into(), path: s.folder, id: s.id, pool: Some(found), safe_writes: Default::default() }).await
+        self.keep_location(Spec { name: name.into(), path: s.folder, id: s.id, pool: Some(found), safe_writes: Default::default(), safely: None, replicated: None }).await
     }
 
     pub(super) async fn allot_volume(self: &Arc<Self>, site: &Arc<Site>, index: usize, name: &str, size_gib: u64) -> Result<NewFile> {
@@ -174,10 +179,39 @@ impl Manager {
         let volume = format!("{}{}-{}{index}-{}", oxhive_volumes::proto::PREFIX, self.storage.server, if name.is_empty() { "disk" } else { &name }, crate::auth::random_hex(6)?);
         let (path, place) = (site.file(&volume), Place { location: site.spec.name.clone(), file: volume, ..Default::default() });
         // Written down first: if we die before it is created, there is nothing to delete.
-        let held = self.hold(vec![Self::spot(0, index, &Some(place.clone()))])?;
+        let held = self.hold(vec![Self::spot(0, index, &Some(place.clone()), false)])?;
         let Some((pool, volume)) = site.volume(&path) else { return Err(Error::bad("That location has no volumes")) };
         ask::<PathBuf>(&site.volumes.socket, Ask::Create { pool, volume, size: room(size_gib << 30) }, CHANGE).await.map_err(refused)?;
         Ok(NewFile { path, place: Some(place), _held: held })
+    }
+
+    /// Where a pool keeps the keys of its disks, wrapped: files it has none. Made if it is not there.
+    pub(in crate::manager) async fn volume_for_keys(&self, site: &Arc<Site>) -> Result<Option<PathBuf>> {
+        let path = site.file(&format!("{}{}{KEYS}", oxhive_volumes::proto::PREFIX, self.storage.server));
+        let Some((pool, volume)) = site.volume(&path) else { return Ok(None) };
+        let there = site.probe(&self.storage.server, vec![]).await?.volumes.iter().any(|v| v.name == volume);
+        if there {
+            site.open(&path).await?;
+        } else {
+            ask::<PathBuf>(&site.volumes.socket, Ask::Create { pool, volume, size: oxhive_keys::place::VOLUME }, CHANGE).await.map_err(refused)?;
+        }
+        Ok(Some(path))
+    }
+
+    /// Those that others left in a pool.
+    pub(in crate::manager) async fn volumes_with_keys(&self, site: &Arc<Site>) -> Result<Vec<File>> {
+        if !site.is_pool() {
+            return Ok(vec![]);
+        }
+        let mut out = vec![];
+        for v in site.probe(&self.storage.server, vec![]).await?.volumes {
+            if v.name.ends_with(KEYS) && server_of(&v.name).is_some_and(|s| s != self.storage.server) {
+                let path = site.file(&v.name);
+                site.open(&path).await?;
+                out.push(aside(PATIENCE, move || super::open_disk(&path, false)).await.context("the storage location does not answer")??);
+            }
+        }
+        Ok(out)
     }
 
     /// Makes the volume of a disk large enough for its snapshots and `more` of them. Each one may
@@ -209,6 +243,21 @@ impl Manager {
 
     /// What a disk would take up elsewhere.
     pub(in crate::manager) async fn stored(&self, file: &Path) -> Result<u64> {
+        if is_replicated(file) {
+            let start = Instant::now();
+            loop {
+                let seen = self.storage.site_of(file).probe(&self.storage.server, vec![file.into()]).await?;
+                let stored = seen.files[0].context("the disk is missing")?;
+                if stored > 0 {
+                    return Ok(stored);
+                }
+                // Not known, which is common just after opening it. Whoever asks is going to need the room.
+                if start.elapsed() > PATIENCE {
+                    return Err(Error::conflict("It is not known how much this disk takes up, because no node with all of it has said so lately: try again in a moment"));
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
         if !is_volume(file) {
             let file = file.to_path_buf();
             return Ok(aside(PATIENCE, move || allocated(&file)).await.context("the storage location does not answer")??);
@@ -219,14 +268,17 @@ impl Manager {
     }
 
     /// Up to where there is something in the file of a disk that nobody is using.
-    pub(in crate::manager) async fn length(&self, file: &Path) -> Result<u64> {
-        if !is_volume(file) {
+    pub(in crate::manager) async fn length(&self, number: usize, file: &Path) -> Result<u64> {
+        if !is_fixed(file) {
             let file = file.to_path_buf();
             return Ok(aside(PATIENCE, move || std::fs::metadata(file)).await.context("the storage location does not answer")??.len());
         }
-        let args = ["check", "--output=json", "-f", "qcow2"].map(std::ffi::OsStr::new).into_iter().chain([file.as_os_str()]).collect::<Vec<_>>();
+        let drive = self.drive(number, file.into()).await?;
+        let (keys, args) = qemu::args_of(&drive, ["check".as_ref(), "--output=json".as_ref(), "-f".as_ref(), "qcow2".as_ref(), file.as_os_str()])?;
+        let args = qemu::image_args(args);
         let mut cmd = Program::new(&self.tools.img, self.tools.confine, reach::image_tool(&self.tools.templates, &args).await?.0);
-        cmd.args(args).kill_on_drop(true);
+        qemu::img_args(&mut cmd, &keys, args)?;
+        cmd.kill_on_drop(true);
         let out = tokio::time::timeout(Duration::from_secs(600), cmd.output()).await.context("the disk takes too long to check")??;
         // 3 is space that nobody uses, as a machine that was cut short leaves.
         let end = serde_json::from_slice::<Value>(&out.stdout).ok().filter(|_| matches!(out.status.code(), Some(0 | 3))).and_then(|v| v["image-end-offset"].as_u64());
@@ -235,7 +287,7 @@ impl Manager {
 
     // ---- Volumes of nobody ----
 
-    fn is_wanted(&self, spot: &Spot) -> bool {
+    pub(super) fn is_wanted(&self, spot: &Spot) -> bool {
         self.storage.leftovers.lock().unwrap().iter().any(|(s, _)| s == spot)
             || self.entries().iter().map(|e| e.vm()).chain(self.arriving()).any(|v| Self::spots_of(&v).any(|s| s == *spot))
     }
@@ -243,7 +295,7 @@ impl Manager {
     /// Volumes that no machine here has. They may be all that is left of one, so a person decides.
     pub(super) fn unused(&self, site: &Site, volumes: &[Volume]) -> Vec<Value> {
         let spot = |v: &Volume| Spot { location: Some(site.spec.name.clone()), file: v.name.clone() };
-        volumes.iter().filter(|v| !self.is_wanted(&spot(v)))
+        volumes.iter().filter(|v| !self.is_wanted(&spot(v)) && !(server_of(&v.name).is_some() && v.name.ends_with(KEYS)))
             .map(|v| json!({ "name": v.name, "stored": v.used, "created": Some(v.created).filter(|c| *c > 0), "ours": server_of(&v.name) == Some(&self.storage.server) }))
             .collect()
     }
@@ -255,6 +307,9 @@ impl Manager {
         let seen = site.probe(&self.storage.server, vec![]).await.map_err(|e| Error::conflict(capital(&format!("{e:#}"))))?;
         if site.spec.pool.is_none() || !seen.volumes.iter().any(|v| v.name == volume) {
             return Err(Error::not_found("There is no such volume"));
+        }
+        if volume.ends_with(KEYS) {
+            return Err(Error::conflict("That volume has the keys of the encrypted disks of this location: without it, only this node could open them"));
         }
         if server_of(volume) != Some(&self.storage.server) {
             return Err(Error::conflict("That volume belongs to another Oxhive server. If it is no longer in use, delete it with the tools of the system"));
