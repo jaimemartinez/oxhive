@@ -7,7 +7,7 @@ import { menuButton, table } from "./widgets.js";
 import { off, onLinux } from "./steps.js";
 import { reached } from "./nodes.js";
 
-const ON = "sudo systemctl enable --now oxhive-devices.socket", ROOM = 3, CARDS = 4;
+const ON = "systemctl enable --now oxhive-devices.socket", ROOM = 3, CARDS = 4;
 const STATES = { attached: ["running", "Plugged in"], ready: ["stopped", "Ready for its start"], missing: ["warn", "Not there"], refused: ["warn", "Not given"], unknown: ["unknown", "Not known"] };
 const card = (d) => String(d.device ?? d.port).startsWith("pci:"), kind = (d) => (d.what !== "Other" ? d.what : card(d) ? "Card" : "USB device");
 const LOST = [
