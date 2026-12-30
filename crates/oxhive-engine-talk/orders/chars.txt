@@ -1,0 +1,28 @@
+# Character devices. ../build.rs says how this is written.
+# The names, types and marks are those that a QEMU 10.0 answers to query-qmp-schema; how wide a number is, and what is early, was asked of it too.
+order query-chardev -> [{ label: str, filename: str, frontend-open: bool }] early
+ChardevAddType = (file serial parallel pipe socket udp pty null mux hub msmouse wctablet braille testdev stdio spicevmc spiceport qemu-vdagent dbus vc ringbuf
+    memory@deprecated)
+AddrInfo = { type: (inet unix vsock fd), by type (inet { data: InetSocket }, unix { data: { path: str, abstract?: bool, tight?: bool } }, vsock { data: { cid: str,
+    port: str } }, fd { data: { str: str } }) }
+ChardevAddData = { logfile?: str, logappend?: bool, addr: AddrInfo, tls-creds?: str, tls-authz?: str, server?: bool, wait?: bool, nodelay?: bool, telnet?: bool,
+    tn3270?: bool, websocket?: bool, reconnect?: int@deprecated, reconnect-ms?: int }
+Backend = { type: ChardevAddType, by type (file { data: { logfile?: str, logappend?: bool, in?: str, out: str, append?: bool } }, serial { data: { logfile?: str,
+    logappend?: bool, device: str } }, parallel { data: { logfile?: str, logappend?: bool, device: str } }, pipe { data: { logfile?: str, logappend?: bool,
+    device: str } }, socket { data: ChardevAddData }, udp { data: { logfile?: str, logappend?: bool, remote: AddrInfo, local?: AddrInfo } },
+    pty { data: { logfile?: str, logappend?: bool, path?: str } }, null { data: { logfile?: str, logappend?: bool } }, mux { data: { logfile?: str, logappend?: bool,
+    chardev: str } }, hub { data: { logfile?: str, logappend?: bool, chardevs: [str] } }, msmouse { data: { logfile?: str, logappend?: bool } },
+    wctablet { data: { logfile?: str, logappend?: bool } }, braille { data: { logfile?: str, logappend?: bool } }, testdev { data: { logfile?: str,
+    logappend?: bool } }, stdio { data: { logfile?: str, logappend?: bool, signal?: bool } }, spicevmc { data: { logfile?: str, logappend?: bool, type: str } },
+    spiceport { data: { logfile?: str, logappend?: bool, fqdn: str } }, qemu-vdagent { data: { logfile?: str, logappend?: bool, mouse?: bool, clipboard?: bool } },
+    dbus { data: { logfile?: str, logappend?: bool, name: str } }, vc { data: { logfile?: str, logappend?: bool, width?: int, height?: int, cols?: int,
+    rows?: int } }, ringbuf { data: { logfile?: str, logappend?: bool, size?: int } }, memory { data: { logfile?: str, logappend?: bool, size?: int } }) }
+ChardevAdd = { id: str, backend: Backend }
+order chardev-add ChardevAdd -> { pty?: str }
+order query-chardev-backends -> [{ name: str }]
+order chardev-change ChardevAdd -> { pty?: str }
+order chardev-remove { id: str }
+order chardev-send-break { id: str }
+order ringbuf-read { device: str, size: int, format?: (utf8 base64) } -> str
+order ringbuf-write { device: str, data: str, format?: (utf8 base64) }
+event VSERPORT_CHANGE { id: str, open: bool }
