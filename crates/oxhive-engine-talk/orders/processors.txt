@@ -1,0 +1,42 @@
+# The processors, and what is of each family of them. ../build.rs says how this is written.
+# The names, types and marks are those that a QEMU 10.0 answers to query-qmp-schema; how wide a number is, and what is early, was asked of it too.
+order cancel-vcpu-dirty-limit { cpu-index?: int }
+order query-cpu-definitions -> [{ name: str, migration-safe?: bool, static: bool, unavailable-features?: [str], typename: str, alias-of?: str,
+    deprecated: bool }] only aarch64 arm i386 loongarch64 mips mips64 mips64el mipsel ppc ppc64 riscv32 riscv64 s390x x86_64
+QueryCpuModelBaseline = { modela: { name: str, props?: any }, modelb: { name: str, props?: any } }
+order query-cpu-model-baseline QueryCpuModelBaseline -> { model: { name: str, props?: any } } only s390x
+order query-cpu-model-comparison QueryCpuModelBaseline -> { result: (incompatible identical superset subset), responsible-properties: [str] } only s390x
+order query-cpu-model-expansion { type: (static full), model: { name: str, props?: any } } -> { model: { name: str,
+    props?: any } } only aarch64 arm i386 loongarch64 riscv32 riscv64 x86_64
+order query-cpu-model-expansion { type: (static full), model: { name: str, props?: any } } -> { model: { name: str, props?: any }, deprecated-props: [str] } only s390x
+Props = { node-id?: int, drawer-id?: int, book-id?: int, socket-id?: int, die-id?: int, cluster-id?: int, module-id?: int, core-id?: int, thread-id?: int }
+CpusFast = { cpu-index: int, qom-path: str, thread-id: int, props?: Props, target: Arch,
+    by target (s390x { cpu-state: (uninitialized stopped check-stop operating load), dedicated?: bool, entitlement?: (auto low medium high) }) }
+order query-cpus-fast -> [CpusFast]
+order dump-skeys { filename: str } only s390x
+order query-gic-capabilities -> [{ version: int, emulated: bool, kernel: bool }] only aarch64 arm
+order query-hotpluggable-cpus -> [{ type: str, vcpus-count: int, props: Props, qom-path?: str }] early
+order x-query-interrupt-controllers -> { human-readable-text: str } is unstable
+order query-iothreads -> [{ id: str, thread-id: int, poll-max-ns: int, poll-grow: int, poll-shrink: int, aio-max-batch: int }] early
+order x-query-irq -> { human-readable-text: str } is unstable
+order x-query-jit -> { human-readable-text: str } is unstable
+order x-query-numa -> { human-readable-text: str } is unstable
+order x-query-opcount -> { human-readable-text: str } is unstable
+HmatLbSetNumaNode = { initiator: u16, target: u16, hierarchy: (memory first-level second-level third-level),
+    data-type: (access-latency read-latency write-latency access-bandwidth read-bandwidth write-bandwidth), latency?: u64, bandwidth?: u64 }
+SetNumaNode = { type: (node dist cpu hmat-lb hmat-cache), by type (node { nodeid?: u16, cpus?: [u16], mem?: u64, memdev?: str, initiator?: u16 }, dist { src: u16,
+    dst: u16, val: u8 }, cpu Props, hmat-lb HmatLbSetNumaNode, hmat-cache { node-id: u32, size: u64, level: u8, associativity: (none direct complex),
+    policy: (none write-back write-through), line: u16 }) }
+order set-numa-node SetNumaNode early
+order set-vcpu-dirty-limit { cpu-index?: int, dirty-rate: u64 }
+Sev = { enabled: bool, api-major: int, api-minor: int, build-id: int, state: (uninit launch-update launch-secret running send-update receive-update),
+    sev-type: (sev sev-snp), by sev-type (sev { policy: int, handle: int }, sev-snp { snp-policy: int }) }
+order query-sev -> Sev only i386 x86_64
+order query-sev-attestation-report { mnonce: str } -> { data: str } only i386 x86_64
+order query-sev-capabilities -> { pdh: str, cert-chain: str, cpu0-id: str, cbitpos: int, reduced-phys-bits: int } only i386 x86_64
+order sev-inject-launch-secret { packet-header: str, secret: str, gpa?: u64 } only i386 x86_64
+order query-sev-launch-measure -> { data: str } only i386 x86_64
+SgxCapabilities = { sgx: bool, sgx1: bool, sgx2: bool, flc: bool, sections: [{ node: int, size: int }] }
+order query-sgx-capabilities -> SgxCapabilities only i386 x86_64
+order query-sgx -> SgxCapabilities only i386 x86_64
+order query-vcpu-dirty-limit -> [{ cpu-index: int, limit-rate: int, current-rate: int }]
