@@ -1,6 +1,8 @@
 // Audit: who did what, when, from where and with what result.
 
-import { api, btn, date, h, icon, plural, select, state } from "./lib.js";
+import { api, btn, date, field, h, icon, openDialog, plural, redraw, select, state } from "./lib.js";
+import { secondStep } from "./passkeys.js";
+import { me } from "./users.js";
 import { showMenu, table } from "./widgets.js";
 
 const RESULT = { ok: ["running", "Done"], refused: ["warn", "Refused"], failed: ["failed", "Failed"], running: ["busy", "In progress"], unknown: ["unknown", "Unknown"] };
@@ -30,7 +32,7 @@ function detail(e) {
 
 export function auditPage(S) {
   const title = h("p", { class: "muted" }, "Checking the log"), notes = h("ul", { class: "notes" });
-  let items = [], next = null, turn = 0, filled = false, checked = null, failing = null;
+  let items = [], next = null, turn = 0, filled = false, checked = null, failing = null, away = null, looked = 0;
 
   const text = (label, name, props) => h("input", { name, "aria-label": label, placeholder: label, autocomplete: "off", ...props });
   const pick = (label, name, options) => select(label, name, options, "").querySelector("select");
@@ -39,7 +41,7 @@ export function auditPage(S) {
   result.setAttribute("aria-label", "Result");
   const day = (label, name) => h("label", { class: "day" }, h("span", {}, label), h("input", { type: "date", name }));
   const form = h("form", { class: "sieve", role: "search", "aria-label": "Filter the log", onsubmit: (e) => { e.preventDefault(); load(); }, onchange: () => load() },
-    text("Search", "q", { type: "search" }), text("User", "user"), text("Machine", "vm"), action, result, day("From", "since"), day("To", "until"),
+    text("Search", "q", { type: "search" }), text("User", "user"), text("Machine", "vm"), action, result, h("span", { class: "days" }, day("From", "since"), day("To", "until")),
     h("button", { class: "sr", tabindex: -1 }, "Search"), btn("Clear", () => { form.reset(); load(); }, "plain"));
 
   function query() {
@@ -90,17 +92,65 @@ export function auditPage(S) {
 
   function draw() {
     const r = checked?.report;
-    if (r) title.textContent = `${plural(r.records, "record")}${r.since ? ` since ${date(r.since)}` : ""}. ${checked.sound ? "None was changed or removed" : "The log was changed or damaged"}`;
+    if (r) title.textContent = `${plural(r.records, "record")}${r.since ? ` since ${date(r.since)}` : ""}. ${checked.sound ? "None was changed or removed" : "The log was changed or damaged"}${away?.server ? `. Sent to ${away.server.host}` : ""}`;
     const warnings = [
       ...(failing ? [`The log cannot be written: ${failing}. Until it can, nothing can be deleted and no permission changed; the rest works without a record.`,
         "It goes on by itself once there is room or the errors pass. If its drive stopped answering it does not: on the node, stop what uses that drive, unmount it, check it and mount it again. If it is the drive of the system, restart the node."] : []),
+      ...awayNotes(),
       ...(checked && !checked.sound ? r.problems.slice(0, 10).map((p) => `${p}.`) : [])];
-    if (notes.dataset.key !== warnings.join("\n")) { notes.dataset.key = warnings.join("\n"); notes.replaceChildren(...warnings.map((w) => h("li", {}, w))); }
+    if (notes.dataset.key !== warnings.join("\n")) { notes.dataset.key = warnings.join("\n"); redraw(notes, warnings.map((w) => h("li", {}, w))); }
   }
   async function check() {
     checked = await api(`${S.base}/audit/verify`);
     draw();
   }
+
+  // ---- The log server ----
+
+  const awayNotes = () => {
+    if (!away) return [];
+    const { server, damaged, since, why, waiting, lost } = away;
+    return [
+      ...(damaged ? [`The log is not sent to another computer, because its settings cannot be read: ${damaged}. Write them again.`] : []),
+      ...(server && since ? [`The log does not reach ${server.host} since ${date(since)}${why ? `: ${why}` : ""}. ${plural(waiting, "record")} ${waiting === 1 ? "waits" : "wait"} here and will be sent.`] : []),
+      ...(server && lost ? [`${plural(lost, "record")} never reached ${server.host}: there was no more room here to keep them.`] : [])];
+  };
+  async function lookAway() {
+    looked = Date.now();
+    away = await api(`${S.base}/audit/away`).catch(() => null);
+    server.hidden = !away || Boolean(S.base) || !me().rules;
+    // Without one there is nothing to choose: it asks for it at once.
+    server.setAttribute("aria-haspopup", away?.server ? "menu" : "dialog");
+    draw();
+  }
+  const change = async (method, body) => { await api(`${S.base}/audit/away`, { method, body }); await lookAway(); };
+  const settings = () => {
+    const now = away.server, second = secondStep(me()), ca = h("textarea", { name: "ca", rows: 3, spellcheck: "false", placeholder: now?.own_authority ? "Unchanged" : "-----BEGIN CERTIFICATE-----" });
+    openDialog("Log server", [
+      h("p", {}, "Another computer that gets each record as it is written. Whoever takes this node cannot erase it there."),
+      now && h("p", { class: "muted" }, away.last ? `The last record arrived on ${date(away.last)}.` : "Nothing has arrived yet."),
+      field("Name", "host", { value: now?.host ?? "", maxlength: 253, autocomplete: "off", placeholder: "logs.example.com" }),
+      field("Port", "port", { value: now?.port ?? 6514, type: "number", min: 1, max: 65535 }),
+      h("label", {}, h("span", {}, "Own authority"), ca),
+      h("p", { class: "muted" }, "Only if its certificate comes from an authority of the company."),
+      now?.own_authority && h("label", { class: "check" }, h("input", { type: "checkbox", name: "known" }), h("span", {}, "Its certificate comes from a public authority now")),
+      h("p", { class: "muted" }, "It takes syslog over TLS. A new server gets everything that is kept here."), ...second.fields,
+    ], "Send the log there", async (f) => {
+      const own = f.get("ca").trim();
+      await change("PUT", { host: f.get("host").trim(), port: Number(f.get("port")), ...(own || f.get("known") || !now ? { ca: own } : {}), proof: await second.prove(f) });
+    });
+  };
+  const stop = () => {
+    const second = secondStep(me());
+    openDialog("Stop sending the log", [h("p", {}, `From now on the log is only on this node. What ${away.server.host} has stays there.`), ...second.fields], "Stop sending",
+      async (f) => change("DELETE", { proof: await second.prove(f) }), { danger: true });
+  };
+  const server = btn("Log server…", () => {
+    if (!away?.server) { settings(); return; }
+    const r = server.getBoundingClientRect();
+    showMenu(r.right - 200, r.bottom + 4, [{ label: "Change…", icon: "edit", run: settings },
+      { label: "Stop sending…", icon: "stop", danger: true, run: stop }], server);
+  }, "", { "aria-haspopup": "menu", hidden: true });
 
   const head = () => {
     const last = checked?.report.head;
@@ -117,11 +167,15 @@ export function auditPage(S) {
 
   let first = true;
   return {
-    el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Audit"), title), h("div", { class: "tools" }, btn("Prove it later", head), out)), notes, form, list.el, older],
+    el: [h("header", { class: "head" }, h("div", { class: "grow" }, h("h1", {}, "Audit"), title), h("div", { class: "tools" }, server, btn("Prove it later", head), out)), notes, form, list.el, older],
     async update() {
-      if (!first) return;
+      if (!first) {
+        if (Date.now() - looked > 10_000) await lookAway();
+        return;
+      }
       first = false;
       older.hidden = true;
+      await lookAway();
       try {
         await load();
         await check();
