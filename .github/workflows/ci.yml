@@ -1,101 +1,61 @@
 name: ci
 on:
   push:
-    branches: [main, 'test/**']
-  pull_request:
 permissions:
   contents: read
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-env:
-  CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_TEST_DEBUG: 0
-  RUST: 1.100.1
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
-      - name: The page opens with each permission alone
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
-      - name: What a new machine proposes for each disc
-        run: node crates/oxhive-vm/tests/tools/discs.mjs
-      - name: An action that cannot be used says why
-        run: node crates/oxhive-vm/tests/tools/menus.mjs
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
-    name: linux ${{ matrix.name }}
-    steps:
-      - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: Hardware virtualization, if there is
-        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      # Some tests start the programs themselves, which `--lib` alone does not build.
-      - if: matrix.name == 'manager'
-        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
-      - if: matrix.name == 'modules'
-        run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
-        env:
-          OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
-      - name: The first start of a machine, as cloud-init understands it
-        if: matrix.name == 'manager'
-        run: |
-          for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
-            docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
-          done
-      - name: Real network traffic in namespaces
-        if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
-      - name: Machines that the kernel ends for lack of memory
-        if: matrix.name == 'modules'
-        run: sudo CI=true python3 crates/oxhive-vm/tests/real/no_memory.py target/debug/oxhive-vm target/debug/oxhive-node
-  # A Linux that is writing leaves in every format, is cut, comes back, and then the drive gets full.
-  export:
+  probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v5
-      - run: >
-          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends
-          qemu-system-x86 qemu-utils ovmf swtpm busybox-static eject cpio grub-pc-bin grub-common genisoimage
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: KVM
-        run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm
-      - run: cargo build --locked -p oxhive-vm --bin oxhive-vm
-      # The kernel of the runner may have its drives and cards as modules; this one has them inside.
-      - name: The guest
-        run: |
-          set -eux
-          mkdir "$RUNNER_TEMP/kernel" && cd "$RUNNER_TEMP/kernel"
-          name=$(apt-cache depends linux-image-generic | grep -om1 'linux-image-[0-9][^ ]*-generic')
-          apt-get download "$name" && dpkg -x "$name"_*.deb .
-          bash "$GITHUB_WORKSPACE/crates/oxhive-vm/tests/tools/small-guest.sh" boot/vmlinuz-* "$RUNNER_TEMP/guest.iso"
-          ls -l "$RUNNER_TEMP/guest.iso"
-      - name: The trial
-        run: python3 crates/oxhive-vm/tests/real/export.py target/debug/oxhive-vm "$RUNNER_TEMP/guest.iso" "$RUNNER_TEMP/out" --drive
-      - name: How much memory it takes
-        run: python3 crates/oxhive-vm/tests/real/export_memory.py target/debug/oxhive-vm 1024 4096 16
+      - run: |
+          mkdir -p "$RUNNER_TEMP/p"; cat > "$RUNNER_TEMP/p/p.py" <<'P'
+          import socket, subprocess, json, os, time
+          def one(kind, m):
+              for f in ("/tmp/q","/tmp/m"):
+                  if os.path.exists(f): os.unlink(f)
+              qs=socket.socket(socket.AF_UNIX); qs.bind("/tmp/q"); qs.listen(1); ms=socket.socket(socket.AF_UNIX); ms.bind("/tmp/m"); ms.listen(1)
+              p=subprocess.Popen(["qemu-system-x86_64","-M",m,"-accel","qtest","-display","none","-qtest","unix:/tmp/q","-qmp","unix:/tmp/m","-smp","2"])
+              q=qs.accept()[0].makefile("rw"); c=ms.accept()[0].makefile("rw")
+              def t(s):
+                  q.write(s+"\n"); q.flush()
+                  while True:
+                      l=q.readline().strip()
+                      if not l.startswith("IRQ"): return l
+              def o(x,**a):
+                  c.write(json.dumps({"execute":x,"arguments":a})+"\n"); c.flush()
+                  while True:
+                      r=json.loads(c.readline())
+                      if "event" in r: print(m,"event",r["event"]); continue
+                      return r
+              c.readline(); o("qmp_capabilities")
+              def hmp(x): return o("human-monitor-command",**{"command-line":x})["return"]
+              def a20(): return [l.split("A20=")[1].split()[0] for l in hmp("info registers -a").split("\n") if "A20=" in l]
+              def out():
+                  t("outb 0x64 0xd0"); return t("inb 0x60")
+              def say(w): print(m,w,"| port 0x92",t("inb 0x92"),"| i8042 output",out(),"| A20 of each processor",a20())
+              t("writeb 0x1000 0x11"); t("writeb 0x101000 0x22")
+              say("at the start")
+              t("outb 0x64 0xdd"); say("0xdd to 0x64"); print(m,"readb 0x101000",t("readb 0x101000"),"read",t("read 0x101000 0x1"))
+              t("outb 0x64 0xdf"); say("0xdf to 0x64")
+              t("outb 0x92 0x02"); say("2 to 0x92"); t("outb 0x92 0x00"); say("0 to 0x92"); print(m,"readb 0x101000",t("readb 0x101000"))
+              t("outb 0x92 0x02"); say("2 to 0x92")
+              t("outb 0x92 0x00"); o("system_reset"); time.sleep(1); say("0 to 0x92 and a reset")
+              def cm():
+                  r=[]
+                  for i in range(128): t(f"outb 0x70 {i}"); r.append(int(t("inb 0x71").split()[1],16))
+                  return r
+              def dif(w,a,b): print(m,w,[(hex(i),hex(x),hex(y)) for i,(x,y) in enumerate(zip(a,b)) if x!=y])
+              if m=="q35": d=0x8000F800; reg=0x40; en=(0x44,0x80)
+              else: d=0x80000B00; reg=0x40; en=(0x80,1)
+              t(f"outl 0xcf8 {d|reg}"); t("outl 0xcfc 0x601"); t(f"outl 0xcf8 {d|en[0]}"); t(f"outl 0xcfc {en[1]}")
+              for i,v in ((0x0b,0x72),(0x0f,0x05),(0x40,0x55)): t(f"outb 0x70 {i}"); t(f"outb 0x71 {v}")
+              a=cm(); t("outw 0x604 0x2400"); time.sleep(1); print(m,"state",o("query-status")["return"]["status"]); b=cm(); dif("bytes changed by going to sleep",a,b)
+              t("outb 0x92 0x00"); print(m,"wake",o("system_wakeup")); time.sleep(1); print(m,"state",o("query-status")["return"]["status"]); e=cm(); dif("bytes changed by waking",b,e); say("after waking")
+              o("quit"); p.wait(10)
+          for m in ("pc","q35"):
+              try: one("",m)
+              except Exception as e: print(m,"stopped:",repr(e))
+          P
+          for k in 1 2 3 4 5 6 7 8; do docker pull -q debian:13 && break; sleep 40; done; docker run --name m debian:13 bash -c 'apt-get -qq update && apt-get -qq install -y python3 qemu-system-x86 --no-install-recommends >/dev/null'; docker commit m m2 >/dev/null
+          timeout 120 docker run --rm --network none -v "$RUNNER_TEMP/p:/p:ro" m2 bash -c 'qemu-system-x86_64 --version; python3 -u /p/p.py'

@@ -42,6 +42,17 @@ pub fn check_url(text: &str) -> Result<Url, String> {
     Ok(url)
 }
 
+/// Many servers that are asked with encryption send to an address without it, though they answer the same one with it.
+/// Fedora does so with the drivers for Windows.
+pub fn encrypted(from: &Url, to: &Url) -> Option<Url> {
+    if from.scheme() != "https" || to.scheme() != "http" || to.port().is_some() {
+        return None;
+    }
+    let mut url = to.clone();
+    url.set_scheme("https").ok()?;
+    Some(url)
+}
+
 /// Whether it is an address of this computer, whatever its kind. Nothing is sent: the system only says
 /// from which address it would go out, and it goes out to itself from the same one.
 pub fn is_self(ip: IpAddr) -> bool {
@@ -128,14 +139,28 @@ impl Client {
     /// Follows the redirects, each one with the same rules as the first address.
     pub async fn get(&self, url: &Url, limits: &Limits, headers: &[(header::HeaderName, String)]) -> Result<Answer, Fail> {
         let mut url = url.clone();
+        // What the server said, if it is being asked with encryption without having said so.
+        let mut said: Option<Url> = None;
         for _ in 0..HOPS {
             let work = self.once(&url, limits, headers);
-            let a = tokio::time::timeout(PATIENCE, work).await.unwrap_or_else(|_| Err(Again(format!("{} does not answer", url.host_str().unwrap_or_default()))))?;
+            let a = match tokio::time::timeout(PATIENCE, work).await.unwrap_or_else(|_| Err(Again(format!("{} does not answer", url.host_str().unwrap_or_default())))) {
+                Ok(a) => a,
+                Err(e) => match said.take() {
+                    Some(to) => {
+                        url = to;
+                        continue;
+                    }
+                    None => return Err(e),
+                },
+            };
             if !matches!(a.status.as_u16(), 301 | 302 | 303 | 307 | 308) {
                 return Ok(a);
             }
             let to = a.header(header::LOCATION).and_then(|l| url.join(l).ok()).ok_or_else(|| Final("The server redirects to nowhere".into()))?;
-            url = check_url(to.as_str()).map_err(|_| Final("The server redirects to an address that cannot be used".into()))?;
+            let to = check_url(to.as_str()).map_err(|_| Final("The server redirects to an address that cannot be used".into()))?;
+            let better = encrypted(&url, &to);
+            said = better.is_some().then(|| to.clone());
+            url = better.unwrap_or(to);
         }
         Err(Final("The server redirects too many times".into()))
     }
