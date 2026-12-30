@@ -22,9 +22,9 @@ cp "$(command -v busybox)" "$w/init/bin/busybox"; ln -s busybox "$w/init/bin/sh"
 mods=
 for m in overlay 9pnet_virtio 9p; do
     while read -r f; do
-        b=$(basename "${f%.zst}")
+        b=$(basename "${f%.zst}" .xz)
         [ -e "$w/init/m/$b" ] && continue
-        case $f in *.zst) zstd -qdc "$f" >"$w/init/m/$b" ;; *) cp "$f" "$w/init/m/$b" ;; esac
+        case $f in *.zst) zstd -qdc "$f" >"$w/init/m/$b" ;; *.xz) xz -dc "$f" >"$w/init/m/$b" ;; *) cp "$f" "$w/init/m/$b" ;; esac
         mods="$mods $b"
     done < <(modprobe -S "$k" --show-depends "$m" | awk '$1 == "insmod" { print $2 }')
 done

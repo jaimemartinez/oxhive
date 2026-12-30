@@ -227,13 +227,20 @@ impl Lab {
         self.call("POST", "/v1/vm/confirm", json!({ "id": id })).unwrap();
     }
 
+    /// With a limit, or none, for the card of the first one.
+    fn plug(&self, limit: Option<u32>) -> (Value, Value) {
+        let card = |vm: u8, net: &str, ip: &str| json!({ "vm": vm, "network": net, "mac": format!("52:54:00:00:00:{vm:02x}"), "ips": [ip], "running": true, "cable": true });
+        let mut cards = json!([card(1, "lan", "10.20.0.2"), card(2, "lan", "10.20.0.3"), card(3, "other", "10.30.0.4")]);
+        cards[0]["limit"] = json!(limit);
+        let plugged = self.call("PUT", "/v1/vm/ports", json!({ "vms": [1, 2, 3], "cards": cards })).unwrap();
+        (cards, plugged)
+    }
+
     /// Two networks that are open, with their machines inside.
     fn machines(&self) {
         let net = |name: &str, n: u8| json!({ "name": name, "kind": { "local": { "node": "a" } }, "cidrs": [format!("10.{n}.0.0/24")], "dhcp": {}, "door": format!("10.{n}.0.200") });
         self.keep(&self.change(|i| i["networks"] = json!([net("lan", 20), net("other", 30)])));
-        let card = |vm: u8, net: &str, ip: &str| json!({ "vm": vm, "network": net, "mac": format!("52:54:00:00:00:{vm:02x}"), "ips": [ip], "running": true, "cable": true });
-        let cards = json!([card(1, "lan", "10.20.0.2"), card(2, "lan", "10.20.0.3"), card(3, "other", "10.30.0.4")]);
-        let plugged = self.call("PUT", "/v1/vm/ports", json!({ "vms": [1, 2, 3], "cards": cards })).unwrap();
+        let (cards, plugged) = self.plug(None);
         for (i, p) in plugged.as_array().unwrap().iter().enumerate() {
             let (vm, far) = (format!("vm{}", i + 1), far_end(p["tap"].as_str().unwrap_or_else(|| panic!("{p}"))));
             self.ip("node", &format!("link set {far} netns {}{vm} name eth0", self.prefix));
@@ -419,6 +426,14 @@ fn only_their_machines(name: &str, routes: bool) {
     sh(&format!("ip netns exec {}node sh -ec '{gone}'", lab.prefix));
     lab.serve();
     wait("the laptop is back after the node started", || lab.reaches("laptop", "10.20.0.3"));
+    // And with the drive full: nothing can be written, so no file says that the networks are back.
+    lab.kill();
+    let blocked = ["applied.tmp", "change.tmp", "fronts.tmp"].map(|f| lab.dir.join("data").join(f));
+    blocked.iter().for_each(|b| std::fs::create_dir(b).unwrap());
+    sh(&format!("ip netns exec {}node sh -ec '{gone}'", lab.prefix));
+    lab.serve();
+    wait("the laptop is back after the node started with its drive full", || lab.reaches("laptop", "10.20.0.3"));
+    blocked.iter().for_each(|b| std::fs::remove_dir(b).unwrap());
     assert!(!lab.reaches("phone", "10.20.0.2"));
 
     // Something of it breaks while nobody asks.
@@ -433,6 +448,57 @@ fn only_their_machines(name: &str, routes: bool) {
     let left = sh(&format!("ip netns exec {}node sh -ec 'ip link; ip rule; ip route show table all; nft list tables'", lab.prefix));
     others(&lab);
     assert!(!left.contains("oxw-door") && !left.contains("14793") && !left.contains("oxhive_door"), "{left}");
+}
+
+/// What comes from a device does not go through the rules of the machine, and has the limit all the same.
+#[test]
+#[ignore = "needs Linux, root, iproute2, nftables and WireGuard"]
+fn a_device_does_not_go_past_the_limit_of_a_card() {
+    let mut lab = Lab::new("limit");
+    lab.serve();
+    lab.machines();
+    let phone = lab.device("phone", 7, "10.213.0.2");
+    let s = lab.open(json!([device(&phone, "10.213.0.2", &[1, 2])]));
+    lab.connect("phone", &s["key"], "192.0.2.1");
+    wait("the phone reaches its machine", || lab.reaches("phone", "10.20.0.2"));
+    let (mut held, _) = lab.call_to("phone", "10.20.0.2").unwrap();
+    // There and back.
+    let takes_to = |lab: &Lab, to: &str| {
+        let (mut c, _) = lab.call_to("phone", to).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let (mut a, big, start) = (c.try_clone().unwrap(), vec![7u8; 5_000_000], Instant::now());
+        let mut back = vec![0; big.len()];
+        let t = std::thread::spawn(move || a.write_all(&big).unwrap());
+        c.read_exact(&mut back).unwrap();
+        t.join().unwrap();
+        println!("5 MB to {to} and back in {:?}", start.elapsed());
+        start.elapsed()
+    };
+    let (quick, takes) = (Duration::from_secs(1), |lab: &Lab| takes_to(lab, "10.20.0.2"));
+    assert!(takes(&lab) < quick);
+    let tap = lab.plug(Some(10)).1[0]["tap"].as_str().unwrap().to_string();
+    // Another machine for the same device, and the node itself, are as before.
+    let slow = |lab: &Lab| {
+        assert!(takes(lab) > Duration::from_secs(2));
+        assert!(takes_to(lab, "10.20.0.3") < quick && takes_to(lab, "192.0.2.1") < quick);
+    };
+    slow(&lab);
+    assert!(alive(&mut held), "what was open is cut");
+    // Of what was sent to it, and not only of what it answered.
+    let chain = sh(&format!("ip netns exec {}node nft list chain bridge oxhive_net to_{tap}", lab.prefix));
+    assert!(chain.contains("limit rate over") && !chain.contains("packets 0 "), "{chain}");
+    // Without the module, when it comes back, and when the node starts with nothing left.
+    lab.kill();
+    slow(&lab);
+    lab.serve();
+    slow(&lab);
+    lab.kill();
+    sh(&format!("ip netns exec {}node nft flush ruleset", lab.prefix));
+    lab.serve();
+    wait("the phone is back", || lab.reaches("phone", "10.20.0.2"));
+    slow(&lab);
+    lab.plug(None);
+    assert!(takes(&lab) < quick && alive(&mut held));
 }
 
 #[test]
