@@ -155,29 +155,59 @@ pub fn trust(ca: &str) -> Result<ClientConfig> {
     Ok(config.with_root_certificates(roots).with_no_client_auth())
 }
 
+/// Somebody gave an address where this node does not go. Who it is of (a provider, an authority) is told by whoever asked.
+#[derive(Debug)]
+pub struct NotAllowed {
+    host: String,
+    address: IpAddr,
+    /// It is a good one, but further inside than whoever sent us there.
+    inside: bool,
+}
+
+impl std::fmt::Display for NotAllowed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { host, address, inside } = self;
+        if host.trim_matches(['[', ']']).parse() == Ok(*address) {
+            write!(f, "{address} is not allowed")?;
+        } else {
+            write!(f, "{host} leads to {address}, which is not allowed")?;
+        }
+        f.write_str(if *inside { ": it is further inside than the server that sent us there" } else { ": no server has an address like that, which is kept for examples or for other uses" })
+    }
+}
+
+impl std::error::Error for NotAllowed {}
+
 /// The addresses of a name that are allowed. The connection has to be made to these very ones.
 pub async fn resolve(host: &str, port: u16, limit: Reach) -> Result<Vec<(SocketAddr, Reach)>> {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     let found: Vec<SocketAddr> = tokio::net::lookup_host((bare, port)).await.map_err(|_| anyhow!("the name {host} does not exist or cannot be looked up from this server"))?.collect();
-    let good: Vec<_> = found.into_iter().filter_map(|a| Some((a, reach(a.ip()).filter(|r| *r <= limit)?))).collect();
-    ensure!(!good.is_empty(), "{host} leads to an address that is not allowed for the provider");
+    let good: Vec<_> = found.iter().copied().filter_map(|a| Some((a, reach(a.ip()).filter(|r| *r <= limit)?))).collect();
+    if good.is_empty() {
+        let address = found.first().with_context(|| format!("the name {host} has no address"))?.ip().to_canonical();
+        return Err(NotAllowed { host: host.into(), address, inside: reach(address).is_some() }.into());
+    }
     Ok(good)
 }
 
-/// The first one that answers.
+/// The first one that answers. If none does, what the first one said: a node without IPv6 has no way to the addresses of that kind,
+/// and that hides what happened to those that it could reach.
 pub async fn dial(host: &str, port: u16, good: Vec<(SocketAddr, Reach)>) -> Result<(TcpStream, Reach)> {
-    let mut open = Err(anyhow!("no address"));
+    use std::io::ErrorKind::{AddrNotAvailable, HostUnreachable, NetworkUnreachable};
+    let (mut why, mut no_way) = (None, None);
     for (address, reach) in good {
-        open = match tokio::time::timeout(CONNECT, TcpStream::connect(address)).await {
-            Ok(Ok(tcp)) => Ok((tcp, reach)),
-            Ok(Err(e)) => Err(anyhow!("cannot connect to {host} on port {port}: {e}")),
-            Err(_) => Err(anyhow!("{host} does not answer on port {port}")),
-        };
-        if open.is_ok() {
-            break;
+        match tokio::time::timeout(CONNECT, TcpStream::connect(address)).await {
+            Ok(Ok(tcp)) => return Ok((tcp, reach)),
+            Ok(Err(e)) => {
+                let of = if [NetworkUnreachable, HostUnreachable, AddrNotAvailable].contains(&e.kind()) { &mut no_way } else { &mut why };
+                of.get_or_insert_with(|| anyhow!("cannot connect to {host} on port {port}: {e}"));
+            }
+            Err(_) => {
+                why.get_or_insert_with(|| anyhow!("{host} does not answer on port {port}"));
+            }
         }
     }
-    open
+    Err(why.or(no_way).unwrap_or_else(|| anyhow!("no address")))
 }
 
 impl Fetcher {
@@ -294,6 +324,22 @@ mod tests {
         }
     }
 
+    /// A node without IPv6 said that there is no way there, of a server that had refused it by IPv4.
+    #[tokio::test]
+    async fn of_several_addresses_it_says_what_happened_to_the_one_with_a_way() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        // Nobody can be called at the address of everybody.
+        let nowhere: SocketAddr = "255.255.255.255:9".parse().unwrap();
+        let said = async |l: &[SocketAddr]| dial("a.example", 9, l.iter().map(|a| (*a, Reach::Public)).collect()).await.unwrap_err().to_string();
+        let (refused, no_way) = (said(&[closed]).await, said(&[nowhere]).await);
+        assert_ne!(refused, no_way);
+        for l in [[closed, nowhere], [nowhere, closed]] {
+            assert_eq!(said(&l).await, refused);
+        }
+        let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(dial("a.example", 9, vec![(nowhere, Reach::Public), (closed, Reach::Public), (open.local_addr().unwrap(), Reach::Public)]).await.is_ok(), "each one is tried");
+    }
+
     #[test]
     fn only_encrypted_addresses_except_on_this_machine() {
         for good in ["https://login.example.com/realms/x", "http://127.0.0.1:9000", "http://localhost/x", "http://[::1]:1"] {
@@ -313,8 +359,10 @@ mod tests {
         let url = Url::parse(&format!("https://127.0.0.1:{}/", l.local_addr().unwrap().port())).unwrap();
         for limit in [Reach::Public, Reach::Private] {
             let e = Fetcher::new("").unwrap().send(&url, limit, None).await.err().unwrap();
-            assert!(e.to_string().contains("not allowed"), "{e}");
+            assert_eq!(e.to_string(), "127.0.0.1 is not allowed: it is further inside than the server that sent us there");
         }
+        let e = resolve("192.0.2.1", 443, Reach::Loopback).await.unwrap_err();
+        assert_eq!(e.to_string(), "192.0.2.1 is not allowed: no server has an address like that, which is kept for examples or for other uses");
         assert!(tokio::time::timeout(Duration::from_millis(50), l.accept()).await.is_err(), "it was not even called");
     }
 

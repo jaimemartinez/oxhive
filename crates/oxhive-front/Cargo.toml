@@ -1,0 +1,16 @@
+[package]
+name = "oxhive-front"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shares the connections to a service among the machines that give it, without privileges"
+publish.workspace = true
+
+[dependencies]
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["net", "process"] }
