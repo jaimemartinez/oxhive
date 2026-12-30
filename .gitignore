@@ -1,3 +1,5 @@
 /target
 /.cargo/config.toml
 /graphify-out/
+packaging/engine/queues/Cargo.lock
+packaging/engine/queues/target
