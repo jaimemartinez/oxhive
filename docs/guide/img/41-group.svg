@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 240" width="720" height="240" role="img" aria-labelledby="title desc">
+<title id="title">Two cards that work as one</title>
+<desc id="desc">The machine nvr-1 is on the network cams, which uses the group main, made of the cards eno3 and eno4. Both go to the switch. The cable of eno3 is cut, and the traffic goes on through eno4.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<defs>
+  <symbol id="machine" viewBox="0 0 16 16"><path d="M2 3h12v8H2zM5.5 13.5h5"/></symbol>
+  <symbol id="node" viewBox="0 0 16 16"><path d="M2.5 3h11v4h-11zM2.5 9h11v4h-11zM4.6 5a.4.4 0 1 0 .8 0 .4.4 0 1 0-.8 0zM4.6 11a.4.4 0 1 0 .8 0 .4.4 0 1 0-.8 0z"/></symbol>
+  <marker id="tip-net" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip-net" d="M0 0l10 5-10 5z"/></marker>
+</defs>
+<rect class="paper" x=".5" y=".5" width="719" height="239" rx="8"/>
+<rect class="run" x="24" y="84" width="120" height="72" rx="8"/>
+<use href="#machine" class="icon run" x="36" y="94" width="24" height="24"/>
+<text class="b" x="68" y="112">nvr-1</text>
+<text class="soft" x="36" y="142">10.30.0.20</text>
+<rect class="iron" x="184" y="24" width="300" height="192" rx="8"/>
+<use href="#node" class="icon" x="198" y="34" width="24" height="24"/>
+<text class="b" x="230" y="51">The node</text>
+<rect class="net" x="200" y="96" width="110" height="48" rx="5"/>
+<text class="mid" x="255" y="125">cams</text>
+<rect class="net" x="330" y="96" width="60" height="48" rx="5"/>
+<text class="mid" x="360" y="125">main</text>
+<rect class="iron" x="410" y="70" width="60" height="40" rx="5"/>
+<text class="mid" x="440" y="95">eno3</text>
+<rect class="iron" x="410" y="150" width="60" height="40" rx="5"/>
+<text class="mid" x="440" y="175">eno4</text>
+<path class="go net" d="M144 120H198" marker-end="url(#tip-net)"/>
+<path class="go net" d="M310 120H328"/>
+<path class="go net" d="M390 110H400V90H408"/>
+<path class="go net" d="M390 130H400V170H408"/>
+<rect class="iron" x="576" y="24" width="120" height="192" rx="8"/>
+<text class="b mid" x="636" y="51">Switch</text>
+<path class="cut" d="M470 90H576M514 82l16 16M530 82l-16 16"/>
+<path class="go net" d="M470 170H574" marker-end="url(#tip-net)"/>
+<text class="mid soft" x="522" y="72">cut</text>
+<text class="mid soft" x="522" y="160">goes on</text>
+</svg>
