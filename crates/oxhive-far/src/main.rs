@@ -1,3 +1,11 @@
+#[path = "../../oxhive-supervisor/src/shared/threads.rs"]
+mod threads;
+
+#[cfg(not(test))]
+#[macro_use]
+#[path = "../../oxhive-supervisor/src/shared/say.rs"]
+mod say;
+
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use oxhive_far::{Address, Far, Keys, May, code, tls};
@@ -50,7 +58,13 @@ enum What {
         name: Option<String>,
         #[arg(long, default_value_t = 8190)]
         port: u16,
+        /// Nobody can delete what arrives for so many days, whatever key they have
+        #[arg(long)]
+        lock_days: Option<u32>,
     },
+    /// Changes for how many days nobody can delete what arrives in a bucket. More days count for what is there too, and fewer
+    /// only for what arrives later
+    Lock { bucket: String, days: u32 },
     RemoveKey { key: String },
     Keys,
 }
@@ -97,8 +111,11 @@ async fn stdin_closed() {
     let _ = rx.await;
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    threads::run(begin())
+}
+
+async fn begin() -> Result<()> {
     let cli = Cli::parse();
     let keys = Keys::open(&cli.dir)?;
     match cli.what {
@@ -120,23 +137,32 @@ async fn main() -> Result<()> {
                 _ = stdin_closed(), if supervised => Ok(()),
             }
         }
-        What::AddKey { bucket, may, most_gib, name, port } => {
+        What::AddKey { bucket, may, most_gib, name, port, lock_days } => {
             let at = match name {
                 Some(n) => Some(Address::new(&n, port)?),
                 None => keys.address(),
             };
             let certificate = at.as_ref().map(|a| keys.set_address(a)).transpose()?;
             let k = keys.add(&bucket, may, most_gib)?;
+            if let Some(days) = lock_days
+                && let Err(e) = keys.lock(&bucket, days)
+            {
+                keys.remove(&k.key)?;
+                return Err(e);
+            }
             println!("Bucket  {}\nKey     {}\nSecret  {}", k.bucket, k.key, k.secret);
             if let (Some(a), Some(c)) = (&at, &certificate) {
                 println!("\nOr paste this in the other server, in \"Backups\", \"Second copy\":\n{}", code(&k, a, c));
             }
             Ok(())
         }
+        What::Lock { bucket, days } => keys.lock(&bucket, days),
         What::RemoveKey { key } => keys.remove(&key),
         What::Keys => {
             for k in keys.list()? {
-                println!("{}  {}  {}", k.key, k.bucket, if k.may == May::Add { "adds, and cannot delete" } else { "adds and deletes" });
+                let days = keys.promise(&k.bucket)?.map_or(0, |p| p.days());
+                let locked = if days > 0 { format!("  (nobody can delete what arrives for {days} days)") } else { String::new() };
+                println!("{}  {}  {}{locked}", k.key, k.bucket, if k.may == May::Add { "adds, and cannot delete" } else { "adds and deletes" });
             }
             Ok(())
         }
