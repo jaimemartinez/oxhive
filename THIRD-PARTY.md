@@ -8,6 +8,9 @@ The libraries inside Oxhive are under licences that ask for no more than their n
 - [`webpki-roots`](https://github.com/rustls/webpki-roots) 1.0.12, the root certificates that Mozilla trusts, with
   which the servers of the second place are checked, under CDLA-Permissive-2.0.
 
+It also has four certificates of Microsoft for Secure Boot, unchanged (`crates/oxhive-vm/src/certs`): their fingerprints are
+[those that Microsoft publishes](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/windows-secure-boot-key-creation-and-management-guidance).
+
 ## The IJG terms of jpeg-encoder
 
 ```text
