@@ -44,17 +44,17 @@ async fn arrive(app: &App, ip: IpAddr, typed: &str, password: &str, second: Seco
             return Err(Error::not_found("There is no directory to sign in with"));
         }
         // Counted before asking: each try may also count there to lock the account.
-        app.auth.count_attempt(ip)?;
+        let tried = app.auth.count_directory(ip, typed, second.browser.as_deref())?;
         let (proven, revision) = match app.auth.directory.prove(typed, password).await {
             Ok(Some(p)) => p,
             Ok(None) => return Err(Error { status: StatusCode::UNAUTHORIZED, message: "Wrong user or password".into() }),
             Err(e) => {
-                app.auth.attempt_succeeded(ip);
+                app.auth.directory_right(ip, tried);
                 app.auth.directory.note(&format!("{e:#}"));
                 return Err(Error { status: StatusCode::SERVICE_UNAVAILABLE, message: "The directory is not available now. An administrator can see why in Users, Directory".into() });
             }
         };
-        app.auth.attempt_succeeded(ip);
+        app.auth.directory_right(ip, tried);
         seen.who = Some(proven.who.clone());
         let (auth, log) = (app.auth.clone(), Witness { audit: app.tasks.audit.clone(), from: Some(ip.to_canonical().to_string()) });
         match tokio::task::spawn_blocking(move || auth.enter(&proven, &second, revision, &log)).await?? {
