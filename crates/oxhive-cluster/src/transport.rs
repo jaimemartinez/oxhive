@@ -3,7 +3,9 @@
 
 use crate::clock::now;
 use crate::pace::Pace;
-use crate::model::{PublicKey, Data, NodeSpec, Peer, Outcome, Types};
+use crate::model::{PublicKey, Data, Gone, NodeSpec, Peer, Outcome, Removal, Types};
+use crate::third::place::{Chosen, Place};
+use crate::third::voter::{ThirdChannel, Thirds};
 use openraft::alias::{SnapshotMetaOf, SnapshotOf, VoteOf};
 use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Timeout, Unreachable};
 use openraft::network::RPCOption;
@@ -28,6 +30,10 @@ pub enum Proposal {
     Renew { vm: String, epoch: u64 },
     Release { vm: String, epoch: u64, renewed: u64 },
     Record { key: String, value: Option<String>, expect: u64 },
+    /// Take a node out for ever.
+    Remove { node: u64, by: String },
+    /// Where the third vote is from now on, or nowhere. Judged by the leader.
+    Third { chosen: Option<Chosen>, expect: u64 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -51,6 +57,14 @@ pub enum Request {
     Probe,
     /// Which node has this key?
     Knows(PublicKey),
+    /// What do you know of? One of an earlier version closes the connection.
+    Version,
+    /// What would removing this node do? Only the leader answers.
+    Removal(u64),
+    /// Which locations do you have for the third vote? From version 2 on.
+    Places,
+    /// Can you read and write there?
+    Try(Chosen),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -62,6 +76,13 @@ pub enum Response {
     Proposal(Answer),
     Probe(bool),
     Knows(Option<u64>),
+    Version(u32),
+    Removal(Removal),
+    Places(Vec<Place>),
+    /// Why not.
+    Tried(Option<String>),
+    /// Whoever asks was removed. `applied` tells which of two clusters is the newer one.
+    Removed { gone: Gone, applied: u64 },
     Error(String),
 }
 
@@ -102,14 +123,16 @@ pub struct RaftTransport {
     pub pace: Arc<Pace>,
     /// For the requests for votes: a late one counts while its election lasts.
     pub votes: Duration,
+    pub thirds: Arc<Thirds>,
 }
 
 impl RaftNetworkFactory<Types> for RaftTransport {
     type Network = RaftChannel;
 
     async fn new_client(&mut self, target: u64, peer: &Peer) -> RaftChannel {
+        let third = self.thirds.channel(peer);
         let channel = self.transport.channel(target, peer);
-        RaftChannel { id: self.id, target, channel, pace: self.pace.clone(), votes: self.votes }
+        RaftChannel { id: self.id, target, channel, third, thirds: self.thirds.clone(), pace: self.pace.clone(), votes: self.votes }
     }
 }
 
@@ -117,6 +140,9 @@ pub struct RaftChannel {
     id: u64,
     target: u64,
     channel: Box<dyn Channel>,
+    /// It is no node: the file in the shared drive or in the witness.
+    third: Option<ThirdChannel>,
+    thirds: Arc<Thirds>,
     pace: Arc<Pace>,
     votes: Duration,
 }
@@ -161,6 +187,10 @@ impl RaftNetworkV2<Types> for RaftChannel {
         r: AppendEntriesRequest<Types>,
         o: RPCOption,
     ) -> Result<AppendResult<Types>, RPCError<Types>> {
+        if let Some(t) = &self.third {
+            // Longer than a node has: openraft waits for it, and does not ask again meanwhile.
+            return t.append(r, self.votes).await.map_err(|e| Unreachable::from_string(e).into());
+        }
         match self.rpc(RPCTypes::AppendEntries, Request::Append(r), o).await? {
             Response::Append(x) => Ok(x.map_err(Into::into)),
             _ => unexpected(),
@@ -168,11 +198,22 @@ impl RaftNetworkV2<Types> for RaftChannel {
     }
 
     async fn vote(&mut self, r: VoteRequest<Types>, _: RPCOption) -> Result<VoteResponse<Types>, RPCError<Types>> {
-        self.ballot(Request::Vote(r)).await
+        if let Some(t) = &self.third {
+            return t.vote(r, false, self.votes).await.map_err(|e| Unreachable::from_string(e).into());
+        }
+        let (vote, term) = (r.vote, r.vote.leader_id.term);
+        let given = self.ballot(Request::Vote(r)).await?;
+        if given.is_granted_to(&vote) {
+            self.thirds.note_vote_of_a_node(term);
+        }
+        Ok(given)
     }
 
     async fn pre_vote(&mut self, r: VoteRequest<Types>, _: RPCOption) -> Result<VoteResponse<Types>, RPCError<Types>> {
         self.pace.asks();
+        if let Some(t) = &self.third {
+            return t.vote(r, true, self.votes).await.map_err(|e| Unreachable::from_string(e).into());
+        }
         self.ballot(Request::PreVote(r)).await
     }
 
@@ -183,6 +224,10 @@ impl RaftNetworkV2<Types> for RaftChannel {
         cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
         o: RPCOption,
     ) -> Result<SnapshotResponse<Types>, StreamingError<Types>> {
+        if let Some(t) = &self.third {
+            let r = t.install(vote, s.meta, s.snapshot, self.votes).await;
+            return r.map(SnapshotResponse::new).map_err(|e| StreamingError::from(Unreachable::from_string(e)));
+        }
         let p = Request::Snapshot { vote, meta: s.meta, data: s.snapshot };
         tokio::select! {
             c = cancel => Err(c.into()),
@@ -198,6 +243,9 @@ impl RaftNetworkV2<Types> for RaftChannel {
         r: TransferLeaderRequest<Types>,
         o: RPCOption,
     ) -> Result<TransferLeaderResponse<Types>, RPCError<Types>> {
+        if self.third.is_some() {
+            return Err(Unreachable::from_string("the third vote cannot lead by itself").into());
+        }
         match self.rpc(RPCTypes::TransferLeader, Request::Transfer(r), o).await? {
             Response::Transfer(x) => Ok(x),
             _ => unexpected(),

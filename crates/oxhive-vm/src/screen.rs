@@ -9,23 +9,29 @@ mod flow;
 mod rfb;
 pub mod session;
 mod sound;
+mod pace;
+mod port;
+mod phone;
 mod tools;
 
 pub use session::{PING, SILENT, Visit, Watch, same_site, watch};
-pub use tools::CHARDEV as TOOLS;
+pub use port::{Port, place};
+pub use tools::{CHARDEV as TOOLS, off};
 
 use encode::Marks;
 use rfb::{Event, Picture, Shape};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
-use tools::{Caps, FileNow, Heard};
+use tools::{Caps, FileNow, Heard, Piece};
 
 /// People looking at one machine. Each one costs a copy of its picture.
 const MAX_SEATS: usize = 8;
+/// Whoever took a picture this short ago is still looking.
+const LATELY: Duration = Duration::from_millis(200);
 /// Somebody may be back at once: the page was reloaded, or the network went for a moment.
 const LINGER: Duration = Duration::from_secs(5);
 /// QEMU looks at the screen less and less often while nothing changes there, down to once every
@@ -46,6 +52,16 @@ const ANSWER: Duration = Duration::from_secs(15);
 
 /// Of 20 ms.
 const MAX_SOUNDS: usize = 15;
+const MAX_FINGERS: u8 = 10;
+/// The clock of the fingers. The hands of an Android live no longer than this process, so they always hear the same one.
+static BEGAN: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn clock() -> i64 {
+    BEGAN.elapsed().as_millis() as i64
+}
+
+/// Typed at once.
+const MAX_WRITTEN: usize = 256;
 const MAX_FILE: u64 = 4 << 30;
 /// What a browser may send of a file before the rest has left.
 const FILE_AHEAD: u64 = 4 * tools::MAX_PIECE as u64;
@@ -77,6 +93,8 @@ pub struct Hub {
     wanted: Notify,
     empty: Notify,
     touched: Mutex<Instant>,
+    /// When somebody last did something to the machine, which its own changes are not.
+    used: Mutex<Option<Instant>>,
 }
 
 /// What goes to the tools inside, and how much of it is of the file that is being sent.
@@ -117,6 +135,12 @@ struct State {
     fetching: Option<u32>,
     sending: Option<Sending>,
     files: u32,
+    /// Who asked for the files of an Android, or for a piece of one.
+    taking: Option<u32>,
+    /// Of an Android, in quarters: its picture comes always from the same side.
+    turned: Option<u8>,
+    /// It could not be told that some finger left: until it is, no other one is, or it would seem to be that one, jumping.
+    stuck: bool,
 }
 
 struct Seat {
@@ -124,13 +148,19 @@ struct Seat {
     marks: Marks,
     /// It can be sent another picture now.
     ready: bool,
+    /// When it could last take one.
+    lately: Option<Instant>,
     shape_sent: bool,
     news: bool,
     keys: Vec<u8>,
     buttons: u8,
     at: (u16, u16),
     text: Option<String>,
+    taken: Option<Taken>,
     listens: bool,
+    /// The fingers that it has on the screen of an Android, and the pace of its clock.
+    touches: u8,
+    pace: pace::Pace,
     sounds: VecDeque<Arc<[u8]>>,
     wake: Arc<Notify>,
 }
@@ -142,6 +172,12 @@ pub struct Place {
     pub wake: Arc<Notify>,
 }
 
+/// What an Android gives of its downloads.
+pub enum Taken {
+    Files(Vec<(String, u64)>),
+    Piece(Option<Piece>),
+}
+
 /// What there is to tell to one browser.
 pub struct News {
     pub marks: Option<Marks>,
@@ -149,6 +185,7 @@ pub struct News {
     pub state: Option<Value>,
     /// What was copied inside, because this one asked for it.
     pub text: Option<String>,
+    pub taken: Option<Taken>,
     pub file: Option<Value>,
     pub sounds: Vec<Arc<[u8]>>,
     pub over: Option<String>,
@@ -185,7 +222,7 @@ impl Hub {
         let (r, mut w) = tokio::io::split(wires.screen);
         let mut reader = rfb::begin(tokio::io::BufReader::with_capacity(256 << 10, r), &mut w).await?;
         let (to_qemu, mut from_seats) = mpsc::channel::<Vec<u8>>(512);
-        let (to_tools, from_us) = mpsc::channel(16);
+        let (to_tools, from_us) = mpsc::channel(64);
         let hub = Arc::new(Self {
             picture: RwLock::new(Picture::new(reader.picture.w, reader.picture.h)),
             state: Mutex::new(State { tools: wires.tools.is_some().then_some(None), ..Default::default() }),
@@ -194,6 +231,7 @@ impl Hub {
             wanted: Notify::new(),
             empty: Notify::new(),
             touched: Mutex::new(Instant::now()),
+            used: Mutex::default(),
         });
 
         if let Some(door) = wires.tools {
@@ -207,8 +245,7 @@ impl Hub {
                 let next = tokio::select! {
                     m = from_seats.recv() => m,
                     _ = tokio::time::sleep(pace) => {
-                        let looks = this.state.lock().unwrap().seats.values().any(|s| s.ready);
-                        if looks { Some(NUDGE.to_vec()) } else { continue }
+                        if this.somebody_looks() { Some(NUDGE.to_vec()) } else { continue }
                     }
                 };
                 let Some(mut m) = next else { return };
@@ -328,6 +365,11 @@ impl Hub {
                 if m.1 > 0 {
                     self.filed(|f| f.gone += m.1);
                 }
+                // What was behind has already gone.
+                if out.is_empty() && std::mem::take(&mut self.state.lock().unwrap().stuck) {
+                    m = ToTools(tools::touch(clock(), &[0]), 0);
+                    continue;
+                }
                 // A greeting may get lost while the port is opened inside, and the tools may start later.
                 m = loop {
                     match tokio::time::timeout(wait, out.recv()).await {
@@ -349,9 +391,7 @@ impl Hub {
         };
         tokio::select! { _ = hears => {} _ = says => {} _ = over => {} }
         self.filed(|f| f.now = Some(FileNow::Refused("The machine stopped listening")));
-        self.tell(|s| (s.tools, s.copied, s.held, s.fetching) = (s.tools.map(|_| None), 0, None, None));
-        // Even if half of a message was on the way, it is the most that can be done.
-        let _ = tokio::time::timeout(Duration::from_secs(1), w.write_all(&tools::goodbye())).await;
+        self.tell(|s| (s.tools, s.copied, s.held, s.fetching, s.taking, s.turned, s.stuck) = (s.tools.map(|_| None), 0, None, None, None, None, false));
     }
 
     fn heard(&self, h: Heard) {
@@ -374,6 +414,13 @@ impl Hub {
                     self.to_guest(c.give(held.as_deref().filter(|_| text)));
                 }
             }
+            Heard::Files(all) => self.gives(Taken::Files(all)),
+            Heard::Piece(p) => self.gives(Taken::Piece(p)),
+            Heard::Turned(to) => {
+                self.tell(|s| s.turned = Some(to));
+                // Only our clock, so that they know it before the first finger.
+                self.to_guest(tools::touch(clock(), &[]));
+            }
             Heard::File { id, now } => self.filed(|f| if f.id == id { f.now = Some(now) }),
             // Only to whoever asked for it.
             Heard::Text(t) => {
@@ -386,8 +433,43 @@ impl Hub {
         }
     }
 
+    /// Only to whoever asked for it, and once for each time.
+    fn gives(&self, what: Taken) {
+        let mut s = self.state.lock().unwrap();
+        if let Some(p) = s.taking.take().and_then(|id| s.seats.get_mut(&id)) {
+            p.taken = Some(what);
+            p.wake.notify_one();
+        }
+    }
+
     fn to_guest(&self, m: Vec<u8>) -> bool {
         self.to_tools.try_send(ToTools(m, 0)).is_ok()
+    }
+
+    /// All the fingers of somebody, as they were `at`.
+    fn fingers(&self, s: &mut State, id: u32, at: i64, fingers: &[u8]) -> bool {
+        let Some(p) = s.seats.get_mut(&id).filter(|_| !s.stuck) else { return false };
+        let done = self.to_guest(tools::touch(at, fingers));
+        if done {
+            p.touches = fingers[0];
+        } else if fingers[0] < p.touches {
+            (p.touches, s.stuck) = (0, true);
+        }
+        done
+    }
+
+    fn lift(&self, s: &mut State, id: u32) {
+        if s.seats.get(&id).is_some_and(|p| p.touches > 0) {
+            self.fingers(s, id, clock(), &[0]);
+        }
+    }
+
+    /// The keyboard, and all that goes with it, to somebody else or to nobody.
+    fn give(&self, s: &mut State, to: Option<u32>) -> Vec<u8> {
+        if let Some(had) = s.control.filter(|c| Some(*c) != to) {
+            self.lift(s, had);
+        }
+        s.give(to)
     }
 
     /// Something changed in the file on its way.
@@ -439,10 +521,20 @@ impl Hub {
         }
     }
 
+    /// Whether the next picture is wanted. While somebody uses the machine it does not wait until the last one is taken: QEMU looks every 30 ms, and if
+    /// it has not been asked by then it leaves that picture out and takes 80. What changes in between is sent at once with it. Neither does an
+    /// Android that somebody looks at: a phone has films and things that move by themselves.
+    fn somebody_looks(&self) -> bool {
+        let used = self.used.lock().unwrap().is_some_and(|t| t.elapsed() < flow::HURRY);
+        let s = self.state.lock().unwrap();
+        let phone = s.turned.is_some();
+        s.seats.values().any(|p| p.ready || used || phone && p.lately.is_some_and(|t| t.elapsed() < LATELY))
+    }
+
     async fn wait_for_somebody(&self) {
         loop {
             let wanted = self.wanted.notified();
-            if self.state.lock().unwrap().seats.values().any(|p| p.ready) {
+            if self.somebody_looks() {
                 return;
             }
             wanted.await;
@@ -481,7 +573,7 @@ impl Hub {
         s.next += 1;
         let (id, wake) = (s.next, Arc::new(Notify::new()));
         let marks = Marks::all(&self.picture.read().unwrap());
-        s.seats.insert(id, Seat { user: user.into(), marks, ready: false, shape_sent: false, news: true, keys: vec![], buttons: 0, at: (0, 0), text: None, listens: false, sounds: VecDeque::new(), wake: wake.clone() });
+        s.seats.insert(id, Seat { user: user.into(), marks, ready: false, lately: None, shape_sent: false, news: true, keys: vec![], buttons: 0, at: (0, 0), text: None, taken: None, listens: false, touches: 0, pace: Default::default(), sounds: VecDeque::new(), wake: wake.clone() });
         s.control.get_or_insert(id);
         drop(s);
         // The others see who has come.
@@ -529,6 +621,7 @@ impl Drop for Place {
         let mut s = self.hub.state.lock().unwrap();
         let mut out = s.let_go(self.id);
         out.extend(s.listen(self.id, false));
+        self.hub.lift(&mut s, self.id);
         s.stop_file(self.id).map(|m| self.hub.to_guest(m));
         s.seats.remove(&self.id);
         if s.asking.is_some_and(|(who, _)| who == self.id) {
@@ -564,7 +657,7 @@ impl Place {
     pub fn news(&self, ready: bool) -> News {
         let mut s = self.hub.state.lock().unwrap();
         if s.asking.is_some_and(|(_, since)| since.elapsed() > ANSWER) {
-            let out = { let to = s.asking.map(|a| a.0); s.give(to) };
+            let out = { let to = s.asking.map(|a| a.0); self.hub.give(&mut s, to) };
             self.hub.send(out);
             s.seats.values_mut().for_each(|p| {
                 p.news = true;
@@ -572,17 +665,20 @@ impl Place {
             });
         }
         let shape = s.shape.clone();
-        let Some(p) = s.seats.get_mut(&self.id) else { return News { marks: None, shape: None, state: None, text: None, file: None, sounds: vec![], over: Some(String::new()) } };
+        let Some(p) = s.seats.get_mut(&self.id) else { return News { marks: None, shape: None, state: None, text: None, taken: None, file: None, sounds: vec![], over: Some(String::new()) } };
         let marks = (ready && p.marks.any()).then(|| p.marks.take());
         let shape = (!std::mem::replace(&mut p.shape_sent, true)).then_some(shape);
-        let (told, text) = (std::mem::take(&mut p.news), p.text.take());
+        let (told, text, taken) = (std::mem::take(&mut p.news), p.text.take(), p.taken.take());
         let sounds = p.sounds.drain(..).collect();
+        if ready {
+            p.lately = Some(Instant::now());
+        }
         let was = std::mem::replace(&mut p.ready, ready && marks.is_none());
         let now = p.ready;
         let state = told.then(|| {
             let people: Vec<_> = s.seats.iter().map(|(id, p)| json!({ "id": id, "user": p.user })).collect();
             json!({ "t": "state", "you": self.id, "people": people, "control": s.control, "asking": s.asking.map(|a| a.0), "relative": s.relative, "leds": s.leds, "resizes": s.resizes,
-                "tools": s.tools.map(|t| t.is_some()), "files": s.tools.flatten().is_some_and(|c| c.files), "copied": s.copied })
+                "tools": s.tools.map(|t| t.is_some()), "files": s.tools.flatten().is_some_and(|c| c.files), "copied": s.copied, "turned": s.turned, "timed": true })
         });
         let file = s.sending.as_mut().filter(|f| f.seat == self.id && f.news).map(|f| {
             f.news = false;
@@ -597,7 +693,7 @@ impl Place {
         if now && !was {
             self.hub.wanted.notify_one();
         }
-        News { marks, shape, state, text, file, sounds, over }
+        News { marks, shape, state, text, taken, file, sounds, over }
     }
 
     /// These were taken and in the end not sent.
@@ -617,7 +713,9 @@ impl Place {
         let relative = s.relative;
         let out = s.seats.get_mut(&self.id).and_then(|p| f(p, relative));
         drop(s);
-        *self.hub.touched.lock().unwrap() = Instant::now();
+        let now = Instant::now();
+        (*self.hub.touched.lock().unwrap(), *self.hub.used.lock().unwrap()) = (now, Some(now));
+        self.hub.wanted.notify_one();
         if let Some(m) = out {
             self.hub.send(m);
         }
@@ -640,7 +738,11 @@ impl Place {
     }
 
     pub fn release(&self) {
-        let out = self.hub.state.lock().unwrap().let_go(self.id);
+        let out = {
+            let mut s = self.hub.state.lock().unwrap();
+            self.hub.lift(&mut s, self.id);
+            s.let_go(self.id)
+        };
         self.hub.send(out);
     }
 
@@ -760,6 +862,70 @@ impl Place {
         self.hub.to_guest(caps.fetch())
     }
 
+    /// Whether it is an Android whose hands answer.
+    pub fn is_phone(&self) -> bool {
+        self.hub.state.lock().unwrap().turned.is_some()
+    }
+
+    /// Only for an Android, which says how it is turned as soon as it answers.
+    fn phone(&self, m: Vec<u8>) -> bool {
+        let there = self.hub.state.lock().unwrap().turned.is_some();
+        there && self.act(|_, _| None) && self.hub.to_guest(m)
+    }
+
+    pub fn button(&self, code: u32) -> bool {
+        self.phone(tools::button(code))
+    }
+
+    pub fn write(&self, text: &str) -> bool {
+        !text.is_empty() && text.len() <= MAX_WRITTEN && self.phone(tools::write(text))
+    }
+
+    /// `fingers` as `tools::touch` says, and when it was in the clock of the browser, if it says so. False if it is not of that form, or cannot be told now.
+    pub fn touch(&self, fingers: &[u8], said: Option<u32>) -> bool {
+        let good = fingers.first().is_some_and(|n| *n <= MAX_FINGERS && fingers.len() == 1 + 5 * *n as usize);
+        if !good || !self.is_phone() || !self.act(|_, _| None) {
+            return false;
+        }
+        let now = clock();
+        let mut s = self.hub.state.lock().unwrap();
+        let at = said.and_then(|t| s.seats.get_mut(&self.id).map(|p| p.pace.told(t, now, p.touches == 0))).unwrap_or(now);
+        self.hub.fingers(&mut s, self.id, at, fingers)
+    }
+
+    /// The clock of the browser alone: with it, it is known how late a first finger comes.
+    pub fn clock(&self, said: u32) {
+        self.seat(|p| if p.touches == 0 { p.pace.told(said, clock(), true); });
+    }
+
+    /// The wheel, there: `right` and `up` in parts of 256 of a notch.
+    pub fn scroll(&self, x: u16, y: u16, right: i16, up: i16) -> bool {
+        self.phone(tools::scroll(x, y, right, up))
+    }
+
+    /// Asks which files an Android has in its downloads.
+    pub fn files(&self) -> bool {
+        self.takes() && self.phone(tools::files())
+    }
+
+    /// And for a piece of one of them.
+    pub fn piece_of(&self, name: &str, at: u64) -> bool {
+        tools::file_name(name).is_some_and(|n| n == name) && self.takes() && self.phone(tools::piece(name, at))
+    }
+
+    fn takes(&self) -> bool {
+        let mut s = self.hub.state.lock().unwrap();
+        let mine = s.control == Some(self.id);
+        if mine {
+            s.taking = Some(self.id);
+        }
+        mine
+    }
+
+    pub fn turn(&self, to: u8) -> bool {
+        self.phone(tools::turn(to))
+    }
+
     /// Takes the keyboard if nobody has it, and otherwise asks for it.
     pub fn ask(&self) {
         let id = self.id;
@@ -778,7 +944,7 @@ impl Place {
     pub fn answer(&self, yes: bool) -> bool {
         let mut s = self.hub.state.lock().unwrap();
         let Some((who, _)) = s.asking.filter(|_| s.control == Some(self.id)) else { return false };
-        let out = if yes { s.give(Some(who)) } else { s.asking = None; vec![] };
+        let out = if yes { self.hub.give(&mut s, Some(who)) } else { s.asking = None; vec![] };
         drop(s);
         self.hub.send(out);
         self.hub.tell(|_| {});
