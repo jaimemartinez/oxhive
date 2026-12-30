@@ -3,9 +3,10 @@
 
 use crate::config::Config;
 use crate::disk::{make_dir, map, room, write_atomic};
-use crate::fetch::{Blob, Job, MAX_CONFIG, MAX_MANIFEST, Manifest, Said, arch, clean};
+use crate::fetch::{Blob, Job, MAX_CONFIG, MAX_MANIFEST, Manifest, Said, clean};
+use crate::platform::{self, Platform};
 use crate::proto::*;
-use crate::reference::{is_digest, parse};
+use crate::reference::{Reference, is_digest, parse};
 use crate::run::{command, wait};
 use crate::unpack::{self, Layer, Pack, Unpacked, hex};
 use serde::{Deserialize, Serialize};
@@ -19,7 +20,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Kept {
@@ -28,6 +29,9 @@ pub struct Kept {
     pub kind: Kind,
     pub pulled: u64,
     pub run: Recipe,
+    /// Only if it is not that of the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
     /// Nothing for a system.
     config: Option<Blob>,
     layers: Vec<(Blob, Pack)>,
@@ -56,6 +60,8 @@ pub struct Images {
     /// while one is deleted: what no image of the list has is taken for garbage.
     changing: Mutex<()>,
     now: Mutex<Now>,
+    /// The systems that there are, and when they were asked for. Held while they are, so that they are asked for once.
+    offered: Mutex<Option<(Instant, Vec<System>)>>,
 }
 
 /// Its turn ends however the download does.
@@ -85,9 +91,11 @@ pub fn signal(text: &str) -> Option<i32> {
     named.iter().find(|(n, _)| *n == t).map(|(_, s)| *s).or_else(|| t.parse().ok().filter(|n| (1..=64).contains(n)))
 }
 
-fn recipe(v: &Value) -> Result<(Recipe, Vec<String>)> {
-    if v["os"].as_str().is_some_and(|o| o != "linux") || v["architecture"].as_str().is_some_and(|a| a != arch()) {
-        return Err(refused(format!("That image is for {} on {}, and this node is linux on {}", v["os"].as_str().unwrap_or("?"), v["architecture"].as_str().unwrap_or("?"), arch())));
+fn recipe(v: &Value, wanted: Platform) -> Result<(Recipe, Vec<String>)> {
+    let said = |k: &str| v[k].as_str();
+    if said("os").or(said("architecture")).is_some() && !wanted.is(v) {
+        let is = [said("os").unwrap_or("?"), said("architecture").unwrap_or("?")].into_iter().chain(said("variant")).collect::<Vec<_>>().join("/");
+        return Err(refused(format!("That image is for {is:.80}, and not for {}", wanted.name)));
     }
     let c = &v["config"];
     let list = |v: &Value| v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_owned)).collect::<Vec<_>>();
@@ -128,6 +136,22 @@ fn feed(from: &mut File, size: u64, digest: &str, to: &mut dyn Write) -> Result<
     Ok(())
 }
 
+/// What a download says until it ends. The outer fault is of the way to it, and the inner one its own.
+fn said(out: impl BufRead, mut progress: impl FnMut(Pulling)) -> Result<Result<Said>> {
+    let mut last = None;
+    for l in out.take(MAX_ANSWER * 4).lines() {
+        match serde_json::from_str(&l?)? {
+            Said::Progress(p) => progress(p),
+            other => last = Some(other),
+        }
+    }
+    Ok(match last {
+        Some(Said::Failed(m)) => Err(failed(m)),
+        Some(s) => Ok(s),
+        None => Err(failed("The download ended without a reason")),
+    })
+}
+
 impl Images {
     pub fn open(c: Arc<Config>) -> Result<Self> {
         let dir = c.data.join("images");
@@ -141,7 +165,7 @@ impl Images {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
             Err(e) => return Err(e.into()),
         };
-        Ok(Self { c, dir, list: Mutex::new(list), changing: Mutex::default(), now: Mutex::default() })
+        Ok(Self { c, dir, list: Mutex::new(list), changing: Mutex::default(), now: Mutex::default(), offered: Mutex::default() })
     }
 
     pub fn pulling(&self) -> Option<Pulling> {
@@ -152,11 +176,11 @@ impl Images {
         self.list.lock().unwrap().clone()
     }
 
-    /// By its checksum, or by its name.
+    /// By its checksum, or by its name: then, that of the node before those of other platforms.
     pub fn get(&self, image: &str) -> Result<Kept> {
         let name = parse(image).map(|r| r.to_string()).unwrap_or_default();
         let all = self.list();
-        let found = all.iter().find(|i| i.digest == image).or_else(|| all.iter().filter(|i| i.name == name || i.name == image).max_by_key(|i| i.pulled));
+        let found = all.iter().find(|i| i.digest == image).or_else(|| all.iter().filter(|i| i.name == name || i.name == image).max_by_key(|i| (i.platform.is_none(), i.pulled)));
         found.cloned().ok_or_else(|| missing(format!("The image {image} is not on this node. Download it first")))
     }
 
@@ -182,28 +206,27 @@ impl Images {
             n.pulling = Some(Pulling { reference: job.reference.clone().unwrap_or_default(), ..Default::default() });
             Turn(self)
         };
+        let mut child = self.begin(&job)?;
+        let out = BufReader::new(child.stdout.take().expect("piped"));
+        self.now.lock().unwrap().child = Some(child);
+        let last = said(out, |p| self.now.lock().unwrap().pulling = Some(p))?;
+        let cancelled = self.now.lock().unwrap().cancelled;
+        drop(turn);
+        if cancelled { Err(busy("The download was cancelled")) } else { last }
+    }
+
+    fn begin(&self, job: &Job) -> Result<Child> {
         let who = self.c.fetcher();
         let mut child = Command::new(&self.c.exe).arg("fetch").env_clear().current_dir("/").uid(who).gid(who).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
             .map_err(|e| failed(format!("Downloads run as a user without privileges ({who}), who cannot run {}: {e}. That file and the folders above it must be open to everybody", self.c.exe.display())))?;
         // The password goes this way: arguments can be seen by any user of the node.
-        child.stdin.take().expect("piped").write_all(&serde_json::to_vec(&job)?)?;
-        let out = BufReader::new(child.stdout.take().expect("piped"));
-        self.now.lock().unwrap().child = Some(child);
-        let mut last = None;
-        for l in out.take(MAX_ANSWER * 4).lines() {
-            match serde_json::from_str(&l?)? {
-                Said::Progress(p) => self.now.lock().unwrap().pulling = Some(p),
-                other => last = Some(other),
-            }
+        let given = serde_json::to_vec(job)?;
+        if let Err(e) = child.stdin.take().expect("piped").write_all(&given) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e.into());
         }
-        let cancelled = self.now.lock().unwrap().cancelled;
-        drop(turn);
-        match last {
-            _ if cancelled => Err(busy("The download was cancelled")),
-            Some(Said::Failed(m)) => Err(failed(m)),
-            Some(s) => Ok(s),
-            None => Err(failed("The download ended without a reason")),
-        }
+        Ok(child)
     }
 
     pub fn cancel(&self) -> Result<()> {
@@ -215,29 +238,45 @@ impl Images {
         }
     }
 
+    /// It is not a download, and takes nobody's turn: the page asks for them while somebody writes the name of an image.
     pub fn systems(&self) -> Result<Vec<System>> {
-        match self.ask(self.job(None, String::new(), String::new())?)? {
-            Said::Systems(s) => Ok(s),
+        let mut offered = self.offered.lock().unwrap();
+        if let Some((_, s)) = offered.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(300)) {
+            return Ok(s.clone());
+        }
+        let mut child = self.begin(&self.job(None, None, String::new(), String::new())?)?;
+        let last = said(BufReader::new(child.stdout.take().expect("piped")), |_| ());
+        let _ = child.kill();
+        let _ = child.wait();
+        match last?? {
+            Said::Systems(s) => {
+                *offered = Some((Instant::now(), s.clone()));
+                Ok(s)
+            }
             _ => Err(failed("The download gave something else")),
         }
     }
 
-    fn job(&self, reference: Option<String>, user: String, password: String) -> Result<Job> {
+    fn job(&self, reference: Option<String>, platform: Option<String>, user: String, password: String) -> Result<Job> {
         let have = std::fs::read_dir(self.dir.join("blobs"))?.flatten().map(|f| format!("sha256:{}", f.file_name().to_string_lossy())).filter(|d| is_digest(d)).collect();
         let free = room(&self.dir)?.0;
-        Ok(Job { reference, user, password, plain: self.c.plain.clone(), systems: self.c.systems.clone(), dir: self.dir.join("incoming"), have, room: free.saturating_sub(self.c.reserve) })
+        Ok(Job { reference, platform, user, password, plain: self.c.plain.clone(), systems: self.c.systems.clone(), dir: self.dir.join("incoming"), have, room: free.saturating_sub(self.c.reserve) })
     }
 
-    pub fn pull(&self, reference: &str, user: String, password: String) -> Result<Image> {
-        let reference = parse(reference)?.to_string();
-        let Said::Got { digest, name, system } = self.ask(self.job(Some(reference.clone()), user, password)?)? else { return Err(failed("The download gave something else")) };
+    pub fn pull(&self, reference: &str, platform: Option<&str>, user: String, password: String) -> Result<Image> {
+        let (reference, wanted) = (parse(reference)?, platform::wanted(platform)?);
+        if wanted.is_some() && matches!(reference, Reference::System { .. }) {
+            return Err(refused(format!("Systems are only downloaded for {}", platform::own().name)));
+        }
+        let (reference, platform) = (reference.to_string(), wanted.map(|p| p.name.to_string()));
+        let Said::Got { digest, name, system } = self.ask(self.job(Some(reference.clone()), platform.clone(), user, password)?)? else { return Err(failed("The download gave something else")) };
         if !is_digest(&digest) || name.len() > 600 {
             return Err(failed("The download gave something else"));
         }
         let _one = self.changing.lock().unwrap();
         let kept = if system {
             let size = self.adopt(&digest, None)?;
-            Kept { digest: digest.clone(), name: reference, kind: Kind::System, pulled: now(), run: Recipe { env: vec!["container=oxhive".into()], command: vec!["/sbin/init".into()], ..Recipe::default() }, config: None, layers: vec![(Blob { digest, size }, Pack::Plain)], plain: vec![] }
+            Kept { digest: digest.clone(), name: reference, kind: Kind::System, pulled: now(), run: Recipe { env: vec!["container=oxhive".into()], command: vec!["/sbin/init".into()], ..Recipe::default() }, platform: None, config: None, layers: vec![(Blob { digest, size }, Pack::Plain)], plain: vec![] }
         } else {
             self.adopt(&digest, Some(MAX_MANIFEST))?;
             let read = |d: &str, most: u64| -> Result<Vec<u8>> {
@@ -251,11 +290,11 @@ impl Images {
                     return Err(refused("A part of the image does not have the size that it declares"));
                 }
             }
-            let (run, plain) = recipe(&serde_json::from_slice(&read(&m.config.digest, MAX_CONFIG)?)?)?;
+            let (run, plain) = recipe(&serde_json::from_slice(&read(&m.config.digest, MAX_CONFIG)?)?, wanted.unwrap_or_else(platform::own))?;
             if plain.len() != m.layers.len() {
                 return Err(refused("The image does not declare the contents of all its layers"));
             }
-            Kept { digest, name: reference, kind: Kind::App, pulled: now(), run, config: Some(m.config), layers: m.layers, plain }
+            Kept { digest, name: reference, kind: Kind::App, pulled: now(), run, platform, config: Some(m.config), layers: m.layers, plain }
         };
         let mut list = self.list();
         list.retain(|i| i.digest != kept.digest);
@@ -281,7 +320,7 @@ impl Images {
         feed(&mut f, m.len(), digest, &mut std::io::sink())?;
         fchown(&f, Some(0), Some(0))?;
         f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        f.sync_all()?;
+        keep(&f, &from)?;
         std::fs::rename(from, at)?;
         Ok(m.len())
     }
@@ -363,11 +402,27 @@ impl Images {
 }
 
 pub fn show(k: Kept) -> Image {
-    Image { size: k.size(), digest: k.digest, name: k.name, kind: k.kind, pulled: k.pulled, run: k.run, boxes: vec![] }
+    Image { size: k.size(), digest: k.digest, name: k.name, kind: k.kind, pulled: k.pulled, run: k.run, platform: k.platform, boxes: vec![] }
+}
+
+/// Waits until the drive has it. If it cannot, nothing is left: the next time the system would say yes without having it.
+pub(crate) fn keep(f: &std::fs::File, at: &std::path::Path) -> std::io::Result<()> {
+    f.sync_all().inspect_err(|_| drop(std::fs::remove_file(at)))
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn what_the_drive_did_not_keep_is_not_used_again() {
+        let d = std::env::temp_dir().join(format!("oxhive-box-keep-{}", std::process::id()));
+        std::fs::write(&d, "part").unwrap();
+        super::keep(&std::fs::File::open(&d).unwrap(), &d).unwrap();
+        assert!(d.exists());
+        // The system refuses to do this with a pipe, as a drive that fails does with a file.
+        let (r, _w) = std::io::pipe().unwrap();
+        assert!(super::keep(&std::os::fd::OwnedFd::from(r).into(), &d).is_err() && !d.exists());
+    }
+
     use super::*;
     use serde_json::json;
 
@@ -380,11 +435,11 @@ mod tests {
 
     #[test]
     fn what_the_image_says_is_only_a_recipe() {
-        let v = json!({ "os": "linux", "architecture": arch(), "config": { "Entrypoint": ["/x"], "Cmd": null, "Env": ["A=1"], "User": "www", "Volumes": { "/data": {}, "/proc/x": {}, "../y": {} }, "Privileged": true }, "rootfs": { "diff_ids": ["sha256:1"] } });
-        let (r, d) = recipe(&v).unwrap();
+        let v = json!({ "os": "linux", "architecture": platform::own().architecture, "config": { "Entrypoint": ["/x"], "Cmd": null, "Env": ["A=1"], "User": "www", "Volumes": { "/data": {}, "/proc/x": {}, "../y": {} }, "Privileged": true }, "rootfs": { "diff_ids": ["sha256:1"] } });
+        let (r, d) = recipe(&v, platform::own()).unwrap();
         assert_eq!((r.entrypoint, r.volumes, r.user.as_str(), d.len()), (vec!["/x".to_string()], vec!["/data".to_string()], "www", 1));
-        assert!(recipe(&json!({ "os": "windows" })).is_err());
-        assert!(recipe(&json!({ "config": { "Cmd": ["a\0"] } })).is_err());
+        assert!(recipe(&json!({ "os": "windows" }), platform::own()).is_err() && recipe(&v, platform::parse("linux/386").unwrap()).unwrap_err().message.contains("not for linux/386"));
+        assert!(recipe(&json!({ "config": { "Cmd": ["a\0"] } }), platform::own()).is_err());
     }
 
     #[test]
@@ -392,10 +447,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oxhive-images-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("blobs")).unwrap();
         let digest = |n: usize| format!("sha256:{n:064x}");
-        let one = |n| Kept { digest: digest(n), name: String::new(), kind: Kind::System, pulled: 0, run: Recipe::default(), config: None, layers: vec![], plain: vec![] };
+        let one = |n| Kept { digest: digest(n), name: String::new(), kind: Kind::System, pulled: 0, run: Recipe::default(), platform: None, config: None, layers: vec![], plain: vec![] };
         (0..16).for_each(|n| std::fs::write(dir.join("blobs").join(&digest(n)[7..]), b"x").unwrap());
         let c = Arc::new(Config::new(dir.clone(), dir.clone(), 0, "/".into()));
-        let i = Images { c, dir: dir.clone(), list: Mutex::new((0..16).map(one).collect()), changing: Mutex::default(), now: Mutex::default() };
+        let i = Images { c, dir: dir.clone(), list: Mutex::new((0..16).map(one).collect()), changing: Mutex::default(), now: Mutex::default(), offered: Mutex::default() };
         std::thread::scope(|s| (0..8).for_each(|n| _ = s.spawn({ let (i, d) = (&i, digest(n)); move || i.delete(&d).unwrap() })));
         assert_eq!(i.list().into_iter().map(|k| k.digest).collect::<Vec<_>>(), (8..16).map(digest).collect::<Vec<_>>());
         assert_eq!(std::fs::read_dir(dir.join("blobs")).unwrap().count(), 8);

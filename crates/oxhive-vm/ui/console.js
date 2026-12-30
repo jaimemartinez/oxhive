@@ -2,6 +2,7 @@
 
 import { api, btn, h, sleep } from "./lib.js";
 import { liveScreen, supported } from "./screen.js";
+import { leaves } from "./screen-keys.js";
 import { textConsole } from "./text-console.js";
 
 /** `vm()` gives the machine as it is known now, or nothing. */
@@ -49,7 +50,7 @@ function qcode(code) {
 }
 
 function pictureConsole(at, reason, text) {
-  const img = h("img", { tabindex: 0, alt: "Machine screen. Click to use the keyboard.", draggable: "false" });
+  const img = h("img", { tabindex: 0, alt: "Machine screen. What is typed goes to the machine. Ctrl+Alt leaves it", draggable: "false" });
   const box = h("div", { class: "screen" }, "Powered off");
   let running = false, why = "Powered off", alive = true, queue = [], sending = false;
   const held = new Set();
@@ -77,6 +78,7 @@ function pictureConsole(at, reason, text) {
   };
   img.addEventListener("keydown", (e) => key(e, true));
   img.addEventListener("keyup", (e) => key(e, false));
+  leaves(img);
   // Keys are released when focus is lost, or they would stay pressed in the machine.
   img.addEventListener("blur", () => { send(...[...held].map((code) => ({ type: "key", code, down: false }))); held.clear(); });
 
@@ -109,6 +111,8 @@ function pictureConsole(at, reason, text) {
     send(...k.map((code) => ({ type: "key", code, down: true })), ...k.reverse().map((code) => ({ type: "key", code, down: false })));
   }, "", { disabled: true });
   const full = btn("Full screen", () => box.requestFullscreen().then(() => img.focus(), () => {}), "", { disabled: true });
+
+  full.hidden = !document.fullscreenEnabled;
 
   (async () => {
     let url;
