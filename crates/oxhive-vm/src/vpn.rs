@@ -18,6 +18,7 @@ use std::io::ErrorKind;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::sync::Notify;
 
 const DAY: u64 = 86400;
@@ -273,27 +274,37 @@ impl DeviceFile {
 // ---- What the network module is told ----
 
 /// The last thing that was asked of it, and what it said.
+#[derive(Clone)]
+struct Told {
+    ask: Value,
+    /// When it answered.
+    at: Instant,
+    answer: std::result::Result<Value, String>,
+}
+
 #[derive(Default)]
 pub struct Gate {
     turn: tokio::sync::Mutex<()>,
-    last: Mutex<Option<(Value, std::result::Result<Value, String>)>>,
+    last: Mutex<Option<Told>>,
 }
 
 impl Gate {
     /// The last answer. Nothing if it was never asked.
     pub fn last(&self) -> Option<std::result::Result<Value, String>> {
-        self.last.lock().unwrap().as_ref().map(|(_, r)| r.clone())
+        self.last.lock().unwrap().as_ref().map(|t| t.answer.clone())
     }
 
     /// Tells it what there is now. `wanted` is looked at in its turn, so that something older never
     /// arrives after something newer.
     pub async fn tell(&self, net: Option<Net>, wanted: impl FnOnce() -> Option<Value>) -> std::result::Result<Value, String> {
+        let since = Instant::now();
         let _turn = self.turn.lock().await;
         let Some(ask) = wanted() else { return Ok(Value::Null) };
         let known = self.last.lock().unwrap().clone();
-        // Turned off, it stays so by itself.
-        if let Some((before, Ok(answer))) = &known
-            && ask["on"] == false
+        // Turned off, it stays so by itself. And whoever waited while another one asked for the same
+        // has its answer: each change is told by its request and by the loop.
+        if let Some(Told { ask: before, at, answer: Ok(answer) }) = &known
+            && (ask["on"] == false || *at >= since)
             && *before == ask
         {
             return Ok(answer.clone());
@@ -304,7 +315,7 @@ impl Gate {
                 if e.status.as_u16() == 404 { "The network module of this node is of an earlier version, without remote access: update it and restart it".into() } else { e.message }
             }),
         };
-        *self.last.lock().unwrap() = Some((ask, answer.clone()));
+        *self.last.lock().unwrap() = Some(Told { ask, at: Instant::now(), answer: answer.clone() });
         answer
     }
 }

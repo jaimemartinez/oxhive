@@ -1,0 +1,34 @@
+[package]
+name = "oxhive-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The engine of the machines: one program for each machine"
+publish.workspace = true
+
+[dependencies]
+base64 = "0.22"
+oxhive-blocks = { path = "../oxhive-blocks" }
+oxhive-engine-base = { path = "../oxhive-engine-base" }
+oxhive-engine-boards = { path = "../oxhive-engine-boards" }
+oxhive-engine-boot = { path = "../oxhive-engine-boot" }
+oxhive-engine-cards = { path = "../oxhive-engine-cards" }
+oxhive-engine-chips = { path = "../oxhive-engine-chips" }
+oxhive-engine-disk = { path = "../oxhive-engine-disk" }
+oxhive-engine-net = { path = "../oxhive-engine-net" }
+oxhive-engine-pci = { path = "../oxhive-engine-pci" }
+oxhive-engine-virtio = { path = "../oxhive-engine-virtio" }
+oxhive-engine-tables = { path = "../oxhive-engine-tables" }
+oxhive-engine-talk = { path = "../oxhive-engine-talk" }
+rustix = { version = "1", features = ["event", "fs", "net", "process", "pty", "termios"] }
+zeroize = "1"
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+oxhive-engine-kvm = { path = "../oxhive-engine-kvm" }
+
+[dependencies.tokio]
+version = "1"
+features = ["rt", "signal"]
+
+[dev-dependencies]
+tempfile = "3"

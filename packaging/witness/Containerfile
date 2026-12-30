@@ -1,0 +1,20 @@
+# The witness of clusters of two nodes: one program, without a system around it. From the root of the repository:
+#   docker build -f packaging/witness/Containerfile -t oxhive-witness .
+#   docker run -d --name witness --restart always --read-only --cap-drop all --security-opt no-new-privileges \
+#       -p 7443:7443 -v witness:/data oxhive-witness
+#   docker exec witness /oxhive-witness code --address HOST:7443
+FROM docker.io/library/rust:1.100.1-alpine AS build
+RUN apk add --no-cache musl-dev
+WORKDIR /src
+COPY . .
+RUN cargo build --release --locked -p oxhive-witness && mkdir /data
+
+FROM scratch
+COPY --from=build /src/target/release/oxhive-witness /oxhive-witness
+COPY --from=build --chown=65532:65532 /data /data
+USER 65532:65532
+ENV OXHIVE_WITNESS_DATA=/data
+VOLUME /data
+EXPOSE 7443
+ENTRYPOINT ["/oxhive-witness"]
+CMD ["serve"]
