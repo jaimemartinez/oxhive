@@ -53,13 +53,14 @@ pub struct Watcher {
 }
 
 /// A drive before being asked anything.
-struct Found {
-    name: String,
-    id: String,
-    model: Option<String>,
-    serial: Option<String>,
-    size: u64,
-    kind: Kind,
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    pub name: String,
+    pub id: String,
+    pub model: Option<String>,
+    pub serial: Option<String>,
+    pub size: u64,
+    pub kind: Kind,
 }
 
 fn text(path: PathBuf) -> Option<String> {
@@ -137,6 +138,22 @@ fn mounts(text: &str) -> Vec<(String, String)> {
     }).collect()
 }
 
+/// The drives that the kernel sees, without asking them anything.
+pub fn list(sys: &Path) -> Result<Vec<Found>, String> {
+    let block = sys.join("block");
+    let mut names: Vec<String> = std::fs::read_dir(&block).map_err(|e| format!("the drives of the node cannot be listed: {e}"))?.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
+    names.sort();
+    let mut found: Vec<Found> = vec![];
+    for mut f in names.into_iter().take(MAX_DRIVES).filter_map(|n| describe(&block.join(&n), n)) {
+        // Two parts of the same NVMe drive, or cheap USB cases that all have the same number.
+        if found.iter().any(|o| o.id == f.id) {
+            f.id = format!("{}-{}", f.id, f.name);
+        }
+        found.push(f);
+    }
+    Ok(found)
+}
+
 fn ask(places: &Places, name: &str, nvme: bool) -> Report {
     let device = places.dev.join(name);
     #[cfg(target_os = "linux")]
@@ -199,17 +216,7 @@ impl Watcher {
     }
 
     pub fn look(&self) -> Result<Drives, String> {
-        let block = self.places.sys.join("block");
-        let mut names: Vec<String> = std::fs::read_dir(&block).map_err(|e| format!("the drives of the node cannot be listed: {e}"))?.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
-        names.sort();
-        let mut found: Vec<Found> = vec![];
-        for mut f in names.into_iter().take(MAX_DRIVES).filter_map(|n| describe(&block.join(&n), n)) {
-            // Two parts of the same NVMe drive, or cheap USB cases that all have the same number.
-            if found.iter().any(|o| o.id == f.id) {
-                f.id = format!("{}-{}", f.id, f.name);
-            }
-            found.push(f);
-        }
+        let found = list(&self.places.sys)?;
         self.ask_all(&found);
         let mounts = mounts(&std::fs::read_to_string(&self.places.mounts).unwrap_or_default());
         let seen = self.shelf.seen.lock().unwrap_or_else(|e| e.into_inner());
