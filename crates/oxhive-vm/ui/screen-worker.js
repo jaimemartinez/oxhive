@@ -117,7 +117,8 @@ export function draw(canvas, ctx, { w, h, steps }) {
     ctx.fillRect(0, 0, w, h);
   }
   for (const s of steps) {
-    if (s.kind === 67) ctx.drawImage(canvas, s.sx, s.sy, s.w, s.h, s.x, s.y, s.w, s.h);
+    // To draw a canvas on itself copies all of it first.
+    if (s.kind === 67) ctx.putImageData(ctx.getImageData(s.sx, s.sy, s.w, s.h), s.x, s.y);
     else if (s.fill) { ctx.fillStyle = s.fill; ctx.fillRect(s.x, s.y, s.w, s.h); }
     else if (s.image) { ctx.drawImage(s.image, s.x, s.y); s.image.close(); }
     else ctx.putImageData(s.data, s.x, s.y);
@@ -191,6 +192,8 @@ if (typeof WorkerGlobalScope !== "undefined" && self instanceof WorkerGlobalScop
           s.readyState === WebSocket.OPEN && s.send(new Uint8Array([4, n, n >> 8, n >> 16, n >> 24]));
           tries = 0;
           const now = `${p.w} ${p.h}`;
+          // Safari 18 may leave black a canvas whose first picture came too soon: the same picture is given again.
+          if (first || now !== size) for (const ms of [200, 1500]) setTimeout(() => ctx.drawImage(canvas, 0, 0), ms);
           if (first || now !== size) { first = false; size = now; say("size", { w: p.w, h: p.h }); }
           say("drawn", { bytes: b.length, number: n });
         } else if (b[0] === 2) {
@@ -200,6 +203,7 @@ if (typeof WorkerGlobalScope !== "undefined" && self instanceof WorkerGlobalScop
           c.getContext("2d").putImageData(new ImageData(p.rgba, p.w, p.h), 0, 0);
           say("pointer", { x: p.x, y: p.y, blob: await c.convertToBlob() });
         } else if (b[0] === 3) say("pointer", {});
+        else if (b[0] === 8) say("piece", { b }, [b.buffer]);
         else if (b[0] === 7) { const p = sound(b); say("sound", { sides: p }, p.map((x) => x.buffer)); }
       }).catch((err) => { say("wrong", { why: err.message }); wrong(); });
     };
