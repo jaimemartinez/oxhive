@@ -1,6 +1,6 @@
 //! Answers the VM manager, and nobody else, about the folders that the administrator allows.
 
-use crate::alone::{DOOR, Order};
+use crate::alone::{DOOR, HERE, Order};
 use crate::config::Config;
 use crate::proto::{Ask, Fault, List, MAX_QUESTION, Opened, Result, State, Why};
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
@@ -27,6 +27,9 @@ const PATIENCE: Duration = Duration::from_secs(15);
 const LOOK: Duration = Duration::from_secs(5);
 /// Without a single step in all this time, it is not working.
 const STUCK: Duration = Duration::from_secs(15);
+/// The same, of one that waits for a drive that does answer others, or of which nothing is known: a slow one takes
+/// long with what came before.
+const LOST: Duration = Duration::from_secs(120);
 /// Nobody asked about one that ended.
 const FORGET: Duration = Duration::from_secs(24 * 3600);
 
@@ -39,18 +42,50 @@ struct Live {
     folder: String,
 }
 
-/// The threads of a process that wait for a drive or were stopped, and since when each one has not taken
-/// a single step. One look says nothing: a process that works waits for the drive many times.
+/// A thread that waits for a drive or was stopped.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Still {
+    thread: String,
+    /// How many times it has run.
+    runs: u64,
+    stopped: bool,
+}
+
+/// Since when each one that is still has not taken a single step, and since when its drive has done
+/// nothing. One look says nothing: a process that works waits for the drive many times.
 #[derive(Default)]
-struct Pulse(HashMap<(String, u64), Instant>);
+struct Pulse {
+    still: HashMap<Still, Instant>,
+    /// Nothing if it is not known, as in a folder that comes by the network.
+    drive: Option<(u64, Instant)>,
+    /// What the server of an NFS folder has answered.
+    replies: Option<u64>,
+}
 
 impl Pulse {
-    fn see(&mut self, still: Vec<(String, u64)>, at: Instant) {
-        self.0 = still.into_iter().map(|t| { let since = self.0.get(&t).copied().unwrap_or(at); (t, since) }).collect();
+    fn see(&mut self, still: Vec<Still>, done: Option<u64>, replies: Option<u64>, at: Instant) {
+        // One that waits for an NFS server that is gone runs each time that it tries to connect again. Without a
+        // single answer in between it is the same wait.
+        let quiet = replies.is_some() && replies == self.replies;
+        let since = |t: &Still| self.still.get(t).or_else(|| self.still.iter().find(|(o, _)| quiet && o.thread == t.thread && o.stopped == t.stopped).map(|o| o.1)).copied().unwrap_or(at);
+        self.still = still.into_iter().map(|t| { let since = since(&t); (t, since) }).collect();
+        self.replies = replies;
+        self.drive = done.map(|n| self.drive.filter(|d| d.0 == n).unwrap_or((n, at)));
     }
 
-    fn stuck(&self, at: Instant) -> bool {
-        self.0.values().any(|since| at.saturating_duration_since(*since) >= STUCK)
+    fn state(&self, at: Instant) -> State {
+        let long = |since: &Instant, most| at.saturating_duration_since(*since) >= most;
+        let any = |most, stopped: bool| self.still.iter().any(|(t, since)| long(since, most) && (t.stopped || !stopped));
+        let silent = self.drive.as_ref().map(|(_, since)| long(since, STUCK));
+        if any(STUCK, true) || silent == Some(true) && any(STUCK, false) {
+            State::Stuck
+        } else if any(LOST, false) {
+            State::Lost
+        } else if silent.is_none() && any(STUCK, false) {
+            State::Slow
+        } else {
+            State::Working
+        }
     }
 }
 
@@ -81,23 +116,56 @@ fn stat(path: &Path) -> Option<(char, u64)> {
     Some((rest.first()?.chars().next()?, rest.get(19)?.parse().ok()?))
 }
 
+/// The number of the drive of its folder, as that process sees it.
+fn drive_of(mounts: &str) -> Option<String> {
+    mounts.lines().map(|l| l.split(' ').collect::<Vec<_>>()).rfind(|l| l.get(4) == Some(&HERE)).map(|l| l[2].to_string())
+}
+
+/// What it read, wrote, discarded and flushed to the end. The last two came later.
+fn done(stat: &str) -> Option<u64> {
+    let n: Vec<u64> = stat.split_whitespace().map_while(|n| n.parse().ok()).collect();
+    (n.len() >= 11).then(|| [0, 4, 11, 15].iter().filter_map(|i| n.get(*i)).sum())
+}
+
+/// How many answers have come from the server of its folder, if it is of NFS, as that process sees it.
+fn replies_in(stats: &str) -> Option<u64> {
+    let own = format!(" mounted on {HERE} with fstype nfs");
+    let folder = stats.split("\ndevice ").filter(|d| d.lines().next().is_some_and(|l| l.contains(&own))).last()?;
+    // One line for each connection. That of UDP does not have three of the numbers that come before.
+    let all: Vec<u64> = folder.lines().filter_map(|l| {
+        let mut words = l.trim_start().strip_prefix("xprt:")?.split_whitespace();
+        let at = if words.next()? == "udp" { 3 } else { 6 };
+        words.nth(at)?.parse().ok()
+    }).collect();
+    (!all.is_empty()).then(|| all.iter().sum())
+}
+
 impl Live {
     fn is_there(&self) -> bool {
         stat(Path::new(&format!("/proc/{}/stat", self.pid))).is_some_and(|(state, start)| start == self.start && !matches!(state, 'Z' | 'X'))
     }
 
-    /// Those that wait for a drive or were stopped, with how many times each has run.
-    fn still(&self) -> Vec<(String, u64)> {
+    /// Those that wait for a drive or were stopped.
+    fn still(&self) -> Vec<Still> {
         let mut out = vec![];
         for t in std::fs::read_dir(format!("/proc/{}/task", self.pid)).into_iter().flatten().flatten() {
-            if !stat(&t.path().join("stat")).is_some_and(|(s, _)| matches!(s, 'D' | 'T' | 't')) {
-                continue;
-            }
+            let Some((state @ ('D' | 'T' | 't'), _)) = stat(&t.path().join("stat")) else { continue };
             let status = std::fs::read_to_string(t.path().join("status")).unwrap_or_default();
             let runs = status.lines().filter(|l| l.contains("ctxt_switches")).filter_map(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()).sum();
-            out.push((t.file_name().to_string_lossy().into_owned(), runs));
+            out.push(Still { thread: t.file_name().to_string_lossy().into_owned(), runs, stopped: state != 'D' });
         }
         out
+    }
+
+    /// How many things the drive of its folder has done. Without asking anything of the drive, which may not answer.
+    fn drive(&self) -> Option<u64> {
+        let number = drive_of(&std::fs::read_to_string(format!("/proc/{}/mountinfo", self.pid)).ok()?)?;
+        done(&std::fs::read_to_string(format!("/sys/dev/block/{number}/stat")).ok()?)
+    }
+
+    /// The kernel has it counted: the server is not asked anything.
+    fn replies(&self) -> Option<u64> {
+        replies_in(&std::fs::read_to_string(format!("/proc/{}/mountstats", self.pid)).ok()?)
     }
 
     fn end(&self) {
@@ -189,8 +257,7 @@ impl Folders {
         if !is_id(id) || !self.live(id).is_some_and(|l| l.is_there()) {
             return State::Ended;
         }
-        let stuck = self.pulses.lock().unwrap().get(id).is_some_and(|p| p.stuck(Instant::now()));
-        if stuck { State::Stuck } else { State::Working }
+        self.pulses.lock().unwrap().get(id).map_or(State::Working, |p| p.state(Instant::now()))
     }
 
     fn end(&self, id: &str) -> Result<()> {
@@ -218,8 +285,8 @@ impl Folders {
                 if old { self.forget(&id) }
                 continue;
             }
-            let now = live.still();
-            self.pulses.lock().unwrap().entry(id).or_default().see(now, Instant::now());
+            let (still, done, replies) = (live.still(), live.drive(), live.replies());
+            self.pulses.lock().unwrap().entry(id).or_default().see(still, done, replies, Instant::now());
         }
     }
 
@@ -360,24 +427,97 @@ fn make_dir(path: &Path, mode: u32) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use State::*;
 
     #[test]
     fn one_that_waits_for_the_drive_and_goes_on_is_not_stuck() {
         let (mut p, start) = (Pulse::default(), Instant::now());
         let at = |s| start + Duration::from_secs(s);
-        let t = |name: &str, runs| (name.to_string(), runs);
+        let t = |name: &str, runs| Still { thread: name.into(), runs, stopped: false };
         for s in (0..60).step_by(5) {
             // Always waiting when it is looked at, but each time after another step.
-            p.see(vec![t("1", s), t("2", s / 10)], at(s));
-            assert!(!p.stuck(at(s)), "{s}");
+            p.see(vec![t("1", s), t("2", s / 10)], None, None, at(s));
+            assert_eq!(p.state(at(s)), Working, "{s}");
         }
-        p.see(vec![t("1", 100), t("2", 7)], at(60));
-        p.see(vec![t("1", 101), t("2", 7)], at(74));
-        assert!(!p.stuck(at(74)));
-        p.see(vec![t("1", 102), t("2", 7)], at(75));
-        assert!(p.stuck(at(75)), "one is enough, whatever the others do");
-        p.see(vec![t("2", 8)], at(80));
-        assert!(!p.stuck(at(80)), "it goes on");
+        p.see(vec![t("1", 100), t("2", 7)], None, None, at(60));
+        p.see(vec![t("1", 101), t("2", 7)], None, None, at(74));
+        assert_eq!(p.state(at(74)), Working);
+        p.see(vec![t("1", 102), t("2", 7)], None, None, at(75));
+        assert_eq!(p.state(at(75)), Slow, "one is enough, whatever the others do");
+        p.see(vec![t("2", 7)], None, None, at(179));
+        assert_eq!(p.state(at(179)), Slow);
+        assert_eq!(p.state(at(180)), Lost);
+        p.see(vec![t("2", 8)], None, None, at(180));
+        assert_eq!(p.state(at(180)), Working, "it goes on");
+    }
+
+    #[test]
+    fn a_slow_drive_is_not_one_that_does_not_answer() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let one = |stopped| vec![Still { thread: "1".into(), runs: 1, stopped }];
+        let mut p = Pulse::default();
+        for s in (0..120).step_by(5) {
+            p.see(one(false), Some(s), None, at(s));
+            assert_eq!(p.state(at(s)), Working, "the drive goes on: {s}");
+        }
+        p.see(one(false), Some(120), None, at(120));
+        assert_eq!(p.state(at(120)), Lost);
+
+        let mut p = Pulse::default();
+        p.see(vec![], Some(1), None, at(0));
+        p.see(one(false), Some(1), None, at(60));
+        assert_eq!(p.state(at(60)), Working, "a drive with nothing to do is not one that does not answer");
+        p.see(one(false), Some(1), None, at(75));
+        assert_eq!(p.state(at(75)), Stuck);
+        p.see(one(false), Some(2), None, at(80));
+        assert_eq!(p.state(at(80)), Working, "it answers again");
+
+        let mut p = Pulse::default();
+        p.see(one(true), Some(1), None, at(0));
+        p.see(one(true), Some(2), None, at(15));
+        assert_eq!(p.state(at(15)), Stuck, "of one that was stopped, the drive says nothing");
+    }
+
+    #[test]
+    fn trying_to_connect_again_is_not_a_step() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let t = |runs| vec![Still { thread: "1".into(), runs, stopped: false }];
+        let mut p = Pulse::default();
+        for s in (0..=120).step_by(5) {
+            // It runs each time that it is looked at, and the server says nothing.
+            p.see(t(s), None, Some(7), at(s));
+            assert_eq!(p.state(at(s)), match s { 0..15 => Working, 15..120 => Slow, _ => Lost }, "{s}");
+        }
+        p.see(t(125), None, Some(8), at(125));
+        assert_eq!(p.state(at(125)), Working, "it answers again");
+        p.see(t(125), None, Some(9), at(140));
+        assert_eq!(p.state(at(140)), Slow, "the server answers others, and this one has not run");
+        p.see(vec![], None, Some(9), at(145));
+        p.see(t(130), None, Some(9), at(150));
+        assert_eq!(p.state(at(150)), Working, "it had ended, and this is another wait");
+    }
+
+    #[test]
+    fn finds_what_its_server_has_answered() {
+        let nfs = |at: &str, lines: &str| format!("device 192.0.2.7:/a mounted on {at} with fstype nfs4 statvers=1.1\n\topts:\trw,vers=4.2\n\tRPC iostats version: 1.1  p/v: 100003/4 (nfs)\n{lines}\tper-op statistics\n\t        READ: 5 5 0 900 9000 1 2 3 0\n");
+        let tcp = "\txprt:\ttcp 771 1 2 0 11 340 338 0 350 0 2 5 6\n";
+        assert_eq!(replies_in(&format!("device tmpfs mounted on / with fstype tmpfs\n{}", nfs("/folder", tcp))), Some(338));
+        assert_eq!(replies_in(&nfs("/folder", &format!("{tcp}{tcp}"))), Some(676));
+        assert_eq!(replies_in(&nfs("/folder", "\txprt:\tudp 771 1 340 339 0 350 0\n")), Some(339));
+        assert_eq!((replies_in(&nfs("/folder/other", tcp)), replies_in(&nfs("/folder", "")), replies_in("")), (None, None, None));
+        assert_eq!(replies_in("device /dev/sda1 mounted on /folder with fstype ext4\n"), None);
+    }
+
+    #[test]
+    fn finds_what_its_drive_has_done() {
+        let mounts = "36 35 98:0 /mnt1 / rw,noatime master:1 - ext3 /dev/root rw\n37 36 253:4 /srv/in /folder rw - ext4 /dev/mapper/a rw\n38 36 0:5 / /proc rw - proc proc rw\n";
+        assert_eq!(drive_of(mounts).as_deref(), Some("253:4"));
+        assert_eq!(drive_of("36 35 98:0 /mnt1 / rw - ext3 /dev/root rw"), None);
+        assert_eq!(done("  10 1 2 3 20 4 5 6 9 7 8 30 1 1 1 40 2\n"), Some(100));
+        assert_eq!(done("10 1 2 3 20 4 5 6 9 7 8"), Some(30), "of an old kernel");
+        assert_eq!((done(""), done("10 1")), (None, None));
     }
 
     #[test]

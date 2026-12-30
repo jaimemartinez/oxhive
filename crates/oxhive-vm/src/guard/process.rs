@@ -103,7 +103,7 @@ fn peer(s: &UnixStream) -> Result<(u32, u32)> {
 }
 
 /// `text`, together with an open file.
-fn send_with(s: &UnixStream, text: &[u8], fd: RawFd) -> Result<()> {
+pub fn send_with(s: &UnixStream, text: &[u8], fd: RawFd) -> Result<()> {
     let io = [IoSlice::new(text)];
     // SAFETY: the buffer has room and alignment for one header with one descriptor, and
     // everything it points at outlives the call.
@@ -165,11 +165,58 @@ fn hand_over(name: &str, pid: u32, leash: &Leash) -> Result<()> {
     Ok(())
 }
 
+/// What keeps the TPM of the machine writes beside its disks, so it ends with it. `None` if there is none.
+fn hand_over_tpm(leash: &Leash) -> Result<Option<u32>> {
+    let mut s = match UnixStream::connect(crate::tpm::ASKS) {
+        Ok(s) => s,
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => return Ok(None),
+        Err(e) => return Err(e).context("what keeps the TPM does not listen"),
+    };
+    s.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let (pid, user) = peer(&s)?;
+    // SAFETY: no preconditions.
+    ensure!(user == unsafe { libc::geteuid() }, "another user keeps the TPM");
+    send_with(&s, crate::tpm::keeper::TIE, leash.theirs.as_raw_fd())?;
+    let mut b = [0];
+    s.read_exact(&mut b).context("what keeps the TPM does not answer")?;
+    ensure!(b == crate::tpm::keeper::YES, "what keeps the TPM does not take the pipe");
+    Ok(Some(pid))
+}
+
+/// What it did and why, so that it is known afterwards. Nothing depends on it, and nothing is written each time that it is renewed.
+struct Notes(Option<std::fs::File>);
+
+impl Notes {
+    fn open() -> Self {
+        let small = std::fs::metadata(super::LOG).is_ok_and(|m| m.len() < 64 << 10);
+        Self(std::fs::File::options().create(true).append(small).write(true).truncate(!small).open(super::LOG).ok())
+    }
+
+    fn add(&mut self, text: &str) {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let s = t.as_secs();
+        let line = format!("{:02}:{:02}:{:02}.{:03} UTC, guard {}: {text}\n", s / 3600 % 24, s / 60 % 60, s % 60, t.subsec_millis(), std::process::id());
+        if let Some(f) = &mut self.0 {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+}
+
+/// How long before the deadline it is written that it is about to pass. At the deadline itself the kernel ends this process.
+const LAST_WORD: u64 = 200;
+
 struct Guard {
     pid: u32,
     until: u64,
+    /// When it was given that deadline.
+    renewed: u64,
+    /// It is written already that this deadline is about to pass.
+    warned: bool,
+    notes: Notes,
     fuse: Fuse,
     leash: Leash,
+    /// That of what keeps its TPM.
+    tpm: Option<Leash>,
     listener: UnixListener,
     /// Readable once QEMU ends.
     qemu: OwnedFd,
@@ -184,24 +231,49 @@ impl Guard {
         let fuse = Fuse::new()?;
         let leash = Leash::new()?;
         hand_over(name, pid, &leash)?;
+        let tpm = Leash::new()?;
+        let keeper = hand_over_tpm(&tpm)?;
         // A guard that ended without cleaning leaves its own.
         let _ = std::fs::remove_file("guard.sock");
         let listener = UnixListener::bind("guard.sock").context("cannot listen")?;
         // Until the last line a failure leaves the machine as it was.
         fuse.set(until)?;
-        leash.tie(pid)?;
-        Ok(Self { pid, until, fuse, leash, listener, qemu })
+        if let Some(keeper) = keeper {
+            tpm.tie(keeper)?;
+        }
+        if let Err(e) = leash.tie(pid) {
+            tpm.untie()?;
+            return Err(e);
+        }
+        super::forget_release(std::path::Path::new("."));
+        let mut notes = Notes::open();
+        notes.add(&format!("it guards process {pid}, which ends in {} ms unless its deadline is moved", until.saturating_sub(now())));
+        Ok(Self { pid, until, renewed: now(), warned: false, notes, fuse, leash, tpm: keeper.map(|_| tpm), listener, qemu })
+    }
+
+    fn left(&self) -> u64 {
+        self.until.saturating_sub(now())
     }
 
     fn serve(mut self) -> Result<()> {
         loop {
             let fd = |fd: RawFd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
             let mut fds = [fd(self.qemu.as_raw_fd()), fd(self.listener.as_raw_fd())];
+            let wait = if self.warned { -1 } else { self.left().saturating_sub(LAST_WORD).min(i32::MAX as u64) as i32 };
             // SAFETY: two elements, as it says.
-            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
-                continue;
+            match unsafe { libc::poll(fds.as_mut_ptr(), 2, wait) } {
+                ..0 => continue,
+                0 => {
+                    if self.left() <= LAST_WORD {
+                        self.warned = true;
+                        self.notes.add(&format!("nobody has moved its deadline for {} ms: process {} ends in {} ms", now().saturating_sub(self.renewed), self.pid, self.left()));
+                    }
+                    continue;
+                }
+                _ => {}
             }
             if fds[0].revents != 0 {
+                self.notes.add(&format!("process {} ended, and not because of its deadline: it had {} ms left", self.pid, self.left()));
                 let _ = std::fs::remove_file("guard.sock");
                 return Ok(());
             }
@@ -227,12 +299,20 @@ impl Guard {
             Ask::Extend { until } => {
                 if until > self.until {
                     self.fuse.set(until)?;
-                    self.until = until;
+                    (self.until, self.renewed) = (until, now());
+                    if std::mem::take(&mut self.warned) {
+                        self.notes.add(&format!("its deadline was moved at the last moment: it has {} ms", self.left()));
+                    }
                 }
             }
             Ask::Release => {
+                self.notes.add(&format!("it is asked to let go of process {}, with {} ms left", self.pid, self.left()));
+                // Before, so that a server that ends without hearing it does not take the machine for one that has lost its guard.
+                std::fs::write(super::LET_GO, self.pid.to_string())?;
                 self.leash.untie()?;
+                self.tpm.as_ref().map_or(Ok(()), Leash::untie)?;
                 self.fuse.set(0)?;
+                self.notes.add(&format!("it let go of process {}, which goes on without a deadline", self.pid));
                 let _ = std::fs::remove_file("guard.sock");
             }
         }
