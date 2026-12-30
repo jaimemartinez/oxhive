@@ -172,13 +172,40 @@ static double netround(struct me *m) {
     return 1;
 }
 
+/* Pages of a web server, one after the other on the same connection. The first says how long they all are. */
+static double web(struct me *m) {
+    static const char ask[] = "GET /page.html HTTP/1.1\r\nHost: a\r\n\r\n";
+    char b[16384];
+    if (!m->a) {
+        m->a = m;
+        struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(atoi(args[5])) };
+        int one = 1;
+        inet_pton(AF_INET, args[4], &a.sin_addr);
+        if ((m->fd[0] = socket(AF_INET, SOCK_STREAM, 0)) < 0 || connect(m->fd[0], (void *)&a, sizeof a)) die("connect");
+        setsockopt(m->fd[0], IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        if (write(m->fd[0], ask, sizeof ask - 1) < 0) die("send");
+        usleep(500000);
+        ssize_t n = read(m->fd[0], b, sizeof b);
+        if (n < 12 || memcmp(b + 9, "200", 3)) { fprintf(stderr, "no page\n"); _exit(1); }
+        m->len = n;
+        return 1;
+    }
+    if (write(m->fd[0], ask, sizeof ask - 1) < 0) die("send");
+    for (size_t left = m->len; left;) {
+        ssize_t n = read(m->fd[0], b, left);
+        if (n <= 0) die("page");
+        left -= n;
+    }
+    return 1;
+}
+
 static const struct { const char *name; double (*f)(struct me *); const char *unit; } all[] = {
     { "integer", integer, "rounds/s" }, { "float", floating, "rounds/s" }, { "calls", calls, "calls/s" },
     { "copy", copy, "MiB/s" }, { "chase", chase, "loads/s" }, { "syscall", calls_system, "calls/s" },
     { "fork", forks, "forks/s" }, { "exec", execs, "programs/s" }, { "switch", switches, "turns/s" },
     { "atomic", atomics, "sums/s" }, { "seqread", seqread, "MiB/s" }, { "seqwrite", seqwrite, "MiB/s" },
     { "randread", randread, "reads/s" }, { "randwrite", randwrite, "writes/s" }, { "send", netsend, "Mbit/s" },
-    { "receive", netreceive, "Mbit/s" }, { "round", netround, "turns/s" },
+    { "receive", netreceive, "Mbit/s" }, { "round", netround, "turns/s" }, { "web", web, "pages/s" },
 };
 
 struct job { int which, n; double done, took; };
