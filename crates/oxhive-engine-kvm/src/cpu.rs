@@ -1,0 +1,382 @@
+// Spec: docs/engine-specs/kvm.md
+// Public: Documentation/virt/kvm/api.rst of Linux
+//! One processor and its thread. What makes it come out goes to the devices by its own [`Door`], without a lock of the machine.
+//!
+//! **How it stops without losing anything.** Whoever wants it outside says so under the lock of `Control` and then sends a signal to its thread. Outside of KVM the signal leaves a mark that has the next entry
+//! come back at once, after the kernel has finished with the access that was under way; inside, it takes it out. In both cases the thread sees `Exit::Called`, and only then does it look at what is wanted.
+//! So a processor is never left with an access that was half done.
+use crate::hyperv::register;
+use crate::state::CpuState;
+use crate::sys::{self, Exit};
+use crate::vm::{Event, Shared};
+use crate::{lock, refused};
+use kvm_bindings::{KVM_SYSTEM_EVENT_CRASH, KVM_SYSTEM_EVENT_RESET, KVM_SYSTEM_EVENT_SHUTDOWN};
+use kvm_ioctls::VcpuFd;
+use oxhive_engine_base::{Door, Refused, Space};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, Ordering::SeqCst};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::thread::JoinHandle;
+
+/// Its stack. Only what is touched takes memory, and the devices need little.
+const STACK: usize = 256 << 10;
+
+type Job = Box<dyn FnOnce(&mut VcpuFd) + Send>;
+
+#[derive(Default)]
+struct Wanted {
+    run: bool,
+    end: bool,
+    jobs: VecDeque<Job>,
+    /// It is in the loop of the guest.
+    inside: bool,
+    /// The number of its thread, when it has begun.
+    thread: Option<libc::pid_t>,
+    /// The thread is no longer there.
+    gone: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Control {
+    wanted: Mutex<Wanted>,
+    bell: Condvar,
+    /// How many times it came out: ports, memory, called, the rest.
+    exits: [AtomicU64; 4],
+}
+
+impl Control {
+    fn wait<'a>(&'a self, w: std::sync::MutexGuard<'a, Wanted>) -> std::sync::MutexGuard<'a, Wanted> {
+        self.bell.wait(w).unwrap_or_else(|e| e.into_inner())
+    }
+    fn count(&self, kind: usize) {
+        // Only its own thread writes here.
+        self.exits[kind].store(self.exits[kind].load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+    }
+    /// Has it look at what is wanted.
+    fn call(&self, w: &Wanted) {
+        match w.thread {
+            Some(thread) if w.inside && !w.gone => sys::call_out(thread),
+            _ => self.bell.notify_all(),
+        }
+    }
+}
+
+/// The way of one processor into the guest, that is closed while the memory changes.
+pub(crate) struct Gate {
+    thread: std::thread::Thread,
+    number: libc::pid_t,
+    pub inside: AtomicBool,
+}
+
+impl Gate {
+    pub fn call(&self) {
+        if self.inside.load(SeqCst) {
+            sys::call_out(self.number);
+        }
+    }
+    pub fn open(&self) {
+        self.thread.unpark();
+    }
+    /// Each of the two says its part first and then looks at that of the other, so at least one of them sees it.
+    fn enter(&self, shared: &Shared) {
+        loop {
+            self.inside.store(true, SeqCst);
+            if !shared.hold.load(SeqCst) {
+                return;
+            }
+            self.inside.store(false, SeqCst);
+            while shared.hold.load(SeqCst) {
+                std::thread::park();
+            }
+        }
+    }
+}
+
+/// A processor of the machine.
+pub struct Cpu {
+    pub id: u32,
+    control: Arc<Control>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Cpu {
+    /// It begins stopped.
+    pub(crate) fn new(shared: Arc<Shared>, fd: VcpuFd, id: u32, door: Door) -> Result<Cpu, Refused> {
+        let control = Arc::new(Control::default());
+        let its = control.clone();
+        let all = shared.controls.clone();
+        let thread = std::thread::Builder::new()
+            .name(format!("cpu{id}"))
+            .stack_size(STACK)
+            .spawn(move || live(shared, fd, id, door, &its))
+            .map_err(|e| Refused::new(format!("the thread of a processor cannot begin: {e}")))?;
+        let mut w = lock(&control.wanted);
+        while w.thread.is_none() && !w.gone {
+            w = control.wait(w);
+        }
+        drop(w);
+        lock(&all).push((id, control.clone()));
+        Ok(Cpu { id, control, thread: Some(thread) })
+    }
+
+    pub(crate) fn want(&self, run: bool) {
+        let mut w = lock(&self.control.wanted);
+        w.run = run;
+        self.control.call(&w);
+    }
+    /// Until it is outside, with nothing half done.
+    pub(crate) fn wait_outside(&self) {
+        let mut w = lock(&self.control.wanted);
+        while w.inside && !w.gone {
+            w = self.control.wait(w);
+        }
+    }
+    /// The number that the system knows its thread by.
+    pub fn thread(&self) -> i32 {
+        lock(&self.control.wanted).thread.unwrap_or(0)
+    }
+    pub fn runs(&self) -> bool {
+        lock(&self.control.wanted).run
+    }
+    /// How many times it came out for a port, for memory, because it was called, and for the rest.
+    pub fn exits(&self) -> [u64; 4] {
+        self.control.exits.each_ref().map(|n| n.load(Ordering::Relaxed))
+    }
+
+    /// Does something with it between two entries, in its own thread, whether it runs or not.
+    pub(crate) fn ask<T: Send + 'static>(&self, what: impl FnOnce(&mut VcpuFd) -> T + Send + 'static) -> Result<T, Refused> {
+        let (to, from) = mpsc::channel();
+        {
+            let mut w = lock(&self.control.wanted);
+            if !w.gone {
+                w.jobs.push_back(Box::new(move |cpu| {
+                    let _ = to.send(what(cpu));
+                }));
+                self.control.call(&w);
+            }
+        }
+        from.recv().map_err(|_| Refused::new(format!("the thread of the processor {} is gone", self.id)))
+    }
+}
+
+impl Drop for Cpu {
+    fn drop(&mut self) {
+        {
+            let mut w = lock(&self.control.wanted);
+            (w.run, w.end) = (false, true);
+            self.control.call(&w);
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+thread_local! {
+    /// The processor whose thread this is.
+    static WHO: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whom an SMI is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Whom {
+    /// The one that is writing now in the port of a device; the first one if it is not one of them.
+    Writer,
+    First,
+    All,
+}
+
+impl Shared {
+    /// They take it before their next instruction. It waits for nobody.
+    pub(crate) fn smi(&self, whom: Whom) {
+        let writer = WHO.get();
+        let all = lock(&self.controls);
+        let first = all.first().map(|(id, _)| *id);
+        for (id, control) in all.iter() {
+            let its = match whom {
+                Whom::All => true,
+                Whom::First => first == Some(*id),
+                Whom::Writer => writer.or(first) == Some(*id),
+            };
+            if its {
+                let mut w = lock(&control.wanted);
+                if !w.gone {
+                    // It cannot fail for a processor of a machine that has SMM.
+                    w.jobs.push_back(Box::new(|cpu| _ = cpu.smi()));
+                    control.call(&w);
+                }
+            }
+        }
+    }
+}
+
+/// Says that the thread ended, however it was.
+struct Gone<'a>(&'a Control);
+impl Drop for Gone<'_> {
+    fn drop(&mut self) {
+        let mut w = lock(&self.0.wanted);
+        (w.gone, w.inside) = (true, false);
+        // Whoever waits for one of these is told that nobody will do it.
+        w.jobs.clear();
+        self.0.bell.notify_all();
+    }
+}
+
+/// The life of a processor. `shared` goes first so that it is let go of after `cpu`: it has the memory of the guest.
+fn live(shared: Arc<Shared>, mut cpu: VcpuFd, id: u32, mut door: Door, control: &Control) {
+    let here = sys::Here::new(&mut cpu);
+    let _gone = Gone(control);
+    let gate = Arc::new(Gate { thread: std::thread::current(), number: here.thread(), inside: AtomicBool::new(false) });
+    lock(&shared.gates).push(gate.clone());
+    WHO.set(Some(id));
+    lock(&control.wanted).thread = Some(here.thread());
+    loop {
+        let mut w = lock(&control.wanted);
+        w.inside = false;
+        control.bell.notify_all();
+        loop {
+            if w.end {
+                return;
+            }
+            if let Some(job) = w.jobs.pop_front() {
+                drop(w);
+                job(&mut cpu);
+                w = lock(&control.wanted);
+            } else if w.run {
+                break;
+            } else {
+                w = control.wait(w);
+            }
+        }
+        w.inside = true;
+        drop(w);
+        if let Some(event) = guest(&shared, &mut cpu, id, &mut door, control, &gate) {
+            // It does not go on by itself: whoever is told decides.
+            lock(&control.wanted).run = false;
+            shared.tell(event);
+        }
+    }
+}
+
+/// Runs the guest until somebody wants something else, or until it cannot go on.
+fn guest(shared: &Shared, cpu: &mut VcpuFd, id: u32, door: &mut Door, control: &Control, gate: &Gate) -> Option<Event> {
+    loop {
+        gate.enter(shared);
+        let exit = sys::run(cpu);
+        gate.inside.store(false, SeqCst);
+        match exit {
+            Exit::Ports { port, size, write, data } => {
+                control.count(0);
+                for piece in data.chunks_mut(size) {
+                    if write {
+                        door.write(Space::PORTS, port.into(), piece);
+                    } else {
+                        door.read(Space::PORTS, port.into(), piece);
+                    }
+                }
+            }
+            Exit::Memory { at, write, data, smm } => {
+                control.count(1);
+                let space = shared.smm.filter(|_| smm).unwrap_or(Space::MEMORY);
+                if write {
+                    door.write(space, at, data);
+                } else {
+                    door.read(space, at, data);
+                }
+            }
+            Exit::Called => {
+                control.count(2);
+                // First the mark and then what is wanted: whoever comes in between leaves it again.
+                cpu.set_kvm_immediate_exit(0);
+                let w = lock(&control.wanted);
+                if !w.run || w.end || !w.jobs.is_empty() {
+                    return None;
+                }
+            }
+            Exit::Ended(vector) => {
+                control.count(3);
+                shared.ended(vector);
+            }
+            Exit::Shutdown => {
+                control.count(3);
+                return Some(Event::TripleFault { cpu: id, why: registers(cpu, id, "a triple fault") });
+            }
+            Exit::System(kind, first) => {
+                control.count(3);
+                return Some(match kind {
+                    KVM_SYSTEM_EVENT_SHUTDOWN => Event::PowerOff,
+                    KVM_SYSTEM_EVENT_RESET => Event::Restart { cpu: id },
+                    KVM_SYSTEM_EVENT_CRASH => Event::Crashed { cpu: id, told: told(cpu) },
+                    _ => broken(cpu, id, &format!("an event of the system that is not known ({kind}, {first:#x})")),
+                });
+            }
+            Exit::Emulation => {
+                control.count(3);
+                // In a program of the guest it is that program's: it has already been given its exception.
+                let own = cpu.get_sregs().is_ok_and(|s| s.cr0 & 1 != 0 && s.ss.dpl == 3);
+                if !own {
+                    return Some(broken(cpu, id, "it came to an instruction that the kernel cannot do for it"));
+                }
+            }
+            Exit::Broken(why) => return Some(broken(cpu, id, &why)),
+        }
+    }
+}
+
+/// The five numbers that the system left.
+fn told(cpu: &VcpuFd) -> Option<[u64; 5]> {
+    let all = crate::state::read_msrs(cpu, &register::CRASH.collect::<Vec<_>>()).ok()?;
+    all.iter().map(|m| m.1).collect::<Vec<_>>().try_into().ok()
+}
+fn broken(cpu: &VcpuFd, id: u32, why: &str) -> Event {
+    Event::Broken { cpu: Some(id), why: registers(cpu, id, why) }
+}
+#[cold]
+fn registers(cpu: &VcpuFd, id: u32, why: &str) -> String {
+    let mut text = format!("processor {id}: {why}");
+    if let (Ok(r), Ok(s)) = (cpu.get_regs(), cpu.get_sregs()) {
+        text += &format!(
+            "\nRIP={:04x}:{:016x} RFLAGS={:08x} RSP={:016x}\nRAX={:016x} RBX={:016x} RCX={:016x} RDX={:016x} RSI={:016x} RDI={:016x} RBP={:016x}\nCR0={:08x} CR2={:016x} CR3={:016x} CR4={:08x} EFER={:016x}",
+            s.cs.selector, r.rip, r.rflags, r.rsp, r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp, s.cr0, s.cr2, s.cr3, s.cr4, s.efer
+        );
+    }
+    text
+}
+
+/// What `Vm` does with each one.
+impl Cpu {
+    pub(crate) fn state(&self, shared: &Arc<Shared>) -> Result<CpuState, Refused> {
+        let (shared, id) = (shared.clone(), self.id);
+        self.ask(move |cpu| CpuState::of(&shared.vm, cpu, id, &shared.names))?
+    }
+    pub(crate) fn give(&self, shared: &Arc<Shared>, state: CpuState) -> Result<(), Refused> {
+        let shared = shared.clone();
+        self.ask(move |cpu| state.give(&shared.vm, cpu))?
+    }
+    pub(crate) fn tsc(&self) -> Result<u64, Refused> {
+        self.ask(|cpu| crate::state::tsc(cpu))?
+    }
+    /// How far its counter is ahead of that of the node, and at how many kHz it goes.
+    pub(crate) fn counts(&self) -> Result<(u64, u32), Refused> {
+        self.ask(|cpu| Ok((sys::ahead(cpu).map_err(refused("the counter of a processor"))?, cpu.get_tsc_khz().unwrap_or(0))))?
+    }
+    pub(crate) fn set_back(&self, by: u64) -> Result<(), Refused> {
+        self.ask(move |cpu| crate::state::set_back(cpu, by))?
+    }
+    /// It was stopped: a guest that knows of KVM does not take it for a processor that hung. One that does not know gives an error, that is of nobody.
+    pub(crate) fn was_stopped(&self) -> Result<(), Refused> {
+        self.ask(|cpu| {
+            let _ = cpu.kvmclock_ctrl();
+        })
+    }
+    /// The registers, for whoever starts a kernel without firmware. Only those that `change` touches.
+    pub fn registers(&self, change: impl FnOnce(&mut kvm_bindings::kvm_regs, &mut kvm_bindings::kvm_sregs) + Send + 'static) -> Result<(), Refused> {
+        self.ask(move |cpu| {
+            let mut r = cpu.get_regs().map_err(refused("the registers"))?;
+            let mut s = cpu.get_sregs().map_err(refused("the registers of the system"))?;
+            change(&mut r, &mut s);
+            cpu.set_sregs(&s).map_err(refused("it does not take the registers of the system"))?;
+            cpu.set_regs(&r).map_err(refused("it does not take the registers"))
+        })?
+    }
+}
