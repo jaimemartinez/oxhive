@@ -6,6 +6,9 @@ license.workspace = true
 description = "Metrics for Prometheus and alerts by webhook and e-mail"
 publish.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }

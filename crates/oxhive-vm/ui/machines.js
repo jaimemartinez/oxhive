@@ -4,9 +4,10 @@
 import { suspendAction } from "./snapshots.js";
 import { api, ask, attempt, bytes, date, duration, field, h, openDialog, pct, plural, run, state, vmState } from "./lib.js";
 import { why } from "./access.js";
-import { allow, can, everywhere, limitTo, me } from "./users.js";
+import { allow, can, everywhere, isBox, limitTo, me } from "./users.js";
 import { adopt, fleet, reached } from "./nodes.js";
 import { migrateAction, moveLabel } from "./migrate.js";
+import { inMap } from "./map.js";
 import { menuWaits } from "./guest-tools.js";
 import { trimAction } from "./guest.js";
 import { templateActions } from "./templates.js";
@@ -20,7 +21,7 @@ import { editVm, post } from "./settings.js";
 export const go = (hash) => { location.hash = hash; };
 /** Also of a container, whose numbers are above those of the machines. */
 export const nameOf = (id, N) => (N.vms.find((v) => v.id === id) ?? N.containers.data?.find((c) => c.id === id))?.settings.name;
-export const placeOf = (id, N) => `${N.link}/${id > 1_000_000 ? "containers" : "vm"}/${id}`;
+export const placeOf = (id, N) => `${N.link}/${isBox(id) ? "containers" : "vm"}/${id}`;
 /** Its name and, if there are several nodes, where it is. */
 export const fullName = (v) => `${v.settings.name}${fleet.several() ? ` on ${v.home.name}` : ""}`;
 export const memoryShare = (v) => (v.memory_used / (v.settings.memory_mib * 2 ** 20)) * 100;
@@ -29,7 +30,7 @@ export const network = (n) => (n.mode === "bridge" ? `Bridge ${n.bridge}` : n.mo
 export const networks = (s) => [...new Set(s.networks.map(network))].join(", ") || "Not connected";
 /** Each machine is in one of these and only one, so that their counts add up to all of them. */
 export const KINDS = [["trouble", "With problems"], ["on", "On"], ["off", "Off"], ["templates", "Templates"], ["away", "Not known"]];
-export const kindOf = (v) => (!reached(v.home) ? "away" : v.problem || v.migration?.decide || v.tpm_lost || v.lost ? "trouble" : v.template ? "templates" : v.status === "stopped" ? "off" : "on");
+export const kindOf = (v) => (!reached(v.home) ? "away" : v.problem || v.migration?.decide || v.tpm_lost || v.lost || fallen(v) ? "trouble" : v.template ? "templates" : v.status === "stopped" ? "off" : "on");
 export const startRule = (a) => `Order ${a.order}${a.delay_secs ? `, then a ${duration(a.delay_secs)} wait` : ""}`;
 
 const deleteVm = async (vm) => {
@@ -64,11 +65,19 @@ const doing = (vm, action) => vm.home.tasks.some((t) => t.vm === vm.id && t.stat
 /** The guest was asked to shut down and has not finished. */
 export const leaving = (vm) => vm.status !== "stopped" && doing(vm, "shut down");
 export const returning = (vm) => doing(vm, "restart");
+/** Somebody said in the alerts that it is meant to be off, which ends its alert while it is still stopped, or silenced it. */
+function known(vm) {
+  const a = vm.home.alerts?.state === "ok" ? vm.home.alerts.data : null, of = (x) => /^vm_(stopped|memory):/.test(x.key) && Number(x.key.split(":")[1]) === vm.id;
+  return Boolean(a?.ended?.some((x) => of(x) && x.ended >= vm.ended_by.at) || a?.alerts?.some((x) => of(x) && x.silenced_until));
+}
+/** Nobody asked for it, and nobody has started it since. After a day it is one more that is off. */
+export const fallen = (vm) => Boolean(vm.ended && vm.ended_by) && vm.status === "stopped" && !vm.template && !vm.suspended && !waiting(vm) && !vm.restoring
+  && Date.now() / 1000 - vm.ended_by.at < 86400 && !known(vm);
 /** Its automatic start has not come yet, or failed and will be tried again. */
 export const waiting = (vm) => vm.waiting && vm.status === "stopped";
 /** With cards of the node, it does not start until all its memory is set aside. */
 const aside = (vm) => vm.status !== "stopped" && vm.aside && state("busy", `Setting ${bytes(vm.aside.total)} of memory aside, ${pct(100 * vm.aside.done / vm.aside.total)}`);
-export const vmLabel = (vm) => (!reached(vm.home) ? state("unknown", "Not reachable") : null) ?? moveLabel(vm) ?? (aside(vm) || null) ?? (vm.unread ? state("failed", vm.status === "stopped" ? "Cannot be read" : "Running, but cannot be read") : vm.template ? state("stopped", "Template") : waiting(vm) ? state("busy", "Waiting to start") : returning(vm) ? state("busy", "Restarting") : leaving(vm) ? state("busy", "Shutting down") : vm.problem ? state("failed", "Paused by an error") : vm.suspended ? state("paused", "Suspended") : vmState(vm.status));
+export const vmLabel = (vm) => (!reached(vm.home) ? state("unknown", "Not reachable") : null) ?? moveLabel(vm) ?? (aside(vm) || null) ?? (vm.unread ? state("failed", vm.status === "stopped" ? "Cannot be read" : "Running, but cannot be read") : vm.template ? state("stopped", "Template") : waiting(vm) ? state("busy", "Waiting to start") : returning(vm) ? state("busy", "Restarting") : leaving(vm) ? state("busy", "Shutting down") : vm.problem ? state("failed", "Paused by an error") : vm.suspended ? state("paused", "Suspended") : fallen(vm) ? state("failed", "Stopped by itself") : vmState(vm.status));
 
 /** Each one is { label, icon, run, danger, why }: `why` is what keeps it from being done now. */
 export function actions(vm) {
@@ -80,11 +89,17 @@ export function actions(vm) {
   for (const a of Object.values(all)) a.enabled = !a.why && a.enabled !== false;
   return all;
 }
+/** Nobody heard why it paused. If it was its drive, resuming can damage its files without anybody noticing. */
+const resumeAnyway = (vm) => openDialog(`Resume ${vm.settings.name}`, [
+  h("p", {}, "It is not known why it paused. If it was only a lack of space, make some first, and nothing is lost."),
+  h("p", {}, "If its drive failed, something that its system believes saved may be missing, and nobody would tell it. Then it is safer to stop it by force and start it."),
+  h("p", {}, "Its drive is looked at first. If it does not answer, or stopped answering about then, the machine is not resumed."),
+], "Resume", () => power(vm, "resume"), { danger: true });
 function actionsHere(vm) {
   const live = vm.status !== "stopped", paused = vm.status === "paused", going = leaving(vm) || returning(vm);
   const still = vm.template ? "It is a template" : live ? "Shut it down first" : vm.suspended && "It is suspended";
   return allow({
-    ...(paused ? { start: { label: "Resume", icon: "play", run: () => attempt(power(vm, "resume")) } }
+    ...(paused ? { start: { label: "Resume", icon: "play", why: vm.problem_stays && "Its drive returned an error: it has to be stopped by force and started", run: () => (vm.problem_unknown ? resumeAnyway(vm) : attempt(power(vm, "resume"))) } }
       : !live && { start: { label: vm.suspended ? "Resume" : "Start", icon: "play", why: vm.template ? "Templates do not start: make a machine from it" : vm.export && "It is being exported: wait for its download, or cancel it", run: () => attempt(startWith(vm, () => power(vm, "start"))) },
         menu: { label: "Start in its boot menu", icon: "list", why: vm.suspended ? "It is suspended" : vm.template ? "Templates do not start: make a machine from it" : vm.export && "It is being exported: wait for its download, or cancel it", run: () => attempt((async () => { await power(vm, "start-menu"); menuWaits(vm); go(vm.href); })()) } }),
     ...(live && {
@@ -97,7 +112,7 @@ function actionsHere(vm) {
       stop: { label: "Force stop…", icon: "stop", danger: true, run: () => forceStop([vm]) } }),
     ...(waiting(vm) && { stop: { label: "Cancel automatic start", icon: "stop", run: () => attempt(power(vm, "stop")) } }),
     backup: vm.backup ? { label: "Cancel backup", icon: "stop", run: () => attempt(api(`${vm.url}/backups/cancel`, { method: "POST" })) }
-      : { label: "Back up now", icon: "save", why: !vm.disks.length && "It has no disks", run: () => backUp(vm) },
+      : { label: "Back up now", icon: "save", why: !vm.disks.length ? "It has no disks" : vm.sharing && "It shares its disks with another", run: () => backUp(vm) },
     trim: trimAction(vm),
     ...(everywhere("administrator", "vm-migrate") && { migrate: migrateAction(vm) }),
     edit: { label: "Settings…", icon: "edit", why: vm.template && "Turn it back into a machine first", run: () => editVm(vm) },
@@ -111,7 +126,7 @@ function actionsHere(vm) {
 export function vmMenu(vm, open = true) {
   const a = actions(vm), own = fleet.own();
   const who = me().rules && vm.home === own && { label: "Who can do what?", icon: "search", run: () => attempt(why(own, undefined, vm.id)) };
-  return [open && [{ label: "Open", icon: "open", run: () => go(vm.href) }], [a.start, a.menu, a.shutdown, a.reboot, a.pause, a.suspend, a.reset, a.stop], [a.backup, a.edit, a.migrate, a.trim, who], [a.linked, a.clone, a.export, a.template, a.guest, a.security, a.remove]]
+  return [open && [{ label: "Open", icon: "open", run: () => go(vm.href) }], [a.start, a.menu, a.shutdown, a.reboot, a.pause, a.suspend, a.reset, a.stop], [a.backup, a.edit, a.migrate, a.trim, !vm.template && inMap(vm.home, vm.id), who], [a.linked, a.clone, a.export, a.template, a.guest, a.security, a.remove]]
     .map((g) => (g || []).filter(Boolean)).filter((g) => g.length).flatMap((g, i) => [...(i ? [null] : []), ...g]);
 }
 /** The one that makes most sense now. */
