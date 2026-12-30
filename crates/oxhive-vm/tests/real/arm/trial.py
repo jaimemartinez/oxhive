@@ -27,6 +27,7 @@ FILES = {  # Published by each project in its own index.
     "arm-64k.deb": (f"{PORTS}/{KERNEL}-64k_6.8.0-31.31_arm64.deb", "a706d1a8cfb2928c24563923f352bfb17fbef9f1ee2f0da7a5e916fa30cfedfd"),
     "x86-4k.deb": (f"{UBUNTU}/{KERNEL}_6.8.0-31.31_amd64.deb", "35115ceb5ddc1e73034a73d6b064b9c6d38c534f20279fd7229c510515b931d8"),
     "alpine.iso": (f"{ALPINE}/aarch64/alpine-virt-3.25.1-aarch64.iso", "cf1d3e11b10a910f56c09f5c72209f895ad568cc1bf05518958c3d1675bd4ebd"),
+    "alpine-arm.iso": (f"{ALPINE}/armv7/alpine-virt-3.25.1-armv7.iso", "5c15f04b1cf022320dff8f0c779545666f5377a711cd6845211c7678af5dfe79"),
     "alpine-x86.iso": (f"{ALPINE}/x86_64/alpine-virt-3.25.1-x86_64.iso", "898a1dbca84095f8d154feb34c190d2e7d0c158057bf4013b41b666212d57352"),
 }
 SECONDS = 1
@@ -38,7 +39,7 @@ IMPDEF = "max,pauth-impdef=on"
 LEAN = "max,pauth-impdef=on,sve=off,sme=off,lpa2=off"
 CANDIDATE = "max,pauth=off,sve=off,sme=off"
 BASE = dict(how="guest", arch="arm", sets="cpu", cpu=IMPDEF, smp=2, mem=2048, accel="tcg", machine="", pages="4k",
-            disk="cache=writeback", iothread=False, net=None, huge=False, qemu=None, boot="")
+            disk="cache=writeback", iothread=False, net=None, huge=False, qemu=None, boot="", more="", disc="virtio-blk-pci,drive=iso", pin=None)
 naive = dict(cpu="max")
 GROUPS = {
     # What the model of processor costs. "naive" is what everybody writes first.
@@ -74,9 +75,33 @@ GROUPS = {
     "candidate iso": {"naive": dict(how="iso", cpu="max"), "candidate": dict(how="iso", cpu=CANDIDATE), "no pauth": dict(how="iso", cpu="max,pauth=off"),
                       "n1": dict(how="iso", cpu="neoverse-n1")},
     "candidate iso 4": {"naive": dict(how="iso", cpu="max", smp=4), "candidate": dict(how="iso", cpu=CANDIDATE, smp=4)},
+    # The firmware waits some seconds for a key before it starts the ISO.
+    "firmware iso": {"as it comes": dict(how="iso", cpu=CANDIDATE), "without its wait": dict(how="iso", cpu=CANDIDATE, more="-boot menu=on,splash-time=0")},
+    # What the ISO is in. The firmware and GRUB read the kernel from it with drivers of their own.
+    "disc iso": {n: dict(how="iso", cpu=CANDIDATE, more="-boot menu=on,splash-time=0", disc=d) for n, d in {
+        "virtio-blk": "virtio-blk-pci,drive=iso", "virtio-scsi": "virtio-scsi-pci;scsi-cd,drive=iso", "usb": "qemu-xhci;usb-storage,drive=iso",
+        "nvme": "nvme,serial=iso,drive=iso", "ahci": "ich9-ahci,id=sata;ide-cd,bus=sata.0,drive=iso"}.items()},
     "atomic": {"naive": dict(sets="atomic", cpu="max"), "candidate": dict(sets="atomic", cpu=CANDIDATE), "no pauth": dict(sets="atomic", cpu="max,pauth=off"),
                "n1": dict(sets="atomic", cpu="neoverse-n1")},
+    # One address for what is translated, or one to write to it and another to run it, which is how Oxhive starts it.
+    "apart": {"together": dict(cpu=CANDIDATE), "apart": dict(cpu=CANDIDATE, accel="tcg,split-wx=on")},
+    "apart iso": {"together": dict(how="iso", cpu=CANDIDATE, more="-boot menu=on,splash-time=0"),
+                  "apart": dict(how="iso", cpu=CANDIDATE, more="-boot menu=on,splash-time=0", accel="tcg,split-wx=on")},
+    # A build of our own against the one of the node, and what comes after it.
+    "build": {"debian": dict(cpu=CANDIDATE), "ours": dict(cpu=CANDIDATE, qemu=os.environ.get("OXHIVE_TRIAL_QEMU"))},
+    # The same build without and with our changes.
+    "patched": {"ours": dict(cpu=CANDIDATE, qemu=os.environ.get("OXHIVE_TRIAL_BASE")), "patched": dict(cpu=CANDIDATE, qemu=os.environ.get("OXHIVE_TRIAL_QEMU"))},
+    "patched iso": {"ours": dict(how="iso", cpu=CANDIDATE, qemu=os.environ.get("OXHIVE_TRIAL_BASE")),
+                    "patched": dict(how="iso", cpu=CANDIDATE, qemu=os.environ.get("OXHIVE_TRIAL_QEMU"))},
 }
+# Several builds in the same computer: OXHIVE_TRIAL_SEVERAL="name=path;name=path", the first to compare with.
+SEVERAL = [x.split("=", 1) for x in os.environ.get("OXHIVE_TRIAL_SEVERAL", "").split(";") if x]
+for name, more in {"several": {}, "several iso": dict(how="iso", more="-boot menu=on,splash-time=0"), "several start": dict(sets="none"), "several compile": dict(sets="build"),
+                   # The same number for two processors: it depends on where the node puts them.
+                   **{f"several atomic {p}": dict(sets="atomic", pin=p) for p in ("free", "same core", "two cores")}}.items():
+    GROUPS[name] = {n: dict(cpu=CANDIDATE, qemu=path, **more) for n, path in SEVERAL}
+# The same for builds that translate only programs, and the programs of the node itself to compare with.
+GROUPS["several programs"] = {**{n: dict(how="programs", cpu=CANDIDATE, qemu=path) for n, path in SEVERAL}, "node": dict(how="node", arch="x86")}
 
 
 def run(*cmd, **k):
@@ -136,8 +161,8 @@ def inside(root, *cmd):
 
 def prepare(what):
     os.makedirs(DIR, exist_ok=True)
-    if what in ("iso", "iso-x86"):
-        fetch("alpine.iso" if what == "iso" else "alpine-x86.iso")
+    if what in ("iso", "iso-x86", "iso-arm"):
+        fetch(f"alpine{what[3:]}.iso")
         return
     x86, arm = f"{DIR}/x86", f"{DIR}/arm"
     packages = ["gcc", "musl-dev", "openssl"]
@@ -155,6 +180,8 @@ def prepare(what):
     for root, cc, more in ((x86, "gcc", []), (arm, "aarch64-linux-gnu-gcc", ["-mbranch-protection=standard"])):
         os.makedirs(f"{root}/trial")
         run(cc, "-O2", "-Wall", "-static", "-pthread", *more, f"{HERE}/work.c", "-o", f"{root}/trial/work")
+        if root == arm:
+            run(cc, "-O2", "-Wall", "-static", f"{HERE}/exact.c", f"{HERE}/exact.S", "-o", f"{root}/trial/exact")
         shutil.copy(f"{HERE}/guest.sh", f"{root}/trial/guest.sh")
         os.chmod(f"{root}/trial/guest.sh", 0o755)
         open(f"{root}/trial/big.c", "w").write(big_source())
@@ -178,6 +205,8 @@ def command(v):
     machine = ("virt" if arm else "q35") + v["machine"]
     c = [qemu, "-accel", v["accel"], "-cpu", v["cpu"], "-smp", str(v["smp"]), "-m", str(v["mem"]),
          "-nodefaults", "-display", "none", "-monitor", "none", "-serial", "stdio", "-no-reboot"]
+    if v["pin"]:
+        c += ["-name", "trial,debug-threads=on"]
     if v["huge"]:
         c += ["-object", f"memory-backend-memfd,id=ram,size={v['mem']}M,hugetlb=on,prealloc=on"]
         machine += ",memory-backend=ram"
@@ -186,7 +215,7 @@ def command(v):
         shutil.copy("/usr/share/AAVMF/AAVMF_VARS.fd", f"{DIR}/vars.fd")
         return c + ["-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.fd",
                     "-drive", f"if=pflash,format=raw,file={DIR}/vars.fd",
-                    "-drive", f"if=none,id=iso,format=raw,readonly=on,file={DIR}/alpine.iso", "-device", "virtio-blk-pci,drive=iso"]
+                    "-drive", f"if=none,id=iso,format=raw,readonly=on,file={DIR}/alpine.iso", *(x for d in v["disc"].split(";") for x in ("-device", d)), *v["more"].split()]
     trial, more = f"{v['sets']},{v['smp']},{SECONDS},/dev/vdb", ""
     c += ["-drive", f"if=none,id=root,format=raw,snapshot=on,file={DIR}/{v['arch']}.img", "-device", "virtio-blk-pci,drive=root"]
     if v["sets"] == "disk":
@@ -204,6 +233,51 @@ def command(v):
                 f"root=/dev/vda rw quiet loglevel=1 panic=-1 console={'ttyAMA0' if arm else 'ttyS0'} init=/trial/guest.sh trial={trial}{more}{v['boot']}"]
 
 
+class Where:
+    """In which processors of the node the two of the guest are: put there, or only looked at."""
+    def __init__(self, pin, pid):
+        self.pin, self.pid, self.same, self.looks, self.put = pin, pid, 0, 0, pin == "free"
+        self.cores = {}
+        for c in os.sched_getaffinity(0):
+            self.cores[c] = read(f"/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list", str(c))
+
+    def threads(self):
+        found = []
+        for t in os.listdir(f"/proc/{self.pid}/task"):
+            if re.match(r"CPU \d+/TCG", read(f"/proc/{self.pid}/task/{t}/comm")):
+                found.append(int(t))
+        return sorted(found)
+
+    def look(self):
+        threads = self.threads()
+        if len(threads) != 2:
+            return
+        if not self.put:
+            groups = {}
+            for c, core in sorted(self.cores.items()):
+                groups.setdefault(core, []).append(c)
+            pairs = [g[:2] for g in groups.values() if len(g) > 1] if self.pin == "same core" else [[g[0] for g in groups.values()][:2]]
+            if not pairs or len(pairs[0]) < 2:
+                raise SystemExit(f"FAILED: this computer has no {self.pin}: {self.cores}")
+            for t, c in zip(threads, pairs[0]):
+                os.sched_setaffinity(t, {c})
+            self.put = True
+        now = [read(f"/proc/{self.pid}/task/{t}/stat").rpartition(")")[2].split() for t in threads]
+        if all(len(s) > 36 and s[0] == "R" for s in now):
+            self.looks += 1
+            self.same += self.cores.get(int(now[0][36])) == self.cores.get(int(now[1][36]))
+
+
+def translator(user=None):
+    """Who runs the programs for ARM of the node from now on, or nobody."""
+    if os.path.exists(f"{BINFMT}/{TAP}"):
+        open(f"{BINFMT}/{TAP}", "w").write("-1")
+    if user:
+        magic = r"\x7fELF\x02\x01\x01" + r"\x00" * 9 + r"\x02\x00\xb7\x00"
+        mask = r"\xff" * 7 + r"\x00" + r"\xff" * 8 + r"\xfe\xff\xff\xff"
+        open(f"{BINFMT}/register", "w").write(f":{TAP}:M::{magic}:{mask}:{user}:F")
+
+
 def once(v, limit=420):
     """One run: what it measured, and what it said besides."""
     env = dict(os.environ)
@@ -213,13 +287,21 @@ def once(v, limit=420):
         first = "login:" if v["how"] == "iso" else first
     else:
         root = f"{DIR}/{v['arch']}"
+        if v["how"] == "programs":
+            user = v["qemu"] or shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
+            if not user:
+                raise SystemExit("FAILED: qemu-aarch64 is not installed")
+            translator(user)
         cmd = ["taskset", "-c", f"0-{v['smp'] - 1}", *inside(root, "/trial/guest.sh", v["sets"], str(v["smp"]), str(SECONDS))]
         env["QEMU_CPU"] = v["cpu"]
     began, text, found = time.time(), "", {}
     p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+    where = Where(v["pin"], p.pid) if v["pin"] else None
     try:
         while time.time() - began < limit:
-            if not select.select([p.stdout], [], [], 1)[0]:
+            if where and "READY" in text and "atomic-all" not in text:
+                where.look()
+            if not select.select([p.stdout], [], [], 0.05 if where else 1)[0]:
                 continue
             more = os.read(p.stdout.fileno(), 65536)
             if not more:
@@ -244,6 +326,8 @@ def once(v, limit=420):
         found[name] = (float(value), unit)
     if first not in text:
         return {}, f"did not finish in {time.time() - began:.0f} s: " + " / ".join(text.strip().split("\n")[-6:])[-900:]
+    if where:
+        print(f"  both at work in the same core of the node: {where.same} of {where.looks} looks", flush=True)
     said = [l for l in text.split("\n") if v["how"] != "iso" and l.strip() and not l.startswith(("R ", "READY", "FINISHED"))]
     return found, " / ".join(said)[:900]
 
@@ -286,13 +370,7 @@ class Needs:
         if any(v["how"] == "programs" for v in l):
             if not os.path.exists(f"{BINFMT}/register"):
                 run("mount", "-t", "binfmt_misc", "binfmt_misc", BINFMT)
-            user = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
-            if not user:
-                raise SystemExit("FAILED: qemu-aarch64 is not installed")
-            magic = r"\x7fELF\x02\x01\x01" + r"\x00" * 9 + r"\x02\x00\xb7\x00"
-            mask = r"\xff" * 7 + r"\x00" + r"\xff" * 8 + r"\xfe\xff\xff\xff"
-            open(f"{BINFMT}/register", "w").write(f":{TAP}:M::{magic}:{mask}:{user}:F")
-            self.undo.append(lambda: open(f"{BINFMT}/{TAP}", "w").write("-1"))
+            self.undo.append(translator)
 
     def __exit__(self, *_):
         for f in reversed(self.undo):

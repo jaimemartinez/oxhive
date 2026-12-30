@@ -1,0 +1,10 @@
+0001-pci-Cache-the-bus-mastering-status-in-the-device.patch
+0002-hw-ide-ahci-refuse-a-PIO-transfer-with-no-command-he.patch
+0003-hw-ide-ahci-clear-cur_cmd-when-the-command-list-is-u.patch
+0004-ahci-Check-Bus-Master-before-starting-DMA-FIS-engine.patch
+0005-hw-ide-atapi-fix-division-by-zero-in-cd_read_sector-.patch
+0006-hw-ide-fix-crash-on-reset-during-an-ATAPI-PIO-read.patch
+0007-accel-kvm-Don-t-clear-pending-SMI-in-kvm_get_vcpu_ev.patch
+0008-migration-Do-not-try-to-start-VM-if-disk-activation-.patch
+0009-util-coroutine-trim-sysctl-s-max_map_count-newline-b.patch
+0010-util-coroutine-Reduce-default-idle-pool-max-size.patch

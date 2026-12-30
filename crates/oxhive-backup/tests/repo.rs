@@ -77,9 +77,12 @@ fn remains_of_an_interrupted_backup_are_never_trusted() {
     s.read = Box::new(move |at, b| if at >= 2 * CHUNK as u64 { bail!("unplugged") } else { read(at, b) });
     assert!(r.create(meta(), vec![s], &mut |_| Ok(())).is_err());
     assert!(r.list().unwrap().0.is_empty());
-    // As after a power cut: files with the right name and nothing useful inside.
+    assert_eq!(d.left(), 0, "what the drive did not have yet has no name, and goes with the one that failed");
+    // Files with the right name and nothing useful inside, that no backup answers for.
+    let gone = save(&r, &data);
+    r.delete(&gone.id).unwrap();
     let left = d.chunks();
-    assert_eq!(left.len(), 2);
+    assert!(left.len() >= 3);
     left.iter().for_each(|p| fs::write(p, b"").unwrap());
     let b = save(&r, &data);
     assert_eq!(r.read_all(&b.disks[0]).unwrap(), data);
@@ -87,13 +90,16 @@ fn remains_of_an_interrupted_backup_are_never_trusted() {
 
 #[test]
 fn cancelling_leaves_no_backup() {
-    let (d, data) = (Dir::new("cancel"), noise(3, 4));
+    let (d, data) = (Dir::new("cancel"), noise(70, 4));
     let r = open(&d.0);
-    let mut stop = |done: u64| -> Result<()> { if done > CHUNK as u64 { bail!("cancelled") } else { Ok(()) } };
+    let mut stop = |done: u64| -> Result<()> { if done > 68 * CHUNK as u64 { bail!("cancelled") } else { Ok(()) } };
     assert!(r.create(meta(), vec![source(&data)], &mut stop).is_err());
     assert!(r.list().unwrap().0.is_empty());
+    // Some were on the drive already, and the rest never got a name.
+    let there = d.chunks().len();
+    assert!(there > 0 && there < 68 && d.left() == there, "{there}");
     assert!(clean(&r) > 0);
-    assert!(d.chunks().is_empty());
+    assert_eq!(d.left(), 0);
 }
 
 /// Another test that starts a program holds a copy of the lock for an instant, until that program begins.
@@ -548,6 +554,35 @@ fn only_what_changed_is_read() {
     }
 }
 
+/// What a drive that did not keep them leaves after a cut. A backup that takes from it what did not change reads it again.
+#[test]
+fn an_empty_piece_is_never_taken_from_the_backup_before() {
+    use oxhive_backup::Base;
+    let (d, data) = (Dir::new("empty"), noise(8, 41));
+    let r = open(&d.0);
+    let first = save(&r, &data);
+    let lists: Vec<String> = serde_json::to_value(&first.disks[0]).unwrap()["index"].as_array().unwrap().iter().map(|i| i.as_str().unwrap().into()).collect();
+    let mut asked = vec![];
+    let from = |asked: &mut Vec<u64>| {
+        let read = Box::new(|at: u64, b: &mut [u8]| { asked.push(at / CHUNK as u64); b.copy_from_slice(&data[at as usize..at as usize + b.len()]); Ok(()) });
+        let base = Some(Base { disk: first.disks[0].clone(), changed: vec![], check: false });
+        r.create(meta(), vec![Source { name: "disk-0".into(), size: data.len() as u64, zeros: vec![], base, read }], &mut |_| Ok(())).unwrap()
+    };
+    from(&mut asked);
+    assert_eq!(asked, [0u64; 0]);
+    // One of the data, and then the list too.
+    let (list, pieces): (Vec<_>, Vec<_>) = d.chunks().into_iter().partition(|p| lists.iter().any(|l| p.ends_with(l)));
+    fs::write(&pieces[0], b"").unwrap();
+    let b = from(&mut asked);
+    assert_eq!((asked.len(), r.read_all(&b.disks[0]).unwrap() == data), (1, true));
+    fs::write(&pieces[1], b"").unwrap();
+    fs::write(&list[0], b"").unwrap();
+    asked.clear();
+    let b = from(&mut asked);
+    assert_eq!((asked.len(), r.read_all(&b.disks[0]).unwrap() == data), (8, true));
+    assert_eq!((verify(&r, &first.id), verify(&r, &b.id)), (0, 0), "and those of before are whole again");
+}
+
 /// Those that share the damaged piece say it at once, and are not good again until each is read.
 #[test]
 fn all_that_share_a_damaged_piece_say_it() {
@@ -571,7 +606,8 @@ fn all_that_share_a_damaged_piece_say_it() {
     // It stops at the second piece, and what it had found is known.
     let mut n = 0;
     r.verify(&first.id, &mut |_| { n += 1; if n > 1 { Err(anyhow::anyhow!("enough")) } else { Ok(()) } }).unwrap_err();
-    assert!(seen(&next).is_some_and(|v| v == (1, Some(first.created))) && seen(&first).is_some_and(|v| v.0 > 0 && v.1.is_none()));
+    // Several are read at once, so it may already have found the other one.
+    assert!(seen(&next).is_some_and(|v| (1..=2).contains(&v.0) && v.1 == Some(first.created)) && seen(&first).is_some_and(|v| v.0 > 0 && v.1.is_none()));
     assert_eq!(verify(&r, &first.id), 3);
     assert_eq!((seen(&apart), seen(&first), seen(&next)), (Some((0, None)), Some((3, None)), Some((2, Some(first.created)))));
     // One that begins from a damaged one is read whole.
@@ -608,4 +644,30 @@ fn a_check_does_not_write_over_what_another_found() {
     });
     assert!(error(e).contains("another check"));
     assert!(r.list().unwrap().0.iter().all(|l| l.verified.as_ref().is_some_and(|v| v.damaged > 0)));
+}
+
+/// For `packaging/trial/backup-drive.py`: a repository in the folder OXHIVE_SOURCE, with one backup of OXHIVE_MIB.
+#[test]
+#[ignore = "makes what a trial needs"]
+fn make_a_source() {
+    let of = |n: &str| std::env::var(n).unwrap();
+    save(&Repo::open(std::path::Path::new(&of("OXHIVE_SOURCE"))).unwrap(), &noise(of("OXHIVE_MIB").parse().unwrap(), 77));
+}
+
+/// The same days as the server and its page: one more is refused before anything is opened.
+#[test]
+fn the_command_protects_as_many_days_as_the_library() {
+    let d = Dir::new("longest");
+    // Of its own, without a key, also when these tests run with one.
+    let r = Repo::open(&d.0).unwrap();
+    let b = save(&r, &noise(1, 63));
+    let protect = |days: u32| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_oxhive-backup")).args(["--repo".as_ref(), d.0.as_os_str()]).args(["protect", &b.id, &days.to_string()]).output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let (ok, said) = protect(oxhive_backup::LONGEST_DAYS + 1);
+    assert!(!ok && said.contains(&oxhive_backup::LONGEST_DAYS.to_string()), "{said}");
+    let (ok, said) = protect(oxhive_backup::LONGEST_DAYS);
+    assert!(ok, "{said}");
+    assert!(r.guard(&b.id).unwrap().reason().is_some());
 }
