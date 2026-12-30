@@ -1,0 +1,1024 @@
+diff --git a/crates/oxhive-ha/src/core.rs b/crates/oxhive-ha/src/core.rs
+index 431e84ecf..9d1fe38e9 100644
+--- a/crates/oxhive-ha/src/core.rs
++++ b/crates/oxhive-ha/src/core.rs
+@@ -92,8 +92,6 @@ pub enum Weak {
+     ReleaseWithoutStopping,
+     TakeWithoutWaiting,
+     ArmWithoutDeadline,
+-    /// The deadline that the list tells is enough, also if it is from before the guard was asked to let go.
+-    ArmFromAnOldList,
+     ArmWithoutMark,
+     MoveWhileArmed,
+     DeleteWithoutLease,
+@@ -141,8 +139,6 @@ const FRESH_ANSWER: Ms = 5_000;
+ /// A failed move to a node is tried again after this, then after twice that, and so on. Each time the
+ /// machine is without protection until it is known how it went.
+ const MOVE_RETRY: Ms = 10_000;
+-/// What a machine has to have left of its deadline to be let go: longer than the VM manager is waited for.
+-const FREE_ROOM: Ms = 7_000;
+ /// A move that the VM manager did not answer to may begin later: it is not taken for failed before.
+ const MOVE_LATE: Ms = 12_000;
+ /// One that was asked to shut down may still do it for this long after that was given up.
+@@ -638,13 +634,6 @@ impl Core {
+                 self.asked_move.remove(&id);
+                 self.move_failed(id, to.id, e, now);
+             }
+-            // It goes on where it is, protected again, and not without knowing whether it still has its deadline.
+-            (Ask::Free { .. }, Some(e)) => {
+-                if let Some(to) = self.machines.get(&id).and_then(|(m, _)| m.moving) {
+-                    self.move_failed(id, to, e.clone(), now);
+-                }
+-                self.failed_order.insert(id, e);
+-            }
+             // No answer is not a no: the list tells.
+             (Ask::Migrate { .. }, Some(e)) => {
+                 let had = self.local.get(&id).map(|l| clean(&l.note)).unwrap_or_default();
+@@ -972,7 +961,7 @@ impl Core {
+         let lease = machine_key(id);
+         let Some(epoch) = self.own.get(&lease).map(|o| o.epoch) else { return };
+         if self.fenced.get(&id).is_none_or(|f| *f < epoch) {
+-            self.order(Ask::Free { id, identity: self.whose(id), epoch: epoch.max(floor), to: None });
++            self.order(Ask::Free { id, identity: self.whose(id), epoch: epoch.max(floor) });
+         } else if self.send(Action::Shared(Say::Release { lease: lease.clone(), epoch })) {
+             self.own.remove(&lease);
+         }
+@@ -1039,7 +1028,7 @@ impl Core {
+         // cannot start and goes to another node.
+         let loc = match loc {
+             Some(Local { state: State::Moved { .. }, epoch, identity, .. }) if identity != m.identity => {
+-                self.order(Ask::Free { id, identity, epoch: epoch + 1, to: None });
++                self.order(Ask::Free { id, identity, epoch: epoch + 1 });
+                 return;
+             }
+             l => l.filter(|l| l.identity == m.identity),
+@@ -1082,12 +1071,12 @@ impl Core {
+         }
+         let Some(l) = loc else { return self.give_back(id, now) };
+         match l.state {
+-            State::Moved { .. } => drop(self.order(Ask::Free { id, identity: l.identity, epoch: l.epoch + 1, to: None })),
++            State::Moved { .. } => drop(self.order(Ask::Free { id, identity: l.identity, epoch: l.epoch + 1 })),
+             // With a deadline and nobody to renew it: it ends by itself.
+             State::Running { until: Some(_) } | State::Moving => {}
+             State::Off { .. } if self.holds(&machine_key(id), now).is_some() => self.give_back(id, now),
+             // Unless the snapshot is from before it was protected.
+-            _ if l.marked && self.snap.quorum && self.snap.applied > l.epoch => drop(self.order(Ask::Free { id, identity: l.identity, epoch: l.epoch, to: None })),
++            _ if l.marked && self.snap.quorum && self.snap.applied > l.epoch => drop(self.order(Ask::Free { id, identity: l.identity, epoch: l.epoch })),
+             _ => {}
+         }
+     }
+@@ -1106,7 +1095,7 @@ impl Core {
+     /// Another node is to have it.
+     fn part_with(&mut self, id: u32, m: &Machine, loc: Option<Local>, now: Ms) {
+         match loc.as_ref().map(|l| (&l.state, l.epoch)) {
+-            Some((State::Moved { .. }, epoch)) => drop(self.order(Ask::Free { id, identity: self.whose(id), epoch: epoch + 1, to: None })),
++            Some((State::Moved { .. }, epoch)) => drop(self.order(Ask::Free { id, identity: self.whose(id), epoch: epoch + 1 })),
+             Some((State::Running { until: Some(_) }, epoch)) => {
+                 if !self.keep_what_was_left(id, m, now) && !self.stays_running(id, m, epoch, now) {
+                     self.shut_down(id, epoch, self.may_cut(id, m), now);
+@@ -1261,7 +1250,7 @@ impl Core {
+                 });
+             }
+         } else if loc.as_ref().is_some_and(|l| l.marked) {
+-            self.order(Ask::Free { id, identity: self.whose(id), epoch: m.floor.max(epoch), to: None });
++            self.order(Ask::Free { id, identity: self.whose(id), epoch: m.floor.max(epoch) });
+         } else if self.holds(&machine_key(id), now).is_some() {
+             self.give_back_unarmed(id, m.floor);
+         } else {
+@@ -1286,7 +1275,8 @@ impl Core {
+             return;
+         };
+         match l.state {
+-            State::Running { until } => {
++            State::Running { until: Some(_) } => drop(self.order(Ask::Free { id, identity: self.whose(id), epoch: m.floor.max(l.epoch) })),
++            State::Running { until: None } => {
+                 if let Some(why) = self.not_yet(id, to, now) {
+                     let there = self.name(to);
+                     self.change(id, now, |m| {
+@@ -1294,11 +1284,6 @@ impl Core {
+                         m.end_wish(Err(why.clone()));
+                         m.note = format!("it could not be moved to {there}: {why}");
+                     });
+-                } else if let Some(until) = until {
+-                    // RULE: its deadline cannot be moved while it is let go, so there has to be time for that. `keep_machine` gives it.
+-                    if now + FREE_ROOM.min((self.s.lease - self.s.kill_budget) / 2) <= until {
+-                        self.order(Ask::Free { id, identity: self.whose(id), epoch: m.floor.max(l.epoch), to: Some(NodeRef { id: to, name: self.name(to) }) });
+-                    }
+                 } else if self.holds(&machine_key(id), now).is_some() {
+                     self.give_back_unarmed(id, m.floor);
+                 } else if self.order(Ask::Migrate { id, identity: self.whose(id), to: NodeRef { id: to, name: self.name(to) } }) {
+@@ -1364,10 +1349,7 @@ impl Core {
+             self.why.insert(id, format!("it is not protected yet: {why}"));
+             return;
+         };
+-        // RULE: what the list says of its deadline may be from before it was asked to let go of it, and the guard may still do it. The
+-        // number of this lease is above that of every such order, and the VM manager only tells it once the guard has moved the deadline
+-        // for it: what a guard is asked it attends in order, so by then it had not let go, or there is another one.
+-        let guarded = l.marked && (l.epoch == o.epoch || weak!(self, ArmFromAnOldList)) && l.state != State::Running { until: None };
++        let guarded = l.marked && l.epoch == o.epoch && l.state != State::Running { until: None };
+         if guarded || weak!(self, ArmWithoutDeadline) {
+             // RULE: from here on others may start it once the lease ends. It is written at once that it runs, or
+             // if somebody switched it off just now it would seem that it never started.
+diff --git a/crates/oxhive-ha/src/driver.rs b/crates/oxhive-ha/src/driver.rs
+index 6b2498f47..b64924453 100644
+--- a/crates/oxhive-ha/src/driver.rs
++++ b/crates/oxhive-ha/src/driver.rs
+@@ -122,8 +122,7 @@ pub enum Ask {
+     Stop { id: u32, identity: String, epoch: u64 },
+     /// Removes the deadline and the mark, unless it has been given a higher epoch. Of a machine
+     /// that was moved, erases its trace, but only with an epoch above the one it had.
+-    /// `to`: where it is to be moved, for the list of tasks.
+-    Free { id: u32, identity: String, epoch: u64, to: Option<NodeRef> },
++    Free { id: u32, identity: String, epoch: u64 },
+     /// Pauses it without letting it write anything more, not even what QEMU has in its memory for its disk. It stays so until a
+     /// person decides. Refused if it has a deadline or is being moved.
+     Hold { id: u32, identity: String },
+@@ -245,7 +244,7 @@ impl HttpDriver {
+             Ask::Mark { id, identity, epoch } => (id, "mark", json!({ "identity": identity, "epoch": epoch })),
+             Ask::Shutdown { id, identity } => (id, "shutdown", json!({ "identity": identity })),
+             Ask::Stop { id, identity, epoch } => (id, "stop", json!({ "identity": identity, "epoch": epoch, "why": why })),
+-            Ask::Free { id, identity, epoch, to } => (id, "free", json!({ "identity": identity, "epoch": epoch, "to": to })),
++            Ask::Free { id, identity, epoch } => (id, "free", json!({ "identity": identity, "epoch": epoch })),
+             Ask::Hold { id, identity } => (id, "hold", json!({ "identity": identity })),
+             Ask::Migrate { id, identity, to } => (id, "migrate", json!({ "identity": identity, "to": to })),
+         };
+diff --git a/crates/oxhive-ha/src/sim.rs b/crates/oxhive-ha/src/sim.rs
+index 0951bf141..e5b095dd1 100644
+--- a/crates/oxhive-ha/src/sim.rs
++++ b/crates/oxhive-ha/src/sim.rs
+@@ -244,10 +244,6 @@ pub struct World {
+     rules: Option<Rng>,
+     /// The same for the moves that people ask for.
+     wishes: Option<Rng>,
+-    /// And for the guards that let go of a machine after nobody waits for it.
+-    guards: Option<Rng>,
+-    /// How many were asked and did not answer.
+-    pub let_go_late: u64,
+     /// How many of them were done, and how many were not.
+     pub wished: (u64, u64),
+     /// When each record last changed.
+@@ -325,8 +321,6 @@ impl World {
+             settings,
+             rules: None,
+             wishes: None,
+-            guards: None,
+-            let_go_late: 0,
+             wished: (0, 0),
+             changed: HashMap::new(),
+             kept_off: 0,
+@@ -1041,19 +1035,7 @@ impl World {
+         {
+             l.epoch = 0;
+         }
+-        if let (Ask::Free { id, .. }, Some(rng)) = (ask, self.guards.as_mut().filter(|_| !self.calm)) {
+-            if rng.one_in(2) {
+-                // Sooner than its deadline, or not.
+-                host.lets_go_late.insert(*id, rng.range(1, 30_000));
+-            } else {
+-                host.lets_go_late.remove(id);
+-            }
+-        }
+-        let late = host.letting_go.len();
+         let mut r = host.call(now, ask);
+-        if matches!(ask, Ask::Free { .. }) && host.letting_go.len() > late {
+-            self.let_go_late += 1;
+-        }
+         // The other host has to have the number free.
+         if let Ask::CanMove { id, to } = ask
+             && r.is_ok()
+@@ -1201,8 +1183,6 @@ impl World {
+         let host = self.hosts.get_mut(&(n as u64 + 1)).unwrap();
+         // They ended with it, and its next clock is another one.
+         host.ready.clear();
+-        host.letting_go.clear();
+-        host.lets_go_late.clear();
+         if forget {
+             host.closed.clear();
+         }
+@@ -1912,13 +1892,7 @@ impl World {
+                     self.cluster_up(n);
+                 }
+             }
+-            Ev::ManagerUp(n) => {
+-                if self.nodes[n].up && !self.nodes[n].manager {
+-                    self.nodes[n].manager = true;
+-                    let now = self.clock(n);
+-                    self.hosts.get_mut(&(n as u64 + 1)).unwrap().adopt(now);
+-                }
+-            }
++            Ev::ManagerUp(n) => self.nodes[n].manager |= self.nodes[n].up,
+             Ev::Wake(n) => self.wake(n),
+             Ev::Mended(n) => {
+                 let h = self.hosts.get_mut(&(n as u64 + 1)).unwrap();
+@@ -2118,14 +2092,6 @@ fn wished(seed: u64, weak: Option<Weak>, trace: bool) -> (World, Result<(), Stri
+     run(w)
+ }
+ 
+-/// And with guards that do not let go when they are asked, but later.
+-fn held(seed: u64, weak: Option<Weak>, trace: bool) -> (World, Result<(), String>) {
+-    let mut w = World::new(seed, None, weak, trace);
+-    (w.wishes, w.guards) = (Some(Rng(seed ^ 0xa11a)), Some(Rng(seed ^ 0x6a4d)));
+-    w.at(26_000, Ev::Wish);
+-    run(w)
+-}
+-
+ /// The same, and some take up to two minutes to start.
+ fn slowly(seed: u64) -> (World, Result<(), String>) {
+     let (mut w, mut rng) = (World::new(seed, None, None, false), Rng(seed ^ 0x510e));
+@@ -2408,45 +2374,6 @@ fn a_node_does_not_leave_just_after_protecting_a_machine() {
+     assert!(seen > 0, "it proves nothing");
+ }
+ 
+-/// To be moved it has to lose its deadline first. If it does not in time it is not moved, and it goes on protected where it was.
+-#[test]
+-fn one_that_is_not_let_go_is_not_moved_and_goes_on() {
+-    let mut w = leavers();
+-    w.prompt = true;
+-    w.hosts.get_mut(&1).unwrap().held_fast.insert(1);
+-    let ask = |w: &mut World| {
+-        let say = w.nodes[0].ha.as_ref().unwrap().move_to(1, 2, &yes(false), "ana", w.clock(0)).unwrap();
+-        w.ask(0, Action::Shared(say));
+-    };
+-    let before = w.starts;
+-    ask(&mut w);
+-    let end = w.t + 60_000;
+-    while !w.record(1).wish.is_some_and(|x| x.state == Progress::Failed) {
+-        assert!(w.t < end, "{}", w.told(1));
+-        w.until(w.t + 10);
+-        assert_eq!(w.copies(1), [1], "{}", w.told(1));
+-    }
+-    assert!(w.record(1).wish.unwrap().why.contains("did not answer in time"), "{:?}", w.record(1));
+-    for _ in 0..600 {
+-        w.until(w.t + 100);
+-        assert_eq!(w.copies(1), [1], "{}", w.told(1));
+-    }
+-    assert!(w.record(1).armed && w.record(1).moving.is_none() && w.starts == before, "{}", w.told(1));
+-    w.hosts.get_mut(&1).unwrap().held_fast.clear();
+-    ask(&mut w);
+-    let end = w.t + 120_000;
+-    while w.copies(1) != [2] {
+-        assert!(w.t < end, "{}", w.told(1));
+-        w.until(w.t + 10);
+-    }
+-    // Its own protection is as good as before: its node dies, and another one starts it.
+-    w.until(w.t + 60_000);
+-    assert!(w.record(1).armed, "{}", w.told(1));
+-    w.crash(1);
+-    w.until(w.t + 120_000);
+-    assert!(w.copies(1).len() == 1 && w.copies(1) != [2], "{}", w.told(1));
+-}
+-
+ /// Its node dies in the middle of a move, and is removed then. Nobody starts it, and every node says why.
+ #[test]
+ fn one_without_a_deadline_on_a_lost_node_waits_for_a_person_and_says_so() {
+@@ -2997,86 +2924,6 @@ fn moves_that_people_ask_for_cost_no_machine() {
+     assert!(count < 100 || done.into_inner() > count / 4 && not.into_inner() > count / 20);
+ }
+ 
+-/// A guard that is asked to let go, does not answer and does it at any moment afterwards, with everything else that goes wrong: its machine
+-/// may be left without a deadline, and then nobody else may start it.
+-#[test]
+-fn guards_that_let_go_late_cost_no_machine() {
+-    let count = std::env::var("OXHIVE_HA_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(4_000);
+-    let failed = std::sync::Mutex::new(vec![]);
+-    let late = AtomicU64::new(0);
+-    each(count, |seed| held(seed, None, false), |seed, w, r| {
+-        late.fetch_add(w.let_go_late, Ordering::Relaxed);
+-        r.is_err_and(|e| {
+-            failed.lock().unwrap().push((seed, e));
+-            true
+-        })
+-    });
+-    let mut failed = failed.into_inner().unwrap();
+-    failed.sort();
+-    if let Some((seed, e)) = failed.first() {
+-        let trace = held(*seed, None, true).0.trace.unwrap();
+-        panic!("seed {seed}: {e}\n{}\nseed {seed}: {e}", trace[trace.len().saturating_sub(150)..].join("\n"));
+-    }
+-    println!("{count} seeds, {late:?} guards that did not answer and let go later");
+-    assert!(late.into_inner() > count / 2, "it proves nothing");
+-}
+-
+-/// What the list told before is not enough to let the others start it: the guard has to have answered afterwards.
+-#[test]
+-fn a_deadline_from_before_it_was_asked_to_let_go_is_not_enough() {
+-    let found = std::sync::Mutex::new(None);
+-    each(20_000, |seed| held(seed, Some(Weak::ArmFromAnOldList), false), |seed, _, r| {
+-        let bad = r.is_err_and(|e| e.contains("runs at once"));
+-        if bad {
+-            found.lock().unwrap().get_or_insert(seed);
+-        }
+-        bad
+-    });
+-    println!("seed {}", found.into_inner().unwrap().expect("nothing goes wrong without it"));
+-}
+-
+-/// The same without chance: its move is refused, its guard lets go, and in that instant its node is cut off and its servers end.
+-#[test]
+-fn a_node_that_is_cut_off_as_the_guard_lets_go_leaves_no_second_copy() {
+-    let story = |weak: Option<Weak>, wait: u64, server: bool| {
+-        let mut w = leavers();
+-        w.prompt = true;
+-        w.weak = weak;
+-        w.nodes.iter_mut().for_each(|n| n.ha.as_mut().unwrap().weak = weak);
+-        w.hosts.get_mut(&1).unwrap().lets_go_late.insert(1, wait);
+-        let say = w.nodes[0].ha.as_ref().unwrap().move_to(1, 2, &yes(false), "ana", w.clock(0)).unwrap();
+-        w.ask(0, Action::Shared(say));
+-        let end = w.t + 60_000;
+-        while w.hosts[&1].letting_go.is_empty() {
+-            assert!(w.t < end, "{}", w.told(1));
+-            w.until(w.t + 10);
+-        }
+-        while w.hosts[&1].letting_go.get(&1).is_some_and(|(at, _)| w.clock(0) < *at) {
+-            w.until(w.t + 10);
+-        }
+-        if server {
+-            w.nodes[0].manager = false;
+-            w.nodes[0].manager_life += 1;
+-            w.at(200, Ev::ManagerUp(0));
+-            w.until(w.t + 400);
+-        }
+-        // Nothing there can give it another guard.
+-        (w.sides[0], w.nodes[0].ha) = (1, None);
+-        w.nodes[0].ha_life += 1;
+-        let mut most = 0;
+-        for _ in 0..12_000 {
+-            w.until(w.t + 10);
+-            most = most.max(w.copies(1).len());
+-        }
+-        most
+-    };
+-    let all = || (1..=12).flat_map(|n| [(n * 500, false), (n * 500, true)]);
+-    for (wait, server) in all() {
+-        assert_eq!(story(None, wait, server), 1, "it lets go after {wait} ms, server started again: {server}");
+-    }
+-    assert!(all().any(|(wait, server)| story(Some(Weak::ArmFromAnOldList), wait, server) == 2), "it proves nothing");
+-}
+-
+ #[test]
+ fn a_move_that_is_asked_for_needs_it_unarmed() {
+     let found = std::sync::Mutex::new(None);
+diff --git a/crates/oxhive-ha/src/simulated.rs b/crates/oxhive-ha/src/simulated.rs
+index 55b369c60..0f2cf9fd3 100644
+--- a/crates/oxhive-ha/src/simulated.rs
++++ b/crates/oxhive-ha/src/simulated.rs
+@@ -39,12 +39,6 @@ pub struct Host {
+     pub ready: BTreeMap<u32, Ms>,
+     /// What runs cannot be moved away.
+     pub stays: bool,
+-    /// Machines whose guard does not let go of them in time.
+-    pub held_fast: BTreeSet<u32>,
+-    /// Those whose guard does not answer the next time that it is asked to let go of them, and how much later it does it all the same.
+-    pub lets_go_late: BTreeMap<u32, Ms>,
+-    /// Those that were asked to: when each one does it, and the deadline that it has until then. The list goes on telling what it told.
+-    pub letting_go: BTreeMap<u32, (Ms, Ms)>,
+     /// Machines whose guest does not shut down when it is asked.
+     pub ignore: BTreeSet<u32>,
+     /// How many of the next questions about moving each machine are not answered in time.
+@@ -144,7 +138,6 @@ impl Host {
+                     self.machines.insert(*id, l);
+                     return Ok(Got::Locked("its disk is locked".into()));
+                 }
+-                self.letting_go.remove(id);
+                 l.note.clear();
+                 l.state = State::Running { until: Some(*until) };
+                 self.ready.insert(*id, now + self.slow.get(id).copied().unwrap_or(0));
+@@ -162,15 +155,6 @@ impl Host {
+                 if matches!(l.state, State::Moving | State::Moved { .. }) || l.held {
+                     return no("it is being moved or was paused");
+                 }
+-                // What a guard is asked it attends in order: first it lets go, and then it is given another one.
+-                match self.letting_go.get(id) {
+-                    Some((at, _)) if now < *at => return no("the guard of the machine does not answer"),
+-                    Some(_) => {
+-                        self.letting_go.remove(id);
+-                        l.state = State::Running { until: None };
+-                    }
+-                    None => {}
+-                }
+                 // The others are told where its disks are.
+                 if let Some(why) = self.cannot.get(id).filter(|_| matches!(l.state, State::Off { .. })) {
+                     return no(why);
+@@ -230,9 +214,6 @@ impl Host {
+                 if self.is_starting(*id, now) {
+                     return no("it is still starting");
+                 }
+-                if self.held_fast.contains(id) {
+-                    return no("what watches over it did not answer in time");
+-                }
+                 let Some(l) = self.machines.get_mut(id) else { return self.close(*id, *epoch) };
+                 if l.epoch > *epoch {
+                     return no("it has a higher epoch");
+@@ -245,17 +226,6 @@ impl Host {
+                     }
+                     return Ok(Got::Done);
+                 }
+-                match self.letting_go.get(id) {
+-                    Some((at, _)) if now < *at => return no("what watches over it did not answer in time"),
+-                    Some(_) => drop(self.letting_go.remove(id)),
+-                    None => {}
+-                }
+-                if let State::Running { until: Some(until) } = l.state
+-                    && let Some(wait) = self.lets_go_late.remove(id)
+-                {
+-                    self.letting_go.insert(*id, (now + wait, until));
+-                    return no("what watches over it did not answer in time");
+-                }
+                 (l.epoch, l.marked) = (*epoch, false);
+                 if let State::Running { until } = &mut l.state {
+                     *until = None;
+@@ -267,9 +237,6 @@ impl Host {
+                 if self.stays || l.held {
+                     return no("the other node does not answer, or it was paused");
+                 }
+-                if l.marked {
+-                    return no("it has a deadline: remove it first");
+-                }
+                 match l.state {
+                     State::Running { until: None } => {
+                         l.note.clear();
+@@ -309,36 +276,12 @@ impl Host {
+     /// Ends what has reached its deadline. In a real host nobody has to call it.
+     pub fn expire(&mut self, now: Ms) {
+         for l in self.machines.values_mut() {
+-            if let Some((at, until)) = self.letting_go.get(&l.id) {
+-                if matches!(l.state, State::Running { .. }) {
+-                    // Once it is let go nothing ends it, whatever the list says.
+-                    if until <= at && now >= *until {
+-                        l.state = State::Off { why: Off::Ended };
+-                    } else {
+-                        continue;
+-                    }
+-                }
+-                self.letting_go.remove(&l.id);
+-            }
+             if matches!(l.state, State::Running { until: Some(u) } if now >= u) {
+                 l.state = State::Off { why: Off::Ended };
+             }
+         }
+     }
+ 
+-    /// Its server starts again, and asks each guard: one that let go has no deadline any more, and of one that does not answer it is not known.
+-    pub fn adopt(&mut self, now: Ms) {
+-        self.expire(now);
+-        for (id, (at, _)) in self.letting_go.clone() {
+-            let Some(l) = self.machines.get_mut(&id) else { continue };
+-            l.state = State::Running { until: None };
+-            if now >= at {
+-                l.marked = false;
+-                self.letting_go.remove(&id);
+-            }
+-        }
+-    }
+-
+     pub fn is_starting(&self, id: u32, now: Ms) -> bool {
+         self.machines.get(&id).is_some_and(|l| matches!(l.state, State::Running { until: Some(_) })) && self.ready.get(&id).is_some_and(|t| now < *t)
+     }
+@@ -432,7 +375,7 @@ pub fn router(host: Arc<Simulated>, token: String) -> Router {
+             "mark" => Ask::Mark { id, identity, epoch: n("epoch") },
+             "shutdown" => Ask::Shutdown { id, identity },
+             "stop" => Ask::Stop { id, identity, epoch: n("epoch") },
+-            "free" => Ask::Free { id, identity, epoch: n("epoch"), to: None },
++            "free" => Ask::Free { id, identity, epoch: n("epoch") },
+             "hold" => Ask::Hold { id, identity },
+             "migrate" => Ask::Migrate { id, identity, to },
+             _ => return StatusCode::NOT_FOUND.into_response(),
+diff --git a/crates/oxhive-vm/src/guard.rs b/crates/oxhive-vm/src/guard.rs
+index 82d0c4979..36db11eda 100644
+--- a/crates/oxhive-vm/src/guard.rs
++++ b/crates/oxhive-vm/src/guard.rs
+@@ -46,38 +46,10 @@ pub enum Ask {
+     Status,
+     /// Only forward: an order that arrives late does not bring it closer.
+     Extend { until: u64 },
+-    /// Lets the machine go on without a deadline, and ends. Whoever does not hear the answer asks something else afterwards: it is
+-    /// attended in order, so then it is known.
++    /// Lets the machine go on without a deadline, and ends.
+     Release,
+ }
+ 
+-/// Where a guard leaves the number of the QEMU that it is about to let go, in the folder of the machine.
+-#[cfg(target_os = "linux")]
+-const LET_GO: &str = "guard.released";
+-
+-/// What the guards of a machine did, in its folder: when they were asked to let go, and when a deadline passed.
+-#[cfg(target_os = "linux")]
+-pub const LOG: &str = "guard.log";
+-
+-/// Whether the guard of that QEMU let go of it because it was asked. If not, one without a guard is ending.
+-pub fn has_let_go(dir: &std::path::Path, pid: u32) -> bool {
+-    #[cfg(target_os = "linux")]
+-    return std::fs::read_to_string(dir.join(LET_GO)).is_ok_and(|t| t.trim() == pid.to_string());
+-    #[cfg(not(target_os = "linux"))]
+-    {
+-        let _ = (dir, pid);
+-        false
+-    }
+-}
+-
+-/// Once it is written that the machine is not protected.
+-pub fn forget_release(dir: &std::path::Path) {
+-    #[cfg(target_os = "linux")]
+-    let _ = std::fs::remove_file(dir.join(LET_GO));
+-    #[cfg(not(target_os = "linux"))]
+-    let _ = dir;
+-}
+-
+ #[derive(Clone, Debug, Serialize, Deserialize)]
+ pub struct Told {
+     /// The QEMU it watches.
+diff --git a/crates/oxhive-vm/src/guard/process.rs b/crates/oxhive-vm/src/guard/process.rs
+index 16cfe36b5..1c7a774e9 100644
+--- a/crates/oxhive-vm/src/guard/process.rs
++++ b/crates/oxhive-vm/src/guard/process.rs
+@@ -165,36 +165,9 @@ fn hand_over(name: &str, pid: u32, leash: &Leash) -> Result<()> {
+     Ok(())
+ }
+ 
+-/// What it did and why, so that it is known afterwards. Nothing depends on it, and nothing is written each time that it is renewed.
+-struct Notes(Option<std::fs::File>);
+-
+-impl Notes {
+-    fn open() -> Self {
+-        let small = std::fs::metadata(super::LOG).is_ok_and(|m| m.len() < 64 << 10);
+-        Self(std::fs::File::options().create(true).append(small).write(true).truncate(!small).open(super::LOG).ok())
+-    }
+-
+-    fn add(&mut self, text: &str) {
+-        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+-        let s = t.as_secs();
+-        let line = format!("{:02}:{:02}:{:02}.{:03} UTC, guard {}: {text}\n", s / 3600 % 24, s / 60 % 60, s % 60, t.subsec_millis(), std::process::id());
+-        if let Some(f) = &mut self.0 {
+-            let _ = f.write_all(line.as_bytes());
+-        }
+-    }
+-}
+-
+-/// How long before the deadline it is written that it is about to pass. At the deadline itself the kernel ends this process.
+-const LAST_WORD: u64 = 200;
+-
+ struct Guard {
+     pid: u32,
+     until: u64,
+-    /// When it was given that deadline.
+-    renewed: u64,
+-    /// It is written already that this deadline is about to pass.
+-    warned: bool,
+-    notes: Notes,
+     fuse: Fuse,
+     leash: Leash,
+     listener: UnixListener,
+@@ -217,35 +190,18 @@ impl Guard {
+         // Until the last line a failure leaves the machine as it was.
+         fuse.set(until)?;
+         leash.tie(pid)?;
+-        super::forget_release(std::path::Path::new("."));
+-        let mut notes = Notes::open();
+-        notes.add(&format!("it guards process {pid}, which ends in {} ms unless its deadline is moved", until.saturating_sub(now())));
+-        Ok(Self { pid, until, renewed: now(), warned: false, notes, fuse, leash, listener, qemu })
+-    }
+-
+-    fn left(&self) -> u64 {
+-        self.until.saturating_sub(now())
++        Ok(Self { pid, until, fuse, leash, listener, qemu })
+     }
+ 
+     fn serve(mut self) -> Result<()> {
+         loop {
+             let fd = |fd: RawFd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+             let mut fds = [fd(self.qemu.as_raw_fd()), fd(self.listener.as_raw_fd())];
+-            let wait = if self.warned { -1 } else { self.left().saturating_sub(LAST_WORD).min(i32::MAX as u64) as i32 };
+             // SAFETY: two elements, as it says.
+-            match unsafe { libc::poll(fds.as_mut_ptr(), 2, wait) } {
+-                ..0 => continue,
+-                0 => {
+-                    if self.left() <= LAST_WORD {
+-                        self.warned = true;
+-                        self.notes.add(&format!("nobody has moved its deadline for {} ms: process {} ends in {} ms", now().saturating_sub(self.renewed), self.pid, self.left()));
+-                    }
+-                    continue;
+-                }
+-                _ => {}
++            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
++                continue;
+             }
+             if fds[0].revents != 0 {
+-                self.notes.add(&format!("process {} ended, and not because of its deadline: it had {} ms left", self.pid, self.left()));
+                 let _ = std::fs::remove_file("guard.sock");
+                 return Ok(());
+             }
+@@ -271,19 +227,12 @@ impl Guard {
+             Ask::Extend { until } => {
+                 if until > self.until {
+                     self.fuse.set(until)?;
+-                    (self.until, self.renewed) = (until, now());
+-                    if std::mem::take(&mut self.warned) {
+-                        self.notes.add(&format!("its deadline was moved at the last moment: it has {} ms", self.left()));
+-                    }
++                    self.until = until;
+                 }
+             }
+             Ask::Release => {
+-                self.notes.add(&format!("it is asked to let go of process {}, with {} ms left", self.pid, self.left()));
+-                // Before, so that a server that ends without hearing it does not take the machine for one that has lost its guard.
+-                std::fs::write(super::LET_GO, self.pid.to_string())?;
+                 self.leash.untie()?;
+                 self.fuse.set(0)?;
+-                self.notes.add(&format!("it let go of process {}, which goes on without a deadline", self.pid));
+                 let _ = std::fs::remove_file("guard.sock");
+             }
+         }
+diff --git a/crates/oxhive-vm/src/guard/tests.rs b/crates/oxhive-vm/src/guard/tests.rs
+index 2bf6bbb2c..186130ae1 100644
+--- a/crates/oxhive-vm/src/guard/tests.rs
++++ b/crates/oxhive-vm/src/guard/tests.rs
+@@ -85,31 +85,6 @@ async fn ends_the_machine_at_its_deadline_and_not_before() {
+     lab.ends_in(3_000).await.expect("it goes on after its deadline");
+     assert!(now() >= told.until && now() < told.until + 2_000, "{} ms late", now() - told.until);
+     assert!(ask(&lab.dir, Ask::Status).await.unwrap().is_none());
+-    let wrote = std::fs::read_to_string(lab.dir.join(LOG)).unwrap();
+-    assert!(wrote.lines().count() == 2 && wrote.lines().last().unwrap().contains("nobody has moved its deadline"), "{wrote}");
+-}
+-
+-/// Its log is not written each time that it is renewed, but it says why each guard ended.
+-#[tokio::test]
+-async fn it_writes_down_what_it_was_asked_and_how_it_ended() {
+-    let mut lab = Lab::guarded(now() + 60_000).await;
+-    for i in 0..5 {
+-        ask(&lab.dir, Ask::Extend { until: now() + 60_000 + i * 100 }).await.unwrap().unwrap();
+-    }
+-    ask(&lab.dir, Ask::Release).await.unwrap().unwrap();
+-    attach(&lab.dir, "oxhive-7", lab.qemu.id(), now() + 60_000).await.unwrap();
+-    lab.qemu.kill().unwrap();
+-    lab.ends_in(3_000).await.unwrap();
+-    let read = || std::fs::read_to_string(lab.dir.join(LOG)).unwrap();
+-    for _ in 0..100 {
+-        if read().lines().count() >= 5 {
+-            break;
+-        }
+-        tokio::time::sleep(Duration::from_millis(50)).await;
+-    }
+-    let wrote = read();
+-    let what = ["it guards process", "it is asked to let go", "it let go of process", "it guards process", "not because of its deadline"];
+-    assert!(wrote.lines().count() == what.len() && wrote.lines().zip(what).all(|(l, w)| l.contains(w)), "{wrote}");
+ }
+ 
+ #[tokio::test]
+diff --git a/crates/oxhive-vm/src/ha_api.rs b/crates/oxhive-vm/src/ha_api.rs
+index bb7ff8966..87c6a8818 100644
+--- a/crates/oxhive-vm/src/ha_api.rs
++++ b/crates/oxhive-vm/src/ha_api.rs
+@@ -157,14 +157,7 @@ async fn obey(app: App, id: u32, what: String, o: HaOrder) -> std::result::Resul
+             app.tasks.spawn("pause a second copy by high availability", Some(id), "oxhive", async { Ok::<_, Error>(()) });
+         }
+         "free" => {
+-            if let Err(e) = m.ha_free(id, whose, epoch?).await {
+-                // Whoever asked for the move may be looking at the list of tasks, or have asked from another page.
+-                if o.to.is_some() && e.message == crate::manager::NOT_LET_GO {
+-                    let why = Error { status: e.status, message: e.message.clone() };
+-                    app.tasks.spawn("move by high availability", Some(id), "oxhive", async move { Err::<(), _>(why) });
+-                }
+-                return Err(e.into());
+-            }
++            m.ha_free(id, whose, epoch?).await?;
+         }
+         "migrate" => {
+             let to = o.to.ok_or_else(missing)?;
+diff --git a/crates/oxhive-vm/src/manager.rs b/crates/oxhive-vm/src/manager.rs
+index 15635118e..1815aff7c 100644
+--- a/crates/oxhive-vm/src/manager.rs
++++ b/crates/oxhive-vm/src/manager.rs
+@@ -122,7 +122,6 @@ pub use keys::Opens;
+ pub use import::{NewImport, check_image_name};
+ pub use origin::{Asked, BackupLook, NewBring, NewOrigin, NewSession, is_backup_name};
+ pub(crate) use import::{disc_cut, looks_whole};
+-pub(crate) use ha::NOT_LET_GO;
+ pub use migrate::{Disks, Trip};
+ pub use files::{Download, this_is_the_program};
+ pub(crate) use retain::keep_or_number;
+diff --git a/crates/oxhive-vm/src/manager/ha.rs b/crates/oxhive-vm/src/manager/ha.rs
+index c68a31ee1..b809886b4 100644
+--- a/crates/oxhive-vm/src/manager/ha.rs
++++ b/crates/oxhive-vm/src/manager/ha.rs
+@@ -20,10 +20,6 @@ use tokio::sync::oneshot;
+ use super::ended::By;
+ 
+ const TURN: Duration = Duration::from_secs(4);
+-/// To let go of a machine. Its deadline cannot be moved meanwhile.
+-const RELEASE: Duration = Duration::from_secs(2);
+-/// It is read after "it was not moved", and after "its protection was not removed".
+-pub(crate) const NOT_LET_GO: &str = "What watches over it did not answer in time, so it goes on where it was, protected as before. Ask again in a moment. If it happens again, see what keeps that node busy";
+ /// Less than `oxhive-ha` waits for an answer.
+ const LOOK: Duration = Duration::from_secs(4);
+ /// For the other nodes to hear of a machine that is going to be protected.
+@@ -708,8 +704,6 @@ impl Manager {
+             return Err(Error::conflict(why));
+         }
+         self.ha.save(id, Record { marked: true, epoch, note: String::new(), why: Off::Idle, starved: false, leaving: None, moved: None, ..old })?;
+-        // That of its last QEMU says nothing of this one.
+-        guard::forget_release(&self.vm_dir(id));
+         let e = match found {
+             Found::Here(e) => e,
+             Found::Shared(copy) => {
+@@ -886,23 +880,16 @@ impl Manager {
+                 }
+                 return Ok(());
+             }
+-            let dir = self.vm_dir(id);
+-            // RULE: its new number is written, and told, only after its guard has answered this. A guard attends in order, so one that
+-            // was asked to let go before, by this server or by the one before it, does not answer: it has let go, or it will first.
+-            if let Some(told) = guard::ask(&dir, guard::Ask::Extend { until }).await?.filter(|t| t.pid == rt.pid) {
+-                *e.ha.until.lock().unwrap() = Some(told.until);
+-                if r.epoch != epoch {
+-                    self.change_record(&e, |r| r.epoch = epoch)?;
+-                }
+-                self.sign_soon(&e, epoch);
+-                self.share_soon(&e);
+-                return Ok(());
+-            }
+-            if !guard::has_let_go(&dir, rt.pid) {
++            let Some(told) = guard::ask(&self.vm_dir(id), guard::Ask::Extend { until }).await?.filter(|t| t.pid == rt.pid) else {
+                 return Err(Error::conflict("It has no guard, so it is ending"));
++            };
++            *e.ha.until.lock().unwrap() = Some(told.until);
++            if r.epoch != epoch {
++                self.change_record(&e, |r| r.epoch = epoch)?;
+             }
+-            // It let go after nobody waited for it any more: it is given another one, as if it had not been protected.
+-            *e.ha.until.lock().unwrap() = None;
++            self.sign_soon(&e, epoch);
++            self.share_soon(&e);
++            return Ok(());
+         }
+         // From here on it may not be started by anybody else, so nobody may be doing it now.
+         let _op = tokio::time::timeout(TURN, e.op.lock()).await.map_err(|_| Error::conflict("Something is being done with this machine: it is protected as soon as it ends"))?;
+@@ -1103,19 +1090,12 @@ impl Manager {
+         if e.is_leaving() {
+             return Err(Error::conflict("It is being moved"));
+         }
+-        // It was ordered before it was let go, and it is not protected any more: it may be about to move.
+-        if r.epoch == epoch && !r.marked && e.runtime().is_some() && !e.ha.has_deadline() {
+-            return Err(Error::conflict("That epoch is closed"));
+-        }
+         if r.epoch < epoch {
+             self.change_record(&e, |r| r.epoch = epoch)?;
+         }
+         let mut ended = false;
+         // A person may be starting it, if it was not marked. That ends sooner or later.
+         for _ in 0..3 {
+-            if let Some(rt) = e.runtime() {
+-                println!("High availability ends machine {id} (process {}): it was ordered with epoch {epoch}", rt.pid);
+-            }
+             ended |= self.end_whatever_runs(&e).await?;
+             self.look_for_hidden(&e).await;
+             if self.not_known(&e) {
+@@ -1246,29 +1226,14 @@ impl Manager {
+             // From then on a person could start it.
+             self.require_no_other(id, &r.identity, r.shared.as_deref()).await?;
+         }
++        // If this ends halfway, it is off sooner than expected, and not the other way round.
++        self.change_record(&e, |r| (r.marked, r.epoch, r.due, r.known, r.known_groups, r.odd, r.lost) = (false, epoch, None, 0, 0, false, None))?;
+         let dir = self.vm_dir(id);
+-        // RULE: first its guard lets go. Once it is written that it is not protected nobody can move its deadline, and one that was
+-        // well would end. This is only asked when no other node may start it, so it can go on without one meanwhile.
+-        if let Some(rt) = e.runtime() {
+-            let ask = async {
+-                #[cfg(test)]
+-                tests::before_letting_go(&self.data).await;
+-                guard::ask(&dir, guard::Ask::Release).await
+-            };
+-            let since = std::time::Instant::now();
+-            let told = tokio::time::timeout(RELEASE, ask).await.unwrap_or_else(|_| Err(anyhow::anyhow!("the guard of the machine does not answer")));
+-            let took = since.elapsed().as_millis();
+-            let told = told.map_err(|err| {
+-                eprintln!("Machine {id} stays protected (epoch {}): its guard was asked to let go of process {}, and after {took} ms it had not: {err:#}", r.epoch, rt.pid);
+-                Error::conflict(NOT_LET_GO)
+-            })?;
+-            println!("Machine {id} is not protected any more (epoch {epoch}): its guard let go of process {} in {took} ms", rt.pid);
+-            if told.is_none_or(|t| t.pid == rt.pid) {
+-                *e.ha.until.lock().unwrap() = None;
+-            }
++        if let Some(rt) = e.runtime()
++            && guard::ask(&dir, guard::Ask::Release).await?.is_none_or(|t| t.pid == rt.pid)
++        {
++            *e.ha.until.lock().unwrap() = None;
+         }
+-        self.change_record(&e, |r| (r.marked, r.epoch, r.due, r.known, r.known_groups, r.odd, r.lost) = (false, epoch, None, 0, 0, false, None))?;
+-        guard::forget_release(&dir);
+         let (this, was) = (self.clone(), r.marked);
+         tokio::spawn(async move {
+             *e.ha.told.trouble.lock().unwrap() = None;
+@@ -1430,14 +1395,6 @@ impl Manager {
+                     *e.ha.until.lock().unwrap() = Some(t.until);
+                     return;
+                 }
+-                // The previous server ended between hearing that its guard let go and writing it. Nobody else may start it.
+-                Ok(None) if e.ha.is_marked() && guard::has_let_go(&dir, rt.pid) => {
+-                    match self.change_record(e, |r| r.marked = false) {
+-                        Ok(_) => guard::forget_release(&dir),
+-                        Err(err) => eprintln!("Warning: machine {}: {}", e.vm().id, err.message),
+-                    }
+-                    return;
+-                }
+                 // The previous server ended between starting it and giving it a guard: its guest
+                 // has not run yet, and must not.
+                 Ok(_) if e.ha.is_marked() => {
+diff --git a/crates/oxhive-vm/src/manager/ha/tests.rs b/crates/oxhive-vm/src/manager/ha/tests.rs
+index 3d7ad9e87..c981fe8b3 100644
+--- a/crates/oxhive-vm/src/manager/ha/tests.rs
++++ b/crates/oxhive-vm/src/manager/ha/tests.rs
+@@ -51,30 +51,6 @@ fn pretend(m: &Manager, what: Option<bool>) {
+     }
+ }
+ 
+-/// Data folders whose guards are asked late to let go of their machines.
+-static SLOW_TO_LET_GO: Mutex<BTreeMap<PathBuf, Duration>> = Mutex::new(BTreeMap::new());
+-
+-pub(super) async fn before_letting_go(data: &Path) {
+-    let wait = SLOW_TO_LET_GO.lock().unwrap().get(data).copied();
+-    if let Some(w) = wait {
+-        tokio::time::sleep(w).await;
+-    }
+-}
+-
+-fn lets_go_late(m: &Manager, wait: Option<Duration>) {
+-    let mut all = SLOW_TO_LET_GO.lock().unwrap();
+-    match wait {
+-        Some(w) => drop(all.insert(m.data.clone(), w)),
+-        None => drop(all.remove(&m.data)),
+-    }
+-}
+-
+-async fn past(when: u64) {
+-    while guard::now() < when {
+-        tokio::time::sleep(Duration::from_millis(100)).await;
+-    }
+-}
+-
+ impl Pair {
+     /// Machine 100 is on `a`, with its disk in the location that `b` calls by another name.
+     async fn new(firmware: &str) -> Self {
+@@ -844,150 +820,6 @@ async fn why_it_ended_is_told_apart() {
+     assert_eq!(state(m)["why"], "ended", "its deadline passed");
+ }
+ 
+-/// To move it, first it has to lose its deadline. If that takes too long it is not moved, and it goes on as it was.
+-#[tokio::test(flavor = "multi_thread")]
+-async fn one_that_is_not_let_go_in_time_goes_on_protected() {
+-    let p = Pair::new("bios").await;
+-    let m = &p.a;
+-    m.start(VM).await.unwrap();
+-    let first = guard::now() + 8_000;
+-    m.ha_extend(VM, None, 1, first).await.unwrap();
+-    lets_go_late(m, Some(Duration::from_secs(12)));
+-    let freed = m.ha_free(VM, None, 1).await;
+-    lets_go_late(m, None);
+-    assert!(!is_off(m).await, "it was only asked to move, and it was ended: {freed:?}");
+-    assert!(said(freed.map(drop)).contains("protected as before"));
+-    assert!(guard::now() < first && state(m)["marked"] == true && state(m)["until"] == first, "{}", state(m));
+-    let later = guard::now() + 60_000;
+-    m.ha_extend(VM, None, 1, later).await.unwrap();
+-    past(first + 1_000).await;
+-    assert!(!is_off(m).await && state(m)["until"] == later, "{}", state(m));
+-    m.ha_free(VM, None, 1).await.unwrap();
+-    assert!(state(m)["marked"] == false && state(m)["until"].is_null() && !is_off(m).await);
+-
+-    // The deadline goes on counting for one that was not let go: if nobody moves it, it ends.
+-    let last = guard::now() + 6_000;
+-    m.ha_extend(VM, None, 2, last).await.unwrap();
+-    lets_go_late(m, Some(Duration::from_secs(12)));
+-    assert!(m.ha_free(VM, None, 2).await.is_err());
+-    lets_go_late(m, None);
+-    past(last + 1_000).await;
+-    assert!(is_off(m).await && state(m)["why"] == "ended", "{}", state(m));
+-}
+-
+-/// Its guard, stopped as on a node with too much to do, or let go on.
+-fn stop_guard(m: &Manager, stop: bool) {
+-    let dir = std::fs::canonicalize(m.vm_dir(VM)).unwrap();
+-    let mut found = 0;
+-    for p in std::fs::read_dir("/proc").unwrap().flatten() {
+-        let Some(pid) = p.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
+-        let said = std::fs::read(p.path().join("cmdline")).unwrap_or_default();
+-        if said.split(|b| *b == 0).nth(1) == Some(guard::GUARD.as_bytes()) && std::fs::read_link(p.path().join("cwd")).is_ok_and(|d| d == dir) {
+-            // SAFETY: no pointers; a guard of this test.
+-            assert_eq!(unsafe { libc::kill(pid, if stop { libc::SIGSTOP } else { libc::SIGCONT }) }, 0);
+-            found += 1;
+-        }
+-    }
+-    assert_eq!(found, 1);
+-}
+-
+-/// Whoever asked had gone by then: it is known the next time that its deadline is moved, and it gets another guard.
+-#[tokio::test(flavor = "multi_thread")]
+-async fn a_guard_that_lets_go_late_is_replaced() {
+-    let p = Pair::new("bios").await;
+-    let m = &p.a;
+-    m.start(VM).await.unwrap();
+-    m.ha_extend(VM, None, 1, guard::now() + 60_000).await.unwrap();
+-    stop_guard(m, true);
+-    assert!(said(m.ha_free(VM, None, 1).await.map(drop)).contains("protected as before"));
+-    stop_guard(m, false);
+-    until("it ends", async || !m.vm_dir(VM).join("guard.sock").exists()).await;
+-    assert!(state(m)["marked"] == true && !is_off(m).await);
+-    let last = guard::now() + 8_000;
+-    m.ha_extend(VM, None, 2, last).await.unwrap();
+-    assert!(state(m)["until"] == last && state(m)["epoch"] == 2 && !is_off(m).await, "{}", state(m));
+-    past(last + 1_000).await;
+-    assert!(is_off(m).await && state(m)["why"] == "ended", "the new one counts: {}", state(m));
+-}
+-
+-/// Asked to move its deadline with the order to let go still waiting, also by the next server: it is only said that it has one when it does.
+-#[tokio::test(flavor = "multi_thread")]
+-async fn nobody_is_told_of_a_deadline_from_before_the_guard_was_asked_to_let_go() {
+-    for again in [false, true] {
+-        let p = Pair::new("bios").await;
+-        p.a.start(VM).await.unwrap();
+-        p.a.ha_extend(VM, None, 1, guard::now() + 60_000).await.unwrap();
+-        stop_guard(&p.a, true);
+-        assert!(p.a.ha_free(VM, None, 1).await.is_err());
+-        let next;
+-        let m = if again {
+-            p.a.disconnect().await;
+-            next = Lab::open(&p.root.join("a"));
+-            next.adopt().await;
+-            assert!(state(&next)["until"].is_null() && state(&next)["marked"] == true, "{}", state(&next));
+-            &next
+-        } else {
+-            &p.a
+-        };
+-        assert!(m.ha_extend(VM, None, 2, guard::now() + 60_000).await.is_err());
+-        assert_eq!(state(m)["epoch"], 1, "whoever reads this must not believe that its guard has answered");
+-        // It goes on while the next order waits behind the one to let go.
+-        let (mut last, mut tries) = (0, 0);
+-        loop {
+-            last = last.max(guard::now() + 9_000);
+-            let (moved, ()) = tokio::join!(m.ha_extend(VM, None, 2, last), async {
+-                if tries == 0 {
+-                    tokio::time::sleep(Duration::from_millis(300)).await;
+-                    stop_guard(m, false);
+-                }
+-            });
+-            if moved.is_ok() {
+-                break;
+-            }
+-            assert_eq!(state(m)["epoch"], 1, "{moved:?}");
+-            tries += 1;
+-            assert!(tries < 10 && !is_off(m).await, "{moved:?}");
+-            tokio::time::sleep(Duration::from_millis(100)).await;
+-        }
+-        let told = guard::ask(&m.vm_dir(VM), guard::Ask::Status).await.unwrap().expect("it is said that it has a deadline, and it has no guard");
+-        assert!(told.until == last && state(m)["epoch"] == 2 && state(m)["until"] == last, "{}", state(m));
+-        past(last + 1_000).await;
+-        assert!(is_off(m).await, "it goes on after its deadline");
+-    }
+-}
+-
+-#[tokio::test(flavor = "multi_thread")]
+-async fn a_server_that_ends_as_the_guard_lets_go_does_not_end_the_machine() {
+-    let p = Pair::new("bios").await;
+-    p.a.start(VM).await.unwrap();
+-    p.a.ha_extend(VM, None, 1, guard::now() + 60_000).await.unwrap();
+-    assert!(guard::ask(&p.a.vm_dir(VM), guard::Ask::Release).await.unwrap().is_some());
+-    p.a.disconnect().await;
+-    let next = Lab::open(&p.root.join("a"));
+-    next.adopt().await;
+-    let s = state(&next);
+-    assert!(s["state"] == "running" && s["marked"] == false && s["until"].is_null() && !is_off(&next).await, "{s}");
+-    next.ha_free(VM, None, 1).await.unwrap();
+-    next.ha_extend(VM, None, 2, guard::now() + 60_000).await.unwrap();
+-    next.stop(VM).await.unwrap();
+-}
+-
+-/// Its epoch is closed when it is let go, so what was ordered before says nothing of it any more.
+-#[tokio::test(flavor = "multi_thread")]
+-async fn an_order_to_stop_from_before_it_was_let_go_does_not_end_it() {
+-    let p = Pair::new("bios").await;
+-    let m = &p.a;
+-    m.start(VM).await.unwrap();
+-    m.ha_extend(VM, None, 3, guard::now() + 60_000).await.unwrap();
+-    m.ha_free(VM, None, 3).await.unwrap();
+-    let stopped = m.ha_stop(VM, None, 3).await;
+-    assert!(!is_off(m).await, "{stopped:?}");
+-    assert!(said(stopped).contains("closed"));
+-    // One that knows that it runs like this has a later number.
+-    assert!(m.ha_stop(VM, None, 4).await.unwrap());
+-    assert!(is_off(m).await);
+-}
+-
+ #[tokio::test]
+ async fn the_next_server_finds_the_deadline_and_ends_what_has_none() {
+     let p = Pair::new("bios").await;
+diff --git a/crates/oxhive-vm/src/manager/migrate.rs b/crates/oxhive-vm/src/manager/migrate.rs
+index 8a152a360..e9c17f1b4 100644
+--- a/crates/oxhive-vm/src/manager/migrate.rs
++++ b/crates/oxhive-vm/src/manager/migrate.rs
+@@ -862,7 +862,7 @@ fn is_known(name: &str) -> bool {
+     let numbered = |prefix: &str, suffix: &str| {
+         name.strip_prefix(prefix).and_then(|n| n.strip_suffix(suffix)).is_some_and(|n| n.parse::<usize>().is_ok())
+     };
+-    ["config.json", "runtime.json", "efi-vars.fd", "screen.png", "qemu.log", "helper.log", "helper.pid", "starting.pid", "guard.log", "guard.released", "seed.iso", "efi-vars.old.fd", "moving.json", "aside", "metrics.bin", "metrics.part", "tpm", "tpm.pid", "tpm.log", MARK, super::LARGEST, super::copy_base::LIST, super::copy_live::FILE, super::failed::FILE].contains(&name)
++    ["config.json", "runtime.json", "efi-vars.fd", "screen.png", "qemu.log", "helper.log", "helper.pid", "starting.pid", "seed.iso", "efi-vars.old.fd", "moving.json", "aside", "metrics.bin", "metrics.part", "tpm", "tpm.pid", "tpm.log", MARK, super::LARGEST, super::copy_base::LIST, super::copy_live::FILE, super::failed::FILE].contains(&name)
+         || name.ends_with(".sock")
+         || name.ends_with(".tmp")
+         || numbered("disk-", ".qcow2")
