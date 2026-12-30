@@ -5,7 +5,7 @@ use serde::de::DeserializeOwned;
 use std::path::Path;
 use std::time::Duration;
 
-const NOT_RUNNING: &str = "the folders module (oxhive-folders) is not running on this node";
+const NOT_RUNNING: &str = "the folders module (oxhive-folders) is not running on this node. To turn it on, write the folders in /etc/oxhive/folders.toml and run \"apt update && apt install virtiofsd && systemctl enable --now oxhive-folders\" in a terminal of the node, as root";
 
 #[cfg(unix)]
 pub fn ask<T: DeserializeOwned>(socket: &Path, ask: &Ask, limit: Duration) -> Result<T> {

@@ -24,6 +24,8 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+// See `slow` in installed.py.
+const SLOW = existsSync("/run/trial-slow") ? Number(readFileSync("/run/trial-slow", "utf8")) : 1;
 
 const SHOTS = resolve(process.env.SHOTS ?? "."), began = Date.now();
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -81,16 +83,17 @@ export async function open({ url, size = [1280, 800], phone = false, anyCertific
     tab = (await fetch(`http://127.0.0.1:${port}/json`).then((r) => r.json())).find((x) => x.type === "page");
     if (!tab) await sleep(200);
   }
-  const ws = new WebSocket(tab.webSocketDebuggerUrl), waiting = new Map(), errors = [];
+  const ws = new WebSocket(tab.webSocketDebuggerUrl), waiting = new Map(), errors = [], workers = [];
   await new Promise((ok, no) => { ws.onopen = ok; ws.onerror = () => no(new Error("The browser does not answer")); });
   let last = 0;
   ws.onmessage = (m) => {
     const d = JSON.parse(m.data);
     if (d.id) { waiting.get(d.id)?.(d); waiting.delete(d.id); }
+    if (d.method === "Target.attachedToTarget") workers.push(d.params.sessionId);
     if (d.method === "Runtime.exceptionThrown") errors.push(d.params.exceptionDetails.exception?.description ?? d.params.exceptionDetails.text);
     if (d.method === "Log.entryAdded" && d.params.entry.level === "error") errors.push(`${d.params.entry.text} ${d.params.entry.url ?? ""}`);
   };
-  const send = (method, params = {}) => new Promise((ok, no) => { const id = ++last; waiting.set(id, (d) => (d.error ? no(new Error(`${method}: ${d.error.message}`)) : ok(d.result))); ws.send(JSON.stringify({ id, method, params })); });
+  const send = (method, params = {}, sessionId) => new Promise((ok, no) => { const id = ++last; waiting.set(id, (d) => (d.error ? no(new Error(`${method}: ${d.error.message}`)) : ok(d.result))); ws.send(JSON.stringify({ id, method, params, sessionId })); });
   /** Runs it in the page and gives what it returns, which has to be said with `return`. It can use await. */
   const js = async (code) => {
     const r = await send("Runtime.evaluate", { expression: `(async () => {${EYES}${code}\n})()`, awaitPromise: true, returnByValue: true });
@@ -100,7 +103,7 @@ export async function open({ url, size = [1280, 800], phone = false, anyCertific
   /** Until it gives something, and that is what it returns. While the page changes, what fails is asked again. */
   const until = async (what, code, seconds = 15) => {
     let why = "";
-    for (const limit = Date.now() + seconds * 1000; ;) {
+    for (const limit = Date.now() + seconds * SLOW * 1000; ;) {
       try { const v = await (typeof code === "function" ? code() : js(code)); if (v) return v; } catch (e) { why = `: ${e.message}`; }
       if (Date.now() > limit) throw new Error(`After ${seconds} s, ${what}${why}`);
       await sleep(150);
@@ -108,7 +111,10 @@ export async function open({ url, size = [1280, 800], phone = false, anyCertific
   };
   const touch = (type, points) => send("Input.dispatchTouchEvent", { type, touchPoints: points.map(([x, y]) => ({ x, y })) });
   /** At a point of the window, with the finger if it is a phone. */
+  /** What a hand has done so far: presses, lines or pieces that were dragged, and fields that were written or chosen. */
+  const done = { presses: 0, drags: 0, fields: 0 };
   const tap = async (x, y, { right = false, times = 1 } = {}) => {
+    done.presses++;
     if (phone) { await touch("touchStart", [[x, y]]); await sleep(40); await touch("touchEnd", []); } else {
       const button = right ? "right" : "left";
       await send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
@@ -120,28 +126,38 @@ export async function open({ url, size = [1280, 800], phone = false, anyCertific
   const place = (what, finder, seconds) => until(what, `const e = ${finder};
     if (!e) throw new Error("it is not there");
     if (e.disabled || e.getAttribute("aria-disabled") === "true" || e.querySelector(":scope > input:disabled")) throw new Error("it is off" + (e.title ? ": " + e.title : ""));
-    const still = () => { const r = e.getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; }, wait = () => new Promise((r) => setTimeout(r, 60));
-    let a = still();
-    if (a[1] < 0 || a[1] + a[3] > innerHeight || a[0] < 0) e.scrollIntoView({ block: "center" });
-    await wait(); a = still(); await wait(); const b = still();
-    if (a.join() !== b.join()) throw new Error("it moves");
-    const x = b[0] + b[2] / 2, y = b[1] + b[3] / 2, top = document.elementFromPoint(x, y);
-    if (!top || !(e.contains(top) || top.contains(e) || top.closest("label")?.contains(e))) throw new Error("something covers it: " + (top?.cloneNode().outerHTML ?? "nothing is seen").slice(0, 120));
+    // A link that goes on in the next line has a piece in each one, and the middle of both together may be of neither.
+    const still = () => { const r = [...e.getClientRects()].sort((a, b) => b.width * b.height - a.width * a.height)[0] ?? e.getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; }, wait = () => new Promise((r) => setTimeout(r, 60));
+    let a = still(), x, y, top;
+    const free = () => { x = a[0] + a[2] / 2; y = a[1] + a[3] / 2; top = document.elementFromPoint(x, y); return top && (e.contains(top) || top.contains(e) || top.closest("label")?.contains(e)); };
+    // Outside the window, or under the bar of a long dialog: a person moves the page until it is seen.
+    if (a[1] < 0 || a[1] + a[3] > innerHeight || a[0] < 0 || !free()) e.scrollIntoView({ block: "center" });
+    await wait(); a = still(); await wait();
+    if (a.join() !== still().join()) throw new Error("it moves");
+    if (!free()) throw new Error("something covers it: " + (top?.cloneNode().outerHTML ?? "nothing is seen").slice(0, 120));
     return [x, y];`, seconds);
   const named = (name, q) => `button(${JSON.stringify(name)}, ${JSON.stringify(q ?? null)})`, called = (name, q) => `control(${JSON.stringify(name)}, ${JSON.stringify(q ?? null)})`;
   /** Its value goes to the browser apart from the code, so that no error can repeat it. */
   const put = async (finder, value, what, seconds) => {
+    done.fields++;
     const at = await place(`${what} cannot be written`, finder, seconds);
     if (await js(`return ${finder}.tagName`) === "SELECT") {
       await js(`const e = ${finder}, o = best([...e.options], ${JSON.stringify(String(value))}, (x) => clean(x.textContent)) ?? [...e.options].find((x) => x.value === ${JSON.stringify(String(value))});
         if (!o) throw new Error("The list has only: " + [...e.options].map((x) => clean(x.textContent)).join(", "));
         e.value = o.value; for (const t of ["input", "change"]) e.dispatchEvent(new Event(t, { bubbles: true }));`);
-    } else { await tap(...at); await js(`${finder}.select?.()`); await send("Input.insertText", { text: String(value) }); }
+    } else { await tap(...at); done.presses--; await js(`${finder}.select?.()`); await send("Input.insertText", { text: String(value) }); }
     await sleep(100);
   };
 
   const p = {
-    send, js, until, tap, touch, errors, sleep, phone,
+    send, js, until, tap, touch, errors, sleep, phone, done,
+    /** In the last worker that the page started after the first time that this was called. */
+    async worker(code) {
+      await send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
+      if (!workers.length) await sleep(500);
+      if (!workers.length) throw new Error("The page has no worker");
+      return (await send("Runtime.evaluate", { expression: code, returnByValue: true }, workers.at(-1))).result.value;
+    },
     async go(to) { await send("Page.navigate", { url: new URL(to, url).href }); await sleep(300); await until("the page did not load", `return document.readyState === "complete"`, 30); },
     async signIn(password, user = "admin") {
       if (!password) throw new Error("signIn needs the password");
@@ -151,6 +167,18 @@ export async function open({ url, size = [1280, 800], phone = false, anyCertific
       await p.press("Log in");
       const wrong = await until("it did not let us in", `const e = document.querySelector("form .error")?.innerText; return e ? { e } : !document.querySelector("input[name=password]") && {}`, 40);
       if (wrong.e) throw new Error(`It did not let us in: ${wrong.e}`);
+    },
+    /** From one point to another without letting go, as a hand does it. A finger holds first. `over` runs before it is let go. */
+    async drag(from, to, { steps = 8, finger = phone, hold = finger ? 550 : 0, stop = 60, over } = {}) {
+      done.drags++;
+      const way = Array.from({ length: steps }, (_, i) => from.map((v, k) => v + ((to[k] - v) * (i + 1)) / steps)), mouse = (type, [x, y]) => send("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons: type === "mouseReleased" ? 0 : 1, clickCount: 1 });
+      if (finger) await touch("touchStart", [from]); else { await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: from[0], y: from[1] }); await mouse("mousePressed", from); }
+      if (hold) await sleep(hold);
+      for (const at of way) { if (finger) await touch("touchMove", [at]); else await mouse("mouseMoved", at); await sleep(16); }
+      await sleep(stop);
+      await over?.();
+      if (finger) await touch("touchEnd", []); else await mouse("mouseReleased", to);
+      await sleep(150);
     },
     async press(name, { in: q, seconds = 15, ...how } = {}) { await tap(...await place(`"${name}" cannot be pressed`, named(name, q), seconds), how); },
     /** The same by CSS, or by CSS and text: "td|web". */
@@ -232,6 +260,7 @@ export async function open({ url, size = [1280, 800], phone = false, anyCertific
 
 /** Runs one trial, says what is good and what failed, and closes the browser. The program ends with 1 if something failed. */
 export async function trial(name, options, body) {
+  if (process.env.ONLY ? process.env.ONLY !== name : options.asked) return true;
   const failed = [];
   let p;
   say(`== ${name}`);
@@ -242,7 +271,8 @@ export async function trial(name, options, body) {
   } catch (e) { say("FAILED", e.message); failed.push(e.message); }
   if (failed.length && p && options.pictures !== false) {
     const file = `failed-${name.replace(/[^a-z0-9]+/gi, "-")}`;
-    try { say("seen:", await p.shot(`${file}.png`)); writeFileSync(resolve(SHOTS, `${file}.txt`), `${await p.text()}\n\n${p.errors.join("\n")}\n`); } catch { /* the browser is gone */ }
+    // One that does not answer any more has no picture.
+    try { say("seen:", await Promise.race([p.shot(`${file}.png`), sleep(20000).then(() => { throw new Error(); })])); writeFileSync(resolve(SHOTS, `${file}.txt`), `${await p.text()}\n\n${p.errors.join("\n")}\n`); } catch { /* the browser is gone */ }
   }
   await p?.close();
   say(failed.length ? `== ${name}: ${failed.length} failed` : `== ${name}: good`);
