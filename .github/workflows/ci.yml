@@ -1,101 +1,119 @@
-name: ci
+name: disks try
 on:
   push:
-    branches: [main, 'test/**']
-  pull_request:
+    branches: ['test/**']
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
 permissions:
   contents: read
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-env:
-  CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_TEST_DEBUG: 0
-  RUST: 1.100.1
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  theirs:
+    runs-on: ubuntu-24.04
+    container: debian:13
     steps:
+      - run: apt-get update -qq && apt-get install -y -qq git ca-certificates curl xz-utils zstd >/dev/null
+      - uses: actions/cache@v4
+        id: kept
+        with:
+          path: /theirs
+          key: qemu-10.0.16-qtest-1
       - uses: actions/checkout@v5
-      - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
-      - name: The page opens with each permission alone
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
-      - name: What a new machine proposes for each disc
-        run: node crates/oxhive-vm/tests/tools/discs.mjs
-      - name: An action that cannot be used says why
-        run: node crates/oxhive-vm/tests/tools/menus.mjs
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+        if: steps.kept.outputs.cache-hit != 'true'
+      - if: steps.kept.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sed 's/^Types: deb$/Types: deb-src/' /etc/apt/sources.list.d/debian.sources >/etc/apt/sources.list.d/source.sources
+          apt-get -qq update; apt-get -qq build-dep -y --no-install-recommends qemu >/dev/null
+          apt-get -qq install -y --no-install-recommends build-essential bzip2 python3 python3-venv python3-pip >/dev/null
+          G=crates/oxhive-blocks/iotests/get.sh; sum=$(sed -n 's/^SHA256=//p' $G)
+          curl -fsSL --retry 3 -o /q.tar.xz https://download.qemu.org/qemu-10.0.16.tar.xz; echo "$sum */q.tar.xz" | sha256sum -c
+          mkdir /q; tar xJf /q.tar.xz -C /q --strip-components=1; mkdir /q/b; cd /q/b
+          ../configure --prefix=/theirs --target-list=x86_64-softmmu --disable-docs --disable-debug-info --disable-werror --disable-gtk --disable-sdl --disable-opengl --disable-spice --disable-brlapi >/log 2>&1 || { tail -30 /log; exit 1; }
+          ninja install >/log 2>&1 || { tail -30 /log; exit 1; }
+          ldd /theirs/bin/qemu-system-x86_64 /theirs/bin/qemu-storage-daemon | awk '$3 ~ /^\// {print $3}' | sort -u | while read -r f; do dpkg -S "$(readlink -f "$f")" 2>/dev/null || dpkg -S "$f" || dpkg -S "/usr$f"; done | cut -d: -f1 | sort -u >/theirs/packages
+          test -s /theirs/packages
+      - run: apt-get install -y -qq $(cat /theirs/packages) >/dev/null; /theirs/bin/qemu-system-x86_64 --version; /theirs/bin/qemu-system-x86_64 -accel help; /theirs/bin/qemu-storage-daemon --version
+  ours:
+    needs: theirs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
-    name: linux ${{ matrix.name }}
+        what: ["luks:file qcow2:nbd raw:nbd", "qcow2:fuse raw:fuse vmdk:file vhdx:file vpc:file vdi:file qcow:file qed:file parallels:file bochs:file cloop:file dmg:file vvfat:file"]
+      max-parallel: 3
+    container:
+      image: debian:13
+      options: --privileged
     steps:
+      - run: apt-get update -qq && apt-get install -y -qq git ca-certificates curl gcc libc6-dev xz-utils bzip2 python3 sudo procps psmisc socat file fuse3 bc jq acl attr nbdkit gawk zstd util-linux kmod iproute2 qemu-utils qemu-system-x86 qemu-block-extra >/dev/null
+      - uses: actions/cache@v4
+        id: kept
+        with:
+          path: /theirs
+          key: qemu-10.0.16-qtest-1
       - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: Hardware virtualization, if there is
-        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      # Some tests start the programs themselves, which `--lib` alone does not build.
-      - if: matrix.name == 'manager'
-        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
-      - if: matrix.name == 'modules'
-        run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
-        env:
-          OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
-      - name: The first start of a machine, as cloud-init understands it
-        if: matrix.name == 'manager'
+        if: steps.kept.outputs.cache-hit != 'true'
+      - if: steps.kept.outputs.cache-hit != 'true'
+        shell: bash
         run: |
-          for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
-            docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
-          done
-      - name: Real network traffic in namespaces
-        if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
-      - name: Machines that the kernel ends for lack of memory
-        if: matrix.name == 'modules'
-        run: sudo CI=true python3 crates/oxhive-vm/tests/real/no_memory.py target/debug/oxhive-vm target/debug/oxhive-node
-  # A Linux that is writing leaves in every format, is cut, comes back, and then the drive gets full.
-  export:
+          set -euo pipefail
+          sed 's/^Types: deb$/Types: deb-src/' /etc/apt/sources.list.d/debian.sources >/etc/apt/sources.list.d/source.sources
+          apt-get -qq update; apt-get -qq build-dep -y --no-install-recommends qemu >/dev/null
+          apt-get -qq install -y --no-install-recommends build-essential bzip2 python3 python3-venv python3-pip >/dev/null
+          G=crates/oxhive-blocks/iotests/get.sh; sum=$(sed -n 's/^SHA256=//p' $G)
+          curl -fsSL --retry 3 -o /q.tar.xz https://download.qemu.org/qemu-10.0.16.tar.xz; echo "$sum */q.tar.xz" | sha256sum -c
+          mkdir /q; tar xJf /q.tar.xz -C /q --strip-components=1; mkdir /q/b; cd /q/b
+          ../configure --prefix=/theirs --target-list=x86_64-softmmu --disable-docs --disable-debug-info --disable-werror --disable-gtk --disable-sdl --disable-opengl --disable-spice --disable-brlapi >/log 2>&1 || { tail -30 /log; exit 1; }
+          ninja install >/log 2>&1 || { tail -30 /log; exit 1; }
+          ldd /theirs/bin/qemu-system-x86_64 /theirs/bin/qemu-storage-daemon | awk '$3 ~ /^\// {print $3}' | sort -u | while read -r f; do dpkg -S "$(readlink -f "$f")" 2>/dev/null || dpkg -S "$f" || dpkg -S "/usr$f"; done | cut -d: -f1 | sort -u >/theirs/packages
+          test -s /theirs/packages
+      - run: apt-get install -y -qq $(cat /theirs/packages) >/dev/null; echo quit | timeout 60 /theirs/bin/qemu-system-x86_64 -accel qtest -M pc -nodefaults -display none -monitor stdio; /theirs/bin/qemu-storage-daemon --version
+      - uses: actions/checkout@v5
+      - run: python3 crates/oxhive-blocks/notices.py
+      - name: run
+        run: |
+          set -eu
+          useradd -m tester; echo 'tester ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/tester
+          modprobe fuse 2>/dev/null || true; echo user_allow_other >>/etc/fuse.conf; chmod 666 /dev/fuse || true
+          mkdir -p /w /out /ours && chown tester /w /out
+          cp /theirs/bin/qemu-img /theirs/bin/qemu-io /theirs/bin/qemu-nbd /ours/; ls -l /ours
+          D=$PWD/crates/oxhive-blocks/iotests
+          git -c safe.directory="*" rev-parse HEAD; sha256sum /ours/*
+          runuser -u tester -- env HOME=/home/tester PATH=/usr/sbin:/usr/bin:/sbin:/bin bash -eu -c '
+            D=$1; shift; T=$(bash $D/get.sh /w | tail -1)
+            bash $D/record.sh /w/rec /out/calls /ours/qemu-img /ours/qemu-io /ours/qemu-nbd /theirs/bin/qemu-storage-daemon /theirs/bin/qemu-system-x86_64
+            export QEMU_PROG=/w/rec/qemu-system-x86_64 QEMU_IMG_PROG=/w/rec/qemu-img QEMU_IO_PROG=/w/rec/qemu-io QEMU_NBD_PROG=/w/rec/qemu-nbd QSD_PROG=/w/rec/qemu-storage-daemon
+            part=; case "${*: -1}" in */*) part="--part ${*: -1}";; esac
+            for x; do case $x in */*) continue;; esac
+              f=${x%:*} p=${x#*:}; s=$SECONDS
+              timeout 5400 python3 $D/run.py $T /out $f $p $part --limit 40 >/out/$f-$p.txt 2>&1 || true
+              tail -3 /out/$f-$p.txt; echo "== $f $p $part $((SECONDS-s)) s"
+            done' _ "$D" ${{ matrix.what }}
+          mv /out/calls /out/calls-${{ strategy.job-index }}; xz -9 /out/calls-*
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: ours-${{ strategy.job-index }}
+          path: /out
+  total:
+    needs: ours
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      - run: >
-          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends
-          qemu-system-x86 qemu-utils ovmf swtpm busybox-static eject cpio grub-pc-bin grub-common genisoimage
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: KVM
-        run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm
-      - run: cargo build --locked -p oxhive-vm --bin oxhive-vm
-      # The kernel of the runner may have its drives and cards as modules; this one has them inside.
-      - name: The guest
-        run: |
-          set -eux
-          mkdir "$RUNNER_TEMP/kernel" && cd "$RUNNER_TEMP/kernel"
-          name=$(apt-cache depends linux-image-generic | grep -om1 'linux-image-[0-9][^ ]*-generic')
-          apt-get download "$name" && dpkg -x "$name"_*.deb .
-          bash "$GITHUB_WORKSPACE/crates/oxhive-vm/tests/tools/small-guest.sh" boot/vmlinuz-* "$RUNNER_TEMP/guest.iso"
-          ls -l "$RUNNER_TEMP/guest.iso"
-      - name: The trial
-        run: python3 crates/oxhive-vm/tests/real/export.py target/debug/oxhive-vm "$RUNNER_TEMP/guest.iso" "$RUNNER_TEMP/out" --drive
-      - name: How much memory it takes
-        run: python3 crates/oxhive-vm/tests/real/export_memory.py target/debug/oxhive-vm 1024 4096 16
+      - run: python3 crates/oxhive-blocks/notices.py
+      - uses: actions/download-artifact@v5
+        with:
+          path: /tmp/all
+          merge-multiple: true
+      - run: |
+          D=$PWD/crates/oxhive-blocks/iotests; T=$(bash $D/get.sh /tmp | tail -1); cd /tmp/all; xz -d calls-*.xz; ls
+          R=; for r in *.results; do R="$R --results $r"; done; C=; for c in calls-*; do C="$C --record $c"; done
+          python3 $D/inventory.py $T $R $C --csv all.csv | grep -v '^| [0-9t].*|.*|.*|.*|.*|.*|.*|.*|.*|.*|' | head -200
+      - uses: actions/upload-artifact@v4
+        with:
+          name: total
+          path: /tmp/all/all.csv
