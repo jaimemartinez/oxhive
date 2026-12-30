@@ -1,0 +1,41 @@
+From f91491f727f3707618a7263f28571db5ec9d1b6e Mon Sep 17 00:00:00 2001
+From: "Denis V. Lunev" <den@openvz.org>
+Date: Thu, 3 Dec 2026 13:49:30 +0100
+Subject: [PATCH] hw/ide/atapi: fix division by zero in cd_read_sector after
+ migration
+
+cd_read_sector() divides by cd_sector_size before checking it. After
+migration cd_sector_size is 0, so QEMU dies with SIGFPE. Divide after
+the check.
+
+Fixes: 12289dc700d9 ("hw/ide/atapi: read the whole elementary transfer asynchronously")
+Resolves: https://gitlab.com/qemu-project/qemu/-/issues/5087
+Signed-off-by: Denis V. Lunev <den@openvz.org>
+Cc: John Snow <jsnow@redhat.com>
+Cc: Thomas Huth <thuth@redhat.com>
+Reviewed-by: Thomas Huth <thuth@redhat.com>
+---
+ hw/ide/atapi.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/hw/ide/atapi.c b/hw/ide/atapi.c
+index aec20f968d..0c4f0f22c8 100644
+--- a/hw/ide/atapi.c
++++ b/hw/ide/atapi.c
+@@ -144,13 +144,15 @@ static int cd_read_sector(IDEState *s)
+ {
+     int et = s->elementary_transfer_size;
+     int skip = s->io_buffer_index;
+-    int nsec = DIV_ROUND_UP(skip + et, s->cd_sector_size);
++    int nsec;
+ 
+     if (s->cd_sector_size != 2048 && s->cd_sector_size != 2352) {
+         block_acct_invalid(blk_get_stats(s->blk), BLOCK_ACCT_READ);
+         return -EINVAL;
+     }
+ 
++    nsec = DIV_ROUND_UP(skip + et, s->cd_sector_size);
++
+     /* a burst is bounded by the byte count limit, so it fits io_buffer */
+     assert(nsec * s->cd_sector_size <= s->io_buffer_total_len);
+ 

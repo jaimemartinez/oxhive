@@ -5,6 +5,7 @@
 
 use crate::api::COOKIE;
 use crate::manager::write_atomic;
+use crate::proxies::Proxies;
 use crate::tasks::now;
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
@@ -26,11 +27,11 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -70,6 +71,19 @@ impl Secured {
     pub fn set_cookie(self, token: &str, secs: u64) -> String {
         let secure = if self.0 { "; Secure" } else { "" };
         format!("{}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={secs}{secure}", self.cookie())
+    }
+}
+
+/// The two ends of the connection that a request came through. Not there if this server does not know them.
+#[derive(Clone, Copy, Debug)]
+pub struct Ends {
+    pub here: SocketAddr,
+    pub there: SocketAddr,
+}
+
+impl Ends {
+    pub fn of(tcp: &TcpStream) -> Option<Self> {
+        Some(Self { here: tcp.local_addr().ok()?, there: tcp.peer_addr().ok()? })
     }
 }
 
@@ -191,6 +205,8 @@ pub struct Certs {
     names: Vec<String>,
     acme: Option<acme::Acme>,
     now: RwLock<Option<Arc<Pair>>>,
+    /// The self-signed one, certificate and key, while it cannot be written.
+    unsaved: Mutex<Option<(String, String)>>,
     /// Why HTTPS is not as it should.
     problem: Mutex<Option<String>>,
 }
@@ -208,7 +224,7 @@ impl Certs {
     pub fn new(o: Options) -> Arc<Self> {
         let names = o.names.iter().map(|n| n.to_ascii_lowercase()).collect();
         let acme = o.authority.map(|a| acme::Acme::new(a, o.folder.join("acme")));
-        Arc::new(Self { own: o.own, folder: o.folder, names, acme, now: Default::default(), problem: Default::default() })
+        Arc::new(Self { own: o.own, folder: o.folder, names, acme, now: Default::default(), unsaved: Default::default(), problem: Default::default() })
     }
 
     fn current(&self) -> Option<Arc<Pair>> {
@@ -249,9 +265,10 @@ impl Certs {
     /// The self-signed pair, made again if it is about to expire or lacks a name.
     fn own_making(&self, now: i64) -> Result<Pair> {
         let (cert, key) = (self.folder.join("cert.pem"), self.folder.join("key.pem"));
+        let good = |p: &Pair| p.starts <= now && p.ends - now > RENEW_DAYS * DAY && self.names.iter().all(|n| p.names.contains(n));
         match (std::fs::read(&cert), std::fs::read(&key)) {
             (Ok(c), Ok(k)) => match parse(&c, &k) {
-                Ok(p) if p.starts <= now && p.ends - now > RENEW_DAYS * DAY && self.names.iter().all(|n| p.names.contains(n)) => return Ok(p),
+                Ok(p) if good(&p) => return Ok(p),
                 Ok(_) => {}
                 Err(e) => eprintln!("Warning: the self-signed certificate is damaged ({e:#}); making another one"),
             },
@@ -259,6 +276,24 @@ impl Certs {
                 if let Some(e) = [c.err(), k.err()].into_iter().flatten().find(|e| e.kind() != ErrorKind::NotFound) {
                     return Err(e).context("cannot read the self-signed certificate");
                 }
+            }
+        }
+        let save = |c: &str, k: &str| -> Result<()> {
+            std::fs::create_dir_all(&self.folder)?;
+            // Halfway through this they do not match, and they are made again.
+            write_private(&key, k.as_bytes())?;
+            write_atomic(&cert, c.as_bytes())
+        };
+        // The one that is in use and could not be written: another one would have another fingerprint.
+        let mut unsaved = self.unsaved.lock().unwrap();
+        if let Some((c, k)) = &*unsaved {
+            let p = parse(c.as_bytes(), k.as_bytes())?;
+            if good(&p) {
+                if save(c, k).is_ok() {
+                    println!("The self-signed certificate is written");
+                    *unsaved = None;
+                }
+                return Ok(p);
             }
         }
         let mut names: Vec<String> = ["localhost", "127.0.0.1", "::1"].map(String::from).into();
@@ -274,12 +309,12 @@ impl Certs {
         p.not_before = time::OffsetDateTime::from_unix_timestamp(now - DAY)?;
         p.not_after = time::OffsetDateTime::from_unix_timestamp(now + VALID_DAYS * DAY)?;
         let k = KeyPair::generate()?;
-        let c = p.self_signed(&k)?.pem();
-        std::fs::create_dir_all(&self.folder)?;
-        // Halfway through this they do not match, and they are made again.
-        write_private(&key, k.serialize_pem().as_bytes())?;
-        write_atomic(&cert, c.as_bytes())?;
-        parse(c.as_bytes(), k.serialize_pem().as_bytes())
+        let (c, k) = (p.self_signed(&k)?.pem(), k.serialize_pem());
+        *unsaved = save(&c, &k).err().map(|e| {
+            eprintln!("Warning: the self-signed certificate could not be written, and a restart before it is would change it: {e:#}");
+            (c.clone(), k.clone())
+        });
+        parse(c.as_bytes(), k.as_bytes())
     }
 
     fn describe(&self) -> String {
@@ -381,11 +416,7 @@ struct Slot(Arc<Slots>, IpAddr);
 
 impl Slots {
     fn take(self: &Arc<Self>, ip: IpAddr, (each, total): (usize, usize)) -> Option<Slot> {
-        // Whoever has one IPv6 address has the whole network of 64 bits.
-        let ip = match ip.to_canonical() {
-            IpAddr::V6(a) => IpAddr::V6(Ipv6Addr::from_bits(a.to_bits() >> 64 << 64)),
-            v4 => v4,
-        };
+        let ip = crate::auth::home(ip);
         let mut used = self.0.lock().unwrap();
         if used.values().sum::<usize>() >= total || used.get(&ip).is_some_and(|n| *n >= each) {
             return None;
@@ -407,79 +438,44 @@ impl Drop for Slot {
     }
 }
 
-struct Server {
-    certs: Arc<Certs>,
-    tls: TlsAcceptor,
+/// What both ports have in common, with and without TLS.
+struct Door {
     app: Router,
     limits: Limits,
-    pending: Arc<Slots>,
     open: Arc<Slots>,
+    proxies: Proxies,
 }
 
-impl Server {
-    fn new(certs: Arc<Certs>, app: Router, limits: Limits) -> Result<Arc<Self>> {
-        let mut config = ServerConfig::builder_with_provider(provider())
-            .with_safe_default_protocol_versions()?
-            .with_no_client_auth()
-            .with_cert_resolver(certs.clone());
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        config.alpn_protocols.extend(certs.acme.as_ref().map(|_| acme::CHECK.to_vec()));
-        Ok(Arc::new(Self { certs, tls: Arc::new(config).into(), app, limits, pending: Default::default(), open: Default::default() }))
+impl Door {
+    fn new(app: Router, limits: Limits, proxies: Proxies) -> Self {
+        Self { app, limits, open: Default::default(), proxies }
     }
 
-    /// Never waits for a client: whoever exceeds its share is hung up on.
-    async fn run(self: Arc<Self>, listener: TcpListener, mut stop: watch::Receiver<bool>) {
-        let mut tasks = JoinSet::new();
-        loop {
-            let next = tokio::select! {
-                _ = async { drop(stop.wait_for(|s| *s).await) } => break,
-                Some(_) = tasks.join_next() => continue,
-                r = listener.accept() => r,
-            };
-            let Ok((tcp, peer)) = next else {
-                // Out of file descriptors, for example.
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
-            };
-            let (l, ip) = (self.limits, peer.ip());
-            if let (Some(open), Some(pending)) = (self.open.take(ip, l.open), self.pending.take(ip, l.pending)) {
-                tasks.spawn(self.clone().connection(tcp, peer, open, pending, stop.clone()));
-            }
-        }
-        drop(listener);
-        let _ = tokio::time::timeout(CLOSING, async { while tasks.join_next().await.is_some() {} }).await;
+    /// Everybody who comes through a proxy has its address, so what one address may have is not for it.
+    fn enter(&self, ip: IpAddr, shared: bool) -> Option<Slot> {
+        let (each, total) = self.limits.open;
+        self.open.take(ip, (if shared || self.proxies.has(ip) { total } else { each }, total))
     }
 
-    async fn connection(self: Arc<Self>, mut tcp: TcpStream, peer: SocketAddr, _open: Slot, pending: Slot, mut stop: watch::Receiver<bool>) {
-        let hello = async {
-            // The first byte of TLS is never a letter, and the first one of HTTP always is.
-            let mut first = [0];
-            tcp.peek(&mut first).await?;
-            if first[0].is_ascii_alphabetic() {
-                answer_plain(&mut tcp).await?;
-                return Ok(None);
-            }
-            self.tls.accept(tcp).await.map(Some)
-        };
-        let hello = tokio::time::timeout(self.limits.handshake, hello).await;
-        drop(pending);
-        let Ok(Ok(Some(mut stream))) = hello else { return };
-        if stream.get_ref().1.alpn_protocol() == Some(acme::CHECK) {
-            // The authority has already seen what it came for, and nothing else is served like this.
-            let _ = tokio::time::timeout(self.limits.handshake, stream.shutdown()).await;
-            return;
-        }
+    /// The requests of one connection, until it closes or the server does.
+    async fn serve<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(&self, stream: T, peer: SocketAddr, ends: Option<Ends>, secured: Option<Secured>, certs: Option<Arc<Certs>>, mut stop: watch::Receiver<bool>) {
         let service = service_fn(|req: hyper::Request<Incoming>| {
-            let (this, mut app) = (self.clone(), self.app.clone());
+            let (certs, mut app) = (certs.clone(), self.app.clone());
+            let from = self.proxies.client(peer, req.headers());
             async move {
                 let local = req.headers().get(header::HOST).is_some_and(|h| h.as_bytes().starts_with(b"localhost"));
                 let mut req = req.map(Body::new);
-                req.extensions_mut().insert(ConnectInfo(peer));
-                req.extensions_mut().insert(Secured(true));
+                req.extensions_mut().insert(ConnectInfo(from));
+                if let Some(s) = secured {
+                    req.extensions_mut().insert(s);
+                }
+                if let Some(e) = ends {
+                    req.extensions_mut().insert(e);
+                }
                 let mut res = app.call(req).await?;
                 // It covers every port of the name, so not for one shared with other programs, nor
                 // with a certificate that may have to be accepted by hand.
-                if !local && this.certs.current().is_some_and(|c| !c.self_signed) {
+                if !local && certs.is_some_and(|c| c.current().is_some_and(|c| !c.self_signed)) {
                     res.headers_mut().insert(header::STRICT_TRANSPORT_SECURITY, HSTS);
                 }
                 Ok::<_, Infallible>(res)
@@ -492,6 +488,82 @@ impl Server {
             _ = async { drop(stop.wait_for(|s| *s).await) } => conn.as_mut().graceful_shutdown(),
         }
         let _ = conn.await;
+    }
+}
+
+/// Each connection that arrives, until told to stop; then those that are left have a little time.
+async fn accept<F: Future<Output = ()> + Send + 'static>(listener: TcpListener, mut stop: watch::Receiver<bool>, mut take: impl FnMut(TcpStream, SocketAddr) -> Option<F>) {
+    let mut tasks = JoinSet::new();
+    loop {
+        let next = tokio::select! {
+            _ = async { drop(stop.wait_for(|s| *s).await) } => break,
+            Some(_) = tasks.join_next() => continue,
+            r = listener.accept() => r,
+        };
+        let Ok((tcp, peer)) = next else {
+            // Out of file descriptors, for example.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        if let Some(work) = take(tcp, peer) {
+            tasks.spawn(work);
+        }
+    }
+    drop(listener);
+    let _ = tokio::time::timeout(CLOSING, async { while tasks.join_next().await.is_some() {} }).await;
+}
+
+struct Server {
+    certs: Arc<Certs>,
+    tls: TlsAcceptor,
+    pending: Arc<Slots>,
+    door: Door,
+}
+
+impl Server {
+    fn new(certs: Arc<Certs>, door: Door) -> Result<Arc<Self>> {
+        let mut config = ServerConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_cert_resolver(certs.clone());
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        config.alpn_protocols.extend(certs.acme.as_ref().map(|_| acme::CHECK.to_vec()));
+        Ok(Arc::new(Self { certs, tls: Arc::new(config).into(), pending: Default::default(), door }))
+    }
+
+    /// Never waits for a client: whoever exceeds its share is hung up on.
+    async fn run(self: Arc<Self>, listener: TcpListener, stop: watch::Receiver<bool>) {
+        let end = stop.clone();
+        accept(listener, stop, |tcp, peer| {
+            let (l, ip) = (self.door.limits, peer.ip());
+            let each = if self.door.proxies.has(ip) { l.pending.1 } else { l.pending.0 };
+            let (open, pending) = (self.door.enter(ip, false)?, self.pending.take(ip, (each, l.pending.1))?);
+            Some(self.clone().connection(tcp, peer, open, pending, end.clone()))
+        })
+        .await;
+    }
+
+    async fn connection(self: Arc<Self>, mut tcp: TcpStream, peer: SocketAddr, _open: Slot, pending: Slot, stop: watch::Receiver<bool>) {
+        let hello = async {
+            // The first byte of TLS is never a letter, and the first one of HTTP always is.
+            let mut first = [0];
+            tcp.peek(&mut first).await?;
+            if first[0].is_ascii_alphabetic() {
+                answer_plain(&mut tcp).await?;
+                return Ok(None);
+            }
+            self.tls.accept(tcp).await.map(Some)
+        };
+        let hello = tokio::time::timeout(self.door.limits.handshake, hello).await;
+        drop(pending);
+        let Ok(Ok(Some(mut stream))) = hello else { return };
+        if stream.get_ref().1.alpn_protocol() == Some(acme::CHECK) {
+            // The authority has already seen what it came for, and nothing else is served like this.
+            let _ = tokio::time::timeout(self.door.limits.handshake, stream.shutdown()).await;
+            return;
+        }
+        let ends = Ends::of(stream.get_ref().0);
+        self.door.serve(stream, peer, ends, Some(Secured(true)), Some(self.certs.clone()), stop).await;
     }
 }
 
@@ -555,9 +627,28 @@ async fn insist<T, F: Future<Output = Result<T>>>(certs: &Certs, mut f: impl FnM
     }
 }
 
+/// The port without TLS, for this machine or for the proxy in front, with the same limits as the other one. What
+/// arrives there shares an address, so one address may have all the connections that there are.
+pub async fn serve_plain(listener: TcpListener, app: Router, proxies: Proxies, secured: Option<Secured>, stop: watch::Receiver<bool>) {
+    plain(listener, Arc::new(Door::new(app, LIMITS, proxies)), secured, stop).await;
+}
+
+async fn plain(listener: TcpListener, door: Arc<Door>, secured: Option<Secured>, stop: watch::Receiver<bool>) {
+    let end = stop.clone();
+    accept(listener, stop, |tcp, peer| {
+        let (slot, door, end) = (door.enter(peer.ip(), true)?, door.clone(), end.clone());
+        Some(async move {
+            let _slot = slot;
+            let ends = Ends::of(&tcp);
+            door.serve(tcp, peer, ends, secured, None, end).await;
+        })
+    })
+    .await;
+}
+
 /// Serves `app` until told to stop.
-pub async fn serve(listen: SocketAddr, certs: Arc<Certs>, app: Router, mut stop: watch::Receiver<bool>) -> Result<()> {
-    let server = Server::new(certs.clone(), app, LIMITS)?;
+pub async fn serve(listen: SocketAddr, certs: Arc<Certs>, app: Router, proxies: Proxies, mut stop: watch::Receiver<bool>) -> Result<()> {
+    let server = Server::new(certs.clone(), Door::new(app, LIMITS, proxies))?;
     let ready = async {
         insist(&certs, || certs.reload()).await;
         insist(&certs, async || Ok(TcpListener::bind(listen).await.with_context(|| format!("cannot listen on {listen}"))?)).await

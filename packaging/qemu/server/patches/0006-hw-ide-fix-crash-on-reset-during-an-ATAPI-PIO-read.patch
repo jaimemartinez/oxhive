@@ -1,0 +1,49 @@
+From 52bba3fbe8a3e322e9eaf88b44f9188f894a7a90 Mon Sep 17 00:00:00 2001
+From: "Denis V. Lunev" <den@openvz.org>
+Date: Thu, 3 Dec 2026 13:49:31 +0100
+Subject: [PATCH] hw/ide: fix crash on reset during an ATAPI PIO read
+
+A reset does not cancel an ATAPI PIO read in flight, so its completion
+runs against the reset drive or the command after it. Since 12289dc700
+that divides by the cleared cd_sector_size and QEMU dies with SIGFPE.
+Orphan the pending buffered requests in ide_reset().
+
+Fixes: 5f81724d80a1 ("ide/atapi: make PIO read requests async")
+Fixes: 12289dc700d9 ("hw/ide/atapi: read the whole elementary transfer asynchronously")
+Resolves: https://gitlab.com/qemu-project/qemu/-/issues/4512
+Reported-by: Hui Peng
+Signed-off-by: Denis V. Lunev <den@openvz.org>
+Cc: John Snow <jsnow@redhat.com>
+Cc: Peter Lieven <pl@kamp.de>
+Cc: Thomas Huth <thuth@redhat.com>
+Cc: Hui Peng
+[Oxhive: for 10.0 only the lines around the changes are others]
+---
+ hw/ide/core.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/hw/ide/core.c b/hw/ide/core.c
+index 06e6bb6067..b84064ed8d 100644
+--- a/hw/ide/core.c
++++ b/hw/ide/core.c
+@@ -1363,6 +1363,8 @@ void ide_ioport_write(void *opaque, uint32_t addr, uint32_t val)
+ 
+ static void ide_reset(IDEState *s)
+ {
++    IDEBufferedRequest *req;
++
+     trace_ide_reset(s);
+ 
+     if (s->pio_aiocb) {
+@@ -1370,6 +1372,11 @@ static void ide_reset(IDEState *s)
+         s->pio_aiocb = NULL;
+     }
+ 
++    /* A completion arriving after the reset must not touch the new state */
++    QLIST_FOREACH(req, &s->buffered_requests, list) {
++        req->orphaned = true;
++    }
++
+     if (s->reset_reverts) {
+         s->reset_reverts = false;
+         s->heads         = s->drive_heads;
