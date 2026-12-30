@@ -231,6 +231,11 @@ pub fn text(v: &Value) -> Option<String> {
     Some(s).filter(|s| !s.is_empty())
 }
 
+/// The agent reads the name of its system from a file, and of one between single quotes it gives a part, with the first quote.
+fn unquoted(v: &Value) -> Option<String> {
+    text(v).map(|s| s.trim_matches(['\'', '"', ' ']).to_string()).filter(|s| !s.is_empty())
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Address {
     /// Position of its network card in the machine.
@@ -291,6 +296,16 @@ pub fn traffic(interfaces: &Value, macs: &[String]) -> Option<(u64, u64)> {
     all.into_iter().try_fold((0u64, 0u64), |s, t| Some((s.0.checked_add(t.0)?, s.1.checked_add(t.1)?)))
 }
 
+/// Windows 11 goes on calling itself Windows 10 where the agent reads its name. What tells them apart is the number of its build.
+fn system_name(os: &Value) -> Option<String> {
+    let name = ["pretty-name", "name", "id"].into_iter().find_map(|k| unquoted(&os[k]))?;
+    let build = text(&os["kernel-release"]).and_then(|k| k.parse::<u32>().ok());
+    Some(match name.strip_prefix("Windows 10") {
+        Some(rest) if build.is_some_and(|b| b >= 22000) => format!("Windows 11{rest}"),
+        _ => name,
+    })
+}
+
 /// Asks for everything there is to show. What the agent refuses is left empty.
 pub async fn describe(c: &mut Connection, ep: &Endpoint, macs: &[String]) -> Result<Info, Failure> {
     let mut ask = async |cmd: &str| match c.call(ep, cmd, None, SYNC).await {
@@ -298,7 +313,7 @@ pub async fn describe(c: &mut Connection, ep: &Endpoint, macs: &[String]) -> Res
         r => r,
     };
     let os = ask("guest-get-osinfo").await?;
-    let name = text(&os["pretty-name"]).or_else(|| text(&os["name"])).or_else(|| text(&os["id"]));
+    let name = system_name(&os);
     let hostname = text(&ask("guest-get-host-name").await?["host-name"]);
     let interfaces = ask("guest-network-get-interfaces").await?;
     Ok(Info {
@@ -308,6 +323,50 @@ pub async fn describe(c: &mut Connection, ep: &Endpoint, macs: &[String]) -> Res
         addresses: addresses(&interfaces, macs),
         traffic: traffic(&interfaces, macs),
     })
+}
+
+/// A file system inside the guest that can fill up.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Room {
+    /// Where its programs see it: `/`, `/srv` or `C:\`.
+    pub path: String,
+    pub used: u64,
+    /// What whoever is not the administrator of the guest may fill, as `df` counts it.
+    pub total: u64,
+}
+
+const MAX_ROOMS: usize = 16;
+/// They are made full and stay so.
+const FIXED: [&str; 7] = ["squashfs", "erofs", "cramfs", "iso9660", "udf", "cdfs", "romfs"];
+
+/// From the reply to `guest-get-fsinfo`. One that is mounted in several places counts once, by its shortest path.
+/// Nothing at all if its agent is too old to say how full they are, which is not that there are none.
+pub fn rooms(all: &Value) -> Option<Vec<Room>> {
+    let all = all.as_array()?;
+    let mut found: Vec<(Option<String>, Room)> = vec![];
+    for f in all {
+        let kind = f["type"].as_str().unwrap_or_default().to_ascii_lowercase();
+        let (Some(path), Some(used), Some(total)) = (text(&f["mountpoint"]), f["used-bytes"].as_u64(), f["total-bytes"].as_u64()) else { continue };
+        // Windows has partitions of its own without a letter, almost full since they were made.
+        if FIXED.contains(&kind.as_str()) || total == 0 || path == "System Reserved" {
+            continue;
+        }
+        let (name, new) = (text(&f["name"]), Room { path, used: used.min(total), total });
+        match found.iter_mut().find(|(n, r)| name.is_some() && *n == name && r.total == new.total) {
+            Some((_, r)) if (r.path.len(), &r.path) <= (new.path.len(), &new.path) => {}
+            Some((_, r)) => *r = new,
+            None => found.push((name, new)),
+        }
+    }
+    if found.is_empty() && !all.is_empty() && all.iter().all(|f| f["used-bytes"].is_null()) {
+        return None;
+    }
+    let mut out: Vec<Room> = found.into_iter().map(|(_, r)| r).collect();
+    // If they do not all fit, the ones that are left out are those with the most to spare.
+    out.sort_by_key(|r| std::cmp::Reverse(u128::from(r.used) * 1000 / u128::from(r.total)));
+    out.truncate(MAX_ROOMS);
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Some(out)
 }
 
 /// How far a system got in its start, as its own service manager sees it.
@@ -387,6 +446,8 @@ pub(crate) mod fake {
         Rude,
         /// Freezes, but takes no order to go on until its mood changes.
         Clings,
+        /// As a Windows with its drive busy: a while to freeze, and another one to go on.
+        Slow,
     }
 
     #[derive(Default)]
@@ -396,6 +457,14 @@ pub(crate) mod fake {
         pub time: Option<i64>,
         /// It refuses to change it, as without `hwclock`.
         pub no_hwclock: bool,
+        /// What a script says in it, which then ends well. Until then it has no address.
+        pub renewed: Option<String>,
+        /// Its file systems, if they are not the usual one.
+        pub mounts: Option<Value>,
+        /// Its memory, in blocks of 128 MiB: the number of each one and whether it is on.
+        pub blocks: std::collections::BTreeMap<u64, bool>,
+        /// Those that do not turn on.
+        pub stuck: Vec<u64>,
     }
 
     /// A guest agent as seen through the socket of QEMU: one client at a time.
@@ -467,6 +536,8 @@ pub(crate) mod fake {
                 Mood::Garbage if !sync => { tx.write_all(b"\x00[[[{{{\n").await?; continue }
                 Mood::Stuck if !sync => continue,
                 Mood::Clings if cmd == "guest-fsfreeze-thaw" => continue,
+                Mood::Slow if cmd == "guest-fsfreeze-freeze" => tokio::time::sleep(Duration::from_secs(12)).await,
+                Mood::Slow if cmd == "guest-fsfreeze-thaw" => tokio::time::sleep(Duration::from_secs(4)).await,
                 _ => {}
             }
             if !sync {
@@ -483,12 +554,25 @@ pub(crate) mod fake {
                     "guest-ping" => Ok(json!({})),
                     "guest-get-osinfo" => Ok(json!({ "id": "fake", "pretty-name": "Fake\u{202e} Linux\n1.0", "kernel-release": "6.1" })),
                     "guest-get-host-name" => Ok(json!({ "host-name": "x".repeat(5000) })),
+                    "guest-network-get-interfaces" if s.renewed.is_some() => Ok(json!([])),
                     "guest-network-get-interfaces" => Ok(json!([
                         { "name": "lo", "hardware-address": "00:00:00:00:00:00", "ip-addresses": [{ "ip-address": "127.0.0.1" }] },
                         { "name": "eth0", "hardware-address": "52:54:00:00:00:64", "ip-addresses": [{ "ip-address": "fe80::1" }, { "ip-address": "fec0::1" }, { "ip-address": "2001:db8::5" }, { "ip-address": "192.0.2.5" }, { "ip-address": "<b>" }] },
                         { "name": "docker0", "hardware-address": "02:42:00:00:00:01", "ip-addresses": [{ "ip-address": "172.17.0.1" }] },
                     ])),
-                    "guest-get-fsinfo" => Ok(json!([{ "name": "vdb1", "mountpoint": "/srv", "type": "ext4", "disk": [{ "serial": "disk2", "bus-type": "virtio" }] }])),
+                    "guest-get-fsinfo" if s.mounts.is_some() => Ok(s.mounts.clone().unwrap_or_default()),
+                    "guest-get-memory-block-info" if !s.blocks.is_empty() => Ok(json!({ "size": 128 << 20 })),
+                    "guest-get-memory-blocks" => Ok(s.blocks.iter().map(|(i, on)| json!({ "phys-index": i, "online": on, "can-offline": true })).collect()),
+                    "guest-set-memory-blocks" => {
+                        for b in v["arguments"]["mem-blks"].as_array().unwrap() {
+                            let i = b["phys-index"].as_u64().unwrap();
+                            if !s.stuck.contains(&i) {
+                                *s.blocks.get_mut(&i).unwrap() = b["online"] == true;
+                            }
+                        }
+                        Ok(json!([]))
+                    }
+                    "guest-get-fsinfo" => Ok(json!([{ "name": "vdb1", "mountpoint": "/srv", "type": "ext4", "used-bytes": 3u64 << 30, "total-bytes": 4u64 << 30, "disk": [{ "serial": "disk2", "bus-type": "virtio" }] }])),
                     "guest-get-time" => Ok(json!(s.time.unwrap_or(0))),
                     "guest-set-time" if s.no_hwclock => Err("this feature or command is not currently supported"),
                     "guest-set-time" => { s.time = v["arguments"]["time"].as_i64(); Ok(json!({})) }
@@ -499,6 +583,10 @@ pub(crate) mod fake {
                         Ok(json!({ "pid": 8 }))
                     }
                     "guest-exec" => Ok(json!({ "pid": 7 })),
+                    "guest-exec-status" if s.renewed.is_some() => {
+                        use base64::{Engine, engine::general_purpose::STANDARD};
+                        Ok(json!({ "exited": true, "exitcode": 0, "out-data": STANDARD.encode(s.renewed.as_deref().unwrap_or_default()) }))
+                    }
                     "guest-exec-status" => Ok(json!({ "exited": true, "exitcode": 1, "out-data": "ZGVncmFkZWQK" })),
                     // It answers nothing when it goes well.
                     "guest-shutdown" => continue,
@@ -573,6 +661,46 @@ mod tests {
         }
         let nobody = Endpoint::Tcp(1);
         assert!(matches!(Connection::default().call(&nobody, "guest-ping", None, QUICK).await, Err(Failure::Silent(_))));
+    }
+
+    /// What the agent of Gentoo answers, whose name is between single quotes in its file.
+    #[test]
+    fn the_name_of_a_system_has_no_quotes_left() {
+        assert_eq!(["'Gentoo", "\"Void\"", "Debian GNU/Linux 12 (bookworm)", "'"].map(|n| unquoted(&json!(n))), [Some("Gentoo".into()), Some("Void".into()), Some("Debian GNU/Linux 12 (bookworm)".into()), None]);
+    }
+
+    #[test]
+    fn how_full_its_file_systems_are() {
+        let fs = |name: &str, path: &str, kind: &str, used: u64, total: u64| json!({ "name": name, "mountpoint": path, "type": kind, "used-bytes": used, "total-bytes": total, "disk": [] });
+        let said = |v: Value| rooms(&v).map(|l| l.into_iter().map(|r| (r.path, r.used, r.total)).collect::<Vec<_>>());
+        // The same disk seen in two places, a disc, a package, and one that says more than it has.
+        let linux = json!([fs("sda1", "/var/lib/x", "btrfs", 5, 10), fs("sda1", "/", "btrfs", 5, 10), fs("sr0", "/media", "iso9660", 7, 7), fs("loop0", "/snap/a", "squashfs", 1, 1), fs("sdb1", "/srv\u{202e}\n", "ext4", 12, 10), fs("sdc1", "/empty", "xfs", 0, 0)]);
+        assert_eq!(said(linux), Some(vec![("/".into(), 5, 10), ("/srv".into(), 10, 10)]));
+        let windows = json!([fs("\\\\?\\Volume{1}\\", "C:\\", "NTFS", 30, 100), fs("\\\\?\\Volume{2}\\", "System Reserved", "NTFS", 99, 100), fs("\\\\?\\Volume{3}\\", "D:\\", "CDFS", 5, 5)]);
+        assert_eq!(said(windows), Some(vec![("C:\\".into(), 30, 100)]));
+        // One of an agent from before 3.0, and what is no list.
+        assert_eq!(said(json!([{ "name": "vda1", "mountpoint": "/", "type": "ext4", "disk": [] }])), None);
+        assert_eq!((said(json!([])), said(json!({ "a": 1 }))), (Some(vec![]), None));
+        let many: Vec<_> = (0..500u64).map(|i| fs(&format!("d{i}"), &format!("/{i}"), "ext4", i, 1000)).collect();
+        let l = rooms(&json!(many)).unwrap();
+        assert!(l.len() == MAX_ROOMS && l.iter().all(|r| r.used >= 484), "the fullest ones stay");
+        assert!(rooms(&json!([fs("a", "/", "ext4", u64::MAX, u64::MAX)])).is_some());
+    }
+
+    #[test]
+    fn a_windows_11_is_not_called_windows_10() {
+        let name = |pretty: &str, build: &str| system_name(&json!({ "id": "mswindows", "name": "Microsoft Windows", "pretty-name": pretty, "kernel-release": build }));
+        // As each one said it, installed from its disc.
+        for (pretty, build, is) in [
+            ("Windows 10 Enterprise Evaluation", "26100", "Windows 11 Enterprise Evaluation"),
+            ("Windows 10 Enterprise Evaluation", "19045", "Windows 10 Enterprise Evaluation"),
+            ("Windows Server 2025 Standard Evaluation", "26100", "Windows Server 2025 Standard Evaluation"),
+            ("Windows 10 Pro", "", "Windows 10 Pro"),
+        ] {
+            assert_eq!(name(pretty, build).as_deref(), Some(is));
+        }
+        assert_eq!(system_name(&json!({ "id": "alpine" })).as_deref(), Some("alpine"));
+        assert_eq!(system_name(&Value::Null), None);
     }
 
     #[test]
