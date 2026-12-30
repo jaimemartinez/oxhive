@@ -7,8 +7,8 @@ those of containers, in [CONTAINERS.md](CONTAINERS.md#limits-that-are-known).
   own and groups can be given over machines, tags, networks and storage locations, and the page says why somebody
   can or cannot do something. People can create their own machines inside a project, up to its limits.
   [How it works](ACCESS.md).
-  The key of the second factor is shown as text, without
-  a QR code.
+- People, and what is given to them over a machine, are of each node. Moving a machine says before who would lose it
+  ([how](ACCESS.md#when-the-machine-goes-to-another-node)), and one list for the whole cluster is only [a design](design/cluster-people.md).
 - Leaving a group at the provider is noticed the next time the person signs in: until then the open
   session goes on, for as many hours as you set (12 at most). Signing out at the provider does not
   end it either. Users created by the provider cannot make API tokens, which take a password.
@@ -17,7 +17,8 @@ those of containers, in [CONTAINERS.md](CONTAINERS.md#limits-that-are-known).
 - Login attempts are limited by address: behind a proxy, everyone shares the same limit.
 - The self-signed certificate lasts a bit over two years and is replaced a month before it ends:
   the browser then warns again, and the new fingerprint is in the log.
-- The TPM of a machine is a file in its folder, and it is also in its backups: whoever has them can
+- The state of the TPM of a machine is not encrypted. It is in its folder or, if it is protected by high availability,
+  [beside its disks](STORAGE.md#the-tpm-of-a-machine), and it is also in its backups: whoever can read any of them can
   open a disk encrypted with BitLocker. A copy gets an empty TPM and asks for the recovery key. It travels
   with the machine when it [moves to another node](MIGRATION.md#machines-with-a-tpm), off or running. The
   TPM has no manufacturer certificate, so remote attestation does not work. If AppArmor confines
@@ -25,7 +26,8 @@ those of containers, in [CONTAINERS.md](CONTAINERS.md#limits-that-are-known).
   adds the one for `/var/lib/oxhive` and takes it away when it is removed.
 - On Windows machines are not confined: whoever broke out of QEMU would have the permissions of the
   user that runs Oxhive.
-- Windows has no driver for the network card: install it from the ISO of the VirtIO drivers.
+- Windows has no driver for VirtIO. It is installed with [another network card](NETWORKS.md#the-card-that-a-machine-sees) and a SATA disk, which are slower, until it
+  gets the drivers from their ISO.
 - On Windows, QEMU is controlled through a 127.0.0.1 port without a password, so other
   programs on the same machine could control the VMs. Linux uses a private socket.
 - On Windows, VMs with legacy BIOS run without acceleration, because WHPX stops with it.
@@ -37,18 +39,28 @@ those of containers, in [CONTAINERS.md](CONTAINERS.md#limits-that-are-known).
 - Snapshots cover the disks, not the configuration; the UEFI variables, only in machines with a TPM,
   together with it. Going back to one needs the VM stopped. One taken with the memory also keeps the
   configuration and those variables, and goes back to the VM running, on the same node and with the
-  same version of QEMU and the same processor. If not, its disks can still be used.
+  same version of QEMU or a later one, if it can still give the [same processor](PROCESSORS.md). If not, its disks can still be used.
 - A suspended VM, and one that goes back to a snapshot with memory, wakes up with the clock of that
   instant. The guest agent puts it right; without it, that is up to its own system.
 - A backup or snapshot of a running VM is taken with the file systems of the guest at rest if it has
   `qemu-guest-agent`. Without it, or if it does not answer, it is what a power cut would leave, and
-  it is marked as such: the guest recovers as it would after one. Databases may still need their own
-  copy. Tried with Ubuntu 24.04; not with Windows. A restored VM is always a new one and keeps the
-  network address it had, unless you ask for another. By default backups are not encrypted and are
+  it is marked as such, with the reason: the guest recovers as it would after one. Databases may still
+  need their own copy. [Windows needs a while for it](WINDOWS.md#at-rest-for-a-backup). By default backups are not encrypted and are
   stored next to the VMs: see above.
+- A backup is restored as a new VM, which keeps the network address it had unless you ask for
+  another, or [over the one it was made from](PROTECTION.md#over-the-same-machine), which has to be
+  off and without detached disks. A container is only restored as a new one.
+- The alerts say when a container ends or a machine stops, not when an application inside goes on running and no longer answers: ask for its address
+  from another place, and count a silence as a fault.
+- A machine restored with a new network card and the fixed address of the original does not say to its networks that the address has another
+  card now. Whoever talked to the original may need up to half a minute to find it, unless its own system says it at its start.
+- When a node dies and high availability starts its machines on another one, the groups of the firewall that they had are not in the record of the
+  cluster. *Networks* offers to put each one back, and until then the rules of those groups do not count for it.
+- The image installs the system on one drive. **It does not make a mirror of two**, so if that drive fails the node
+  does not start, and what was only on it is lost. [What to do meanwhile](ISO.md#without-a-mirror).
 - Storage locations are folders, or on Linux also LVM thin pools and ZFS datasets, which need
-  [a separate process with root](STORAGE.md#lvm-and-zfs-volumes). A VM whose drive fills up or fails
-  is paused until you fix it and resume it. Moving a disk of a running VM is refused if it has
+  [a separate process with root](STORAGE.md#lvm-and-zfs-volumes). A VM whose drive fills up
+  is paused until you fix it and resume it. One whose drive fails has to be started again. Moving a disk of a running VM is refused if it has
   snapshots. Tested on Windows and Linux, and with real servers of NFS, SMB, iSCSI and NVMe over TCP that were cut
   off, all on one computer: not with two computers sharing a drive.
   See [storage locations](STORAGE.md).
@@ -64,9 +76,10 @@ those of containers, in [CONTAINERS.md](CONTAINERS.md#limits-that-are-known).
   and 4 GiB. "Started" means that an operating system took control and went on using its disks, not
   that its services work. It is off by default and always uses the first repository.
 - While a VM is being backed up, a write may wait for up to 10 seconds for the old contents to
-  be set aside; beyond that, the backup fails, saying so, and the VM goes on without losing anything. That needs free space in the
+  be set aside, or 4 with a QEMU before 9.1, as that of Ubuntu 24.04, which cannot count more; beyond that, the backup fails, saying so, and the VM goes on without losing anything. That needs free space in the
   data folder, at most what the guest overwrites meanwhile.
-- Only a stopped VM can be copied, without its snapshots or published ports. A linked VM needs its
+- A copy has neither the snapshots nor the published ports. One of a running VM [shares its disks](COPIES.md)
+  with it until it is separated, and until then neither of them can be moved. A linked VM needs its
   template, which cannot change meanwhile; its backups are complete and restore without it.
 - Backing up a running linked VM reads the whole disk, even the empty parts.
 - The initial configuration needs cloud-init in the guest. Its password is stored only as a hash,
@@ -75,6 +88,10 @@ those of containers, in [CONTAINERS.md](CONTAINERS.md#limits-that-are-known).
   way to the Internet or is cut, it is tried again in the next ones, without making them wait, up to ten.
 - An image that has lists of its own for cloud-init (`packages`, `write_files`) loses those of the same name that Oxhive
   also gives. The others, such as `runcmd`, count.
+- FreeBSD reads the initial configuration with a program of its own, nuageinit, which knows only a part of it. Its
+  host name, user, keys, password and an automatic address are set up. It takes no way out from a fixed address, does
+  not try again what failed in the first start, and only then looks at the cards. `sudo` and the start of the agent come
+  with the option of the agent: without it its user cannot administer it.
 - The initial configuration sets up every network card, known by its address. The first one can have
   its address written. The others, and the first one in automatic, ask for it where somebody answers: NAT, a
   network whose addresses the node gives, a physical one, or one with a machine that may serve DHCP.
@@ -93,10 +110,12 @@ those of containers, in [CONTAINERS.md](CONTAINERS.md#limits-that-are-known).
   (`eth1` instead of `ens4`), so a file written by hand has to know them by their address (MAC).
 - Systems that use NetworkManager or `ifcfg` files, such as Rocky, do not know all of this: cloud-init tells
   some of them only the preference between two ways out, and others nothing. Look at `ip route` there if a machine has two cards with a way out.
-- An imported system keeps the drivers it had: if it does not start, try the other firmware. The
-  checksums of an OVA are not checked.
+- An imported system keeps the drivers it had: if it does not start, try the other firmware.
 - A machine with snapshots cannot be migrated, nor one that runs on WHPX (stopped, it can). With KVM
-  both nodes need the same processor and version of QEMU. Backups stay on the node that made them.
+  the other node needs the same version of QEMU or a later one, [except from 10.0.13 to 11.1 today](PROCESSORS.md), and to be able to give [its processor](PROCESSORS.md). Backups stay on the node that made them.
+  The rules of its own that it has for backups and snapshots go with it, but how often there is a backup is
+  said by the general rule of each node, and going to or from an older Oxhive they stay behind. The move
+  says it. Where the backups are kept, and their second copy, are set on each node.
 - On a node that is itself a virtual machine, a reset in the first moments of a VM can leave its
   firmware stuck, or stopped by an internal error of KVM, and another reset did not help. It was seen
   in half of the tries (7 of 14) on one kind of processor, Intel Xeon 6975P-C, and in none of 42 on others.
@@ -111,3 +130,11 @@ those of containers, in [CONTAINERS.md](CONTAINERS.md#limits-that-are-known).
   what it is made for. See [docs/SCREEN.md](SCREEN.md).
 - Windows costs the node much less in a machine prepared for it, which is chosen in the settings of those
   that already existed. See [docs/WINDOWS.md](WINDOWS.md).
+- A Windows Server 2025 that nobody uses still takes about a third of a core of the node. It was measured on a node
+  that was itself a virtual machine: see [At rest](WINDOWS.md#at-rest).
+- A server of iSCSI, NVMe or SMB that confirms writes from its memory and loses its power loses the last ones, and the machines get no error.
+  ZFS in the node over such a server notices it and does not cure it: confirmed writes were missing in 3 of 20 cuts, and in none of 20 with a server
+  that confirms only what it has kept. The page warns about it (see [docs/STORAGE.md](STORAGE.md#does-the-server-keep-what-it-confirms)), and there are
+  [two ways out](STORAGE.md#write-safely). Oxhive does not stop the machines after such a cut as if the power had
+  gone, which would let their systems repair what they had half done: it would also stop them after each long cut of the network, which looks the same from here. Nor does it keep
+  the writes to send them again until the server has flushed them, as the client of NFS does.

@@ -19,15 +19,25 @@ const SECTOR: u64 = 2048;
 const LIMIT: usize = 8 << 20;
 const MAX_FOLDER: usize = 256 << 10;
 
-type Seen = HashMap<PathBuf, (u64, SystemTime, Vec<&'static str>)>;
+type Seen = HashMap<PathBuf, (u64, SystemTime, Starts)>;
+
+/// Where a disc starts.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Starts {
+    /// Names of the processors, in alphabetical order. Empty if the disc does not say.
+    pub arch: Vec<&'static str>,
+    /// On a PC, with which of our two firmwares: `bios`, `uefi`, both or neither. Our UEFI is of 64 bits and only starts what
+    /// is of 64 bits. Nothing if it is not known.
+    pub firmware: Option<Vec<&'static str>>,
+}
 
 /// As `systems`, read again only if the file changes. Nothing if it cannot be read.
-pub fn of(path: &Path) -> Vec<&'static str> {
+pub fn of(path: &Path) -> Starts {
     static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
-    let look = || -> Result<Vec<&'static str>> {
+    let look = || -> Result<Starts> {
         let about = std::fs::metadata(path)?;
         if !about.is_file() {
-            return Ok(vec![]);
+            return Ok(Starts::default());
         }
         let (len, changed) = (about.len(), about.modified()?);
         if let Some((l, c, found)) = SEEN.lock().unwrap().get_or_insert_default().get(path)
@@ -47,8 +57,7 @@ pub fn of(path: &Path) -> Vec<&'static str> {
     look().unwrap_or_default()
 }
 
-/// Names of the processors, in alphabetical order. Empty if the disc does not say.
-pub fn systems<R: Read + Seek>(r: &mut R) -> Result<Vec<&'static str>> {
+pub fn systems<R: Read + Seek>(r: &mut R) -> Result<Starts> {
     let len = r.seek(SeekFrom::End(0))?;
     let mut disc = Disc { r, len, left: LIMIT };
     let (mut roots, mut catalogue) = (vec![], None);
@@ -65,29 +74,40 @@ pub fn systems<R: Read + Seek>(r: &mut R) -> Result<Vec<&'static str>> {
             _ => {}
         }
     }
-    let (mut found, mut bios) = (BTreeSet::new(), false);
+    let (mut found, mut bios, mut odd) = (BTreeSet::new(), false, false);
     if let Some(at) = catalogue {
         for (platform, sector) in disc.catalogue(at)? {
             // Some programs do not say that an image is for UEFI, so all of them are looked at.
-            disc.fat(u64::from(sector) * SECTOR, &mut found)?;
-            bios |= platform == 0;
+            let mut inside = BTreeSet::new();
+            disc.fat(u64::from(sector) * SECTOR, &mut inside)?;
+            bios |= platform == 0 && inside.is_empty();
+            // It is for UEFI and nobody knows what is in it.
+            odd |= platform == 0xef && inside.is_empty();
+            found.extend(inside);
         }
     }
     for (sector, len, joliet) in roots {
         disc.folder(sector, len, joliet, &mut found)?;
     }
-    if found.is_empty() && bios {
-        // An old one, only for the BIOS of a PC.
+    // The one of 32 bits comes with some discs for PC, whose processors run both.
+    let small = found.remove(SMALL);
+    let uefi = found.contains("x86_64");
+    // With nothing else, an old one, only for the BIOS of a PC.
+    if small || found.is_empty() && bios {
         found.insert("x86_64");
     }
-    Ok(found.into_iter().collect())
+    let firmware = (found.contains("x86_64") && (uefi || !odd)).then(|| [(bios, "bios"), (uefi, "uefi")].into_iter().filter(|(yes, _)| *yes).map(|(_, n)| n).collect());
+    Ok(Starts { arch: found.into_iter().collect(), firmware })
 }
+
+/// `BOOTIA32`, until it is known what else there is.
+const SMALL: &str = "ia32";
 
 /// `BOOTAA64` and the like. Long names may come cut to eight letters.
 fn processor(name: &str) -> Option<&'static str> {
     match name.strip_prefix("BOOT")? {
-        // The one of 32 bits comes with some discs for PC, whose processors run both.
-        "X64" | "IA32" => Some("x86_64"),
+        "X64" => Some("x86_64"),
+        "IA32" => Some(SMALL),
         "AA64" => Some("aarch64"),
         "ARM" => Some("arm"),
         n if n.starts_with("RI") => Some("riscv64"),
@@ -383,8 +403,12 @@ mod tests {
         b
     }
 
-    fn read(d: &[u8]) -> Vec<&'static str> {
+    fn starts(d: &[u8]) -> Starts {
         systems(&mut Cursor::new(d)).unwrap()
+    }
+
+    fn read(d: &[u8]) -> Vec<&'static str> {
+        starts(d).arch
     }
 
     #[test]
@@ -416,6 +440,21 @@ mod tests {
         for not_a_disc in [vec![], vec![0; 4096], vec![0xff; 40 * S], b"CD001".repeat(20000)] {
             assert!(read(&not_a_disc).is_empty());
         }
+    }
+
+    #[test]
+    fn says_with_which_firmware_a_disc_for_pc_starts() {
+        let old = (0, vec![1; 2048]);
+        let of = |loaders: &[&str], images: &[(u8, Vec<u8>)]| starts(&disc(loaders, false, images)).firmware;
+        assert_eq!(of(&[], &[old.clone(), (0xef, fat(12, &["BOOTX64 EFI"]))]).unwrap(), ["bios", "uefi"]);
+        assert_eq!(of(&[], &[(0xef, fat(12, &["BOOTX64 EFI", "BOOTIA32EFI"]))]).unwrap(), ["uefi"]);
+        // Those of Debian of 32 bits, and those from before UEFI.
+        assert_eq!(of(&["BOOTIA32.EFI"], &[old.clone(), (0xef, fat(12, &["BOOTIA32EFI"]))]).unwrap(), ["bios"]);
+        assert_eq!(of(&[], std::slice::from_ref(&old)).unwrap(), ["bios"]);
+        assert!(of(&[], &[(0xef, fat(12, &["BOOTIA32EFI"]))]).unwrap().is_empty());
+        // It says that it is for UEFI, and what is there cannot be read.
+        assert_eq!(of(&[], &[old, (0xef, vec![1; 2048])]), None);
+        assert_eq!(of(&[], &[(0xef, fat(12, &["BOOTAA64EFI"]))]), None);
     }
 
     #[test]
@@ -480,11 +519,11 @@ mod tests {
     #[test]
     fn a_file_is_read_again_when_it_changes() {
         let path = std::env::temp_dir().join(format!("oxhive-disc-{}.iso", std::process::id()));
-        assert!(of(&path).is_empty());
+        assert_eq!(of(&path), Starts::default());
         std::fs::write(&path, disc(&["BOOTAA64.EFI"], false, &[])).unwrap();
-        assert_eq!((of(&path), of(&path)), (vec!["aarch64"], vec!["aarch64"]));
+        assert_eq!((of(&path).arch, of(&path).arch), (vec!["aarch64"], vec!["aarch64"]));
         std::fs::write(&path, disc(&["BOOTX64.EFI"], false, &[(0xef, vec![0; 9000])])).unwrap();
-        assert_eq!(of(&path), ["x86_64"]);
+        assert_eq!(of(&path).arch, ["x86_64"]);
         std::fs::remove_file(&path).unwrap();
     }
 }

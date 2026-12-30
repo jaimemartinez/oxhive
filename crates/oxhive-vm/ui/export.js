@@ -1,7 +1,7 @@
 // Taking a machine or its disks to another platform: what stays behind is said first, and then the
 // file goes straight to the browser.
 
-import { api, attempt, btn, bytes, h, openDialog, pct, run, select } from "./lib.js";
+import { api, attempt, btn, bytes, h, openDialog, pct, redraw, run, select } from "./lib.js";
 import { meter } from "./widgets.js";
 import { can } from "./users.js";
 import { go } from "./machines.js";
@@ -53,7 +53,7 @@ export async function exportVm(vm) {
 
 /** For the menu of a machine. */
 export const exportAction = (vm) => (vm.export ? { label: "Cancel export", icon: "stop", run: () => cancel(vm) }
-  : { label: "Export…", icon: "save", why: !vm.disks.length ? "It has no disks" : vm.backup ? "Wait for its backup" : vm.clone ? "Wait for its copy" : vm.disk_move ? "Wait until its disk is moved" : vm.suspended && "It is suspended, and its memory would stay here: resume it first", run: () => attempt(exportVm(vm)) });
+  : { label: "Export…", icon: "save", why: !vm.disks.length ? "It has no disks" : vm.disks.some((d) => d.encrypted) ? "Its disks are encrypted, and that cannot be done with them yet" : vm.backup ? "Wait for its backup" : vm.clone ? "Wait for its copy" : vm.disk_move ? "Wait until its disk is moved" : vm.suspended && "It is suspended, and its memory would stay here: resume it first", run: () => attempt(exportVm(vm)) });
 
 export function exportPanel() {
   const el = h("section", { class: "panel", hidden: true });
@@ -68,9 +68,9 @@ export function exportPanel() {
     const allowed = can("administrator", "vm-export", vm.id), share = x.total ? Math.min(100, (x.done / x.total) * 100) : 0;
     if (x.stage === "ready" && allowed && mine.delete(vm.key)) h("a", { href: fileOf(vm), download: "" }).click();
     const text = x.stage === "ready" ? `${x.name} is ready, ${bytes(x.size)}` : x.stage === "sending" ? `Downloading ${x.name}, ${pct(share)} of ${bytes(x.size)}` : x.total ? `Reading its disks, ${pct(share)}` : "Preparing";
-    el.replaceChildren(h("header", {}, h("h2", {}, "Export"), allowed && btn("Cancel", () => cancel(vm), "plain")),
+    redraw(el, [h("header", {}, h("h2", {}, "Export"), allowed && btn("Cancel", () => cancel(vm), "plain")),
       h("p", { class: "use" }, h("span", {}, text), x.stage !== "ready" && x.total > 0 && meter(share, true)),
-      ...(x.stage === "ready" ? [...(allowed ? [h("p", { class: "fetch" }, h("a", { class: "btn primary", href: fileOf(vm), download: "" }, "Download"))] : []), h("p", { class: "muted" }, "If nobody downloads it in 10 minutes, the export is cancelled. A download that was cut can be started again.")] : []));
-    if (focused) el.querySelector("a, button")?.focus();
+      ...(x.stage === "ready" ? [...(allowed ? [h("p", { class: "fetch" }, h("a", { class: "btn primary", href: fileOf(vm), download: "" }, "Download"))] : []), h("p", { class: "muted" }, "If nobody downloads it in 10 minutes, the export is cancelled. A download that was cut can be started again.")] : [])]);
+    if (focused && !el.contains(document.activeElement)) el.querySelector("a, button")?.focus();
   } };
 }
