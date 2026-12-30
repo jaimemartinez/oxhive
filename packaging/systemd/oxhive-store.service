@@ -1,0 +1,57 @@
+# For replicated locations. Without any, it does nothing and listens to nobody. It keeps the copies of this node and
+# serves the disks to the machines. It is not part of oxhive.service, so that restarting or
+# upgrading that one does not touch the disks. Restarting this one makes the machines with
+# replicated disks wait for a moment, without errors.
+[Unit]
+Description=Oxhive replicated disks
+Documentation=file:///usr/share/doc/oxhive/README.md
+After=network.target local-fs.target
+Before=oxhive.service
+RequiresMountsFor=/var/lib/oxhive
+# Machines wait for it, so it is tried for ever.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=oxhive
+Group=oxhive
+ExecStart=/usr/lib/oxhive/oxhive-store --data /var/lib/oxhive
+Restart=always
+RestartSec=1
+# One that hangs keeps its connections open, and its machines would wait for ever. It says that it
+# lives five times in this time; if it does not, it is killed and started again.
+WatchdogSec=5
+WatchdogSignal=SIGKILL
+# Everything that was confirmed is on disk, so there is nothing to wait for.
+TimeoutStopSec=5
+OOMScoreAdjust=-500
+LimitNOFILE=65536
+
+# It can write in any drive where a folder belongs to this user, so that choosing one in the page
+# is enough.
+StateDirectory=oxhive
+StateDirectoryMode=0700
+UMask=0077
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

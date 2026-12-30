@@ -33,6 +33,25 @@ pub enum Address {
     },
 }
 
+/// For which processor the programs of a system are, when it is not that of its kernel. See `guest-arm.sh`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Programs {
+    Arm64,
+    /// ARM of 32 bits, version 7.
+    Armhf,
+}
+
+impl Programs {
+    /// As Debian calls it.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Arm64 => "arm64",
+            Self::Armhf => "armhf",
+        }
+    }
+}
+
 /// As stored with the machine.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Guest {
@@ -52,9 +71,27 @@ pub struct Guest {
     /// changed by hand since, and they would be lost.
     #[serde(default)]
     follows: bool,
+    /// Its cards ask for their address as themselves, and not as the system that is in the disk, which a copy
+    /// has the same. One from before that goes on as it was: it would be given another address.
+    #[serde(default)]
+    as_cards: bool,
     /// How its cards were set up the last time that it started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cards: Option<Value>,
+    /// Its first start makes the system again for that processor, and keeps a kernel of the node's own kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    programs: Option<Programs>,
+    /// With compilers of the node's own kind, which write programs for that processor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    compiler: bool,
+}
+
+impl Guest {
+    /// The address that its first card was given, if it is always the same one.
+    pub fn fixed_v4(&self) -> Option<std::net::Ipv4Addr> {
+        let Address::Static { address, .. } = &self.network else { return None };
+        address.split('/').next()?.parse().ok()
+    }
 }
 
 impl std::fmt::Debug for Guest {
@@ -78,6 +115,11 @@ pub struct NewGuest {
     network: Address,
     #[serde(default = "yes")]
     agent: bool,
+    /// Only for the systems that are known to work: see `arm_linux.rs`.
+    #[serde(skip)]
+    programs: Option<Programs>,
+    #[serde(skip)]
+    compiler: bool,
 }
 
 fn yes() -> bool {
@@ -102,7 +144,7 @@ pub fn hostname_from(name: &str) -> String {
     if host.is_empty() { "machine".into() } else { host }
 }
 
-fn check_key(key: &str) -> Result<()> {
+pub fn check_key(key: &str) -> Result<()> {
     let mut parts = key.splitn(3, ' ');
     let (kind, data, comment) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
     // Options such as command="…" go before the type, so they are refused too.
@@ -161,6 +203,10 @@ impl NewGuest {
         self.network.validate()
     }
 
+    pub fn with_programs(self, programs: Programs, compiler: bool) -> Self {
+        Self { programs: Some(programs), compiler, ..self }
+    }
+
     /// Hashes the password, so it takes a moment. `old` lends the one it had.
     pub fn build(self, old: Option<&Guest>) -> Result<Guest> {
         self.validate()?;
@@ -176,7 +222,7 @@ impl NewGuest {
             }
         };
         let (hostname, user, ssh_keys, network) = (self.hostname, self.user, self.ssh_keys, self.network);
-        Ok(Guest { instance_id: new_instance()?, hostname, user, ssh_keys, password_hash, network, agent: self.agent, follows: true, cards: None })
+        Ok(Guest { instance_id: new_instance()?, hostname, user, ssh_keys, password_hash, network, agent: self.agent, follows: true, as_cards: old.is_none_or(|g| g.as_cards), cards: None, programs: self.programs.or(old.and_then(|g| g.programs)), compiler: self.compiler || old.is_some_and(|g| g.compiler) })
     }
 }
 
@@ -191,14 +237,28 @@ enum How {
 impl Guest {
     /// The same configuration for another machine, which must configure itself from scratch.
     pub fn renewed(&self, hostname: String) -> anyhow::Result<Self> {
-        Ok(Self { instance_id: new_instance()?, hostname, follows: true, cards: None, ..self.clone() })
+        Ok(Self { instance_id: new_instance()?, hostname, follows: true, cards: None, ..self.clone() }.for_a_copy())
+    }
+
+    /// It is not to be given the address of the one that its disks come from.
+    pub fn for_a_copy(self) -> Self {
+        Self { as_cards: true, ..self }
+    }
+
+    /// One more key that opens it.
+    pub fn let_in(&mut self, key: &str) -> Result<()> {
+        check_key(key)?;
+        if !self.ssh_keys.iter().any(|k| k == key) {
+            self.ssh_keys.push(key.into());
+        }
+        Ok(())
     }
 
     /// What the API shows: that there is a password, never its hash.
     pub fn view(&self) -> Value {
         json!({
             "instance_id": self.instance_id, "hostname": self.hostname, "user": self.user, "ssh_keys": self.ssh_keys,
-            "password_set": self.password_hash.is_some(), "network": self.network, "agent": self.agent, "follows_cards": self.follows,
+            "password_set": self.password_hash.is_some(), "network": self.network, "agent": self.agent, "follows_cards": self.follows, "programs": self.programs, "compiler": self.compiler,
         })
     }
 
@@ -242,6 +302,9 @@ impl Guest {
             match how {
                 How::Asks => {
                     e["dhcp4"] = json!(true);
+                    if self.as_cards {
+                        e["dhcp-identifier"] = json!("mac");
+                    }
                     if way_out.is_some_and(|w| w != i) {
                         // Not every system knows the first one, and then the other says which goes last.
                         e["dhcp4-overrides"] = json!({ "use-routes": false, "route-metric": 1000 + i });
@@ -307,15 +370,19 @@ impl Guest {
     }
 
     fn documents(&self, vm: &Vm) -> [(&'static str, String); 3] {
-        // `user` renames the default user of the image, which keeps its groups and its sudo.
-        let mut user = json!({
-            "hostname": self.hostname, "manage_etc_hosts": true, "user": { "name": self.user }, "users": ["default"],
-            "chpasswd": { "expire": false },
-        });
+        // `user` renames the default user of the image, which keeps its groups and its sudo: cloud-init adds it to `users`, and what is
+        // there with its name counts before what the image says, so here there is nothing but what was asked for.
+        // FreeBSD has its own reader, nuageinit, which knows nothing of `user`: it makes those of the list, and with `default` in it one called freebsd, whose password everybody knows.
+        let mut own = json!({ "name": self.user });
+        let mut user = json!({ "hostname": self.hostname, "manage_etc_hosts": true, "user": { "name": self.user }, "chpasswd": { "expire": false } });
         // An empty list is not valid.
         if !self.ssh_keys.is_empty() {
-            user["ssh_authorized_keys"] = json!(self.ssh_keys);
+            (user["ssh_authorized_keys"], own["ssh_authorized_keys"]) = (json!(self.ssh_keys), json!(self.ssh_keys));
         }
+        if let Some(hash) = &self.password_hash {
+            own["passwd"] = json!(hash);
+        }
+        user["users"] = json!([own]);
         if self.follows {
             user["updates"] = json!({ "network": { "when": ["boot-new-instance", "boot"] } });
         }
@@ -326,10 +393,25 @@ impl Guest {
                 user["ssh_pwauth"] = json!(true);
             }
         }
+        let mut files = vec![];
         if self.agent {
             user["package_update"] = json!(true);
             user["packages"] = json!(["qemu-guest-agent"]);
-            user["write_files"] = json!([{ "path": AGAIN, "permissions": "0755", "content": include_str!("guest-agent.sh") }]);
+            // In this order: nuageinit does not go on after a file whose folder is not there. A `runcmd` would take the place of that of the image.
+            files.push(json!({ "path": FREEBSD, "permissions": "0755", "content": include_str!("guest-freebsd.sh").replace("USER", &self.user) }));
+            files.push(json!({ "path": AGAIN, "permissions": "0755", "content": include_str!("guest-agent.sh") }));
+        }
+        if let Some(p) = self.programs {
+            // The system that it makes has the agent already.
+            if let Some(o) = user.as_object_mut() {
+                o.remove("packages");
+            }
+            let make = include_str!("guest-arm.sh").replace("arm=ARCH", &format!("arm={}", p.name())).replace("compiler=NO", if self.compiler { "compiler=yes" } else { "compiler=no" });
+            files.push(json!({ "path": COMPILER, "permissions": "0755", "content": include_str!("guest-arm-compiler.sh") }));
+            files.push(json!({ "path": FOR_ARM, "permissions": "0755", "content": make }));
+        }
+        if !files.is_empty() {
+            user["write_files"] = json!(files);
         }
         let network = match &self.cards {
             _ if !self.follows => self.only_the_first(vm),
@@ -345,7 +427,16 @@ impl Guest {
 
     /// The disc for this machine.
     pub fn disc(&self, vm: &Vm) -> Vec<u8> {
-        iso(&self.documents(vm))
+        self.disc_with(vm, || None)
+    }
+
+    /// The same, with what translates its programs faster if it has them for another processor.
+    pub fn disc_with(&self, vm: &Vm, faster: impl FnOnce() -> Option<Vec<u8>>) -> Vec<u8> {
+        let mut files: Vec<_> = self.documents(vm).into_iter().map(|(n, t)| (n, t.into_bytes())).collect();
+        if let Some(b) = self.programs.and_then(|_| faster()) {
+            files.insert(2, ("programs.tgz", b));
+        }
+        iso(&files)
     }
 }
 
@@ -356,6 +447,11 @@ impl Guest {
 
 /// cloud-init runs what is here at each start, after the packages.
 const AGAIN: &str = "/var/lib/cloud/scripts/per-boot/oxhive-guest-agent";
+const COMPILER: &str = "/usr/local/sbin/oxhive-arm-compiler";
+/// Before the one of the agent, which would look for it in a system that is about to go.
+const FOR_ARM: &str = "/var/lib/cloud/scripts/per-boot/oxhive-arm";
+/// nuageinit writes there the commands of its first start, and runs what there is.
+const FREEBSD: &str = "/var/cache/nuageinit/runcmds";
 const SECTOR: usize = 2048;
 
 /// Numbers are stored in both byte orders, one after the other.
@@ -418,7 +514,7 @@ fn utf16(s: &str) -> Vec<u8> {
 }
 
 /// `files` in alphabetical order. The names must fit in ISO 9660 once in capitals.
-fn iso(files: &[(&str, String)]) -> Vec<u8> {
+fn iso(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
     const FIRST_FILE: usize = 25;
     let sectors_of = |len: usize| len.div_ceil(SECTOR).max(1);
     let total = FIRST_FILE + files.iter().map(|(_, b)| sectors_of(b.len())).sum::<usize>();
@@ -448,7 +544,7 @@ fn iso(files: &[(&str, String)]) -> Vec<u8> {
         out.extend(sector(folder));
     }
     for (_, body) in files {
-        out.extend(body.as_bytes());
+        out.extend(body);
         out.resize(out.len().next_multiple_of(SECTOR), 0);
     }
     out
@@ -513,8 +609,15 @@ mod tests {
         assert_eq!(net["nameservers"]["addresses"][1], "2001:db8::53");
         assert_eq!((&doc(2)["user"]["name"], &doc(2)["ssh_authorized_keys"][0]), (&json!("ana"), &json!(key(" ana@laptop"))));
         assert!(doc(2)["ssh_pwauth"].is_null(), "there is a key to log in with");
+        // For FreeBSD, which does not read `user` and would make its own one.
+        let own = &doc(2)["users"][0];
+        assert!(doc(2)["users"].as_array().unwrap().len() == 1 && own["name"] == "ana" && own["ssh_authorized_keys"] == doc(2)["ssh_authorized_keys"] && own["passwd"] == doc(2)["password"], "{own}");
+        assert!(doc(2)["runcmd"].is_null(), "that of the image counts");
         assert_eq!(doc(2)["packages"], json!(["qemu-guest-agent"]), "unless told otherwise");
-        let again = &doc(2)["write_files"][0];
+        let (first, again) = (&doc(2)["write_files"][0], &doc(2)["write_files"][1]);
+        assert!(first["path"] == FREEBSD && first["permissions"] == "0755" && first["content"].as_str().unwrap().contains("[ \"$(uname)\" = FreeBSD ] || exit 0\n"), "{first}");
+        assert!(first["content"].as_str().unwrap().contains("echo 'ana ALL=(ALL) NOPASSWD:ALL'"), "{first}");
+        assert!(own["sudo"].is_null(), "that of the image counts");
         assert!(again["path"] == AGAIN && again["permissions"] == "0755" && again["content"].as_str().unwrap().starts_with("#!/bin/sh\n"));
         assert!(!disc.windows(8).any(|w| w == "s3cret-é".as_bytes().get(..8).unwrap()));
     }
@@ -560,7 +663,11 @@ mod tests {
             &[given("never", Some("10.2.0.9"), None), None, Some(lan), given("never", None, None), given("perhaps", None, None), None]);
         let net = of(&auto(), &vm);
         assert_eq!(net["eth0"], json!({ "match": { "macaddress": "52:54:00:00:01:02" }, "set-name": "eth0", "addresses": ["10.2.0.9/24"] }), "fixed, and it leads nowhere");
-        assert_eq!(net["eth1"], json!({ "match": { "macaddress": "52:54:00:10:01:02" }, "set-name": "eth1", "dhcp4": true }), "the way out");
+        assert_eq!(net["eth1"], json!({ "match": { "macaddress": "52:54:00:10:01:02" }, "set-name": "eth1", "dhcp4": true, "dhcp-identifier": "mac" }), "the way out");
+        // Its disk may be made into others later, with the identity of this system.
+        for (name, e) in net.as_object().unwrap() {
+            assert_eq!(e["dhcp-identifier"] == "mac", e["dhcp4"] == true, "{name} asks as itself, if it asks: {e}");
+        }
         assert_eq!((&net["eth2"]["dhcp4"], &net["eth2"]["dhcp4-overrides"]["use-routes"], &net["eth2"]["nameservers"]), (&json!(true), &json!(false), &json!({ "search": ["lan.internal"] })));
         assert!(net["eth2"]["optional"].is_null(), "the node always answers");
         assert_eq!(net["eth5"], json!({ "match": { "macaddress": "52:54:00:50:01:02" }, "set-name": "eth5", "optional": true }), "nobody would answer");
@@ -586,6 +693,11 @@ mod tests {
         let mut g = request(json!({})).unwrap().build(None).unwrap();
         let vm = with_cards(json!([named("alone", 0)]), &[given("never", None, None)]);
         assert!(g.set_cards(&vm) && !g.set_cards(&vm));
+        // One with an address that somebody chose is found by it, and the next start says so to its system.
+        let mut other = vm.clone();
+        other.settings.networks[0].mac = Some(crate::model::CardMac { of: vm.address_of.unwrap_or(vm.id), address: "00:50:56:12:34:56".into() });
+        let mut changed = g.clone();
+        assert!(changed.set_cards(&other) && changed.network_config(&other)["ethernets"]["eth0"]["match"]["macaddress"] == "00:50:56:12:34:56");
         let there: Guest = serde_json::from_value(serde_json::to_value(&g).unwrap()).unwrap();
         // The other node does not know yet what the network has for it.
         assert!(there.disc(&with_cards(json!([named("alone", 0)]), &[None])) == g.disc(&vm));
@@ -597,6 +709,24 @@ mod tests {
         let old: Guest = serde_json::from_value(old).unwrap();
         assert!(!updates(&old) && updates(&old.renewed("b".into()).unwrap()));
         assert!(old.renewed("b".into()).unwrap().cards.is_none(), "its cards have other addresses");
+    }
+
+    #[test]
+    fn a_copy_asks_for_its_address_as_itself() {
+        let vm = with_cards(json!([named("lan", 0)]), &[None]);
+        let asks = |g: &Guest| g.network_config(&vm)["ethernets"]["eth0"]["dhcp-identifier"].clone();
+        let new = request(json!({})).unwrap().build(None).unwrap();
+        assert_eq!(asks(&new), "mac");
+        let mut old = serde_json::to_value(&new).unwrap();
+        old.as_object_mut().unwrap().remove("as_cards");
+        let old: Guest = serde_json::from_value(old).unwrap();
+        // It keeps the address that it has, also when it is saved again.
+        let saved = request(json!({})).unwrap().build(Some(&old)).unwrap();
+        assert!(asks(&old).is_null() && asks(&saved).is_null());
+        // Nor once it has been kept and read by this version, and saved once more.
+        let kept: Guest = serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
+        assert!(asks(&kept).is_null() && asks(&request(json!({})).unwrap().build(Some(&kept)).unwrap()).is_null());
+        assert!(asks(&saved.for_a_copy()) == "mac" && asks(&old.renewed("b".into()).unwrap()) == "mac");
     }
 
     #[test]
@@ -636,17 +766,19 @@ mod tests {
     /// Written for `cloud-init schema`, which the tests of the repository run on them.
     #[test]
     fn writes_the_documents_for_cloud_init_to_check() {
-        let Ok(to) = std::env::var("OXHIVE_TEST_SEEDS") else { return };
+        let own = std::env::temp_dir().join(format!("oxhive-seeds-{}", std::process::id()));
+        let to = std::env::var_os("OXHIVE_TEST_SEEDS").map_or_else(|| own.clone(), Into::into);
         let vm = with_cards(json!([{ "mode": "user", "slot": 0 }, named("lan", 1), named("alone", 2), named("db", 3)]),
             &[None, given("always", Some("10.1.0.9"), Some("10.1.0.1")), given("never", None, None), given("never", Some("10.2.0.9"), None)]);
         let fixed = json!({ "mode": "static", "address": "192.0.2.10/24", "gateway": "192.0.2.1", "dns": ["192.0.2.53"] });
         for (name, change) in [("keys", json!({})), ("password", json!({ "ssh_keys": [], "password": "one two" })), ("neither", json!({ "ssh_keys": [], "agent": false })), ("fixed", json!({ "network": fixed }))] {
-            let dir = std::path::Path::new(&to).join(name);
+            let dir = to.join(name);
             std::fs::create_dir_all(&dir).unwrap();
             for (file, text) in request(change).unwrap().build(None).unwrap().documents(&vm) {
                 std::fs::write(dir.join(file), text).unwrap();
             }
         }
+        let _ = std::fs::remove_dir_all(own);
     }
 
     #[test]
