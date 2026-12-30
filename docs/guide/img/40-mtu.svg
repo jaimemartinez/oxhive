@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 326" width="720" height="326" role="img" aria-labelledby="title desc">
+<title id="title">What fits in a packet</title>
+<desc id="desc">Three packets to scale. Without a tunnel a machine can send 1500 bytes. In a tunnel that adds 150, only 1350 are left. If the machine goes on sending 1500, the whole does not fit in the cable and is lost.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<defs>
+  <symbol id="failed" viewBox="0 0 12 12"><path d="M6 0l6 6-6 6-6-6z"/></symbol>
+</defs>
+<rect class="paper" x=".5" y=".5" width="719" height="325" rx="8"/>
+<text class="b" x="24" y="35">A cable takes 1500 bytes at once</text>
+<rect class="net" x="24" y="50" width="600" height="40" rx="5"/>
+<text x="40" y="75">The packet of a machine: 1500</text>
+<text class="b" x="24" y="126">A tunnel wraps each packet in another one</text>
+<rect class="net" x="24" y="141" width="600" height="40" rx="5"/>
+<rect class="keep" x="24" y="141" width="60" height="40" rx="5"/>
+<text class="mid" x="54" y="166">150</text>
+<text x="100" y="166">What is left for the machine: 1350</text>
+<text class="b" x="24" y="217">If the machine goes on sending 1500</text>
+<rect class="net" x="24" y="232" width="660" height="40" rx="5"/>
+<rect class="keep" x="24" y="232" width="60" height="40" rx="5"/>
+<text class="mid" x="54" y="257">150</text>
+<text x="100" y="257">1500</text>
+<path class="cut" d="M624 224V280"/>
+<use href="#failed" class="bad" x="400" y="246" width="12" height="12"/>
+<text x="420" y="257">It does not fit, and is lost</text>
+<text class="soft" x="24" y="304">Small packets arrive and large ones do not: the page of a web begins and hangs.</text>
+</svg>
