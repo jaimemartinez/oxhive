@@ -4,12 +4,16 @@
 //! sequence runs once per boot. The machines still to be started are on disk, so that a server
 //! that dies halfway leaves the rest to the next one and not the whole sequence.
 
+use super::actions::Act;
 use super::*;
 use crate::tasks::{Tasks, now};
 use tokio::sync::oneshot;
 
 /// Waits between attempts: what is missing right after booting (a drive, a bridge) takes a while.
 const RETRIES: [Duration; 3] = [Duration::from_secs(10), Duration::from_secs(30), Duration::from_secs(60)];
+/// How many start at the same time. Each one is ready much sooner while those that already run are few, so they do not
+/// wait for each other unless somebody asked for it.
+const TOGETHER: usize = 32;
 /// Without an identity from the system, two boots further apart than this are different.
 const TOLERANCE_SECS: u64 = 60;
 
@@ -49,6 +53,12 @@ fn in_order(vms: impl Iterator<Item = Vm>) -> Vec<u32> {
     let mut list: Vec<_> = vms.filter_map(|v| Some((v.settings.autostart?.order, v.id))).collect();
     list.sort_unstable();
     list.into_iter().map(|(_, id)| id).collect()
+}
+
+async fn all_of(first: &mut VecDeque<oneshot::Receiver<bool>>) {
+    for f in first.drain(..) {
+        let _ = f.await;
+    }
 }
 
 impl Manager {
@@ -95,7 +105,15 @@ impl Manager {
     fn plan_autostart(&self, boot: Boot) {
         let waiting = match self.saved_queue() {
             Ok(Some(q)) if q.boot.is_same(&boot) => q.waiting,
-            Ok(_) => in_order(self.entries().iter().map(|e| e.vm())),
+            Ok(_) => {
+                let mut all = in_order(self.entries().iter().map(|e| e.vm()));
+                // Those that a rule has on at this hour come after.
+                let wanted = self.wanted_by_rules(now());
+                let on = self.entries().into_iter().map(|e| e.vm()).filter(|v| v.identity.as_ref().is_some_and(|u| wanted.get(u) == Some(&(Act::Start, true))));
+                let more: Vec<u32> = on.map(|v| v.id).filter(|id| !all.contains(id)).collect();
+                all.extend(more);
+                all
+            }
             // Better not to start anything than to start what somebody switched off.
             Err(e) => {
                 eprintln!("Warning: automatic start skipped, its record cannot be read: {e:#}");
@@ -131,14 +149,31 @@ impl Manager {
         }
     }
 
-    async fn start_waiting(self: &Arc<Self>, tasks: &Arc<Tasks>, retries: &'static [Duration]) {
+    pub(super) async fn start_waiting(self: &Arc<Self>, tasks: &Arc<Tasks>, retries: &'static [Duration]) {
         let list = self.autostart.lock().unwrap().waiting.clone();
+        // Those of the same order that have not ended their first attempt, and that order.
+        let (mut under_way, mut last) = (VecDeque::new(), None);
         for id in list {
+            let order = self.entry(id).ok().and_then(|e| e.vm().settings.autostart.map(|a| a.order));
+            if order != last {
+                all_of(&mut under_way).await;
+                last = order;
+            }
+            while under_way.len() >= TOGETHER {
+                let _ = under_way.pop_front().unwrap().await;
+            }
             // Cancelled, or gone, while the previous ones started.
             if !self.is_waiting(id) {
                 continue;
             }
-            let Some(rule) = self.entry(id).ok().filter(|e| !e.ha.is_marked() && !self.died_leaving(e)).and_then(|e| e.vm().settings.autostart) else {
+            let wanted = self.wanted_by_rules(now());
+            let start = |vm: Vm| match vm.identity.and_then(|u| wanted.get(&u).copied()) {
+                // What a rule switched off stays off until its hour, or until a person starts it.
+                Some((Act::Stop, _)) => None,
+                Some((Act::Start, true)) => Some(vm.settings.autostart.map_or(0, |a| a.delay_secs)),
+                _ => vm.settings.autostart.map(|a| a.delay_secs),
+            };
+            let Some(delay) = self.entry(id).ok().filter(|e| !e.ha.is_marked() && !self.died_leaving(e)).and_then(|e| start(e.vm())) else {
                 self.cancel_autostart(id);
                 continue;
             };
@@ -146,16 +181,31 @@ impl Manager {
             let this = self.clone();
             tasks.spawn("automatic start", Some(id), "oxhive", async move { this.start_with_retries(id, retries, tx).await });
             // One that fails goes on trying by itself, without holding up the rest.
+            if delay == 0 {
+                under_way.push_back(first);
+                continue;
+            }
+            all_of(&mut under_way).await;
             if first.await.unwrap_or(false) {
-                tokio::time::sleep(Duration::from_secs(rule.delay_secs.into())).await;
+                tokio::time::sleep(Duration::from_secs(delay.into())).await;
             }
         }
+        all_of(&mut under_way).await;
     }
 
     /// Tells `first` whether the first attempt worked.
-    async fn start_with_retries(self: Arc<Self>, id: u32, retries: &[Duration], first: oneshot::Sender<bool>) -> Result<()> {
-        let mut result = self.power_on(id, true).await;
-        let _ = first.send(result.is_ok());
+    async fn start_with_retries(self: Arc<Self>, id: u32, retries: &[Duration], first: oneshot::Sender<bool>) -> Result<Option<String>> {
+        // Somebody may have to type a passphrase, which nobody knows when: meanwhile it waits, and holds up no other.
+        let mut first = Some(first);
+        if self.keys_closed_for(id) {
+            let _ = first.take().map(|f| f.send(false));
+            self.wait_for_keys(id, || self.is_waiting(id)).await;
+            if !self.is_waiting(id) {
+                return Err(Error::conflict("Automatic start cancelled"));
+            }
+        }
+        let mut result = self.power_on(id, true, Reader::Nobody).await;
+        let _ = first.take().map(|f| f.send(result.is_ok()));
         for wait in retries {
             let since = Instant::now();
             while result.is_err() && self.is_waiting(id) && since.elapsed() < *wait {
@@ -164,14 +214,15 @@ impl Manager {
             if result.is_ok() || !self.is_waiting(id) {
                 break;
             }
-            result = self.power_on(id, true).await;
+            result = self.power_on(id, true, Reader::Nobody).await;
         }
         if self.cancel_autostart(id) {
-            return result.map_err(|e| Error { message: format!("Gave up after {} attempts. {}", retries.len() + 1, e.message), ..e });
+            result.map_err(|e| Error { message: format!("Gave up after {} attempts. {}", retries.len() + 1, e.message), ..e })?;
+            return Ok(self.not_kept(id));
         }
         // Somebody decided for it in the meantime.
         match self.entry(id) {
-            Ok(e) if e.runtime().is_some() => Ok(()),
+            Ok(e) if e.runtime().is_some() => Ok(self.not_kept(id)),
             _ => Err(Error::conflict("Automatic start cancelled")),
         }
     }
@@ -262,10 +313,9 @@ mod tests {
             for e in self.0.entries() {
                 if let Some(rt) = e.runtime()
                     && self.0.probe(rt.pid).is_some()
-                    && let Some(p) = self.0.sys.lock().unwrap().process(Pid::from_u32(rt.pid))
+                    && crate::process::send(rt.pid, sysinfo::Signal::Kill)
                 {
-                    p.kill();
-                    p.wait();
+                    crate::process::wait(Pid::from_u32(rt.pid));
                 }
             }
             let _ = std::fs::remove_dir_all(&self.2);
@@ -372,6 +422,29 @@ mod tests {
         lab.0.start(101).await.unwrap();
         assert_eq!((vm().settings, vm().next), (Settings { cores: 2, ..tagged }, None));
         lab.0.stop(101).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn those_of_the_same_order_do_not_wait_for_each_other() {
+        let lab = Lab::new(&[Some((0, 0)), Some((0, 0)), Some((1, 0)), Some((1, 2)), Some((1, 0))]).await;
+        // The first one does not even begin until it is let go.
+        let e = lab.0.entry(100).unwrap();
+        let op = e.op.lock().await;
+        let run = lab.launch(&QUICK);
+        until(|| lab.runs(101)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!([102, 103, 104].iter().all(|id| lab.0.is_waiting(*id) && !lab.runs(*id)), "the next order waits for the one before");
+        drop(op);
+        until(|| lab.runs(102) && lab.runs(103)).await;
+        let since = Instant::now();
+        assert!(lab.0.is_waiting(104) && !lab.runs(104));
+        run.await.unwrap();
+        until(|| lab.runs(104)).await;
+        assert!(since.elapsed() > Duration::from_secs(1), "somebody asked for that wait");
+        lab.log().await;
+        for id in 100..105 {
+            lab.0.stop(id).await.unwrap();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

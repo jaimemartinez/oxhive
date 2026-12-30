@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 324" width="720" height="324" role="img" aria-labelledby="title desc">
+<title id="title">Three nodes that work together</title>
+<desc id="desc">Nodes A, B and C agree on who does what. The machine web moves from A to C while it runs. The three use a shared storage, so its disk does not have to travel.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<defs>
+  <symbol id="node" viewBox="0 0 16 16"><path d="M2.5 3h11v4h-11zM2.5 9h11v4h-11zM4.6 5a.4.4 0 1 0 .8 0 .4.4 0 1 0-.8 0zM4.6 11a.4.4 0 1 0 .8 0 .4.4 0 1 0-.8 0z"/></symbol>
+  <symbol id="machine" viewBox="0 0 16 16"><path d="M2 3h12v8H2zM5.5 13.5h5"/></symbol>
+  <symbol id="drive" viewBox="0 0 16 16"><path d="M2.5 4.2c0-1.2 2.5-1.9 5.5-1.9s5.5.7 5.5 1.9v7.6c0 1.2-2.5 1.9-5.5 1.9s-5.5-.7-5.5-1.9zM2.5 4.2c0 1.2 2.5 1.9 5.5 1.9s5.5-.7 5.5-1.9M2.5 8c0 1.2 2.5 1.9 5.5 1.9s5.5-.7 5.5-1.9"/></symbol>
+  <marker id="tip-run" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip-run" d="M0 0l10 5-10 5z"/></marker>
+</defs>
+<rect class="paper" x=".5" y=".5" width="719" height="323" rx="8"/>
+<rect class="iron" x="24" y="64" width="200" height="148" rx="8"/>
+<use href="#node" class="icon" x="38" y="78" width="24" height="24"/>
+<text class="b" x="72" y="95">Node A</text>
+<rect class="run" x="40" y="116" width="168" height="40" rx="5"/>
+<use href="#machine" class="icon run" x="50" y="124" width="24" height="24"/>
+<text x="84" y="141">web</text>
+<rect class="iron" x="260" y="64" width="200" height="148" rx="8"/>
+<use href="#node" class="icon" x="274" y="78" width="24" height="24"/>
+<text class="b" x="308" y="95">Node B</text>
+<rect class="run" x="276" y="116" width="168" height="40" rx="5"/>
+<use href="#machine" class="icon run" x="286" y="124" width="24" height="24"/>
+<text x="320" y="141">mail</text>
+<rect class="iron" x="496" y="64" width="200" height="148" rx="8"/>
+<use href="#node" class="icon" x="510" y="78" width="24" height="24"/>
+<text class="b" x="544" y="95">Node C</text>
+<rect class="run hang" x="512" y="116" width="168" height="40" rx="5"/>
+<text class="soft" x="556" y="141">web</text>
+<use href="#machine" class="icon run" x="522" y="124" width="24" height="24"/>
+<path class="go hang" d="M224 88h34M460 88h34"/>
+<text class="mid" x="360" y="38">They agree on who does what</text>
+<path class="go run" d="M124 156v28h472v-26" marker-end="url(#tip-run)"/>
+<text class="mid" x="360" y="204">web moves running</text>
+<rect class="keep" x="24" y="250" width="672" height="50" rx="8"/>
+<use href="#drive" class="icon keep" x="40" y="263" width="24" height="24"/>
+<text class="b" x="76" y="281">Shared storage</text>
+<text class="soft end" x="680" y="281">The disk of web does not have to travel</text>
+<path class="go keep" d="M124 212v38M360 212v38M596 212v38"/>
+</svg>
