@@ -1,0 +1,18 @@
+# The laws of every device with a fuzzer: packaging/engine/fuzz.sh NAME SECONDS. It is not of the workspace: its library is only for this.
+[package]
+name = "oxhive-engine-fuzz"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "=0.4.10"
+oxhive-engine-chips = { path = "../../../crates/oxhive-engine-chips", features = ["trials"] }
+oxhive-engine-drives = { path = "../../../crates/oxhive-engine-drives", features = ["trials"] }
+
+[profile.release]
+debug-assertions = true
+overflow-checks = true

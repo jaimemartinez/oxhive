@@ -1,0 +1,14 @@
+[package]
+name = "oxhive-engine-lend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The queues of a device of VirtIO given to another process, with the protocol vhost-user: the side of the machine"
+publish.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+oxhive-engine-base = { path = "../oxhive-engine-base" }
+rustix = { version = "1", features = ["event", "fs", "mm", "net", "process", "time"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+oxhive-engine-virtio = { path = "../oxhive-engine-virtio" }

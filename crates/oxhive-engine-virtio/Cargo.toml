@@ -1,0 +1,18 @@
+[package]
+name = "oxhive-engine-virtio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VirtIO for the machines of the engine: its queues, the ways in which it is joined to a machine, and its devices"
+publish.workspace = true
+
+[features]
+trials = ["oxhive-engine-base/trials", "oxhive-engine-pci/trials"]
+
+[dependencies]
+oxhive-engine-base = { path = "../oxhive-engine-base" }
+oxhive-engine-pci = { path = "../oxhive-engine-pci" }
+
+[dev-dependencies]
+oxhive-engine-base = { path = "../oxhive-engine-base", features = ["trials"] }
+oxhive-engine-share = { path = "../oxhive-engine-share" }
