@@ -1,11 +1,14 @@
 # Not enabled on install. This module changes the network of the node, so it is the only one
 # that runs as root, on its own and with that single capability. Only machines connected to its
-# networks need it.
+# networks need it. The page of networks turns it on.
 [Unit]
 Description=Oxhive virtual networks
 Documentation=file:///usr/share/doc/oxhive/README.md
 After=network.target
+# It shares the connections to the services of several machines, and does nothing without them.
+Wants=oxhive-front.service
 ConditionFileIsExecutable=/usr/sbin/nft
+# However many times it fell, or was started again by hand, it is not given up.
 StartLimitIntervalSec=0
 
 [Service]

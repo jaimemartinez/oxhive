@@ -6,6 +6,9 @@ license.workspace = true
 description = "Gives devices of the node to machines, for the VM manager: it says which ones can be given, hands them over open and takes them back"
 publish.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
