@@ -22,7 +22,9 @@ const LONGEST: u32 = 32 << 20;
 const PATIENCE: Duration = Duration::from_secs(12);
 const RETRY: Duration = Duration::from_millis(500);
 const WORKERS: usize = 6;
-const EIO: u32 = 5;
+/// What cannot be read from the backups. Not the usual one (5, EIO): QEMU repeats this number when it pauses the machine, and that one is
+/// what the drive of the machine would say.
+const AWAY: u32 = 108; // ESHUTDOWN
 const EPERM: u32 = 1;
 const EINVAL: u32 = 22;
 
@@ -43,16 +45,49 @@ impl Conn for std::os::unix::net::UnixStream {
     }
 }
 
-/// One disk and the repositories that have it, best first.
+/// Where a disk is read from.
+pub trait Disk: Send + Sync {
+    fn size(&self) -> u64;
+    /// All of it and right, or an error.
+    fn read(&self, at: u64, buf: &mut [u8]) -> Result<()>;
+    /// Where to try whether it can be read again, if it is not known what failed.
+    fn first_data(&self) -> Option<u64> {
+        Some(0)
+    }
+    /// For one that keeps pieces, which say nothing of where they came from: whether that answers now.
+    fn answers(&self) -> bool {
+        true
+    }
+}
+
+impl Disk for Reader {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read(&self, at: u64, buf: &mut [u8]) -> Result<()> {
+        Reader::read(self, at, buf)
+    }
+
+    fn first_data(&self) -> Option<u64> {
+        Reader::first_data(self)
+    }
+}
+
+/// One disk and the places that have it, best first.
 pub struct Export {
     size: u64,
-    from: Vec<Reader>,
+    from: Vec<Box<dyn Disk>>,
 }
 
 impl Export {
     pub fn new(from: Vec<Reader>) -> Result<Self> {
-        let size = from.first().context("nowhere to read the disk from")?.size;
-        ensure!(from.iter().all(|r| r.size == size), "the copies of the disk differ in size");
+        Self::of(from.into_iter().map(|r| Box::new(r) as Box<dyn Disk>).collect())
+    }
+
+    pub fn of(from: Vec<Box<dyn Disk>>) -> Result<Self> {
+        let size = from.first().context("nowhere to read the disk from")?.size();
+        ensure!(from.iter().all(|r| r.size() == size), "the copies of the disk differ in size");
         Ok(Self { size, from })
     }
 
@@ -93,6 +128,8 @@ pub struct Server {
     /// Requests that ended with an error.
     failures: AtomicU64,
     patience: Duration,
+    /// What does not answer, for people.
+    what: String,
 }
 
 fn reply(out: &Out, handle: [u8; 8], error: u32, data: &[u8]) -> Result<()> {
@@ -118,11 +155,16 @@ struct Ask {
 
 impl Server {
     pub fn new(exports: HashMap<String, Export>) -> Arc<Self> {
-        Self::with_patience(exports, PATIENCE)
+        Self::with_patience(exports, PATIENCE, "the repository of the backups")
     }
 
-    fn with_patience(exports: HashMap<String, Export>, patience: Duration) -> Arc<Self> {
-        let s = Arc::new(Self { exports, open: Default::default(), trouble: Default::default(), next: Default::default(), failures: Default::default(), patience });
+    /// Of something that is not a repository.
+    pub fn of(exports: HashMap<String, Export>, what: &str) -> Arc<Self> {
+        Self::with_patience(exports, PATIENCE, what)
+    }
+
+    fn with_patience(exports: HashMap<String, Export>, patience: Duration, what: &str) -> Arc<Self> {
+        let s = Arc::new(Self { what: what.into(), exports, open: Default::default(), trouble: Default::default(), next: Default::default(), failures: Default::default(), patience });
         let weak = Arc::downgrade(&s);
         std::thread::spawn(move || {
             while let Some(s) = weak.upgrade() {
@@ -160,9 +202,9 @@ impl Server {
             late.iter().filter_map(|n| open.remove(n)).collect()
         };
         for Waiting { out, handle, .. } in late {
-            self.trouble.lock().unwrap().get_or_insert_with(|| Trouble { why: "the repository of the backups does not answer".into(), export: String::new(), at: 0 });
+            self.trouble.lock().unwrap().get_or_insert_with(|| Trouble { why: format!("{} does not answer", self.what), export: String::new(), at: 0 });
             self.failures.fetch_add(1, Ordering::Relaxed);
-            let _ = reply(&out, handle, EIO, &[]);
+            let _ = reply(&out, handle, AWAY, &[]);
         }
     }
 
@@ -171,9 +213,9 @@ impl Server {
         let Some(t) = self.trouble.lock().unwrap().clone() else { return };
         let mut piece = [0; 512];
         let good = match self.exports.get(&t.export) {
-            Some(e) => e.read(t.at.min(e.size.saturating_sub(512)), &mut piece[..e.size.min(512) as usize]).is_ok(),
+            Some(e) => e.from.iter().any(|d| d.answers()) && e.read(t.at.min(e.size.saturating_sub(512)), &mut piece[..e.size.min(512) as usize]).is_ok(),
             // It is not known which one failed: some data of each one.
-            None => self.exports.values().all(|e| e.from[0].first_data().is_none_or(|at| e.read(at, &mut piece[..(e.size - at).min(512) as usize]).is_ok())),
+            None => self.exports.values().all(|e| e.from.iter().any(|d| d.answers()) && e.from[0].first_data().is_none_or(|at| e.read(at, &mut piece[..(e.size - at).min(512) as usize]).is_ok())),
         };
         if good {
             *self.trouble.lock().unwrap() = None;
@@ -199,7 +241,7 @@ impl Server {
             Ok(()) => reply(&out, handle, 0, &buf),
             Err(_) => {
                 self.failures.fetch_add(1, Ordering::Relaxed);
-                reply(&out, handle, EIO, &[])
+                reply(&out, handle, AWAY, &[])
             }
         };
     }
@@ -349,7 +391,7 @@ mod tests {
 
     fn server(repos: &[(Arc<Repo>, crate::Backup)]) -> Arc<Server> {
         let from = repos.iter().map(|(r, b)| Reader::open(r, b, "disk-0").unwrap()).collect();
-        Server::with_patience(HashMap::from([("one".to_string(), Export::new(from).unwrap())]), Duration::from_secs(1))
+        Server::with_patience(HashMap::from([("one".to_string(), Export::new(from).unwrap())]), Duration::from_secs(1), "the repository")
     }
 
     #[test]
@@ -383,7 +425,8 @@ mod tests {
         let away = dir.with_extension("away");
         std::fs::rename(dir.join("chunks"), &away).unwrap();
         let start = Instant::now();
-        assert!(c.read(0, &mut [0; 512]).is_err());
+        let e = c.read(0, &mut [0; 512]).unwrap_err();
+        assert_eq!(e.downcast_ref::<crate::nbd::Refused>().unwrap().0, 108, "it is told apart from an error of the drive of the machine");
         assert!(start.elapsed() < Duration::from_secs(5) && s.trouble().is_some());
         c.read(3 * MIB as u64 + 5, &mut [0; 512]).unwrap();
         std::fs::rename(&away, dir.join("chunks")).unwrap();
