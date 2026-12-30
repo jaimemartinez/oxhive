@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 286" width="720" height="286" role="img" aria-labelledby="title desc">
+<title id="title">Por qué se nota un registro cambiado</title>
+<desc id="desc">Tres registros seguidos. Cada uno tiene una marca que se calcula con él mismo y con el anterior. Si alguien cambia un nombre en el registro 34, su marca deja de salir y el cambio se ve. Para ocultarlo tendría que volver a escribir ese y todos los siguientes.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<defs>
+  <symbol id="failed" viewBox="0 0 12 12"><path d="M6 0l6 6-6 6-6-6z"/></symbol>
+  <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip" d="M0 0l10 5-10 5z"/></marker>
+</defs>
+<rect class="paper" x=".5" y=".5" width="719" height="285" rx="8"/>
+<text class="b" x="24" y="40">Cada registro lleva un número calculado con él mismo y con el anterior</text>
+<rect class="keep" x="24" y="64" width="196" height="104" rx="8"/>
+<text class="b" x="40" y="88">Registro 33</text>
+<text x="40" y="110">ana</text>
+<text x="40" y="130">arrancó web-1</text>
+<text class="soft" x="40" y="154">marca 7c1e</text>
+<rect class="plain hang" x="262" y="64" width="196" height="104" rx="8"/>
+<text class="b" x="278" y="88">Registro 34</text>
+<text x="278" y="110">marta</text>
+<text x="278" y="130">borró db-1</text>
+<text class="soft" x="278" y="154">marca 41b9</text>
+<rect class="keep" x="500" y="64" width="196" height="104" rx="8"/>
+<text class="b" x="516" y="88">Registro 35</text>
+<text x="516" y="110">ana</text>
+<text x="516" y="130">cerró la sesión</text>
+<text class="soft" x="516" y="154">marca e05a</text>
+<path class="go" d="M220 116H260" marker-end="url(#tip)"/>
+<path class="go" d="M458 116H498" marker-end="url(#tip)"/>
+<use href="#failed" class="bad" x="262" y="190" width="12" height="12"/>
+<text x="282" y="201">Alguien escribe “ana” en lugar de “marta”.</text>
+<text x="282" y="223">La marca deja de salir, y se ve.</text>
+<text class="soft" x="24" y="262">Para ocultarlo, tendría que volver a escribir el 34, el 35 y todos los siguientes.</text>
+</svg>

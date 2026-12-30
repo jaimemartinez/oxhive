@@ -119,3 +119,27 @@ fn a_write_that_hangs_only_stops_its_own_file_and_not_for_ever() {
     assert!(!WRITING.0.lock().unwrap().iter().any(|p| p.starts_with(&dir)), "nobody writes there now");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn the_log_of_a_machine_that_runs_keeps_only_its_end() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!("oxhive-log-{}", crate::auth::random_hex(6).unwrap()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("qemu.log");
+    shorten(&path).expect("one that is not there is nothing");
+    std::fs::write(&path, "of the last start").unwrap();
+    // Whoever writes has it open all the time.
+    let mut log = new_log(&path).unwrap();
+    let line = |n: u32| format!("complaint number {n}, and some more so that it fills up\n");
+    log.write_all(line(0).as_bytes()).unwrap();
+    shorten(&path).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), line(0), "a short one stays as it is");
+    let last = 100_000;
+    (1..=last).for_each(|n| log.write_all(line(n).as_bytes()).unwrap());
+    shorten(&path).unwrap();
+    log.write_all(line(last + 1).as_bytes()).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.len() < 300 << 10 && text.starts_with("(what it said before") && !text.contains('\0'), "{}", text.len());
+    assert!(text.ends_with(&(line(last) + &line(last + 1))) && text.lines().skip(1).all(|l| l.starts_with("complaint")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
