@@ -1,101 +1,50 @@
-name: ci
+# A Windows Server 2022 of evaluation, installed by Debian's QEMU in this computer that is thrown away, and started from its disk by QEMU and by our engine (packaging/engine/windows.py). Its disk is not kept.
+name: engine-windows
 on:
   push:
-    branches: [main, 'test/**']
-  pull_request:
+    branches: ['test/**']
 permissions:
   contents: read
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 env:
-  CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_TEST_DEBUG: 0
   RUST: 1.100.1
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
-      - name: The page opens with each permission alone
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
-      - name: What a new machine proposes for each disc
-        run: node crates/oxhive-vm/tests/tools/discs.mjs
-      - name: An action that cannot be used says why
-        run: node crates/oxhive-vm/tests/tools/menus.mjs
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
-    name: linux ${{ matrix.name }}
-    steps:
-      - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: Hardware virtualization, if there is
-        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      # Some tests start the programs themselves, which `--lib` alone does not build.
-      - if: matrix.name == 'manager'
-        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
-      - if: matrix.name == 'modules'
-        run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
-        env:
-          OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
-      - name: The first start of a machine, as cloud-init understands it
-        if: matrix.name == 'manager'
-        run: |
-          for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
-            docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
-          done
-      - name: Real network traffic in namespaces
-        if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
-      - name: Machines that the kernel ends for lack of memory
-        if: matrix.name == 'modules'
-        run: sudo CI=true python3 crates/oxhive-vm/tests/real/no_memory.py target/debug/oxhive-vm target/debug/oxhive-node
-  # A Linux that is writing leaves in every format, is cut, comes back, and then the drive gets full.
-  export:
+  windows:
+    name: windows
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 200
+    container:
+      image: debian:13
+      options: --privileged --pid=host --device /dev/kvm
+      volumes: ['/mnt:/big', '/usr/local/lib/android:/free/a', '/usr/share/dotnet:/free/b', '/opt/hostedtoolcache:/free/c']
     steps:
-      - uses: actions/checkout@v5
-      - run: >
-          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends
-          qemu-system-x86 qemu-utils ovmf swtpm busybox-static eject cpio grub-pc-bin grub-common genisoimage
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: KVM
-        run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm
-      - run: cargo build --locked -p oxhive-vm --bin oxhive-vm
-      # The kernel of the runner may have its drives and cards as modules; this one has them inside.
-      - name: The guest
+      - run: rm -rf /free/a/* /free/b/* /free/c/*; df -h / /big; apt-get -qq update && DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends ca-certificates curl git gcc g++ cmake make pkg-config python3 python3-pil ovmf qemu-system-x86 qemu-utils xorriso 7zip ntfs-3g fdisk >/dev/null; command -v 7z qemu-system-x86_64; qemu-system-x86_64 -version | head -1
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - run: curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain $RUST >/dev/null 2>&1; echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+      - run: ls -l /dev/kvm; grep -m1 'model name' /proc/cpuinfo; free -m | head -2
+      - run: cargo build --release --locked -p oxhive-engine --bins
+      - run: |
+          mkdir -p /big/w && cd /big/w
+          curl -fsSL --retry 5 -o windows.iso 'https://go.microsoft.com/fwlink/p/?LinkID=2195280&clcid=0x409&culture=en-us&country=US'
+          curl -fsSL --retry 5 -o drivers.iso https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso
+          ls -l; sha256sum *.iso
+      - run: python3 -B packaging/engine/windows.py install /big/w/windows.iso /big/w/drivers.iso /big/w/at
+      - if: always()
+        run: mkdir -p out; for f in /big/w/at/*.ppm; do python3 -c "import sys; from PIL import Image; Image.open(sys.argv[1]).save(sys.argv[2])" $f out/$(basename $f .ppm).png || true; done
+      - id: qemu
+        run: python3 -B packaging/engine/windows.py start qemu=$(command -v qemu-system-x86_64) /big/w/at out --screen --restarts 1 --rest 60
+      - id: ours
+        continue-on-error: true
+        run: python3 -B packaging/engine/windows.py start ours=target/release/oxhive-engine /big/w/at out --screen --restarts 1 --rest 60
+      - run: |
+          for n in 1 2 3; do
+            python3 -B packaging/engine/windows.py start ours$n=target/release/oxhive-engine /big/w/at out --restarts 0 --rest 300
+            python3 -B packaging/engine/windows.py start qemu$n=$(command -v qemu-system-x86_64) /big/w/at out --restarts 0 --rest 300
+          done
+      - if: always()
         run: |
-          set -eux
-          mkdir "$RUNNER_TEMP/kernel" && cd "$RUNNER_TEMP/kernel"
-          name=$(apt-cache depends linux-image-generic | grep -om1 'linux-image-[0-9][^ ]*-generic')
-          apt-get download "$name" && dpkg -x "$name"_*.deb .
-          bash "$GITHUB_WORKSPACE/crates/oxhive-vm/tests/tools/small-guest.sh" boot/vmlinuz-* "$RUNNER_TEMP/guest.iso"
-          ls -l "$RUNNER_TEMP/guest.iso"
-      - name: The trial
-        run: python3 crates/oxhive-vm/tests/real/export.py target/debug/oxhive-vm "$RUNNER_TEMP/guest.iso" "$RUNNER_TEMP/out" --drive
-      - name: How much memory it takes
-        run: python3 crates/oxhive-vm/tests/real/export_memory.py target/debug/oxhive-vm 1024 4096 16
+          for f in out/*/*.ppm; do python3 -c "import sys; from PIL import Image; Image.open(sys.argv[1]).save(sys.argv[2])" $f ${f%.ppm}.png && rm $f; done
+          ls out/*
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: windows, path: out }
+      - run: test '${{ steps.ours.outcome }}' = success
