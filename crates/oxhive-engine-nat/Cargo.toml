@@ -1,0 +1,11 @@
+[package]
+name = "oxhive-engine-nat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The network inside of the engine: a guest reaches what the program reaches, without any right of the system, with DHCP, names, TFTP and ports of its own"
+publish.workspace = true
+
+[dependencies]
+oxhive-engine-base = { path = "../oxhive-engine-base" }
+rustix = { version = "1", features = ["event", "fs", "net", "process", "time"] }

@@ -1,0 +1,41 @@
+// Public: HID Usage Tables 1.5, USB Implementers Forum. The number of evdev that goes with each one was read in the table of Chromium, ui/events/keycodes/dom/dom_code_data.inc, whose licence is BSD of 3 clauses
+//! The numbers that a guest of virtio-input knows the keys by, from those of USB.
+
+/// Those of the page of keyboards, by their place in it. 0: there is none.
+const KEYBOARD: [u8; 232] = [
+    0, 0, 0, 0, 30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20,
+    22, 47, 17, 45, 21, 44, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 28, 1, 14, 15, 57, 12, 13, 26,
+    27, 43, 43, 39, 40, 41, 51, 52, 53, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88, 99, 70,
+    119, 110, 102, 104, 111, 107, 109, 106, 105, 108, 103, 69, 98, 55, 74, 78, 96, 79, 80, 81, 75, 76, 77, 71,
+    72, 73, 82, 83, 86, 127, 116, 117, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 134, 138, 0, 132,
+    0, 129, 131, 137, 133, 135, 136, 113, 115, 114, 0, 0, 0, 121, 0, 89, 93, 124, 92, 94, 0, 0, 0, 0,
+    122, 123, 90, 91, 85, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 179, 180, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 118,
+    0, 0, 0, 0, 0, 0, 0, 0, 29, 42, 56, 125, 97, 54, 100, 126,
+];
+/// Those of the page of sound and the like, in order.
+const SOUND: [(u16, u16); 76] = [
+    (0x60, 0x166), (0x61, 0x172), (0x6f, 0xe1), (0x70, 0xe0), (0x72, 0x1af), (0x73, 0x250), (0x74, 0x251), (0x75, 0xf4),
+    (0x78, 0x24d), (0x79, 0xe6), (0x7a, 0xe5), (0x7c, 0xe4), (0x83, 0x195), (0x8c, 0xa9), (0x8d, 0x16a), (0x94, 0xae),
+    (0x9c, 0x19a), (0x9d, 0x19b), (0xb0, 0xcf), (0xb1, 0xc9), (0xb2, 0xa7), (0xb3, 0xd0), (0xb4, 0xa8), (0xb5, 0xa3),
+    (0xb6, 0xa5), (0xb7, 0xa6), (0xb8, 0xa1), (0xcd, 0xa4), (0xcf, 0x246), (0xd8, 0x24a), (0xd9, 0x249), (0xe2, 0x71),
+    (0xe5, 0xd1), (0xe9, 0x73), (0xea, 0x72), (0x183, 0xab), (0x184, 0x1a5), (0x186, 0x1a7), (0x18a, 0x9b), (0x18d, 0x1ad),
+    (0x18e, 0x18d), (0x192, 0x8c), (0x194, 0x90), (0x196, 0x96), (0x19c, 0x1b1), (0x19e, 0x98), (0x19f, 0x243), (0x1a2, 0x244),
+    (0x1a7, 0xeb), (0x1ab, 0x1b0), (0x1ae, 0x176), (0x1b1, 0x245), (0x1b7, 0x188), (0x1cb, 0x247), (0x201, 0xb5), (0x203, 0xce),
+    (0x207, 0xea), (0x208, 0xd2), (0x221, 0xd9), (0x223, 0xac), (0x224, 0x9e), (0x225, 0x9f), (0x226, 0x80), (0x227, 0xad),
+    (0x22a, 0x9c), (0x22d, 0x1a2), (0x22e, 0x1a3), (0x232, 0x174), (0x279, 0xb6), (0x289, 0xe8), (0x28b, 0xe9), (0x28c, 0xe7),
+    (0x29d, 0x248), (0x29f, 0x78), (0x2a2, 0xcc), (0x2d0, 0x279),
+];
+
+pub fn code(usage: u32) -> Option<u16> {
+    let place = usage as u16;
+    match usage >> 16 {
+        7 => KEYBOARD.get(usize::from(place)).map(|c| u16::from(*c)).filter(|c| *c != 0),
+        12 => SOUND.binary_search_by_key(&place, |k| k.0).ok().map(|n| SOUND[n].1),
+        _ => None,
+    }
+}
+pub fn all() -> impl Iterator<Item = u16> {
+    KEYBOARD.iter().map(|c| u16::from(*c)).filter(|c| *c != 0).chain(SOUND.iter().map(|k| k.1))
+}
