@@ -1,0 +1,54 @@
+rule	part	test	what it does not show, or more about it
+1	all devices	whoever_goes_around_is_found	In the laws: registers are put over the memory and moved while the device works. The addresses are those that the orders happen to write; each part points its own ones there on purpose too
+2	all devices	whoever_goes_around_is_found	The same, begun by a timer, a line, a message and an answer
+3	base	what_is_asked_is_answered_once	Taken out, put back to an earlier state and reset, with a request under way. That a late answer changes no memory of the guest is of each drive: see their rows
+4	base	devices_come_and_go_while_others_are_used	Not run under a checker of threads yet
+4	base, under a checker of threads	missing	-
+7	base, memory	it_never_goes_out	-
+7	base, areas	accesses_of_any_width_and_across_edges	-
+7	base, the last address	the_last_address_of_all	-
+7	serial	it_keeps_the_laws	By the orders of the laws, not by a list of lengths
+8	base	what_is_not_a_state_is_refused	-
+8	serial	it_keeps_the_laws	By the orders of the laws
+13	all devices	a_row_without_an_end_is_found	In the laws: the same is written without rest and nobody answers
+13	serial	when_nobody_takes_them_they_wait	-
+22	base	what_is_not_a_state_is_refused	-
+22	serial	what_makes_no_sense_is_refused	-
+25	base	memory_that_is_closed_to_the_devices	What a device locks is closed to all that works by itself. The windows of each chipset are of its part
+3	kvm	a_processor_comes_and_goes	A processor is taken out while the other one runs, 20 times. That it was asked for something at that moment is not made on purpose
+3	flash	what_was_on_its_way_is_asked_again	Each kind of reset, and another state, with a write that has no answer
+4	kvm	the_memory_changes_while_it_runs	Also under the checker of threads, with all the others of guests.rs: nothing found. It does not see what the kernel and the guest do
+4	flash, with its thread	a_variable_is_old_or_new_after_a_power_cut	Also under the checker of threads: nothing found
+7	kvm	no_length_of_the_kernel_is_believed	What the guest writes gets to the devices whole, by the base
+7	flash	it_keeps_the_laws	By the orders of the laws
+7	fw_cfg	it_keeps_the_laws	By the orders of the laws
+7	linux	a_header_that_lies_ends_nothing	-
+8	kvm	a_state_that_is_not_its_own_is_refused	-
+8	flash	what_does_not_fit_in_a_piece_is_an_error	-
+8	fw_cfg	it_keeps_the_laws	By the orders of the laws
+10	kvm	a_bell_rings_without_coming_out	The bell alone: before it is there, and after it is taken away. The rings are of the queues
+11	kvm	no_length_of_the_kernel_is_believed	The bytes of a port. Those of memory and of a failure inside are cut in the same place, without a test of their own
+13	kvm	smis_without_rest_take_no_memory	-
+13	flash	what_waits_has_an_end	-
+13	fw_cfg	a_row_without_an_end_is_found	By the laws
+22	kvm	a_state_that_is_not_its_own_is_refused	2000 states with one bit changed: refused or taken, without a panic. The machine is not run with them
+22	flash	it_keeps_the_laws	By the laws
+22	fw_cfg	what_makes_no_sense_is_refused	-
+25	kvm	an_smi_has_memory_of_its_own	The local APIC of the kernel put over the memory of SMM
+25	q35, all its windows	no_window_goes_over_the_memory_of_smm	The configuration in memory, the registers of the bridge, the memory of the cards and the window of a port, over each page
+25	flash	only_who_is_in_smm_gives_orders	-
+27	kvm	a_guest_that_knows_of_hyper_v	What a guest leaves when it ends is told as five numbers, never as text
+7	orders	an_empty_machine_with_qtest_and_qmp	Of the order that writes the memory in a file, with addresses and lengths up to the last one. The numbers of the other orders are looked at by the next row
+7	orders, every number	keys_go_down_and_values_are_what_they_should	Each size of number has its limits in the tables of the orders, and what is outside is refused before an order sees it
+8	orders	each_kind_of_bad_order	-
+8	character devices, Telnet	telnet_is_taken_out_of_what_comes	Orders of Telnet cut at any byte are only read, not tried one by one
+13	character devices	what_waits_for_whoever_does_not_read_has_an_end	-
+20	orders, what is sent	whoever_does_not_read_stops_nobody_and_fills_nothing	-
+20	orders, what comes	long_orders_wait_alone	One of up to 64 MiB of text may wait beside the one that is carried out
+20	orders, before the capabilities	nothing_long_before_the_capabilities	-
+20	character devices	what_waits_for_whoever_does_not_read_has_an_end	TLS and websocket are not there yet
+21	character devices	writing_nothing_is_no_fault	-
+13	the moment of a disk	copies_that_are_late_have_an_end	In oxhive-blocks, with a target that does not answer
+24	orders, drives	a_device_goes_to_what_keeps_a_moment_and_back	The rest is in oxhive-blocks: nothing_is_guessed_for_a_machine
+7	orders, bitmaps	what_was_written_since_a_moment	Lengths and places come from the disks, which look at them before
+22	orders and character devices	missing	They have no state that moves yet
