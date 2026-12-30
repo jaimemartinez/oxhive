@@ -6,6 +6,9 @@ license.workspace = true
 description = "Keeps the encrypted backups of other servers, without letting them delete"
 publish.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
