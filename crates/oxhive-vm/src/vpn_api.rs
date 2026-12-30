@@ -1,5 +1,6 @@
 //! Routes of remote access, and the loop that keeps `oxhive-net` in step with the users.
 
+use crate::manager::careful::mark;
 use crate::api::App;
 use crate::audit::note;
 use crate::vpn::{COMPANY_DAYS, IDLE_DAYS, RemoteAccess, Wanted, from_hex};
@@ -188,7 +189,8 @@ async fn all(State(app): State<App>) -> Json<Value> {
     }).collect();
     // What the last order said, if it could not be done: until it can, what is here is only wanted.
     let waiting = app.auth.gate().last().and_then(|r| r.err());
-    Json(json!({ "settings": app.auth.remote_access(), "devices": devices, "places": door["places"], "cards": cards, "problems": door["problems"], "problem": problem, "waiting": waiting }))
+    let settings = app.auth.remote_access();
+    Json(json!({ "revision": mark(&settings), "settings": settings, "devices": devices, "places": door["places"], "cards": cards, "problems": door["problems"], "problem": problem, "waiting": waiting }))
 }
 
 async fn settings(State(app): State<App>, Json(b): Json<RemoteAccess>) -> Result<Json<Value>> {

@@ -1,0 +1,55 @@
+# How the machine lives: when it runs, stops and starts again, and what it is. ../build.rs says how this is written.
+# The names, types and marks are those that a QEMU 10.0 answers to query-qmp-schema; how wide a number is, and what is early, was asked of it too.
+AcpiOspmStatus = { device?: str, slot: str, slot-type: (DIMM CPU), source: int, status: int }
+order query-acpi-ospm-status -> [AcpiOspmStatus]
+order cont
+order query-current-machine -> { wakeup-suspend-support: bool }
+order dumpdtb { filename: str }
+order x-exit-preconfig early is unstable
+order inject-nmi
+order query-kvm -> { enabled: bool, present: bool }
+Machine = { name: str, alias?: str, is-default?: bool, cpu-max: int, hotpluggable-cpus: bool, numa-mem-supported: bool, deprecated: bool, default-cpu-type?: str,
+    default-ram-id?: str, acpi: bool, compat-props?: [{ qom-type: str, property: str, value: str }]@unstable }
+order query-machines { compat-props?: bool@unstable } -> [Machine]
+order query-name -> { name?: str } early
+order query-replay -> { mode: (none record play), filename?: str, icount: int }
+order replay-break { icount: int }
+order replay-delete-break
+order replay-seek { icount: int }
+order rtc-reset-reinjection only i386 x86_64
+SetAction = { reboot?: (reset shutdown), shutdown?: (poweroff pause), panic?: (pause shutdown exit-failure none),
+    watchdog?: (reset shutdown poweroff pause debug none inject-nmi) }
+order set-action SetAction early
+StatusStatus = (debug inmigrate internal-error io-error paused postmigrate prelaunch finish-migrate restore-vm running save-vm shutdown suspended watchdog
+    guest-panicked colo)
+order query-status -> { running: bool, status: StatusStatus } early
+order stop
+order system_powerdown
+order system_reset
+order system_wakeup
+Arch = (aarch64 alpha arm avr hppa i386 loongarch64 m68k microblaze microblazeel mips mips64 mips64el mipsel or1k ppc ppc64 riscv32 riscv64 rx s390x sh4 sh4eb sparc
+    sparc64 tricore x86_64 xtensa xtensaeb)
+order query-target -> { arch: Arch }
+order query-uuid -> { UUID: str } early
+order query-vm-generation-id -> { guid: str }
+WatchdogSetAction = { action: (reset shutdown poweroff pause debug none inject-nmi) }
+order watchdog-set-action WatchdogSetAction
+event ACPI_DEVICE_OST { info: AcpiOspmStatus }
+Info = { type: (hyper-v s390), by type (hyper-v { arg1: int, arg2: int, arg3: int, arg4: int, arg5: int }, s390 { core: int, psw-mask: int, psw-addr: int,
+    reason: (unknown disabled-wait extint-loop pgmint-loop opint-loop) }) }
+GuestCrashloadedEvent = { action: (pause poweroff run), info?: Info }
+event GUEST_CRASHLOADED GuestCrashloadedEvent
+event GUEST_PANICKED GuestCrashloadedEvent
+event GUEST_PVSHUTDOWN
+event POWERDOWN
+ResetEvent = { guest: bool,
+    reason: (none host-error host-qmp-quit host-qmp-system-reset host-signal host-ui guest-shutdown guest-reset guest-panic subsystem-reset snapshot-load) }
+event RESET ResetEvent
+event RESUME
+event RTC_CHANGE { offset: int, qom-path: str }
+event SHUTDOWN ResetEvent
+event STOP
+event SUSPEND
+event SUSPEND_DISK
+event WAKEUP
+event WATCHDOG WatchdogSetAction
