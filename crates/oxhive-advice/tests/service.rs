@@ -24,6 +24,11 @@ struct Fake {
     /// Machines that were deleted.
     gone: Mutex<Vec<u32>>,
     told: Mutex<Vec<(String, Value)>>,
+    /// What was asked for, in order.
+    asked: Mutex<Vec<String>>,
+    /// What it answers of the other nodes, one after another; the last one stays.
+    fleet: Mutex<Vec<Value>>,
+    hangs: AtomicBool,
 }
 
 /// A year of a machine that does little, and of a drive that grows.
@@ -43,6 +48,10 @@ fn history(range: &str) -> String {
 type S = State<Arc<Fake>>;
 
 async fn answer(State(f): S, Path(path): Path<String>, Query(q): Query<BTreeMap<String, String>>) -> Response {
+    f.asked.lock().unwrap().push(path.clone());
+    if f.hangs.load(Ordering::Relaxed) {
+        std::future::pending::<()>().await;
+    }
     if f.broken.load(Ordering::Relaxed) && path != "node" {
         return (StatusCode::INTERNAL_SERVER_ERROR, "no").into_response();
     }
@@ -61,14 +70,19 @@ async fn answer(State(f): S, Path(path): Path<String>, Query(q): Query<BTreeMap<
         "storage" => json!([{ "name": null, "total": 1_000_000_000_000u64, "free": 50_000_000_000u64, "unused": [] }, { "name": "nas", "total": null, "free": null, "unused": [], "problem": "gone" }]),
         "isos" => json!([{ "name": "a.iso", "size": 5 }]),
         "backups" => json!({ "items": [{ "vm": 100, "created": 5, "verified": { "damaged": 0 } }, { "vm": 100, "created": 9, "verified": null }] }),
-        "fleet" => json!({ "nodes": [{ "name": "far", "managed": true, "state": "lost", "node": { "hostname": "far", "cores": 8, "memory_total": 1u64 << 36 }, "vms": [vm(100)], "storage": null }, { "name": "new", "managed": true, "state": "waiting", "node": null, "vms": null, "storage": null }] }),
+        "fleet" if !f.fleet.lock().unwrap().is_empty() => {
+            let mut l = f.fleet.lock().unwrap();
+            let v = if l.len() > 1 { l.remove(0) } else { l[0].clone() };
+            json!({ "nodes": v })
+        }
+        "fleet" => json!({ "nodes": [{ "name": "far", "managed": true, "state": "lost", "node": { "hostname": "far", "cores": 8, "memory_total": 1u64 << 36 }, "vms": [vm(100)], "storage": null }, { "name": "new", "managed": true, "state": "unknown", "node": null, "vms": null, "storage": null }] }),
         p if p.ends_with("/snapshots") => json!([{ "name": "old", "created": now() - 90 * DAY }]),
         _ => return StatusCode::NOT_FOUND.into_response(),
     }).into_response()
 }
 
 async fn begin(machines: u32) -> (Arc<Fake>, Arc<Service>, PathBuf, std::net::SocketAddr) {
-    let f = Arc::new(Fake { machines, history: ["detail", "month"].map(|r| (r, history(r))).into(), broken: false.into(), blank: false.into(), others: false.into(), gone: Mutex::default(), told: Mutex::default() });
+    let f = Arc::new(Fake { machines, history: ["detail", "month"].map(|r| (r, history(r))).into(), broken: false.into(), blank: false.into(), others: false.into(), gone: Mutex::default(), told: Mutex::default(), asked: Mutex::default(), fleet: Mutex::default(), hangs: false.into() });
     let notices = post(async |State(f): S, h: axum::http::HeaderMap, Json(v): Json<Value>| {
         if f.broken.load(Ordering::Relaxed) {
             return (StatusCode::BAD_REQUEST, Json(json!({ "message": "There is nobody to tell" }))).into_response();
@@ -105,7 +119,7 @@ async fn it_reads_judges_remembers_and_survives_failures() {
     let large = v["advice"].as_array().unwrap().iter().find(|a| a["key"] == "large:100").unwrap();
     assert_eq!((&large["action"]["do"], &large["action"]["to_cores"], &large["worth"]), (&json!("resize"), &json!(2), &Value::Null), "{large}");
     // The far one does not answer: it is not counted on, and what is not known of the other is left out.
-    let a = s.ask(&Question::Fail { node: "hive".into() }).unwrap();
+    let a = s.ask(&Question::Fail { node: "hive".into() }).unwrap().answer;
     assert!(a.left.len() == 2 && a.nodes.len() == 2 && a.but.iter().any(|b| b.ends_with("now: far.")), "{a:?}");
 
     // What is put away stays away after a restart, and what fails takes nothing with it.
@@ -187,6 +201,88 @@ async fn one_just_installed_is_looked_at_again_before_a_day() {
     s.round().await;
     let v = s.view();
     assert!(v["since"].as_u64().is_some_and(|d| d < now() / DAY) && v["resources"][0]["points"] != json!([]), "{v}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Another node as `oxhive-vm` tells it, with one machine.
+fn other(name: &str, state: &str, age: Option<u64>, node: bool) -> Value {
+    json!({ "name": name, "managed": true, "state": state, "age": age, "node": node.then(|| json!({ "hostname": name, "cores": 8, "memory_total": 1u64 << 36 })), "vms": [], "storage": node.then(|| json!([{ "name": null, "total": 5, "free": 5 }])) })
+}
+
+#[tokio::test]
+async fn whoever_asks_is_answered_with_what_there_is_now() {
+    let (f, s, dir, _) = begin(3).await;
+    *f.fleet.lock().unwrap() = vec![json!([])];
+    f.gone.lock().unwrap().push(102);
+    s.round().await;
+    let fail = |node: &str| s.ask(&Question::Fail { node: node.into() });
+    let asked = |what: &str| std::mem::take(&mut *f.asked.lock().unwrap()).iter().filter(|p| *p == what).count();
+    assert!(fail("north").unwrap_err().contains("There is no node north") && asked("storage") == 1);
+
+    // Nothing changed: the drives are not asked again.
+    s.fresh().await;
+    assert_eq!((asked("storage"), fail("hive").unwrap().answer.left.len()), (0, 2));
+
+    // A machine that was made, and a node that was paired: it has not answered yet, then without its size, then all.
+    f.gone.lock().unwrap().clear();
+    *f.fleet.lock().unwrap() = vec![json!([other("north", "waiting", None, false)]), json!([other("north", "ok", Some(0), false)]), json!([other("north", "ok", Some(0), true)])];
+    s.fresh().await;
+    assert_eq!(asked("storage"), 1);
+    let a = fail("north").unwrap();
+    assert!(a.old.is_none() && a.at + 5 > now() && a.answer.nodes.len() == 2, "{a:?}");
+    let a = fail("hive").unwrap().answer;
+    assert_eq!(a.placed.len() + a.left.len(), 3, "{a:?}");
+
+    // What the node knew of the other one is of long ago: it waits for what it has just asked for.
+    let mut moved = other("north", "ok", Some(1), true);
+    moved["vms"] = json!([{ "id": 7, "settings": { "name": "m7", "cores": 1, "memory_mib": 1024 }, "status": "running", "disks": [] }]);
+    *f.fleet.lock().unwrap() = vec![json!([other("north", "ok", Some(400), true)]), json!([moved])];
+    s.fresh().await;
+    let a = fail("north").unwrap().answer;
+    assert_eq!(a.placed.len() + a.left.len(), 1, "{a:?}");
+
+    // Many at once look once.
+    asked("vms");
+    let mut all = tokio::task::JoinSet::new();
+    for _ in 0..20 {
+        let s = s.clone();
+        all.spawn(async move { s.fresh().await });
+    }
+    all.join_all().await;
+    let n = asked("vms");
+    assert!((1..=2).contains(&n), "{n}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn if_it_cannot_look_it_answers_with_what_it_had_and_says_so() {
+    let (f, s, dir, _) = begin(2).await;
+    let fail = |node: &str| s.ask(&Question::Fail { node: node.into() });
+    f.broken.store(true, Ordering::Relaxed);
+    s.fresh().await;
+    assert!(fail("hive").unwrap_err().contains("Nothing was read yet: oxhive-vm answered /vms with code 500"));
+    f.broken.store(false, Ordering::Relaxed);
+    s.fresh().await;
+    let at = fail("hive").unwrap().at;
+    assert_eq!((s.view()["at"].clone(), s.view()["old"].clone()), (json!(at), Value::Null));
+
+    f.broken.store(true, Ordering::Relaxed);
+    f.gone.lock().unwrap().push(101);
+    s.fresh().await;
+    let a = fail("hive").unwrap();
+    assert!(a.at == at && a.old.as_ref().unwrap().contains("code 500") && a.answer.left.len() == 2, "{a:?}");
+    assert!(s.view()["old"].is_string() && fail("north").unwrap_err().contains("It could not look again"));
+    f.broken.store(false, Ordering::Relaxed);
+
+    // It does not answer at all: nobody waits for ever.
+    f.hangs.store(true, Ordering::Relaxed);
+    let begun = Instant::now();
+    s.fresh().await;
+    assert!((9..15).contains(&begun.elapsed().as_secs()) && fail("hive").unwrap().old.unwrap().contains("did not answer in 10 s"));
+    f.hangs.store(false, Ordering::Relaxed);
+    s.fresh().await;
+    let a = fail("hive").unwrap();
+    assert!(a.old.is_none() && a.answer.left.len() == 1 && s.view()["old"].is_null(), "{a:?}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
