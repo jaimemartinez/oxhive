@@ -13,7 +13,7 @@ use crate::tasks::now;
 use oxhive_backup::{Backup, Base, Repo};
 
 const MARK: &str = "oxhive-changes-";
-const FILE: &str = "changes.json";
+pub(super) const FILE: &str = "changes.json";
 const CHECK: u64 = 7 * 86400;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -116,7 +116,7 @@ impl Manager {
         noted_ranges(&out, size)
     }
 
-    /// The backup ended and is good: from now on the notes are those since it.
+    /// The backup ended: from now on the notes are those since it. If it is not good when it is read, they are forgotten.
     pub(super) async fn keep_notes(&self, e: &Entry, since: &Since, backup: &str) -> anyhow::Result<()> {
         let id = e.vm().id;
         if since.tag.is_empty() || self.noted(id).is_some_and(|n| n.distrust) {
@@ -126,6 +126,15 @@ impl Manager {
         let whole = since.old.as_ref().filter(|_| since.partial()).map_or_else(now, |o| o.whole);
         let n = Noted { backup: backup.into(), tag: since.tag.clone(), nodes: since.nodes.clone(), whole, distrust: false };
         write_atomic(&self.vm_dir(id).join(FILE), &serde_json::to_vec(&n)?)
+    }
+
+    /// What the next one took from a damaged backup would be damaged too: it reads everything.
+    pub(super) fn forget_notes(&self, id: u32) {
+        if self.noted(id).is_some_and(|n| !n.distrust)
+            && let Err(e) = std::fs::remove_file(self.vm_dir(id).join(FILE))
+        {
+            eprintln!("Warning: the next backup of machine {id} may take something from a damaged one: {e}");
+        }
     }
 
     pub(super) fn distrusted(&self, id: u32) -> bool {
@@ -234,6 +243,70 @@ mod tests {
         lab.0.start(100).await.unwrap();
         assert!(!lab.saved().await.1, "another QEMU knows nothing");
         lab.end().await;
+    }
+
+    /// Others have lost data here: the notes of what changed do not know the new part, or are of the size of before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_disk_that_grows_between_two_backups_comes_back_whole() {
+        let lab = Lab::new().await;
+        let m = lab.0.clone();
+        let mut size = m.entry(100).unwrap().vm().disks[0].size_gib;
+        for (case, (running, again)) in [(true, false), (true, true), (false, false), (false, true)].into_iter().enumerate() {
+            m.start(100).await.unwrap();
+            lab.fill(0, 1 + case as u8, 16).await;
+            lab.saved().await;
+            lab.guest(0, "write -P 3 5M 4k").await;
+            if !running {
+                m.stop(100).await.unwrap();
+            }
+            let old = size << 10;
+            size += 1;
+            m.resize_disk(100, 0, size).await.unwrap();
+            // Only once the other one: both ways in one backup.
+            if case == 1 {
+                m.resize_disk(100, 1, size + 1).await.unwrap();
+            }
+            if !running {
+                m.start(100).await.unwrap();
+            }
+            // Over the old end, in the last block of all, and in what there was.
+            for io in [format!("write -P 21 {}k 2M", (old << 10) - 1020), format!("write -P 22 {}k 4k", (size << 20) - 4), "write -P 23 700M 64k".into(), "write -z 9M 1M".into()] {
+                lab.guest(0, &io).await;
+            }
+            lab.guest(1, &format!("write -P 24 {}M 1M", 30 + case)).await;
+            let (mut last, mut partial) = lab.saved().await;
+            if again {
+                lab.guest(0, &format!("write -P 25 {}M 3M", old + 300)).await;
+                lab.guest(0, "write -P 26 6M 12k").await;
+                (last, partial) = lab.saved().await;
+                assert!(partial, "once its size is known, only what changed is read again");
+            }
+            println!("case {case}: running {running}, again {again}, partial {partial}");
+            assert_eq!(last[0].size, size << 30);
+            let id = lab.newest().await["id"].as_str().unwrap().to_string();
+            assert_eq!(m.restore_backup(id, Some(300), false, vec![]).await.unwrap(), 300);
+            lab.is_the_truth(&last).await;
+            lab.same_disks(100, 300).await;
+            m.delete(300).await.unwrap();
+        }
+        // While one is being made. It may have to wait, but nothing is lost.
+        m.start(100).await.unwrap();
+        lab.fill(0, 9, 256).await;
+        let grow = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            m.resize_disk(100, 0, size + 1).await
+        };
+        let (_, grown) = tokio::join!(lab.saved(), grow);
+        println!("while one is made: {grown:?}");
+        if grown.is_err() {
+            m.resize_disk(100, 0, size + 1).await.unwrap();
+        }
+        lab.guest(0, &format!("write -P 27 {}k 2M", (size << 20) - 1020)).await;
+        let (last, _) = lab.saved().await;
+        let id = lab.newest().await["id"].as_str().unwrap().to_string();
+        m.restore_backup(id, Some(300), false, vec![]).await.unwrap();
+        lab.is_the_truth(&last).await;
+        lab.same_disks(100, 300).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
