@@ -14,10 +14,11 @@ use snow::{Builder, HandshakeState, TransportState};
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 pub const PATTERN: &str = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
@@ -26,6 +27,8 @@ const MAX_FRAME: usize = 65535;
 const MAX_PLAIN: usize = MAX_FRAME - 16;
 const MAX_HANDSHAKE: usize = 512;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Then it is begun again, so that a node that was off is not waited for longer than this once it is back.
+const OPENING: Duration = Duration::from_secs(1);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_HANDSHAKES: usize = 64;
 const MAX_CONNECTIONS: usize = 1024;
@@ -146,7 +149,7 @@ pub struct NoiseTransport(pub Arc<Identity>);
 
 impl Transport for NoiseTransport {
     fn channel(&self, _target: u64, peer: &Peer) -> Box<dyn Channel> {
-        Box::new(NoiseChannel { me: self.0.clone(), peer: peer.clone(), conn: None })
+        Box::new(NoiseChannel { me: self.0.clone(), peer: peer.clone(), conn: None, opening: JoinSet::new() })
     }
 }
 
@@ -154,6 +157,16 @@ struct NoiseChannel {
     me: Arc<Identity>,
     peer: Peer,
     conn: Option<Connection>,
+    /// One at most. It goes on after a request that could not wait for it: openraft gives each one less than 0.2 s, and between
+    /// nodes that are far from each other, connecting takes longer than that.
+    opening: JoinSet<io::Result<(Connection, Duration)>>,
+}
+
+/// The connection, and how long it took.
+async fn open(me: Arc<Identity>, peer: Peer) -> io::Result<(Connection, Duration)> {
+    let began = Instant::now();
+    let c = timeout(OPENING, connect(&peer, &me.private, &me.psk, NODE, &[])).await??;
+    Ok((c, began.elapsed()))
 }
 
 async fn ask(c: &mut Connection, bytes: &[u8]) -> io::Result<Response> {
@@ -165,6 +178,7 @@ impl Channel for NoiseChannel {
     fn call<'a>(&'a mut self, p: &'a Request, limit: Duration) -> BoxFut<'a, Result<Response, TransportError>> {
         Box::pin(async move {
             let bytes = serde_json::to_vec(p).map_err(|e| TransportError::Unreachable(e.to_string()))?;
+            let began = Instant::now();
             // The connection leaves the channel while in use: if this is cancelled halfway, it is dropped.
             let previous = self.conn.take();
             let mut delivered = false;
@@ -173,18 +187,43 @@ impl Channel for NoiseChannel {
                     // It may have been closed for inactivity. Only openraft reuses channels, and its messages
                     // are safe to repeat.
                     if let Ok(r) = ask(&mut c, &bytes).await {
-                        return Ok((c, r));
+                        return Ok((c, Some(r)));
                     }
                 }
-                let mut c = connect(&self.peer, &self.me.private, &self.me.psk, NODE, &[]).await?;
-                delivered = true;
-                let r = ask(&mut c, &bytes).await?;
-                Ok::<_, io::Error>((c, r))
+                // Begun by an earlier request, so of openraft too: it may have been closed since.
+                let mut earlier = !self.opening.is_empty();
+                loop {
+                    if self.opening.is_empty() {
+                        self.opening.spawn(open(self.me.clone(), self.peer.clone()));
+                    }
+                    let (mut c, took) = match self.opening.join_next().await {
+                        Some(Ok(Ok(x))) => x,
+                        Some(Ok(Err(e))) if earlier || e.kind() == io::ErrorKind::TimedOut => {
+                            earlier = false;
+                            continue;
+                        }
+                        Some(Ok(Err(e))) => return Err(e),
+                        _ => return Err(io::Error::other("the connection could not be opened")),
+                    };
+                    // Opening it is two round trips and an answer is one. Without time for it, it is kept for the next request.
+                    if limit.saturating_sub(began.elapsed()) < took * 3 / 4 {
+                        return Ok((c, None));
+                    }
+                    delivered = true;
+                    match ask(&mut c, &bytes).await {
+                        Ok(r) => return Ok((c, Some(r))),
+                        Err(_) if earlier => earlier = false,
+                        Err(e) => return Err(e),
+                    }
+                }
             };
             let failure = match timeout(limit, attempt).await {
                 Ok(Ok((c, r))) => {
                     self.conn = Some(c);
-                    return Ok(r);
+                    match r {
+                        Some(r) => return Ok(r),
+                        None => "it connected too late for this request".into(),
+                    }
                 }
                 Ok(Err(e)) => e.to_string(),
                 Err(_) => "timed out".into(),
@@ -199,7 +238,7 @@ pub async fn serve(listener: TcpListener, node: Arc<Node>) {
     let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
     let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     // Cancelling this task also cancels the open connections.
-    let mut tasks = tokio::task::JoinSet::new();
+    let mut tasks = JoinSet::new();
     loop {
         while tasks.try_join_next().is_some() {}
         let s = match listener.accept().await {
@@ -232,7 +271,16 @@ pub async fn serve(listener: TcpListener, node: Arc<Node>) {
 
 enum Incoming {
     Node { conn: Connection, key: PublicKey, first: Request },
-    Invitee { conn: Connection, key: PublicKey, data: NodeSpec },
+    Invitee { conn: Connection, key: PublicKey, data: Newcomer },
+}
+
+#[derive(Serialize, Deserialize)]
+struct Newcomer {
+    #[serde(flatten)]
+    data: NodeSpec,
+    /// Of an earlier cluster. An earlier version does not say it, nor looks at it.
+    #[serde(default)]
+    highest_epoch: u64,
 }
 
 async fn receive_handshake(mut s: TcpStream, node: &Node) -> io::Result<Incoming> {
@@ -301,8 +349,14 @@ enum Admission {
     Rejected(String),
 }
 
-async fn admit(mut c: Connection, key: PublicKey, data: NodeSpec, node: &Node) {
-    let r = match node.admit(data, key).await {
+async fn admit(mut c: Connection, key: PublicKey, new: Newcomer, node: &Node) {
+    let (at, epoch) = (node.view().at().0, new.highest_epoch);
+    if epoch > at {
+        let why = format!("it started machines with the number {epoch}, in a cluster of before, and this cluster is at {at}: they would not start. Raise this one with `oxhive-cluster go-on-alone --above {epoch}` on one node");
+        let _ = timeout(HANDSHAKE_TIMEOUT, c.send_json(&Admission::Rejected(why))).await;
+        return;
+    }
+    let r = match node.admit(new.data, key).await {
         Ok((id, nodes)) => Admission::Accepted { id, psk: node.identity().psk.clone(), nodes },
         Err(e) => Admission::Rejected(e.to_string()),
     };
@@ -310,14 +364,14 @@ async fn admit(mut c: Connection, key: PublicKey, data: NodeSpec, node: &Node) {
 }
 
 /// Spends an invite and returns this node's identity, not saved yet.
-pub async fn join_cluster(inv: &Invite, data: NodeSpec) -> Result<Identity> {
+pub async fn join_cluster(inv: &Invite, data: NodeSpec, highest_epoch: u64) -> Result<Identity> {
     data.validate().map_err(anyhow::Error::msg)?;
     let (private, public) = generate_keys();
     let mut c = timeout(HANDSHAKE_TIMEOUT, connect(&inv.peer, &private, &inv.secret, INVITEE, &inv.id))
         .await
         .context("the inviting node does not answer")?
         .context("the inviting node is unreachable or the invite no longer works")?;
-    c.send_json(&data).await?;
+    c.send_json(&Newcomer { data: data.clone(), highest_epoch }).await?;
     let r = timeout(Duration::from_secs(20), c.receive_json()).await.context("the inviting node does not answer")?;
     match r.context("the invite no longer works")? {
         Admission::Accepted { id, psk, nodes } => {
