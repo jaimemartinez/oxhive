@@ -9,7 +9,7 @@ fail() { echo "FAIL $1"; wrong+=("$1"); }
 
 look() {
     local said all=("$@")
-    [ $# != 0 ] || all=(not_mounted nothing_of_the_build nothing_of_the_computer no_policy no_password only_that_firmware licences no_zfs unchanged signed starts capabilities ours sources)
+    [ $# != 0 ] || all=(not_mounted nothing_of_the_build nothing_of_the_computer qemu no_policy no_password only_that_firmware licences no_zfs zones thin unchanged signed starts capabilities ours sources updates closed)
     for c in "${all[@]}"; do
         said=$("$c" 2>&1) || said="${said:-it ended with an error and said nothing}"
         if [ -z "$said" ]; then echo "ok   $c"; else fail "$c: $(head -c 1500 <<<"$said")"; fi
@@ -35,6 +35,43 @@ nothing_of_the_build() { grep -rn Check-Valid-Until "$root/etc/apt" || true; }
 
 nothing_of_the_computer() { grep -rIlF -e "$(cat /etc/hostname)" -e "$work" -e snapshot.debian.org "$root/etc" "$root/var" "$root/root" || true; }
 
+# Before this one, a disk that is copied while its machine writes may lack a write, and QEMU says that all went well
+# ("mirror: Fix missed dirty bitmap writes during startup", in 10.0.9; Debian went from 10.0.8 to 10.0.10). And before 10.0.11
+# the space that a guest gives back can damage its disk ("qcow2: Fix corruption on discard during write with COW").
+qemu() {
+    local least=1:10.0.11+ds-0+deb13u1 p v
+    for p in qemu-system-x86 qemu-utils; do
+        v=$(chroot "$root" dpkg-query -W -f '${Version}' "$p") || { echo "$p is not there"; continue; }
+        dpkg --compare-versions "$v" ge "$least" || echo "$p $v can lose what is written in a disk: from $least on"
+    done
+}
+
+# The fixes of this version of Debian, and nothing else, install themselves, and the node is not restarted by them.
+updates() {
+    local all t
+    all=$(chroot "$root" apt-config dump)
+    for t in 'APT::Periodic::Update-Package-Lists "1";' 'APT::Periodic::Unattended-Upgrade "1";' 'Unattended-Upgrade::Automatic-Reboot "false";'; do
+        grep -qxF "$t" <<<"$all" || echo "apt does not say: $t"
+    done
+    t=$(sed -nE 's/^Unattended-Upgrade::(Origins-Pattern|Allowed-Origins):: "(.*)";$/\2/p' <<<"$all" | xargs)
+    # shellcheck disable=SC2016 # its program puts the name
+    [ "$t" = 'origin=Debian,codename=${distro_codename},label=Debian origin=Debian,codename=${distro_codename}-security,label=Debian-Security' ] || echo "it installs by itself: ${t:-nothing}"
+    # Our name is not that of Debian, but that of the version has to be.
+    t=$(chroot "$root" lsb_release -cs)
+    [ "$t" = trixie ] || echo "its version is $t for the program that updates"
+    for t in apt-daily.timer apt-daily-upgrade.timer; do
+        [ -L "$root/etc/systemd/system/timers.target.wants/$t" ] || echo "$t is off"
+        [ -s "$root/etc/systemd/system/$t.d/oxhive.conf" ] || echo "$t would also run while it installs"
+    done
+}
+
+# What would listen to the network beside the page. trial_orders.py looks at it in a node.
+closed() {
+    local f=$root/etc/systemd/resolved.conf.d/10-oxhive.conf u
+    for u in LLMNR=no MulticastDNS=no; do grep -qxF "$u" "$f" || echo "the names do not say $u"; done
+    for u in rpcbind.service rpcbind.socket; do [ "$(readlink "$root/etc/systemd/system/$u")" = /dev/null ] || echo "$u would start when it is installed"; done
+}
+
 # With it no package could start its services when the node is updated.
 no_policy() { [ ! -e "$root/usr/sbin/policy-rc.d" ] || echo "policy-rc.d stayed"; }
 
@@ -45,6 +82,9 @@ only_that_firmware() {
     there=$(chroot "$root" dpkg-query -W -f '${Package} ${Section}\n' | sed -nE 's#^([^ ]+) (contrib|non-free|non-free-firmware)/.*#\1#p' | LC_ALL=C sort | xargs)
     [ "$there" = "${firmware[*]}" ] || echo "of what is not free there is: ${there:-nothing}"
 }
+
+# The hours of the backups are those of a place, and another package brings the list of them.
+zones() { for z in Europe/Madrid America/Santiago Australia/Lord_Howe; do [ -s "$root/usr/share/zoneinfo/$z" ] || echo "it does not know the hour of $z"; done; }
 
 # Every program that our services and our list of modules start.
 ours() {
@@ -72,7 +112,28 @@ unchanged() {
     local all
     all=$(installed 'linux-image-[0-9]*' shim-signed grub-efi-amd64-signed "${firmware[@]}")
     [ "$(wc -l <<<"$all")" -ge 7 ] || echo "some is missing, there are only: $all"
-    while read -r p; do chroot "$root" dpkg --verify "$p" | sed "s/^/$p: /"; done <<<"$all"
+    # shellcheck disable=SC2086 # one word for each
+    python3 -B "$here/thin.py" verify "$root" $all
+}
+
+# What is left out is not there, dpkg goes on leaving it out, and no driver nor licence asks for it.
+# The installer offers each one that is in the list, and the page asks for the hour of any of them.
+zones() {
+    chroot "$root" python3 -B - <<'EOF'
+import sys
+sys.path.insert(0, "/usr/lib/oxhive-install")
+import zones
+all_ = zones.all_()
+if len(all_) < 300 or not zones.table("iso3166.tab"): print("the list of time zones is not whole")
+for z in all_: zones.hour(z)
+EOF
+}
+
+thin() { python3 -B "$here/thin.py" check "$root"; }
+
+# shellcheck disable=SC2154
+light() {
+    python3 -B "$here/thin.py" weigh "$most" "$out/$name" "$root" "$iso/$id/filesystem.squashfs" "$iso/$id/boot/initrd.img-$version" "$iso/$id/boot/$kernel" 2>&1
 }
 
 # Secure Boot needs the signature inside each file. Whether the firmware accepts it is for the trial.
@@ -102,7 +163,7 @@ EOF
 # A library that is missing would only be seen when starting it.
 starts() {
     chroot "$root" ldd /usr/lib/oxhive-install/oxhive-installer | grep "not found" || true
-    chroot "$root" python3 -B -c 'import sys; sys.path.insert(0, "/usr/lib/oxhive-install"); import install, talk' 2>&1
+    chroot "$root" python3 -B -c 'import sys; sys.path.insert(0, "/usr/lib/oxhive-install"); import install, repair, talk' 2>&1
     for f in regular strong letters.copyright; do [ -s "$root/usr/lib/oxhive-install/$f" ] || echo "without $f"; done
 }
 
