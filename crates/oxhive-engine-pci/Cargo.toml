@@ -1,0 +1,17 @@
+[package]
+name = "oxhive-engine-pci"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The PCI bus of the engine: what a PCI function is, its configuration, its messages, and the chips that join the bus to a machine"
+publish.workspace = true
+
+[features]
+trials = ["oxhive-engine-base/trials"]
+
+[dependencies]
+oxhive-engine-base = { path = "../oxhive-engine-base" }
+oxhive-engine-chips = { path = "../oxhive-engine-chips" }
+
+[dev-dependencies]
+oxhive-engine-base = { path = "../oxhive-engine-base", features = ["trials"] }

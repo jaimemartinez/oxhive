@@ -92,6 +92,8 @@ impl ServerCertVerifier for Judge {
 pub enum Shut {
     /// Nothing has been sent. A person can look at the fingerprint there.
     Unknown(Seen, String),
+    /// It is not the one that was accepted.
+    Changed(Seen, anyhow::Error),
     Other(anyhow::Error),
 }
 
@@ -127,6 +129,48 @@ impl Stream {
             Err(_) => Err(anyhow!("{} stopped sending", self.host)),
         }
     }
+}
+
+/// A connection that is used for one question after another.
+pub struct Line {
+    host: String,
+    authority: String,
+    sender: hyper::client::conn::http1::SendRequest<Body>,
+    _open: AbortOnDrop<std::result::Result<(), hyper::Error>>,
+}
+
+impl Line {
+    /// The whole answer, of `most` bytes at most. If this fails the connection is no use for anything else. `silent`: how long to wait
+    /// for the next byte.
+    pub async fn get(&mut self, target: &str, headers: &[(HeaderName, String)], most: usize, silent: Duration) -> Result<(StatusCode, HeaderMap, Vec<u8>)> {
+        let r = request(Method::GET, target, &self.authority, headers, String::new())?;
+        let late = || anyhow!("{} does not answer", self.host);
+        let work = async {
+            self.sender.ready().await?;
+            self.sender.send_request(r).await
+        };
+        let res = tokio::time::timeout(silent, work).await.map_err(|_| late())?.map_err(|e| odd(&self.host, &e))?;
+        let (parts, body) = res.into_parts();
+        let (mut body, mut out) = (Body::new(body).into_data_stream(), vec![]);
+        while let Some(b) = tokio::time::timeout(silent, body.next()).await.map_err(|_| late())? {
+            let b = b.map_err(|_| anyhow!("{} cut the connection", self.host))?;
+            ensure!(out.len() + b.len() <= most, "{} answers with too much", self.host);
+            out.extend_from_slice(&b);
+        }
+        Ok((parts.status, parts.headers, out))
+    }
+}
+
+fn odd(host: &str, e: &hyper::Error) -> anyhow::Error {
+    if e.is_parse() { anyhow!("{host} does not answer like a web server") } else { anyhow!("{host} cut the connection") }
+}
+
+fn request(method: Method, target: &str, authority: &str, headers: &[(HeaderName, String)], body: String) -> Result<Request<Body>> {
+    let mut r = Request::builder().method(method).uri(target).header(header::HOST, authority).header(header::USER_AGENT, "oxhive").header(header::ACCEPT_ENCODING, "identity");
+    for (k, v) in headers {
+        r = r.header(k, v);
+    }
+    r.body(Body::from(body)).context("that cannot be asked")
 }
 
 /// `host`, `host:port` or the address that the browser shows.
@@ -202,7 +246,7 @@ impl Door {
             let judged = matches!(e.get_ref().and_then(|e| e.downcast_ref()), Some(rustls::Error::InvalidCertificate(_)));
             let seen = self.judge.seen.lock().unwrap().clone();
             match (seen, &self.judge.trust) {
-                (Some(_), Trust::Only(_)) if judged => Shut::Other(anyhow!("the certificate of {} is not the one whose fingerprint was accepted: it was changed, or somebody is in the middle. Nothing was sent", self.host)),
+                (Some(seen), Trust::Only(_)) if judged => Shut::Changed(seen, anyhow!("the certificate of {} is not the one whose fingerprint was accepted: it was changed, or somebody is in the middle. Nothing was sent", self.host)),
                 (Some(seen), _) if judged => Shut::Unknown(seen, plain(&certificate(&self.host, &e))),
                 _ if matches!(e.get_ref().and_then(|e| e.downcast_ref()), Some(rustls::Error::InvalidMessage(_))) => Shut::Other(anyhow!("what answers at {} does not speak HTTPS on that port: look at the address and its port", self.host)),
                 _ => Shut::Other(anyhow!("{} does not agree on the encryption: {e}", self.host)),
@@ -210,23 +254,23 @@ impl Door {
         })
     }
 
+    /// With its certificate already good.
+    pub async fn line(&self) -> Result<Line> {
+        let tls = self.open().await.map_err(|e| match e {
+            Shut::Unknown(_, why) => anyhow!(why),
+            Shut::Changed(_, e) | Shut::Other(e) => e,
+        })?;
+        let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await.map_err(|e| odd(&self.host, &e))?;
+        Ok(Line { host: self.host.clone(), authority: format!("{}:{}", self.host, self.port), sender, _open: AbortOnDrop(tokio::spawn(connection)) })
+    }
+
     pub async fn send(&self, method: Method, target: &str, headers: &[(HeaderName, String)], body: String) -> Result<Stream> {
         let work = async {
-            let tls = self.open().await.map_err(|e| match e {
-                Shut::Unknown(_, why) => anyhow!(why),
-                Shut::Other(e) => e,
-            })?;
-            let mut r = Request::builder().method(method).uri(target).header(header::HOST, format!("{}:{}", self.host, self.port)).header(header::USER_AGENT, "oxhive").header(header::ACCEPT_ENCODING, "identity");
-            for (k, v) in headers {
-                r = r.header(k, v);
-            }
-            let r = r.body(Body::from(body)).context("that cannot be asked")?;
-            let odd = |e: hyper::Error| if e.is_parse() { anyhow!("{} does not answer like a web server", self.host) } else { anyhow!("{} cut the connection", self.host) };
-            let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await.map_err(odd)?;
-            let connection = AbortOnDrop(tokio::spawn(connection));
-            let res = sender.send_request(r).await.map_err(odd)?;
+            let Line { host, authority, mut sender, _open } = self.line().await?;
+            let r = request(method, target, &authority, headers, body)?;
+            let res = sender.send_request(r).await.map_err(|e| odd(&host, &e))?;
             let (parts, body) = res.into_parts();
-            anyhow::Ok(Stream { host: self.host.clone(), status: parts.status, headers: parts.headers, body: Box::pin(Body::new(body).into_data_stream()), _open: (sender, connection) })
+            anyhow::Ok(Stream { host, status: parts.status, headers: parts.headers, body: Box::pin(Body::new(body).into_data_stream()), _open: (sender, _open) })
         };
         tokio::time::timeout(PATIENCE, work).await.map_err(|_| anyhow!("{} does not answer", self.host))?
     }
