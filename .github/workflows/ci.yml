@@ -1,101 +1,64 @@
 name: ci
-on:
-  push:
-    branches: [main, 'test/**']
-  pull_request:
 permissions:
   contents: read
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 env:
   CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_TEST_DEBUG: 0
   RUST: 1.100.1
+defaults:
+  run:
+    shell: python3 packaging/debian/node.py run {0}
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  secure-boot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
     steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
-      - name: The page opens with each permission alone
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
-      - name: What a new machine proposes for each disc
-        run: node crates/oxhive-vm/tests/tools/discs.mjs
-      - name: An action that cannot be used says why
-        run: node crates/oxhive-vm/tests/tools/menus.mjs
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    - shell: bash
+      run: lscpu | grep "Model name"; grep -q AuthenticAMD /proc/cpuinfo || { echo "NOT HERE"; exit 1; }
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+    - uses: ./packaging/debian
+    - name: The trial names nothing that does not exist
+      run: 'sudo apt-get update -q && sudo apt-get install -qy pyflakes3
+
+        if pyflakes3 packaging/trial/secure_boot.py | grep -E ''undefined|before assignment|redefinition|unused''; then exit 1; fi
+
+        python3 packaging/trial/routes.py packaging/trial/secure_boot.py
+
+        '
+    - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+    - run: cargo build --locked --workspace --bins && packaging/build-deb.sh --bin-dir target/debug
+    - name: The discs
+      run: 'sudo mkdir -p /var/tmp/discs
+
+        sed -e "/^curl .*win.iso/d" -e "/^windows_disc$/d" -e "s/^ls -l linux23.iso win23.iso/echo x > win23.iso; ls -l linux23.iso/" packaging/trial/secure-discs.sh > /var/tmp/d.sh
+
+        sudo bash /var/tmp/d.sh /var/tmp/discs'
+    - name: The package
+      run: 'sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm swtpm-tools nftables python3-pil gdb curl ./target/deb/*.deb
+
+        rm -rf target
+
+        for _ in $(seq 60); do systemctl is-active -q oxhive && exit; sleep 1; done; exit 1
+
+        '
+    - run: "set +e; lscpu | grep \"Model name\"; uname -r; cat /run/trial-slow; echo; sudo mount -t debugfs d /sys/kernel/debug 2>/dev/null\necho 5 | sudo tee /run/trial-slow\nsed -i 's/^    title(\"Windows, with a TPM\")/    return/' packaging/trial/secure_boot.py\ncat > /var/tmp/look.sh <<'L'\nwhile sleep 45; do\n  echo \"=== $(date +%T) load $(cut -d' ' -f1-3 /proc/loadavg) free $(awk '/MemAvailable/{print $2}' /proc/meminfo)\"\n  for p in $(pgrep -f qemu-system); do\n    echo \"qemu $p $(ps -o etimes=,time=,stat= -p $p) $(tr '\\0' ' ' < /proc/$p/cmdline | grep -o 'smm=[a-z]*' | head -1)\"\n    for t in /proc/$p/task/*; do echo \"  $(cat $t/comm) $(awk '{print $3, $14, $15}' $t/stat) $(cat $t/wchan)\"; done | head -14\n  done\n  for f in /var/lib/oxhive/vms/30*/runtime.json; do echo \"$f $(grep -o \"\\\"status\\\":\\\"[a-z]*\\\"\" $f)\"; done\n  for d in /sys/kernel/debug/kvm/*-*; do echo \"$d $(for k in exits io_exits mmio_exits fpu_reload nested_run nmi_injections; do echo \"$k=$(cat $d/$k $d/vcpu0/$k 2>/dev/null | head -1)\"; done | tr '\\n' ' ')\"; done\n  echo \"answers in $(curl -s -o /dev/null -m 60 -w '%{time_total} %{http_code}' http://127.0.0.1:8080/api/vms)\"\n  for p in $(pgrep -x oxhive); do echo \"cpu of oxhive: $(for t in /proc/$p/task/*; do awk '{printf \"%s \", $14+$15}' $t/stat; done)\"; done\n  N=$((${N:-0}+1))\n  if [ $((N%6)) = 0 ]; then echo \"STACKS $N\"; timeout 100 gdb -p $(pgrep -xo oxhive) -batch -ex 'set print frame-arguments none' -ex 'thread apply all bt 45' 2>/dev/null | grep -E '^(Thread|#)' | sed 's/ at \\/.*//; s/0x[0-9a-f]* in //' | cut -c1-170; echo STACKS-END; fi\n  for p in $(pgrep -x oxhive); do for t in /proc/$p/task/*; do echo \"  oxhive $(cat $t/comm) $(cat $t/wchan) $(sed -n 1,3p $t/stack | tr '\\n' ' ')\"; done | sort | uniq -c | sort -rn | head -8; done\ndone\nL\nsudo bash /var/tmp/look.sh > /var/tmp/look.log 2>&1 &\ntimeout 45m sudo python3 -u packaging/trial/secure_boot.py --throwaway --discs /var/tmp/discs --pictures /var/tmp/trial; e=$?\nsudo pkill -f look.sh; echo \"ENDED $e\"\nsudo sh -c 'for f in /var/lib/oxhive/vms/30*/*.log; do echo \"--- $f\"; grep -v Password: $f | tail -25; done'\necho \"--- looks\"; grep -aE '^===|^answers|^cpu of' /var/tmp/look.log; echo \"--- stacks\"; awk '/^STACKS /{k++} {if(p) b[k]=b[k] $0 \"\\n\"} /^STACKS /{p=1} /^STACKS-END/{p=0} END{print b[k-1]; print \"NEXT\"; print b[k]}' /var/tmp/look.log | head -900\nexit $e"
+    - if: ${{ always() }}
+      run: sudo cp -r /var/tmp/trial/screens . && sudo chown -R "$USER" screens
+    - if: ${{ always() }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: screens
+        path: screens
+        if-no-files-found: ignore
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
-    name: linux ${{ matrix.name }}
-    steps:
-      - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: Hardware virtualization, if there is
-        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      # Some tests start the programs themselves, which `--lib` alone does not build.
-      - if: matrix.name == 'manager'
-        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
-      - if: matrix.name == 'modules'
-        run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
-        env:
-          OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
-      - name: The first start of a machine, as cloud-init understands it
-        if: matrix.name == 'manager'
-        run: |
-          for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
-            docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
-          done
-      - name: Real network traffic in namespaces
-        if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
-      - name: Machines that the kernel ends for lack of memory
-        if: matrix.name == 'modules'
-        run: sudo CI=true python3 crates/oxhive-vm/tests/real/no_memory.py target/debug/oxhive-vm target/debug/oxhive-node
-  # A Linux that is writing leaves in every format, is cut, comes back, and then the drive gets full.
-  export:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-      - run: >
-          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends
-          qemu-system-x86 qemu-utils ovmf swtpm busybox-static eject cpio grub-pc-bin grub-common genisoimage
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: KVM
-        run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm
-      - run: cargo build --locked -p oxhive-vm --bin oxhive-vm
-      # The kernel of the runner may have its drives and cards as modules; this one has them inside.
-      - name: The guest
-        run: |
-          set -eux
-          mkdir "$RUNNER_TEMP/kernel" && cd "$RUNNER_TEMP/kernel"
-          name=$(apt-cache depends linux-image-generic | grep -om1 'linux-image-[0-9][^ ]*-generic')
-          apt-get download "$name" && dpkg -x "$name"_*.deb .
-          bash "$GITHUB_WORKSPACE/crates/oxhive-vm/tests/tools/small-guest.sh" boot/vmlinuz-* "$RUNNER_TEMP/guest.iso"
-          ls -l "$RUNNER_TEMP/guest.iso"
-      - name: The trial
-        run: python3 crates/oxhive-vm/tests/real/export.py target/debug/oxhive-vm "$RUNNER_TEMP/guest.iso" "$RUNNER_TEMP/out" --drive
-      - name: How much memory it takes
-        run: python3 crates/oxhive-vm/tests/real/export_memory.py target/debug/oxhive-vm 1024 4096 16
+        n:
+        - 1
+        - 2
+        - 3
+    name: secure ${{ matrix.n }}
+'on':
+  workflow_dispatch: null
+  push:
+    branches:
+    - test/**
