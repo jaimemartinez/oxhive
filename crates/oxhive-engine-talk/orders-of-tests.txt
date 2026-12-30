@@ -1,0 +1,20 @@
+# Those that only the tests of this crate have, written as `build.rs` says.
+order add { a: int, b?: u8@deprecated } -> int
+order wait early
+order now at-once early
+order make { type: (x y@unstable), by type (y { n: int }) }
+order keys { keys: [{ type: (x y@unstable) }] }
+order open { a: int } and-more
+# It has itself inside.
+Nest = { in?: NestOrName }
+NestOrName = <Nest | str>
+order nest Nest
+order elsewhere only rx
+order both -> int only rx
+order both -> str only toy
+
+# An option.
+Deep = { d?: bool }
+ThisOrThat = <Deep | str>
+order option { driver: str, on?: bool, n?: int, b?: u8, s?: u64, w?: (x y), l?: [{ p: int }], o?: { a?: str, c?: Deep }, e?: ThisOrThat,
+ by driver (cow { of: int }) }

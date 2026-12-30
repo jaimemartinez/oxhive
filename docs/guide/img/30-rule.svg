@@ -1,0 +1,219 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 336" width="720" height="336" role="img" aria-labelledby="title desc">
+<title id="title">What a rule of 7 days, 4 weeks and 3 months leaves</title>
+<desc id="desc">A calendar with a backup every day from 28 September to 24 December. With one a day for 7 days, one a week for 4 weeks and one a month for 3 months, these stay: 18 to 24 December, 13 and 6 December, 30 November and 31 October. The rest are deleted.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<rect class="paper" x=".5" y=".5" width="719" height="335" rx="8"/>
+<text class="soft" x="24" y="75">Mon</text>
+<text class="soft" x="24" y="105">Tue</text>
+<text class="soft" x="24" y="135">Wed</text>
+<text class="soft" x="24" y="165">Thu</text>
+<text class="soft" x="24" y="195">Fri</text>
+<text class="soft" x="24" y="225">Sat</text>
+<text class="soft" x="24" y="255">Sun</text>
+<rect class="plain" x="96" y="58" width="34" height="24" rx="5"/>
+<text class="mid soft" x="113" y="75">28</text>
+<rect class="plain" x="96" y="88" width="34" height="24" rx="5"/>
+<text class="mid soft" x="113" y="105">29</text>
+<rect class="plain" x="96" y="118" width="34" height="24" rx="5"/>
+<text class="mid soft" x="113" y="135">30</text>
+<text class="b" x="96" y="40">October</text>
+<rect class="plain" x="96" y="148" width="34" height="24" rx="5"/>
+<text class="mid soft" x="113" y="165">1</text>
+<rect class="plain" x="96" y="178" width="34" height="24" rx="5"/>
+<text class="mid soft" x="113" y="195">2</text>
+<rect class="plain" x="96" y="208" width="34" height="24" rx="5"/>
+<text class="mid soft" x="113" y="225">3</text>
+<rect class="plain" x="96" y="238" width="34" height="24" rx="5"/>
+<text class="mid soft" x="113" y="255">4</text>
+<rect class="plain" x="138" y="58" width="34" height="24" rx="5"/>
+<text class="mid soft" x="155" y="75">5</text>
+<rect class="plain" x="138" y="88" width="34" height="24" rx="5"/>
+<text class="mid soft" x="155" y="105">6</text>
+<rect class="plain" x="138" y="118" width="34" height="24" rx="5"/>
+<text class="mid soft" x="155" y="135">7</text>
+<rect class="plain" x="138" y="148" width="34" height="24" rx="5"/>
+<text class="mid soft" x="155" y="165">8</text>
+<rect class="plain" x="138" y="178" width="34" height="24" rx="5"/>
+<text class="mid soft" x="155" y="195">9</text>
+<rect class="plain" x="138" y="208" width="34" height="24" rx="5"/>
+<text class="mid soft" x="155" y="225">10</text>
+<rect class="plain" x="138" y="238" width="34" height="24" rx="5"/>
+<text class="mid soft" x="155" y="255">11</text>
+<rect class="plain" x="180" y="58" width="34" height="24" rx="5"/>
+<text class="mid soft" x="197" y="75">12</text>
+<rect class="plain" x="180" y="88" width="34" height="24" rx="5"/>
+<text class="mid soft" x="197" y="105">13</text>
+<rect class="plain" x="180" y="118" width="34" height="24" rx="5"/>
+<text class="mid soft" x="197" y="135">14</text>
+<rect class="plain" x="180" y="148" width="34" height="24" rx="5"/>
+<text class="mid soft" x="197" y="165">15</text>
+<rect class="plain" x="180" y="178" width="34" height="24" rx="5"/>
+<text class="mid soft" x="197" y="195">16</text>
+<rect class="plain" x="180" y="208" width="34" height="24" rx="5"/>
+<text class="mid soft" x="197" y="225">17</text>
+<rect class="plain" x="180" y="238" width="34" height="24" rx="5"/>
+<text class="mid soft" x="197" y="255">18</text>
+<rect class="plain" x="222" y="58" width="34" height="24" rx="5"/>
+<text class="mid soft" x="239" y="75">19</text>
+<rect class="plain" x="222" y="88" width="34" height="24" rx="5"/>
+<text class="mid soft" x="239" y="105">20</text>
+<rect class="plain" x="222" y="118" width="34" height="24" rx="5"/>
+<text class="mid soft" x="239" y="135">21</text>
+<rect class="plain" x="222" y="148" width="34" height="24" rx="5"/>
+<text class="mid soft" x="239" y="165">22</text>
+<rect class="plain" x="222" y="178" width="34" height="24" rx="5"/>
+<text class="mid soft" x="239" y="195">23</text>
+<rect class="plain" x="222" y="208" width="34" height="24" rx="5"/>
+<text class="mid soft" x="239" y="225">24</text>
+<rect class="plain" x="222" y="238" width="34" height="24" rx="5"/>
+<text class="mid soft" x="239" y="255">25</text>
+<rect class="plain" x="264" y="58" width="34" height="24" rx="5"/>
+<text class="mid soft" x="281" y="75">26</text>
+<rect class="plain" x="264" y="88" width="34" height="24" rx="5"/>
+<text class="mid soft" x="281" y="105">27</text>
+<rect class="plain" x="264" y="118" width="34" height="24" rx="5"/>
+<text class="mid soft" x="281" y="135">28</text>
+<rect class="plain" x="264" y="148" width="34" height="24" rx="5"/>
+<text class="mid soft" x="281" y="165">29</text>
+<rect class="plain" x="264" y="178" width="34" height="24" rx="5"/>
+<text class="mid soft" x="281" y="195">30</text>
+<rect class="copy" x="264" y="208" width="34" height="24" rx="5"/>
+<text class="mid b t-on" x="281" y="225">31</text>
+<text class="b" x="264" y="40">November</text>
+<rect class="plain" x="264" y="238" width="34" height="24" rx="5"/>
+<text class="mid soft" x="281" y="255">1</text>
+<rect class="plain" x="306" y="58" width="34" height="24" rx="5"/>
+<text class="mid soft" x="323" y="75">2</text>
+<rect class="plain" x="306" y="88" width="34" height="24" rx="5"/>
+<text class="mid soft" x="323" y="105">3</text>
+<rect class="plain" x="306" y="118" width="34" height="24" rx="5"/>
+<text class="mid soft" x="323" y="135">4</text>
+<rect class="plain" x="306" y="148" width="34" height="24" rx="5"/>
+<text class="mid soft" x="323" y="165">5</text>
+<rect class="plain" x="306" y="178" width="34" height="24" rx="5"/>
+<text class="mid soft" x="323" y="195">6</text>
+<rect class="plain" x="306" y="208" width="34" height="24" rx="5"/>
+<text class="mid soft" x="323" y="225">7</text>
+<rect class="plain" x="306" y="238" width="34" height="24" rx="5"/>
+<text class="mid soft" x="323" y="255">8</text>
+<rect class="plain" x="348" y="58" width="34" height="24" rx="5"/>
+<text class="mid soft" x="365" y="75">9</text>
+<rect class="plain" x="348" y="88" width="34" height="24" rx="5"/>
+<text class="mid soft" x="365" y="105">10</text>
+<rect class="plain" x="348" y="118" width="34" height="24" rx="5"/>
+<text class="mid soft" x="365" y="135">11</text>
+<rect class="plain" x="348" y="148" width="34" height="24" rx="5"/>
+<text class="mid soft" x="365" y="165">12</text>
+<rect class="plain" x="348" y="178" width="34" height="24" rx="5"/>
+<text class="mid soft" x="365" y="195">13</text>
+<rect class="plain" x="348" y="208" width="34" height="24" rx="5"/>
+<text class="mid soft" x="365" y="225">14</text>
+<rect class="plain" x="348" y="238" width="34" height="24" rx="5"/>
+<text class="mid soft" x="365" y="255">15</text>
+<rect class="plain" x="390" y="58" width="34" height="24" rx="5"/>
+<text class="mid soft" x="407" y="75">16</text>
+<rect class="plain" x="390" y="88" width="34" height="24" rx="5"/>
+<text class="mid soft" x="407" y="105">17</text>
+<rect class="plain" x="390" y="118" width="34" height="24" rx="5"/>
+<text class="mid soft" x="407" y="135">18</text>
+<rect class="plain" x="390" y="148" width="34" height="24" rx="5"/>
+<text class="mid soft" x="407" y="165">19</text>
+<rect class="plain" x="390" y="178" width="34" height="24" rx="5"/>
+<text class="mid soft" x="407" y="195">20</text>
+<rect class="plain" x="390" y="208" width="34" height="24" rx="5"/>
+<text class="mid soft" x="407" y="225">21</text>
+<rect class="plain" x="390" y="238" width="34" height="24" rx="5"/>
+<text class="mid soft" x="407" y="255">22</text>
+<rect class="plain" x="432" y="58" width="34" height="24" rx="5"/>
+<text class="mid soft" x="449" y="75">23</text>
+<rect class="plain" x="432" y="88" width="34" height="24" rx="5"/>
+<text class="mid soft" x="449" y="105">24</text>
+<rect class="plain" x="432" y="118" width="34" height="24" rx="5"/>
+<text class="mid soft" x="449" y="135">25</text>
+<rect class="plain" x="432" y="148" width="34" height="24" rx="5"/>
+<text class="mid soft" x="449" y="165">26</text>
+<rect class="plain" x="432" y="178" width="34" height="24" rx="5"/>
+<text class="mid soft" x="449" y="195">27</text>
+<rect class="plain" x="432" y="208" width="34" height="24" rx="5"/>
+<text class="mid soft" x="449" y="225">28</text>
+<rect class="plain" x="432" y="238" width="34" height="24" rx="5"/>
+<text class="mid soft" x="449" y="255">29</text>
+<rect class="copy" x="474" y="58" width="34" height="24" rx="5"/>
+<text class="mid b t-on" x="491" y="75">30</text>
+<text class="b" x="474" y="40">December</text>
+<rect class="plain" x="474" y="88" width="34" height="24" rx="5"/>
+<text class="mid soft" x="491" y="105">1</text>
+<rect class="plain" x="474" y="118" width="34" height="24" rx="5"/>
+<text class="mid soft" x="491" y="135">2</text>
+<rect class="plain" x="474" y="148" width="34" height="24" rx="5"/>
+<text class="mid soft" x="491" y="165">3</text>
+<rect class="plain" x="474" y="178" width="34" height="24" rx="5"/>
+<text class="mid soft" x="491" y="195">4</text>
+<rect class="plain" x="474" y="208" width="34" height="24" rx="5"/>
+<text class="mid soft" x="491" y="225">5</text>
+<rect class="copy" x="474" y="238" width="34" height="24" rx="5"/>
+<text class="mid b t-on" x="491" y="255">6</text>
+<rect class="plain" x="516" y="58" width="34" height="24" rx="5"/>
+<text class="mid soft" x="533" y="75">7</text>
+<rect class="plain" x="516" y="88" width="34" height="24" rx="5"/>
+<text class="mid soft" x="533" y="105">8</text>
+<rect class="plain" x="516" y="118" width="34" height="24" rx="5"/>
+<text class="mid soft" x="533" y="135">9</text>
+<rect class="plain" x="516" y="148" width="34" height="24" rx="5"/>
+<text class="mid soft" x="533" y="165">10</text>
+<rect class="plain" x="516" y="178" width="34" height="24" rx="5"/>
+<text class="mid soft" x="533" y="195">11</text>
+<rect class="plain" x="516" y="208" width="34" height="24" rx="5"/>
+<text class="mid soft" x="533" y="225">12</text>
+<rect class="copy" x="516" y="238" width="34" height="24" rx="5"/>
+<text class="mid b t-on" x="533" y="255">13</text>
+<rect class="plain" x="558" y="58" width="34" height="24" rx="5"/>
+<text class="mid soft" x="575" y="75">14</text>
+<rect class="plain" x="558" y="88" width="34" height="24" rx="5"/>
+<text class="mid soft" x="575" y="105">15</text>
+<rect class="plain" x="558" y="118" width="34" height="24" rx="5"/>
+<text class="mid soft" x="575" y="135">16</text>
+<rect class="plain" x="558" y="148" width="34" height="24" rx="5"/>
+<text class="mid soft" x="575" y="165">17</text>
+<rect class="copy" x="558" y="178" width="34" height="24" rx="5"/>
+<text class="mid b t-on" x="575" y="195">18</text>
+<rect class="copy" x="558" y="208" width="34" height="24" rx="5"/>
+<text class="mid b t-on" x="575" y="225">19</text>
+<rect class="copy" x="558" y="238" width="34" height="24" rx="5"/>
+<text class="mid b t-on" x="575" y="255">20</text>
+<rect class="copy" x="600" y="58" width="34" height="24" rx="5"/>
+<text class="mid b t-on" x="617" y="75">21</text>
+<rect class="copy" x="600" y="88" width="34" height="24" rx="5"/>
+<text class="mid b t-on" x="617" y="105">22</text>
+<rect class="copy" x="600" y="118" width="34" height="24" rx="5"/>
+<text class="mid b t-on" x="617" y="135">23</text>
+<rect class="copy" x="600" y="148" width="34" height="24" rx="5"/>
+<text class="mid b t-on" x="617" y="165">24</text>
+<text class="b" x="642" y="165">Today</text>
+<path class="axis" d="M24 280h672"/>
+<rect class="copy" x="24" y="294" width="34" height="24" rx="5"/>
+<text class="b" x="70" y="311">11 stay</text>
+<rect class="plain" x="172" y="294" width="34" height="24" rx="5"/>
+<text x="218" y="311">Deleted by the rule</text>
+<text class="soft end" x="696" y="311">7 days, then 1 a week, then 1 a month</text>
+</svg>
