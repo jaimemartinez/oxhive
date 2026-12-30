@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 488" width="720" height="488" role="img" aria-labelledby="title desc">
+<title id="title">Where each word lives</title>
+<desc id="desc">A node holds machines, with their firmware, guest agent, disk and card, and containers, with their image, volume and published ports. Below them are locations, on drives, and networks, with the firewall. Outside are another node and another place for backups.</desc>
+<style>/* kit */
+  svg { --paper: #fcfcfb; --ink: #1b1b1d; --soft: #5c5c61; --line: #c4c4c7; --iron: #efeff0;
+    --run: #0a62cf; --run-t: #e6effb; --keep: #0b6b62; --keep-t: #dff1ee; --net: #7a3e8e; --net-t: #f4eaf7;
+    --ok: #23823b; --warn: #a85c00; --bad: #c62a20; --on: #fff; font: 14px/1.4 system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --paper: #1e1e1f; --ink: #ececee; --soft: #a9a9af; --line: #55555a; --iron: #2b2b2e;
+      --run: #6aadff; --run-t: #20324a; --keep: #56c7b8; --keep-t: #17393a; --net: #d09be3; --net-t: #3a2942;
+      --ok: #45c065; --warn: #f0a53a; --bad: #ff7a70; --on: #1e1e1f; } }
+  text { fill: var(--ink); } .b { font-weight: 600; } .soft { fill: var(--soft); } .mid { text-anchor: middle; } .end { text-anchor: end; }
+  .t-run { fill: var(--run); } .t-keep { fill: var(--keep); } .t-net { fill: var(--net); } .t-bad { fill: var(--bad); } .t-on { fill: var(--on); }
+  rect, path, line, circle { stroke-width: 1.5; } .paper { fill: var(--paper); stroke: var(--line); stroke-width: 1; }
+  .iron { fill: var(--iron); stroke: var(--line); } .plain { fill: var(--paper); stroke: var(--line); }
+  .run { fill: var(--run-t); stroke: var(--run); } .keep { fill: var(--keep-t); stroke: var(--keep); } .net { fill: var(--net-t); stroke: var(--net); }
+  .copy { fill: var(--keep); stroke: var(--keep); } .bar { fill: var(--run); stroke: none; } .was { fill: var(--line); stroke: none; }
+  .hang { stroke-dasharray: 5 4; } .go { fill: none; stroke: var(--ink); } .go.run { fill: none; stroke: var(--run); } .go.keep { fill: none; stroke: var(--keep); } .go.net { fill: none; stroke: var(--net); }
+  .cut { fill: none; stroke: var(--bad); } .axis { fill: none; stroke: var(--line); stroke-width: 1; } .wire { fill: none; stroke: var(--net); stroke-width: 4; }
+  .icon { fill: none; stroke: var(--ink); stroke-linecap: round; stroke-linejoin: round; } .icon.on { stroke: var(--on); }
+  .icon.run { fill: none; stroke: var(--run); } .icon.keep { fill: none; stroke: var(--keep); } .icon.net { fill: none; stroke: var(--net); } symbol * { vector-effect: non-scaling-stroke; }
+  .ok { fill: var(--ok); } .warn { fill: var(--warn); } .bad { fill: var(--bad); }
+  .tip { fill: var(--ink); } .tip-run { fill: var(--run); } .tip-keep { fill: var(--keep); } .tip-net { fill: var(--net); } .tip-bad { fill: var(--bad); }
+</style>
+<defs>
+  <symbol id="node" viewBox="0 0 16 16"><path d="M2.5 3h11v4h-11zM2.5 9h11v4h-11zM4.6 5a.4.4 0 1 0 .8 0 .4.4 0 1 0-.8 0zM4.6 11a.4.4 0 1 0 .8 0 .4.4 0 1 0-.8 0z"/></symbol>
+  <symbol id="machine" viewBox="0 0 16 16"><path d="M2 3h12v8H2zM5.5 13.5h5"/></symbol>
+  <symbol id="container" viewBox="0 0 16 16"><path d="M8 2l5.5 2.6v6.8L8 14l-5.5-2.6V4.6zM2.5 4.6L8 7.2l5.5-2.6M8 7.2V14"/></symbol>
+  <symbol id="drive" viewBox="0 0 16 16"><path d="M2.5 4.2c0-1.2 2.5-1.9 5.5-1.9s5.5.7 5.5 1.9v7.6c0 1.2-2.5 1.9-5.5 1.9s-5.5-.7-5.5-1.9zM2.5 4.2c0 1.2 2.5 1.9 5.5 1.9s5.5-.7 5.5-1.9M2.5 8c0 1.2 2.5 1.9 5.5 1.9s5.5-.7 5.5-1.9"/></symbol>
+  <symbol id="network" viewBox="0 0 16 16"><path d="M2 8h12M4.5 8V4.5M11.5 8V4.5M8 8v3.5M3 2.5h3v2H3zM10 2.5h3v2h-3zM6.5 11.5h3v2h-3z"/></symbol>
+  <symbol id="backup" viewBox="0 0 16 16"><path d="M3 8a5 5 0 1 0 5-5 5.6 5.6 0 0 0-4 1.7M3.5 2.2v2.7h2.7M8 5.3V8l2 1.3"/></symbol>
+  <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip" d="M0 0l10 5-10 5z"/></marker>
+  <marker id="tip-keep" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip-keep" d="M0 0l10 5-10 5z"/></marker>
+  <marker id="tip-net" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="tip-net" d="M0 0l10 5-10 5z"/></marker>
+</defs>
+<rect class="paper" x=".5" y=".5" width="719" height="487" rx="8"/>
+<rect class="iron" x="24" y="24" width="440" height="440" rx="8"/>
+<use href="#node" class="icon" x="40" y="38" width="24" height="24"/>
+<text class="b" x="76" y="55">Node</text>
+<rect class="run" x="40" y="80" width="252" height="216" rx="8"/>
+<use href="#machine" class="icon run" x="56" y="92" width="24" height="24"/>
+<text class="b" x="92" y="109">Machine</text>
+<text class="b" x="56" y="146">Firmware</text>
+<text class="soft" x="150" y="146">starts it</text>
+<text class="b" x="56" y="184">Guest agent</text>
+<text class="soft" x="150" y="184">from inside</text>
+<text class="b" x="56" y="222">Disk</text>
+<text class="soft" x="150" y="222">seen as a drive</text>
+<text class="b" x="56" y="260">Card</text>
+<text class="soft" x="150" y="260">on a network</text>
+<rect class="run" x="308" y="80" width="140" height="216" rx="8"/>
+<use href="#container" class="icon run" x="324" y="92" width="24" height="24"/>
+<text class="b" x="360" y="109">Container</text>
+<text class="b" x="324" y="146">Image</text>
+<text class="b" x="324" y="184">Volume</text>
+<text class="b" x="324" y="222">Published</text>
+<text class="b" x="324" y="242">port</text>
+<rect class="keep" x="40" y="324" width="196" height="124" rx="8"/>
+<use href="#drive" class="icon keep" x="56" y="336" width="24" height="24"/>
+<text class="b" x="92" y="353">Location</text>
+<text class="soft" x="56" y="390">On a drive. Disks,</text>
+<text class="soft" x="56" y="410">snapshots, volumes</text>
+<rect class="net" x="252" y="324" width="196" height="124" rx="8"/>
+<use href="#network" class="icon net" x="268" y="336" width="24" height="24"/>
+<text class="b" x="304" y="353">Network</text>
+<text class="soft" x="268" y="390">Groups, rules, and</text>
+<text class="soft" x="268" y="410">the firewall</text>
+<path class="go keep" d="M138 296v26" marker-end="url(#tip-keep)"/>
+<path class="go net" d="M272 296v26" marker-end="url(#tip-net)"/>
+<path class="go" d="M464 146h46" marker-end="url(#tip)"/>
+<rect class="iron" x="512" y="80" width="184" height="132" rx="8"/>
+<use href="#node" class="icon" x="528" y="92" width="24" height="24"/>
+<text class="b" x="564" y="109">Another node</text>
+<text class="soft" x="528" y="146">Paired: machines</text>
+<text class="soft" x="528" y="166">move. In a cluster,</text>
+<text class="soft" x="528" y="186">they start there.</text>
+<path class="go keep" d="M464 386h46" marker-end="url(#tip-keep)"/>
+<rect class="copy" x="512" y="324" width="184" height="124" rx="8"/>
+<use href="#backup" class="icon on" x="528" y="336" width="24" height="24"/>
+<text class="b t-on" x="564" y="353">Another place</text>
+<text class="t-on" x="528" y="390">Backups, and their</text>
+<text class="t-on" x="528" y="410">second copy</text>
+</svg>
