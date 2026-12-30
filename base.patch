@@ -1,0 +1,3314 @@
+diff --git a/crates/oxhive-backup/src/apart.rs b/crates/oxhive-backup/src/apart.rs
+index f368a293..c6973c71 100644
+--- a/crates/oxhive-backup/src/apart.rs
++++ b/crates/oxhive-backup/src/apart.rs
+@@ -88,6 +88,8 @@ enum Ask {
+     Real,
+     /// Free and in all, of the nearest folder that there is.
+     Space,
++    /// How many more files its drive takes, and in all. None if only the space limits them.
++    Files,
+     Device,
+     /// Whoever asked for this one does not wait for it any more.
+     Leave(u64),
+@@ -258,6 +260,17 @@ impl Hands {
+                     anyhow::bail!("the space of {} is not known", self.there().display())
+                 }
+             }
++            Ask::Files => {
++                #[cfg(unix)]
++                {
++                    let s = rustix::fs::statvfs(self.there()).map_err(io::Error::from)?;
++                    told(&Some((s.f_favail, s.f_files)).filter(|(_, all)| *all > 0))
++                }
++                #[cfg(not(unix))]
++                {
++                    told(&None::<(u64, u64)>)
++                }
++            }
+             Ask::Device => {
+                 #[cfg(unix)]
+                 {
+@@ -546,6 +559,10 @@ impl Apart {
+         self.looked(&Ask::Space)
+     }
+ 
++    pub fn files(&self) -> io::Result<Option<(u64, u64)>> {
++        self.looked(&Ask::Files)
++    }
++
+     /// The number that the system gives to its drive.
+     pub fn device(&self) -> io::Result<u64> {
+         self.looked(&Ask::Device)
+diff --git a/crates/oxhive-ha/src/driver.rs b/crates/oxhive-ha/src/driver.rs
+index 629e4bc2..b6492445 100644
+--- a/crates/oxhive-ha/src/driver.rs
++++ b/crates/oxhive-ha/src/driver.rs
+@@ -252,12 +252,7 @@ impl HttpDriver {
+         body["applied"] = json!(self.which.applied.load(Ordering::SeqCst));
+         let path = format!("/ha/machines/{id}/{what}");
+         match ask {
+-            Ask::CanStart { .. } => self.send("POST", &path, Some(body)).await.map(Got::Answer),
+-            Ask::CanMove { .. } => {
+-                // The other node has to answer too, and it may have much to do.
+-                let (status, body) = http(self.addr, "POST", &path, &self.token, Some(body), self.limit * 3).await.map_err(Failure::Unknown)?;
+-                read(status, &body).map(Got::Answer)
+-            }
++            Ask::CanStart { .. } | Ask::CanMove { .. } => self.send("POST", &path, Some(body)).await.map(Got::Answer),
+             Ask::Start { .. } => {
+                 // Its disks may be on a network drive, and nothing else about it can be asked meanwhile.
+                 let (status, body) = http(self.addr, "POST", &path, &self.token, Some(body), self.limit * 3).await.map_err(Failure::Unknown)?;
+diff --git a/crates/oxhive-store/src/daemon.rs b/crates/oxhive-store/src/daemon.rs
+index 344815b4..20485bae 100644
+--- a/crates/oxhive-store/src/daemon.rs
++++ b/crates/oxhive-store/src/daemon.rs
+@@ -40,6 +40,11 @@ const COUNTED: Duration = Duration::from_secs(60);
+ /// How long a repair is left to the node that used the disk last, there or not: its machine may be coming
+ /// back, as after an update, and would find that another node has taken it.
+ const ITS_TURN: Duration = Duration::from_secs(120);
++/// How long nobody takes a disk that is about to be deleted, if whoever asked for that does not say how it ended. It is deleted
++/// in half of that or not at all.
++const HELD: Duration = Duration::from_secs(30);
++/// After this service starts, how long a machine that was using a disk may take to come back for it.
++const COMING_BACK: u64 = 30;
+ const MAX_DISKS: usize = 2000;
+ const MAX_SIZE: u64 = 64 << 10;
+ 
+@@ -109,6 +114,13 @@ struct Using {
+     machine: bool,
+ }
+ 
++impl Using {
++    /// By a machine or a tool, or kept for one that is starting.
++    fn is_used(&self) -> bool {
++        !self.connections.is_empty() || self.until.is_some_and(|t| t > Instant::now())
++    }
++}
++
+ type Hang = Box<dyn Fn() + Send>;
+ 
+ /// What is asked to a node to know whether it keeps `replica::HISTORY`. No note can have this name.
+@@ -140,6 +152,8 @@ pub struct Daemon {
+     deaf: Mutex<Option<String>>,
+     /// In each location, the nodes of a version that does not keep which uses a disk has had: see `replica::HISTORY`.
+     old: Mutex<BTreeMap<String, BTreeSet<NodeId>>>,
++    /// The disks that another node, or this one, is about to delete, by who asked for it, and until when nobody takes them.
++    held: Mutex<BTreeMap<(u64, NodeId), Instant>>,
+     /// The disks that this service is taking right now only to complete them.
+     repairing: Mutex<BTreeSet<u64>>,
+     /// Nobody else uses this data folder while it is open.
+@@ -377,6 +391,20 @@ impl From<String> for Refused {
+     }
+ }
+ 
++/// Why a disk is not deleted.
++enum Kept {
++    /// Another node has it.
++    Used(String),
++    /// It is not known, or not yet: it can be tried again.
++    Unsure(String),
++}
++
++impl From<String> for Kept {
++    fn from(why: String) -> Self {
++        Self::Unsure(why)
++    }
++}
++
+ impl Daemon {
+     pub fn start(opt: Options) -> io::Result<Arc<Self>> {
+         let dir = opt.data.join("store");
+@@ -412,6 +440,7 @@ impl Daemon {
+             next: AtomicU64::new(1),
+             deaf: Default::default(),
+             old: Default::default(),
++            held: Default::default(),
+             repairing: Default::default(),
+             following: Default::default(),
+             writing: Default::default(),
+@@ -790,7 +819,9 @@ impl Daemon {
+         // Enough of them have to know it to find it if this node is lost right now.
+         let missing: Vec<NodeId> = disk.voters().filter(|s| *s != me && self.link(pool, *s).and_then(|l| l.call(Call::Keep(disk.clone()), Duration::from_secs(5))) != Some(Reply::Yes)).collect();
+         if !missing.is_empty() {
+-            let _ = self.delete(id, false);
++            // Nobody else has been told its number yet, so nobody can be using it.
++            self.learn(pool, vec![Disk { deleted: true, ..disk }])?;
++            self.changed.store(true, Ordering::Release);
+             return Err(format!("{} did not confirm the new disk", self.names(pool, missing)));
+         }
+         self.changed.store(true, Ordering::Release);
+@@ -799,31 +830,110 @@ impl Daemon {
+ 
+     /// A node may still have an old description of a machine that another one runs now, and a machine
+     /// that is off uses nothing: who had the disk last says whose it is.
++    ///
++    /// RULE: it is only deleted if everybody who may have it says that they do not. Those are the one whose machine had it last, by its
++    /// note, and the ones that the voters know: whoever has it, a machine or a tool, was promised it by more than half of them before
++    /// writing or reading anything, and the note comes later. Not to answer, or not to be able to say it, is not a no. What any other node does
++    /// not say means nothing: without that promise it cannot have the disk.
++    ///
++    /// Somebody could take it after saying no. So they are asked again, and from that answer on they let nobody take it (`Call::Hold`); then the
++    /// voters are asked again, in case somebody else did meanwhile; and only then is it marked. What is left is a node that does not hear this
++    /// one and takes it after that: it is as if it had an old list, and the voters refuse the disk as soon as they know that it was deleted.
+     fn delete(self: &Arc<Self>, id: u64, mine: bool) -> Result<bool, String> {
+         let disk = self.disk(id)?;
+         if self.in_use(id) {
+             return Err("the disk is in use on this node".into());
+         }
+         let me = self.lines(&disk.pool)?.0;
+-        for slot in self.connected(&disk.pool).into_iter().filter(|s| *s != me) {
+-            if self.link(&disk.pool, slot).and_then(|l| l.call(Call::InUse(id), Duration::from_secs(3))) == Some(Reply::Yes) {
+-                if mine {
+-                    return Ok(false);
+-                }
+-                return Err(format!("the disk is in use on {}", self.name(&disk.pool, slot)));
++        let owner = self.get(&disk.pool, &owner_note(id))?.and_then(|n| n.text.parse::<NodeId>().ok()).filter(|o| *o != me);
++        if mine && owner.is_some() {
++            return Ok(false);
++        }
++        let seen = self.peek(&disk, Duration::from_secs(3))?;
++        self.enough(&disk, &seen)?;
++        let may: BTreeSet<NodeId> = users(&seen, me).into_iter().chain(owner).collect();
++        let free = self.nobody_has(&disk, &may, &Call::InUse(id)).and_then(|()| {
++            let asked = Instant::now();
++            match self.hold(id, me, me, true) {
++                Reply::No => {}
++                Reply::Failed(why) => return Err(Kept::Unsure(why)),
++                _ => return Err(Kept::Unsure("the disk is in use on this node".into())),
++            }
++            self.nobody_has(&disk, &may, &Call::Hold { disk: id, on: true })?;
++            let seen = self.peek(&disk, Duration::from_secs(3))?;
++            self.enough(&disk, &seen)?;
++            if let Some(n) = users(&seen, me).difference(&may).next() {
++                return Err(Kept::Used(format!("{} has just taken the disk", self.name(&disk.pool, *n))));
++            }
++            if asked.elapsed() > HELD / 2 { Err(Kept::Unsure("the other nodes took too long to answer: try again".into())) } else { Ok(()) }
++        });
++        let done = match free {
++            Ok(()) => self.learn(&disk.pool.clone(), vec![Disk { deleted: true, ..disk.clone() }]).map(|()| true),
++            // It is not of the machine that is deleted. If that is not known, whoever asked tries again.
++            Err(Kept::Used(why)) if mine => {
++                eprintln!("Disk {id:012x}: it is not deleted with its machine: {why}");
++                Ok(false)
++            }
++            Err(Kept::Used(why) | Kept::Unsure(why)) => Err(why),
++        };
++        if done == Ok(true) {
++            self.changed.store(true, Ordering::Release);
++            return done;
++        }
++        self.hold(id, me, me, false);
++        let d = self.clone();
++        std::thread::spawn(move || d.ask_all(&disk.pool, &Call::Hold { disk: id, on: false }));
++        done
++    }
++
++    /// Asks every node whether somebody there has this disk. Each of `may` has to say that nobody does.
++    fn nobody_has(&self, disk: &Disk, may: &BTreeSet<NodeId>, call: &Call) -> Result<(), Kept> {
++        let said: BTreeMap<NodeId, Reply> = self.ask_all(&disk.pool, call).into_iter().collect();
++        if let Some((n, _)) = said.iter().find(|(_, r)| **r == Reply::Yes) {
++            return Err(Kept::Used(format!("the disk is in use on {}", self.name(&disk.pool, *n))));
++        }
++        for n in may {
++            let had = || format!("a machine of {} had the disk last, and that node", self.name(&disk.pool, *n));
++            match said.get(n) {
++                Some(Reply::No) => {}
++                Some(Reply::Failed(why)) => return Err(format!("{} cannot say whether it still has it: {why}", had()).into()),
++                _ => return Err(format!("{} does not answer: it may still be running there", had()).into()),
+             }
+         }
+-        if let Some(owner) = self.get(&disk.pool, &owner_note(id))?.and_then(|n| n.text.parse::<NodeId>().ok()).filter(|o| *o != me) {
+-            if mine {
+-                return Ok(false);
++        Ok(())
++    }
++
++    /// `by`: who is about to delete it. `No` if nobody has it here, and then nobody takes it until that one says so or `HELD` passes.
++    fn hold(&self, id: u64, me: NodeId, by: NodeId, on: bool) -> Reply {
++        if !on {
++            lock(&self.held).remove(&(id, by));
++            return Reply::Yes;
++        }
++        let using = self.using(id);
++        let deadline = Instant::now() + Duration::from_secs(2);
++        // Whoever is taking it keeps it taken until it has it or not.
++        while Instant::now() < deadline {
++            let Ok(u) = using.try_lock() else {
++                std::thread::sleep(Duration::from_millis(20));
++                continue;
++            };
++            if u.is_used() {
++                return Reply::Yes;
+             }
+-            if !self.connected(&disk.pool).contains(&owner) {
+-                return Err(format!("a machine of {} had the disk last, and that node does not answer: it may still be running there", self.name(&disk.pool, owner)));
++            // Its QEMU tries again every few seconds. This node knows its own machines without that.
++            if by != me && now() < self.since + COMING_BACK && lock(&self.sessions).iter().any(|s| s.disk == id) {
++                return Reply::Failed("its service has just started, and a machine may be coming back for the disk. Try again in a minute".into());
+             }
++            let mut held = lock(&self.held);
++            held.retain(|_, until| *until > Instant::now());
++            held.insert((id, by), Instant::now() + HELD);
++            return Reply::No;
+         }
+-        self.learn(&disk.pool.clone(), vec![Disk { deleted: true, ..disk }])?;
+-        self.changed.store(true, Ordering::Release);
+-        Ok(true)
++        if lock(&self.repairing).contains(&id) { Reply::Failed("it is being completed there. Try again in a minute".into()) } else { Reply::Yes }
++    }
++
++    fn is_held(&self, id: u64) -> bool {
++        lock(&self.held).iter().any(|((d, _), until)| *d == id && *until > Instant::now())
+     }
+ 
+     // ---- Taking a disk ----
+@@ -942,12 +1052,12 @@ impl Daemon {
+ 
+     /// Looks at one in use. True if it has to be taken again: it was stopped and somebody has decided to go on, or nothing was
+     /// written in it and no machine has seen it, so what the others forgot can still be taken back.
+-    fn forgotten(self: &Arc<Self>, d: &Disk, e: &Export, u: &mut Using) -> bool {
+-        let Some(holder) = e.status().iter().find_map(|s| s.forgotten) else { return false };
++    fn forgotten(self: &Arc<Self>, d: &Disk, all: &[Status], u: &mut Using) -> bool {
++        let Some(holder) = all.iter().find_map(|s| s.forgotten) else { return false };
+         if u.stopped && self.stopped(d).is_ok() {
+             return true;
+         }
+-        if !u.machine && !e.status().iter().any(|s| s.wrote) {
++        if !u.machine && !all.iter().any(|s| s.wrote) {
+             eprintln!("Disk {:012x}: {} remembers a use that the others have forgotten. Nothing was written since it was taken, so it is taken again", d.id, self.name(&d.pool, holder));
+             u.tried = None;
+             return true;
+@@ -1037,7 +1147,7 @@ impl Daemon {
+         u.is_some_and(|u| {
+             // If it is being taken right now, whoever is taking it needs it. A repair gives way.
+             let Ok(u) = u.try_lock() else { return !lock(&self.repairing).contains(&id) };
+-            !u.connections.is_empty() || u.until.is_some_and(|t| t > Instant::now())
++            u.is_used()
+         })
+     }
+ 
+@@ -1056,7 +1166,8 @@ impl Daemon {
+     }
+ 
+     /// Whether nobody uses a disk that was taken from us while we took it, nor was its machine given to another node.
+-    /// Those that do not answer count for nothing here: `try_open` asks about them again if it has to.
++    /// Those that do not answer count for nothing here. `try_open` asks about them again, and there not to answer is not a no, unless it was
++    /// told to take the disk whoever has it.
+     fn let_go(&self, id: u64, who: Who) -> bool {
+         let Ok(disk) = self.disk(id) else { return false };
+         let (Ok((me, _)), Ok(seen)) = (self.lines(&disk.pool), self.peek(&disk, Duration::from_secs(2))) else { return false };
+@@ -1072,6 +1183,10 @@ impl Daemon {
+         let using = self.using(id);
+         let mut u = lock(&using);
+         let disk = self.disk(id)?;
++        // It is over soon, one way or the other.
++        if self.is_held(id) {
++            return Err(Refused { slow: true, fenced: false, words: "the disk is about to be deleted".into() });
++        }
+         let known = |name: &str| lock(&self.sessions).iter().any(|s| s.disk == id && s.name == name);
+         let taken = "another node has taken the disk since this machine started: it cannot have it back";
+         if let Who::Back(name) = who
+@@ -1109,7 +1224,7 @@ impl Daemon {
+             }
+         }
+         if let Some(e) = u.export.take() {
+-            self.forgotten(&disk, &e, &mut u);
++            self.forgotten(&disk, &e.status(), &mut u);
+             e.close();
+             let deadline = Instant::now() + Duration::from_secs(10);
+             while !e.finished() && Instant::now() < deadline {
+@@ -1371,6 +1486,10 @@ impl Daemon {
+                 if e.gone() {
+                     return Err("the disk has just been taken by another node".into());
+                 }
++                // Or somebody was told that nobody had it.
++                if self.is_held(id) {
++                    return Err("the disk is about to be deleted".into());
++                }
+             }
+             Ok(e)
+         };
+@@ -1398,7 +1517,9 @@ impl Daemon {
+                     (u.export, u.until) = (None, None);
+                     continue;
+                 }
+-                if self.forgotten(&d, &e, &mut u) {
++                // One look for both: what is said of a disk that has just stopped is what was written down.
++                let all = e.status();
++                if self.forgotten(&d, &all, &mut u) {
+                     // Whoever uses it comes back for it, and it is taken again.
+                     e.close();
+                     u.connections.values().for_each(|hang| hang());
+@@ -1406,7 +1527,7 @@ impl Daemon {
+                     continue;
+                 }
+                 self.count_aside(&d, &e);
+-                let state = self.at_work(&d, &e, &mut u);
++                let state = self.at_work(&d, &e, &all, &mut u);
+                 let idle = u.connections.is_empty() && u.until.is_none_or(|t| t < Instant::now()) && u.idle.is_none_or(|t| t.elapsed() > LINGER);
+                 // With nobody using it, there is nothing else to do if it is complete or whoever is missing is away.
+                 let busy = e.status().iter().any(|s| s.replicas.values().any(|r| r.trouble.is_none() && r.missing != Some(0)));
+@@ -1550,8 +1671,7 @@ impl Daemon {
+         }
+     }
+ 
+-    fn at_work(&self, d: &Disk, e: &Export, u: &mut Using) -> DiskState {
+-        let all = e.status();
++    fn at_work(&self, d: &Disk, e: &Export, all: &[Status], u: &mut Using) -> DiskState {
+         let me = self.lines(&d.pool).map_or(0, |l| l.0);
+         let blocks = |f: &dyn Fn(&Status) -> usize| all.iter().map(f).sum::<usize>();
+         // Of the replica that has the most left.
+@@ -1586,8 +1706,10 @@ impl Daemon {
+             format!(" Meanwhile it can still survive {spare} more failure{}.", if spare == 1 { "" } else { "s" })
+         };
+         let why = if troubles.is_empty() { String::new() } else { format!(" {}.", troubles.join("; ")) };
+-        let forgotten = all.iter().any(|s| s.forgotten.is_some());
+-        let (safety, words) = if let Some(words) = self.stopped(d).err().filter(|_| forgotten) {
++        // Without the words there is nothing to decide: somebody has just done it.
++        let stopped = self.stopped(d).err().filter(|_| all.iter().any(|s| s.forgotten.is_some()));
++        let forgotten = stopped.is_some();
++        let (safety, words) = if let Some(words) = stopped {
+             (Safety::Stopped, words)
+         } else if worst == Health::NoQuorum || (e.stuck() && all.iter().any(|s| s.health != Health::Healthy)) {
+             (Safety::Stopped, format!("Stopped: there are not enough nodes, so the machine waits instead of losing data.{why} It goes on by itself when they come back."))
+@@ -1930,11 +2052,15 @@ impl Attend for Daemon {
+         l.keeper.clone()
+     }
+ 
+-    fn call(self: Arc<Self>, pool: &str, _: NodeId, call: Call) -> Reply {
++    fn call(self: Arc<Self>, pool: &str, from: NodeId, call: Call) -> Reply {
+         match call {
+             Call::InUse(id) => {
+                 if self.in_use(id) { Reply::Yes } else { Reply::No }
+             }
++            Call::Hold { disk, on } => match self.lines(pool) {
++                Ok((me, _)) => self.hold(disk, me, from, on),
++                Err(e) => Reply::Failed(e),
++            },
+             Call::Put(n) => match self.put_here(pool, &n) {
+                 Ok(true) => Reply::Yes,
+                 Ok(false) => Reply::No,
+diff --git a/crates/oxhive-store/src/link.rs b/crates/oxhive-store/src/link.rs
+index b3f46993..dd56ae99 100644
+--- a/crates/oxhive-store/src/link.rs
++++ b/crates/oxhive-store/src/link.rs
+@@ -67,6 +67,8 @@ pub enum Call {
+     Asides(u64),
+     TakeAside { disk: u64, pieces: Vec<(u64, u64)> },
+     DiscardAside { disk: u64, pieces: Vec<(u64, u64)> },
++    /// Not to let anybody there take this disk for a while, as it is about to be deleted, or to let them again. `No` if nobody had it, as in `InUse`.
++    Hold { disk: u64, on: bool },
+ }
+ 
+ #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+@@ -530,6 +532,7 @@ mod tests {
+             (Msg::Call(7, Call::Asides(1)), &[3, 7, 5, 1]),
+             (Msg::Call(7, Call::TakeAside { disk: 1, pieces: vec![(2, 3)] }), &[3, 7, 6, 1, 1, 2, 3]),
+             (Msg::Call(7, Call::DiscardAside { disk: 1, pieces: vec![(2, 3)] }), &[3, 7, 7, 1, 1, 2, 3]),
++            (Msg::Call(7, Call::Hold { disk: 1, on: true }), &[3, 7, 8, 1, 1]),
+             (Msg::Reply(7, Reply::Yes), &[4, 7, 0]),
+             (Msg::Reply(7, Reply::No), &[4, 7, 1]),
+             (Msg::Reply(7, Reply::Note(Some(note))), &[4, 7, 2, 1, 1, b'n', 1, 2, 1, b't']),
+diff --git a/crates/oxhive-store/tests/nodes.rs b/crates/oxhive-store/tests/nodes.rs
+index 31c78022..9612a9c5 100644
+--- a/crates/oxhive-store/tests/nodes.rs
++++ b/crates/oxhive-store/tests/nodes.rs
+@@ -381,6 +381,22 @@ fn complete(n: &Node, disk: u64) {
+     }
+ }
+ 
++/// What QEMU sees has the size of when the disk was created, and past it there is nothing: whoever makes the disk larger has to look at it first.
++#[test]
++fn the_room_of_a_disk_ends_where_it_was_created_to_end() {
++    let s = site(1, 2048);
++    let d = create(&s.0[0], 1, 0);
++    s.0[0].open(d.id, "vm", false).unwrap();
++    assert_eq!(d.blocks() * BLOCK as u64, 32 << 30, "16 times its GiB, and 16 more");
++    let mut c = Client::new(&s.0[0], d.id, "vm");
++    let last = d.blocks() - 1;
++    c.ask(1, last, &content(last, 1), BLOCK, PATIENT).unwrap();
++    let short = Duration::from_millis(500);
++    assert!(c.ask(1, last + 1, &content(last + 1, 1), BLOCK, short).is_err());
++    assert!(c.ask(1, last, &[content(last, 2), content(last + 1, 2)].concat(), 2 * BLOCK, short).is_err());
++    assert_eq!(c.ask(0, last, &[], BLOCK, PATIENT).unwrap(), content(last, 1), "and nothing of what did not fit was written");
++}
++
+ #[test]
+ fn one_node_dies_at_any_moment() {
+     let mut s = site(1, 2048);
+@@ -1755,3 +1771,201 @@ fn a_node_of_a_later_version_is_not_misunderstood() {
+         assert!(out.contains("Err") && out.contains("does not know what it was asked"), "{out}");
+     }
+ }
++
++/// Takes the place of a node for the test: what it says and when is up to it.
++mod stand_in {
++    use super::*;
++    use oxhive_store::link::{Call, Msg, Reply};
++    use oxhive_store::node::Identity;
++    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
++    use tokio::sync::mpsc::{Receiver, Sender, channel};
++
++    #[derive(Clone)]
++    pub enum Says {
++        After(u64, Reply),
++        Nothing,
++    }
++
++    /// Goes on until the other end does, saying something every second.
++    async fn talk(s: impl AsyncRead + AsyncWrite, mut out: Receiver<Msg>, mut heard: impl FnMut(Msg)) -> std::io::Result<()> {
++        let (mut r, mut w) = tokio::io::split(s);
++        let read = async {
++            loop {
++                let mut b = vec![0; r.read_u32_le().await? as usize];
++                r.read_exact(&mut b).await?;
++                heard(postcard::from_bytes(&b).unwrap());
++            }
++        };
++        let write = async {
++            loop {
++                let m = match tokio::time::timeout(Duration::from_secs(1), out.recv()).await {
++                    Ok(Some(m)) => m,
++                    Ok(None) => return Ok(()),
++                    Err(_) => Msg::Ping,
++                };
++                let b = postcard::to_stdvec(&m).unwrap();
++                w.write_u32_le(b.len() as u32).await?;
++                w.write_all(&b).await?;
++                w.flush().await?;
++            }
++        };
++        tokio::select! { r = read => r, r = write => r }
++    }
++
++    fn answer(call: Call, says: &Says) -> Option<(u64, Reply)> {
++        match call {
++            Call::InUse(_) | Call::Hold { on: true, .. } => match says {
++                Says::After(ms, r) => Some((*ms, r.clone())),
++                Says::Nothing => None,
++            },
++            // It knows of no note: the others do.
++            Call::Get(name) if name.starts_with('?') => Some((0, Reply::Yes)),
++            Call::Get(_) => Some((0, Reply::Note(None))),
++            _ => Some((0, Reply::Yes)),
++        }
++    }
++
++    /// For those that call this node, whose service is off.
++    pub fn serve(rt: &tokio::runtime::Runtime, n: &Node, says: Arc<Mutex<Says>>) {
++        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(Identity::load(&n.dir).unwrap().server().unwrap()));
++        let door = TcpListener::bind(("127.0.0.1", n.port)).unwrap();
++        door.set_nonblocking(true).unwrap();
++        rt.spawn(async move {
++            let door = tokio::net::TcpListener::from_std(door).unwrap();
++            loop {
++                let (tls, says, s) = (tls.clone(), says.clone(), door.accept().await.unwrap().0);
++                tokio::spawn(async move {
++                    let Ok(s) = tls.accept(s).await else { return };
++                    let (tx, rx) = channel(64);
++                    let _ = tx.try_send(Msg::Ping);
++                    let _ = talk(s, rx, |m| {
++                        let Msg::Call(id, call) = m else { return };
++                        let Some((ms, r)) = answer(call, &says.lock().unwrap()) else { return };
++                        let tx = tx.clone();
++                        tokio::spawn(async move {
++                            tokio::time::sleep(Duration::from_millis(ms)).await;
++                            let _ = tx.send(Msg::Reply(id, r)).await;
++                        });
++                    }).await;
++                });
++            }
++        });
++    }
++
++    /// Calls another node as this one.
++    pub fn call(rt: &tokio::runtime::Runtime, n: &Node, to: &Node) -> (Sender<Msg>, std::sync::mpsc::Receiver<(u64, Reply)>) {
++        let (config, at) = (Identity::load(&n.dir).unwrap().client(&to.member.fingerprint).unwrap(), to.port);
++        let ((tx, rx), (told, said)) = (channel(64), std::sync::mpsc::channel());
++        tx.try_send(Msg::Hello { pool: "p1".into() }).unwrap();
++        rt.spawn(async move {
++            let name = tokio_rustls::rustls::pki_types::ServerName::try_from("oxhive-node").unwrap();
++            let tcp = tokio::net::TcpStream::connect(("127.0.0.1", at)).await.unwrap();
++            let s = tokio_rustls::TlsConnector::from(Arc::new(config)).connect(name, tcp).await.unwrap();
++            let _ = talk(s, rx, |m| if let Msg::Reply(id, r) = m { let _ = told.send((id, r)); }).await;
++        });
++        (tx, said)
++    }
++}
++
++/// The node that had a disk is there and answers late, that it cannot say it, or nothing. Also if only a tool had it, which leaves no note.
++#[test]
++fn a_disk_is_deleted_only_if_who_had_it_says_that_it_does_not() {
++    use oxhive_store::link::Reply;
++    use stand_in::Says;
++    let mut s = site(3, 1024);
++    let (machine, tool) = (create(&s.0[0], 3, 1).id, create(&s.0[0], 3, 1).id);
++    let own = |n: &Node| n.ask::<Option<oxhive_store::notes::Note>>(Ask::Get { pool: "p1".into(), name: format!("disk-{machine:012x}") }).ok().flatten().map(|n| n.text);
++    s.0[1].open(machine, "vm", false).unwrap();
++    wait("it to be known", || [0, 2].iter().all(|i| own(&s.0[*i]).as_deref() == Some("2")));
++    let mut c = Client::new(&s.0[1], tool, "");
++    c.ask(0, 0, &[], BLOCK, PATIENT).unwrap();
++    s.0[1].kill();
++    let (rt, says) = (tokio::runtime::Runtime::new().unwrap(), Arc::new(Mutex::new(Says::After(0, Reply::Yes))));
++    stand_in::serve(&rt, &s.0[1], says.clone());
++    let delete = |disk, mine| s.0[0].ask::<bool>(Ask::Delete { disk, mine });
++    wait("it to be connected", || delete(machine, false).is_err_and(|e| e.contains("in use on n2")));
++    for (how, why) in [
++        (Says::After(4000, Reply::Yes), "in use on n2"),
++        (Says::After(7000, Reply::Yes), "n2 had the disk last, and that node does not answer"),
++        (Says::After(0, Reply::Failed("of the test".into())), "cannot say whether it still has it: of the test"),
++        (Says::Nothing, "n2 had the disk last, and that node does not answer"),
++    ] {
++        *says.lock().unwrap() = how;
++        std::thread::scope(|t| {
++            for disk in [machine, tool] {
++                t.spawn(move || {
++                    let e = delete(disk, false).expect_err("it was deleted");
++                    assert!(e.contains(why), "{e}");
++                });
++            }
++        });
++        assert_eq!(delete(machine, true), Ok(false));
++        let said = delete(tool, true);
++        assert!(if why.starts_with("in use") { said == Ok(false) } else { said.is_err() }, "{said:?}");
++        assert!([0, 2].iter().all(|i| [machine, tool].iter().all(|d| s.0[*i].state(*d).is_some())), "it is marked");
++    }
++    // Late, and it is a no.
++    *says.lock().unwrap() = Says::After(3500, Reply::No);
++    assert_eq!(delete(machine, false), Ok(true));
++    assert_eq!(delete(tool, true), Ok(true));
++    wait("the other one to know", || [machine, tool].iter().all(|d| s.0[2].state(*d).is_none()));
++}
++
++/// From when a node says that it does not have a disk until whoever asked says how it ended, no machine takes it there.
++#[test]
++fn nobody_takes_a_disk_that_is_about_to_be_deleted() {
++    use oxhive_store::link::{Call, Msg, Reply};
++    let mut s = site(3, 1024);
++    let d = create(&s.0[0], 3, 1).id;
++    s.0[1].kill();
++    let rt = tokio::runtime::Runtime::new().unwrap();
++    let (tx, said) = stand_in::call(&rt, &s.0[1], &s.0[0]);
++    let hold = |id, on| {
++        tx.blocking_send(Msg::Call(id, Call::Hold { disk: d, on })).unwrap();
++        said.recv_timeout(Duration::from_secs(5)).unwrap()
++    };
++    assert_eq!(hold(1, true), (1, Reply::No));
++    std::thread::scope(|t| {
++        let start = t.spawn(|| s.0[0].open(d, "vm", false));
++        std::thread::sleep(Duration::from_millis(1500));
++        assert!(!start.is_finished(), "it did not wait");
++        assert_eq!(hold(2, false), (2, Reply::Yes));
++        start.join().unwrap().unwrap();
++    });
++    assert_eq!(hold(3, true), (3, Reply::Yes));
++    // The service starts again, and the machine has not come back for it yet.
++    s.0[0].kill();
++    s.0[0].start();
++    let (tx, said) = stand_in::call(&rt, &s.0[1], &s.0[0]);
++    tx.blocking_send(Msg::Call(4, Call::Hold { disk: d, on: true })).unwrap();
++    let r = said.recv_timeout(Duration::from_secs(5)).unwrap();
++    assert!(matches!(&r, (4, Reply::Failed(why)) if why.contains("coming back")), "{r:?}");
++}
++
++/// Somebody deletes a disk while a machine starts with it, on this node or on another one: one of the two is refused.
++#[test]
++fn a_disk_is_not_deleted_from_a_machine_that_starts() {
++    let s = site(3, 1024);
++    let (mut deleted, mut started) = (0, 0);
++    for i in 0..40u64 {
++        let d = create(&s.0[0], 3, 1).id;
++        let node = &s.0[(i % 2 * 2) as usize];
++        wait("it to be there", || node.state(d).is_some());
++        let (gone, open) = std::thread::scope(|t| {
++            let gone = t.spawn(|| {
++                std::thread::sleep(Duration::from_millis(i / 2 * 7));
++                s.0[0].ask::<bool>(Ask::Delete { disk: d, mine: false })
++            });
++            let open = t.spawn(|| {
++                std::thread::sleep(Duration::from_millis(30));
++                node.open(d, "vm", false)
++            });
++            (gone.join().unwrap(), open.join().unwrap())
++        });
++        assert!(gone.is_err() || open.is_err(), "{i}: deleted with a machine that has it");
++        assert!(gone.is_ok() || open.is_ok(), "{i}: {gone:?} {open:?}");
++        deleted += u32::from(gone.is_ok());
++        started += u32::from(open.is_ok());
++    }
++    println!("{deleted} deleted, {started} started");
++}
+diff --git a/crates/oxhive-vm/src/api.rs b/crates/oxhive-vm/src/api.rs
+index 11f622be..33a2af2c 100644
+--- a/crates/oxhive-vm/src/api.rs
++++ b/crates/oxhive-vm/src/api.rs
+@@ -1166,13 +1166,28 @@ async fn set_guest(State(app): State<App>, Path(id): Path<u32>, Query(q): Query<
+ struct Security {
+     secure_boot: bool,
+     tpm: bool,
++    /// Adds the certificates of Microsoft of 2023 to those that the machine trusts, if it has Secure Boot. It changes what its TPM
++    /// measures, so BitLocker asks for its recovery key the next time unless it was suspended.
++    #[serde(default)]
++    certificates_2023: bool,
+ }
+ 
+ async fn set_security(State(app): State<App>, Path(id): Path<u32>, Query(q): Query<Looked>, Json(s): Json<Security>) -> Result<Accepted> {
+     app.manager.view(id)?;
+     let word = |on| if on { "on" } else { "off" };
+-    let action = format!("set Secure Boot {} and TPM {}", word(s.secure_boot), word(s.tpm));
+-    Ok(app.run(&action, Some(id), |m| async move { seen(q.revision, m.set_security(id, s.secure_boot, s.tpm)).await }))
++    let (secure, tpm) = (word(s.secure_boot), word(s.tpm));
++    let action = if s.certificates_2023 { format!("set Secure Boot {} and TPM {}, with the certificates of 2023", secure, tpm) } else { format!("set Secure Boot {} and TPM {}", secure, tpm) };
++    Ok(app.run(&action, Some(id), |m| async move {
++        let work = async {
++            let before = m.view(id)?.settings().clone();
++            if (before.secure_boot, before.tpm) != (s.secure_boot, s.tpm) || !s.certificates_2023 {
++                m.set_security(id, s.secure_boot, s.tpm).await?;
++            }
++            // Turned on now, it gets them with the rest at its next start.
++            if s.certificates_2023 && before.secure_boot && s.secure_boot { m.renew_keys(id).await } else { Ok(()) }
++        };
++        seen(q.revision, work).await
++    }))
+ }
+ 
+ #[derive(Deserialize)]
+diff --git a/crates/oxhive-vm/src/audit/actions.rs b/crates/oxhive-vm/src/audit/actions.rs
+index 702ab8db..54306050 100644
+--- a/crates/oxhive-vm/src/audit/actions.rs
++++ b/crates/oxhive-vm/src/audit/actions.rs
+@@ -196,7 +196,7 @@ pub const ACTIONS: &[Action] = &[
+     a("PUT", "/vms/{id}/template", Normal, "vm.template", "change whether machine {vm} is a template", "changed whether machine {vm} is a template", &["active"]),
+     a("PUT", "/vms/{id}/guest", Normal, "vm.guest", "change the initial configuration of machine {vm}", "changed the initial configuration of machine {vm}", &[]),
+     a("POST", "/vms/{id}/trim", Normal, "vm.trim", "release the unused space of machine {vm}", "released the unused space of machine {vm}", &[]),
+-    a("PUT", "/vms/{id}/security", Strict, "vm.security", "change Secure Boot and TPM of machine {vm}", "changed Secure Boot and TPM of machine {vm}", &["secure_boot", "tpm"]),
++    a("PUT", "/vms/{id}/security", Strict, "vm.security", "change Secure Boot and TPM of machine {vm}", "changed Secure Boot and TPM of machine {vm}", &["secure_boot", "tpm", "certificates_2023"]),
+     a("PUT", "/imports/{name}", Normal, "image.upload", "upload the image {name}", "uploaded the image {name}", &[]),
+     a("POST", "/arm/linux", Normal, "vm.linux_arm", "create machine {name} with Linux for ARM", "created machine {new} {name} with Linux for ARM", &["id", "name", "system", "programs", "cores", "memory_mib", "disk_gib", "location"]),
+     a("POST", "/imports/{name}", Normal, "image.import", "import the image {name}", "imported the image {name} as machine {new}", &["id", "cores", "memory_mib", "location", "missing_as_zeros"]),
+diff --git a/crates/oxhive-vm/src/certs/microsoft-kek-2k-ca-2023.der b/crates/oxhive-vm/src/certs/microsoft-kek-2k-ca-2023.der
+new file mode 100644
+index 0000000000000000000000000000000000000000..e6ffb4f975fae9658631e5ca7697b63d3692b869
+GIT binary patch
+literal 1462
+zcmXqLV%=oW#5`*OGZP~dldv%Z1B0-L*p9^9rY3J78^|-@W#iOp^Jx3d%gD&h%3u&>
+z$Zf#M#vIDRCd?EXY$#_S1LANAi~43J7v&e{r<Eu;=NA>^7bTWt=I0q|8)$;$nT3@Q
+z@<G9l3NEQ-naQce3PJh#Kn;!xMg~TP26E!OM#cul21X#Bv1ybzudxM$YYgHV#E@pU
+zu7NhhZWV;xNN!W`cJ)>;@`l=OY|zB0gzQ;HRtDxKMt%mMI2ThBBO}A(xQ^~(ox@y5
+zUVc5-sQZ!sqnfGtMbF^EjnR{X);|=zf3Mqe?|Prq(%`4JxQu4#8>?;8-Zy3D{5Q7_
+z^|6{v66R0dU$UrZg=XD+BSlS)$Rp)Pv?lqqZ(}xpJ?qiolUqC#4<}A}B_6o(xyU1x
+zWWB4OjxGJPC{8}}SRn6m&EG*>vmbZ7$oRke*QCt#N5uZeK8=5H|4mvbcjBQn)(Uy|
+zxA4B!K5^lYiC@z+%Xc3QTUl)1Un~24_|(CxJ^I`N8nZoSZ4eMya&yYljOep@&#T_-
+zS>U;2W$+DO{Y}*;ZtdCh{LktFf%2)Yo`2U~vKK#{HtSQZ*<CK3M+e#!btm8En0Dz!
+zOvpnfW=00a#Z8R4z!1qa-~$G&EI%XTe-;*C+G#ToVB^$gV`O1$G8bh8i7*(*f>iLa
+zh_Q$~SY5Pdn%(~$X|rnuqMYqwoI={;4J6?jM3`83<hU4u8A=(F7@Qd#4fsJig+XSs
+z8ZZMX19^~uGK++PSc6E5OB)-*411kbn~!#WUZZ#N*<4O$gH(_Ld6qbX7=x$<5evfF
+zLNZE93as??%gf94a$zY`FF8L~zaTp^zo1w@xhO{;o-9<241kFeNJ5h(h!0GdK*|{;
+z3QCT8Kn(^(Y#cyOva+%>GP0x@q!=W@_y$aEVFYbVEh;G{)y@*+Bnixa%uT?cZDnE;
+z`jx)U-*V*+lRL3m6_V8!@8&f1OFy!)HR6ifAHnuK|3|OH3h9=wvrnz<=5XOt>(#jt
+zpQo(K{wvx?O|Q(*SugL!3B!Y4mp(CVU-q%|$+Wj@k4{aka9Lqoc17Fw`kp)O)~kIr
+z*G}u)e)UlQYPZ9&oBzIDI`3=QcJ0>xGZxOzmYHq${T-k9;=gA456^1Mka3u)c8a-o
+zndz%bT+6$~)+sVF$f@&h=iB6D7^e5^N8c+RlMjCP3k)(@E}p+UC&exQjN;kT?^%s@
+zb1b_t-_;`4@6wz}oiB@@RB@Qf`7b-PE8A|ne29tXuPs%lZ!M6IY}D5J)}glHSI(!`
+z2XCx%e3<`dzwnDZk>}5kGj}`86tG~+E!fL=;$Cl<tOdWn@(NXld%HDso!2kfqtLvS
+z?I)|^eCwT+yan082TBh~3kYw1lFzx~{Kf5jg)!St_CJ;RARKyg^3HX!_NTZvL}s~q
+z9e(&&y@FS)@lS;AM#o(eyyri>U(F%s|KrcGzutFc-y5g~ST4T*&wl5x*VCq7IQx@D
+z?KiK7B*%@1lMe<Q&&$1WA-ivCQA)tcx1pVR2fY`uT`}6aGB=g6>SIv21gk;J4vjRy
+z?NuKN{n`=}s&d1QM|0XOdVhs)-lWU&Gr!H<C|gmH{r`m)%le9RyAN92%OAutzHFaq
+VYB1sLb=T}UXPzy3@=SdBT>u?nFpB^H
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/oxhive-vm/src/certs/microsoft-option-rom-uefi-ca-2023.der b/crates/oxhive-vm/src/certs/microsoft-option-rom-uefi-ca-2023.der
+new file mode 100644
+index 0000000000000000000000000000000000000000..bfdda98f6df3edde8600a50b881bc9c273d79e97
+GIT binary patch
+literal 1459
+zcmXqLVqI_0#5{cgGZP~dldv%Z1B3YHH@^Lhj|y0UY#`5omyJ`a&7<u*FC!y2D}zCl
+zA-4f18*?ZNn=n&ou%VoR42Z)eEb5z?T$Ep&pH`yaoL^LsUzAvqnV)B<ZJ-H~XBJjM
+z$Oi>GD!8PUWhSQ<D+J}|12s4*7#SED8pw(B8W|fJ7?~Mb8W<TFM2YhnTR^ymAg)0q
+zX?ANFXh7^%MA+?L0CJW>kiV}&sH>YN)M{gcCPpP>pE9yCFgG#sGXTZ8n3@<F87_1G
+z>pXjQ+q*kYrF!q2Qk3FX(&yf4)M9#IUw*;l&@Jv~Jed#uJHN{)HD$Z$UKVSY6#WIC
+z?mmp&^?a}8ti7kbA2zR&ev$9zGcm|{>5+iYjIX!Wcr2Rp#&kJLScc@IjY(G~eQC8f
+zSty#`u9zo(@`kC=4%^car!<{Iyz06`tCg#)w#{{BXUU$G{pEwg|6j}QFPi81BJ^l!
+zhs&BJj#kVyyI)RzlJoIxrP}dsqwkTPs)h{d5<Ka@9gfD9*>biY((Q@Yj*?^KH(sC0
+zF~R>&O7xt?G1r2n0~zPfIDaJg=*Ih-GxA-%Pq?<8kliuwVtL_$tBcCp-=yp9Y-e-3
+z>*(x|6|c|4%*epFxQQ_r7$TVle86y(<!5C4&%y#sIBf<3Y@FI`j4X^z=Aw)s5e5TU
+zkP1E)F&2?P|NWEem*j7){!sN}-wki;Hg9o314+0B5hfNMIWC4^hEj$k24@CG1AdTB
+zVUXFZ2FyUpKprHZ%pzeR)*#a2(#FOx!(M0A=A)gT*XW&mHkXsxAQhxQo+Zv8#vp1z
+z#DcK4kc^U&0xNy}^73-MTv)QyOU}>LFUZc!FDTYeF3Qn|rwLUf17L~-lF&2>;saA9
+zka7lzf>Nd)P=i4c8wb#ntgP&ej4WveDF#U}z5!EP7(p9Ti%N<~wX*~{Ndhw;a}zLV
+zy}TR#6mD$4%hs(TaIx%%z>`#yg}WO$Y74H2s{EW_?UA47r~I!q_|2l3@|{mi_Fb5<
+z{^Jkb&+Zqu8l}v;S9CzUu2G@tVEn|depbt>GjCqF_Tg7U^3ek>>6g3J6AwPU6F4(Z
+z`J|@AKhwRgifj0PCOqQ57+=6YNjt*t{F)Sf&f>QL948*O7CYz|uH3Rs+53Q`^<U8+
+zmrs|3oV~TXmZf!mfoSQ^?OzhT|2>)S%J;SD<<ZX-yH{mB{Jy(&lJ<J<t?GWWPHN`!
+zow$^eJUdo|?My}e6QR4)9?xNMdL#a8lH&4vUo-m^Hl=*F7hN2<UOj(%Quz83@i(hC
+zzFQISetmP(>O_`Gd(R$+umd*he``fa%B^~)m#(6?#`wc^uWl|C1A%2hcCsh_Oq|m$
+z{j2TayzHl(iKQzRTgE?{pTpOx_-t?4(pRp{8FKn&`yXU<Ih~W=(fcsr+2pQwyS&zJ
+z_VjtTnEB-LMQw$18X40w`R_G^UORBFsP%wb!iRGSS{)p{a|~Xu>~{E^sLJ{9VUrQd
+zQq3QcZ`8J(xUT$x`*Kcl)-C-@mzS!}niaS7FVoUDizYN?*x9=F)v#{Tdo`2M^)IKv
+z6t(MKI{#{$T#TJVPe(alnl$O3pZhUSdsAt}Ia#-w{-l`yR)6)y;C||x3x5I_EwbL+
+Z3H<i;-E6fp?{fd?hw)jxuu$q-1pojmFqi-U
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/oxhive-vm/src/certs/microsoft-uefi-ca-2023.der b/crates/oxhive-vm/src/certs/microsoft-uefi-ca-2023.der
+new file mode 100644
+index 0000000000000000000000000000000000000000..39a91b31730ad8dfd588a301a066f6f93d90d409
+GIT binary patch
+literal 1448
+zcmXqLVqId;#N4xhnTe5!N!XZyfkDh{zgg#e(b6+OHjrn)%f_kI=F#?@mywa1mBAp&
+zklTQhjX9KsO_(V(*ig<u2E^eK7WK_cF3K;?Pb*Py&Mzv+FG?)Q%+E8_HqZpgGYcyr
+z<b#486<kuwGLut_6@v2fff^hYj0}tn4dldmjf@S<42=yfjSNl9qr`cQEg)QD5ZAzu
+zG`r;uWFdBoA?yxyb@PPUXKc{KsD$i2Mpg#qCPsb+pg0#(6C)$TUL~z{@1+b|g)0J=
+z&;I+T;$rd+soBY2h1hO;JDO(Yul}0Fa%TGZ-B&m`r4p@ppKV^?_Mda@y#|##LJgnd
+zZ;HKr<TUrJzHcH^Vwa4!tVEJ!+w{V<cJ;A^!rm{n7!K~cx}9NuT<RtrssAN!Uo~H{
+z>@+qlu3fO`m&22^fQVIp+F!&dG@HCx{fPT$yxo5fZNZ6Z?<MlWkIt7Up85V^R*Cj*
+z{rZ4D*;}?{+gP5S(Gxh{EZw~L$x>nA!aU=O#Vc&yc&No4KNiQ^K5NyPP?N^Bb0>U#
+zHZ6JC3w8zZ6O-jGty^+uU2Ww4j<_VAb<v+R9l~VQ9PYI)TN`%qe5iX_{2a^M%uLLT
+z42+AL7;}Lkl4-yP3`|*mM#ldvEWp&#W+1@Esm;d7!q{Xk$_Nr+00*}$ABz}^NaLz(
+zBbSq=dmda%>iRrG-AT^Kv(`Wou0e!}g-4EyA()|*A&J46!O?&pWVSHKY*qtiAY~vA
+z5>RH5Fc51HX>n;|W0+yDvug9v&d+P~PClE<$!w4cQXtO~XAol$wIE_aSX)R&NlAf~
+zzJ7Umxn3?TE$Sub=js<^XXY0a>n9iG=))6&s*wRO83IXYLIm-FNfAgngG52eQ4grW
+zpoonF=t)*qc1A{)G=mg_BpBa-sV$74jj2T?#iZI<f}A9QIgYsr7_{sO!dk)YLi|#n
+zqeP~PKfQ5%YRK$vzPl5bzC9l69x&N;`_ztjaY@JIvaL-URveu>Q`D@}bDz+mwBOA<
+z8ye3&U9$Snf?2P>vfKPq{4wi}q$1Be6`hMQi^RCRU%&B~voX5lHe<@6#|>GlrOuX1
+zXIakLzN^6HfBKZ8jcgxIH?mAtSDd-Gy+dS<QXwC=e$2id6GCbZ$nDXdy*NzVd;0Uo
+z^};5<Hkf43{<cZ?`;F=w3YTM+PxbNF`uSWgWBs3;{u6Ds^G{rS?<;lU;<vxLHIH97
+z9(<*K@OPhTTU6&Vfqmy5_b;tJBDLT}>4d+E8xAf$DyAG~b58$X&y4*XG2eC`-DI=v
+z%!xPkm&!{{zx_PzWOuKORww`B{=Mh4THR(TFY0$XF!S20R{2E9ePX8DOBYOSNM&ok
+z!fkru$SS^bi@1^#PI+s`sIxS!w~J`5in@_*FA)5dN9?<rcUQyCqw)*x-MF0SBI3II
+z>*`q@;(xbK31RAfvORdAUGKbrrWFhiDyB&9+kC`8eiPsA4{j3<J`4X>bFg5OjCaaS
+z0cL5F-)ZNY^5!|L5H$ak+O5dB-ez)=?dLtsckM$bh+Z;WFZle&sRd0Bcb?xIKKXd4
+z`I>si{qoanKC4andE-*3N>|r5#}5z04k%CRDdh6W;*|{jZZ&6;;<SZVe{l88-GB1+
+RsSc+<-do=PS2s{h1OQX%DC__L
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/oxhive-vm/src/certs/windows-uefi-ca-2023.der b/crates/oxhive-vm/src/certs/windows-uefi-ca-2023.der
+new file mode 100644
+index 0000000000000000000000000000000000000000..4c5430b28340de623d877bf09ce5284a7c45785b
+GIT binary patch
+literal 1454
+zcmXqLVqIm>#5`#MGZP~dldv%Z1A|mY_Y8(GrIv$0Hjrn)%f_kI=F#?@mywa1mBFB~
+z!;ss6lZ`o)g-w_#G}utsKoG>?5atR`EY8TxOE1aKGZZl30|~MVvj?T7<mTt47|I#Q
+zfJC^2MSU}qi}H)}(@GSa^NR}dixNvRfjW!~3_$YC!kP&Ap!|HGqST_2%(Tqp#FA76
+z$I_CF{G!Z~N(CbWLjwajab6>112aQoLkm+2Bg-gpUSm@**U|vQHSj@oDIq7w8c0K&
+zAQGOLmy%yztPtwz=BeQ92(%4oPZOgOa#%33GB7tW@-qO%xtN+585#C$GQAj5xuyS1
+zqgLK#p=*<;8`N0D?5~_8$;GeB^>6=!6*r9RFRjkcZ#?KLp6PnNwLyJx&1S<hOPBlp
+zbiNR!e_cZQQp7Y?%f(Z-@3~ufaKZWhN5OL1YDp_()|tuqFTB4~co&cAZk5z@##OS8
+z0^7|FX6tRu5xDF(?ZSMmg&*H86y<K3dh~yCm+;m}CUS;xiGu55&wLbk=2LmHXp>1-
+zQ<&~*{+a{+llvk|9oyD$3UGc3ObyujRdKVLW$&sZ6F1*klcLOa)-;~i$#afB@41HN
+zrpSNyy<HwUoUl#ac7BT!uVu_7CjlOgLnW_e?&R&^S~Fw!nO|}?%bUfH-e$UWbK3oE
+zCT2zk#>GvHZom+60>{5BKO^IR78YRAYBLaE<J4wjWMOPF7i9#AFc`=J16!7lMT|vc
+z-Jkf~`&eW9dsjt-6njn)UmX=xWFQIGAi~7LBge%M%uvdZ#Nf=}XuuEBDGV~3)qojD
+z8OVbKlvyMU#2Q4dehWL@|6);0QpQEwDHEcvpPMCd#2^f$K%T|lz}LWgf#(AEHrI@j
+zk^(Dz{p6w?y<Av=)Jx9K)i21-1c~Yw6y>LsCYKcJ1JffgAp(;jF!jZQ(w(k>nXZws
+z9#D}%6dMQ7SFEh;jEpRP20jK}Funm(n;q1O^73+QRsfSVKC?@Z(;6_}F*gCjZ2rk@
+z|MMQsu@3$AuiNr&B1`^-waI72%e+=NclQ1`_Ngas!ow#SOGV%8xSYV_5H9~a&a^1;
+z-gLv9$^~D=)_KdkW#oDPJ)GakKqB+U!o_;iC+*lL{ZG3s&dEuzzpub|!t%e2$)8g8
+z&wf<R(RkkTlezf)k3WkpAC^5l!PWO!1KZxePqQ-5ZLae(jBY7j@uJ9H-SlLQ!a0W7
+z{ttY%m}Q>+ZXzgHB2=}aN3StwS-@J!Un|^P^Eaj!AI^U4@IouIUq#@dW?rvY$Gg7z
+zw8>2Q(eqe(&NRxbogVU0La#1p!k)l;T72u$UhPTATQD)@iN4T^J<qdu9haV6DV37;
+z(Rs_o!)}Tejg>yXJ{a;|uKZsmv{d%y-8GB&3!A=A{vWe2ab4;sk;b=`QM1}#B~+i@
+z>|bhfYS+T|i@q&ta9!A~-gx$ExrN;+zq=Z*B6b~Jpn0#Yr{m95^}xHUFJFk}EkB;q
+zAA0@DBEIM+CT=2PvX5o1<<4B|^QN#^fAzUdTQu*58U$Nf8FhbnHK#+!nl(dm|M~VH
+zf#27J6FxhpeBlUhJUv%%Y2TNp>R%UIy?J8mwf)@B4&M2DPvu_n+7nUMXT&lk@9vlL
+zx$e1#u4mn8FMPFR|NHdmb9NkWFw@eCJb8d;xyyp$tv%;0qSpP`-8S`u%i6Rm<F|!R
+VT-%$UE<d-(;X=_R4~Abqr2ux)FKhq+
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/oxhive-vm/src/confine.rs b/crates/oxhive-vm/src/confine.rs
+index e41cc96b..67c00a88 100644
+--- a/crates/oxhive-vm/src/confine.rs
++++ b/crates/oxhive-vm/src/confine.rs
+@@ -149,6 +149,12 @@ impl Program {
+         let mut p = Self { path: path.into(), args: vec![], cmd, mode, reach, qemu: false, #[cfg(target_os = "linux")] keep: vec![], note: None };
+         p.cmd.stdin(Stdio::null());
+         crate::qemu::detach(&mut p.cmd);
++        // Confined, its launcher does it. Without it, a dump of its memory would leave that of the guest in the drive.
++        #[cfg(target_os = "linux")]
++        if mode == Mode::Off {
++            // SAFETY: between `fork` and `exec` it only makes one call to the system.
++            unsafe { p.cmd.pre_exec(|| launcher::no_dump().map_err(Into::into)) };
++        }
+         p
+     }
+ 
+diff --git a/crates/oxhive-vm/src/confine/launcher.rs b/crates/oxhive-vm/src/confine/launcher.rs
+index e508cbf4..d33f65cb 100644
+--- a/crates/oxhive-vm/src/confine/launcher.rs
++++ b/crates/oxhive-vm/src/confine/launcher.rs
+@@ -151,14 +151,19 @@ pub(crate) fn obtain(wanted: &Wanted) -> Result<OwnedFd> {
+     })
+ }
+ 
++/// A dump would hold the memory of the guest. One byte is less than any dump needs, and unlike
++/// zero it also stops the ones that are piped to a program.
++pub(super) fn no_dump() -> rustix::io::Result<()> {
++    let most = rustix::process::getrlimit(Resource::Core).maximum.map_or(1, |m| m.min(1));
++    rustix::process::setrlimit(Resource::Core, Rlimit { current: Some(most), maximum: Some(most) })
++}
++
+ fn limits(reach: &Reach, qemu: bool) -> Result<()> {
+     let set = |what, n: u64| {
+         let most = rustix::process::getrlimit(what).maximum.map_or(n, |m| m.min(n));
+         rustix::process::setrlimit(what, Rlimit { current: Some(most), maximum: Some(most) })
+     };
+-    // A dump would hold the memory of the guest. One byte is less than any dump needs, and unlike
+-    // zero it also stops the ones that are piped to a program.
+-    set(Resource::Core, 1)?;
++    no_dump()?;
+     set(Resource::Nofile, MAX_FILES)?;
+     set(Resource::Msgqueue, 0)?;
+     if !qemu {
+diff --git a/crates/oxhive-vm/src/confine/tests.rs b/crates/oxhive-vm/src/confine/tests.rs
+index 7e444a8b..d1bf631e 100644
+--- a/crates/oxhive-vm/src/confine/tests.rs
++++ b/crates/oxhive-vm/src/confine/tests.rs
+@@ -172,6 +172,17 @@ async fn a_real_qemu_cannot_leave_either() {
+     p.args(["-object", &format!("memory-backend-ram,id=more,size=64M{}", crate::qemu::only_a_place(crate::qemu::strict_memory()))]);
+     let (mut child, report) = p.spawn().await.unwrap();
+     assert_eq!(report.level, Level::Full, "{report:?}");
++    // A dump would write the memory of the guest in the drive.
++    let core = |pid: Option<u32>| {
++        let all = std::fs::read_to_string(format!("/proc/{}/limits", pid.unwrap())).unwrap();
++        all.lines().find(|l| l.starts_with("Max core file size")).unwrap().split_whitespace().skip(4).take(2).map(|n| n.parse::<u64>().unwrap()).max().unwrap()
++    };
++    assert!(core(child.id()) <= 1);
++    let mut free = Program::new(Path::new("/bin/sleep"), Mode::Off, Reach::default());
++    free.arg("60").kill_on_drop(true);
++    let (mut free, _) = free.spawn().await.unwrap();
++    assert!(core(free.id()) <= 1, "nor without confinement");
++    free.kill().await.unwrap();
+     let mut c = Connection::default();
+     let open = |file: String, write: bool, name: &str| json!({ "driver": "raw", "node-name": name, "read-only": !write, "file": { "driver": "file", "filename": file } });
+     c.execute(&qmp, "blockdev-add", Some(open(n.at("vms/100/disk-0.qcow2"), true, "own"))).await.unwrap();
+diff --git a/crates/oxhive-vm/src/manager.rs b/crates/oxhive-vm/src/manager.rs
+index ae730bf2..43882308 100644
+--- a/crates/oxhive-vm/src/manager.rs
++++ b/crates/oxhive-vm/src/manager.rs
+@@ -93,6 +93,7 @@ mod replicas;
+ pub mod requests;
+ mod second_copy;
+ mod sites;
++mod secure_keys;
+ mod security;
+ pub(crate) mod shares;
+ mod known;
+@@ -232,6 +233,8 @@ struct Entry {
+     ends: failed::Ends,
+     /// It is running, but the process of its TPM is not.
+     tpm_lost: AtomicBool,
++    /// Of which file of UEFI variables it was seen, and whether it lacks the certificates of 2023.
++    keys: Mutex<Option<((std::time::SystemTime, u64), bool)>>,
+     folders: Mutex<folders::Seen>,
+     /// Set while it is being moved to or from another node.
+     moving: Mutex<Option<Arc<migrate::Move>>>,
+@@ -360,6 +363,8 @@ pub struct VmView {
+     agent: Option<Value>,
+     /// It has started before: Secure Boot and the TPM only change through their own route.
+     security_fixed: bool,
++    /// It has Secure Boot and trusts only the certificates of Microsoft of 2011, so what is signed since 2026 may not start.
++    old_keys: Option<bool>,
+     tpm_lost: bool,
+     /// The location whose server forgot the locks that its disks had, while it runs. No other node uses them.
+     unlocked_in: Option<String>,
+@@ -639,6 +644,35 @@ pub fn end_of(log: &Path) -> Vec<u8> {
+     read().unwrap_or_default()
+ }
+ 
++/// Empty, and for whoever only adds at its end, wherever that is by then: `shorten` can cut it while it is written.
++pub fn new_log(path: &Path) -> std::io::Result<std::fs::File> {
++    std::fs::File::create(path)?;
++    std::fs::OpenOptions::new().append(true).open(path)
++}
++
++/// A guest can make its QEMU complain as often as it wants. Past 4 MiB only the end of what it said is kept.
++fn shorten(log: &Path) -> std::io::Result<()> {
++    use std::io::Write;
++    const MOST: u64 = 4 << 20;
++    let m = match std::fs::symlink_metadata(log) {
++        Ok(m) if m.is_file() => m,
++        _ => return Ok(()),
++    };
++    // One that was opened by an earlier version goes on where it was, over nothing.
++    #[cfg(unix)]
++    let takes = std::os::unix::fs::MetadataExt::blocks(&m) * 512;
++    #[cfg(not(unix))]
++    let takes = m.len();
++    if takes <= MOST {
++        return Ok(());
++    }
++    let end = end_of(log);
++    let mut f = std::fs::OpenOptions::new().append(true).open(log)?;
++    f.set_len(0)?;
++    f.write_all(b"(what it said before is not kept: it was too long)\n")?;
++    f.write_all(&end)
++}
++
+ pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+     use std::io::Write;
+     let writing = Writing::new(path.with_extension("tmp"), Duration::from_secs(30))?;
+@@ -669,7 +703,7 @@ fn snapshots_in(image: &Value) -> Vec<Snapshot> {
+ 
+ impl Entry {
+     fn new(vm: Vm, runtime: Option<Runtime>) -> Arc<Self> {
+-        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), asked: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), flaw: Default::default(), clock: Default::default(), failed: Default::default(), ends: Default::default(), tpm_lost: Default::default(), folders: Default::default(), moving: Default::default(), waiting: Default::default(), looking: Default::default(), restored: Default::default(), arriving: Default::default(), apart: Default::default(), guest: Default::default(), meter: Default::default(), screen: Default::default(), text: Default::default(), port: Default::default(), memory: Default::default(), menu: Default::default(), devices: Default::default(), ha: Default::default(), share: Default::default(), end: Default::default(), given: Default::default(), brakes: Default::default(), hot: Default::default(), unread: Default::default(), said: Default::default(), export: Default::default(), lost: Default::default(), start: Default::default(), had: Default::default() })
++        Arc::new(Self { vm: RwLock::new(vm), runtime: RwLock::new(runtime), op: Default::default(), asked: Default::default(), qmp: Default::default(), usage: Default::default(), busy: Default::default(), problem: Default::default(), flaw: Default::default(), clock: Default::default(), failed: Default::default(), ends: Default::default(), tpm_lost: Default::default(), folders: Default::default(), moving: Default::default(), waiting: Default::default(), looking: Default::default(), restored: Default::default(), arriving: Default::default(), apart: Default::default(), guest: Default::default(), meter: Default::default(), screen: Default::default(), text: Default::default(), port: Default::default(), memory: Default::default(), menu: Default::default(), devices: Default::default(), ha: Default::default(), share: Default::default(), end: Default::default(), given: Default::default(), brakes: Default::default(), hot: Default::default(), unread: Default::default(), said: Default::default(), export: Default::default(), lost: Default::default(), start: Default::default(), had: Default::default(), keys: Default::default() })
+     }
+ 
+     fn vm(&self) -> Vm {
+@@ -1031,6 +1065,7 @@ impl Manager {
+             guest,
+             agent: entry.guest_view(),
+             security_fixed: self.security_fixed(vm.id),
++            old_keys: self.old_keys(entry, &vm),
+             tpm_lost: entry.tpm_lost.load(Ordering::Relaxed),
+             unlocked_in: self.unlocked_in(entry),
+             folder_trouble: entry.folder_trouble(),
+@@ -1334,12 +1369,25 @@ impl Manager {
+             }
+             if looked.elapsed() >= Duration::from_secs(5) {
+                 self.read_again().await;
++                self.shorten_logs();
+                 looked = Instant::now();
+             }
+             tokio::time::sleep(Duration::from_secs(1)).await;
+         }
+     }
+ 
++    /// Those of what runs now: the others begin again when they start.
++    fn shorten_logs(&self) {
++        for e in self.entries().iter().filter(|e| e.runtime().is_some()) {
++            let dir = self.vm_dir(e.vm().id);
++            for name in ["qemu.log", "tpm.log"] {
++                if let Err(err) = shorten(&dir.join(name)) {
++                    eprintln!("Warning: {name} of machine {} is too long and could not be shortened: {err}", e.vm().id);
++                }
++            }
++        }
++    }
++
+     /// Releases the QEMU connections and the storage locations so that another process can take control.
+     pub async fn disconnect(&self) {
+         self.copies.cancel();
+@@ -1654,6 +1702,7 @@ impl Manager {
+         }
+         disk.size_gib = size_gib;
+         disk.validate()?;
++        self.require_room_to_grow(&e, &e.vm(), index, size_gib).await?;
+         self.widen(&e, &vm, index, 0).await?;
+         if e.runtime().is_some() {
+             // Its new part gets its blocks as it is written.
+@@ -1868,7 +1917,7 @@ impl Manager {
+         e.start.require_wanted()?;
+         let endpoint = Self::endpoint_in(dir, "qmp.sock")?;
+         let log_path = dir.join("qemu.log");
+-        let log = std::fs::File::create(&log_path)?;
++        let log = new_log(&log_path)?;
+         let code = self.firmware(&vm.settings).ok().map(|(code, _)| code.as_path());
+         let accel = self.accel_of(&vm.settings);
+         let (folders, more) = self.open_folders(vm).await?;
+diff --git a/crates/oxhive-vm/src/manager/actions/tests/left_out.txt b/crates/oxhive-vm/src/manager/actions/tests/left_out.txt
+index c9f955e2..8e078126 100644
+--- a/crates/oxhive-vm/src/manager/actions/tests/left_out.txt
++++ b/crates/oxhive-vm/src/manager/actions/tests/left_out.txt
+@@ -93,6 +93,7 @@ return to snapshot {name}
+ separate from the machine that it was copied from
+ separate its copies
+ set Secure Boot {} and TPM {}
++set Secure Boot {} and TPM {}, with the certificates of 2023
+ settle migration
+ share folders with
+ shut down by high availability
+diff --git a/crates/oxhive-vm/src/manager/backup.rs b/crates/oxhive-vm/src/manager/backup.rs
+index 583b9e56..fda3f0a0 100644
+--- a/crates/oxhive-vm/src/manager/backup.rs
++++ b/crates/oxhive-vm/src/manager/backup.rs
+@@ -1019,6 +1019,12 @@ impl Manager {
+         Ok(blocking(move || Ok(first.own_space())).await?)
+     }
+ 
++    /// The same of the files that fit there.
++    pub async fn backup_files(&self) -> Result<Option<(u64, u64)>> {
++        let first = self.first.clone();
++        Ok(blocking(move || Ok(first.own_files())).await?)
++    }
++
+     /// Creates a new machine from a backup. An existing one is never overwritten.
+     /// `locations` says where its disks go; if empty, where they were.
+     pub async fn restore_backup(self: &Arc<Self>, backup: String, id: Option<u32>, new_address: bool, locations: Vec<Option<String>>) -> Result<u32> {
+@@ -1873,6 +1879,26 @@ pub(super) mod tests {
+         assert_eq!(Error::from(e).status, axum::http::StatusCode::CONFLICT);
+     }
+ 
++    /// `OXHIVE_TEST_FEW` is an empty folder in a file system for some 200 files.
++    #[tokio::test(flavor = "multi_thread")]
++    #[ignore = "needs a file system where few files fit"]
++    async fn a_place_says_how_many_files_fit() {
++        let few = PathBuf::from(std::env::var_os("OXHIVE_TEST_FEW").expect("OXHIVE_TEST_FEW"));
++        let lab = Lab::new().await;
++        let m = lab.0.clone();
++        let (left, all) = storage::files_left(&few).unwrap();
++        assert!(0 < left && left < all && all <= 512, "{left} of {all}");
++        let folder = few.join("machines");
++        std::fs::create_dir(&folder).unwrap();
++        m.add_location("few", folder.to_str().unwrap()).await.unwrap();
++        m.look_at_storage().await;
++        let seen = |m: &Manager| m.storage_seen().iter().find(|l| l["name"] == "few").unwrap()["files_left"].clone();
++        let before = seen(&m)[0].as_u64().unwrap();
++        (0..20).for_each(|i| std::fs::write(few.join(i.to_string()), "").unwrap());
++        m.look_at_storage().await;
++        assert_eq!(seen(&m), json!([before - 20, all]));
++    }
++
+     /// `OXHIVE_TEST_SMALL` is an empty folder in a file system of about 60 MiB.
+     #[tokio::test(flavor = "multi_thread")]
+     #[ignore = "needs a small file system"]
+diff --git a/crates/oxhive-vm/src/manager/boot_entries.rs b/crates/oxhive-vm/src/manager/boot_entries.rs
+index c042bc66..8de01a16 100644
+--- a/crates/oxhive-vm/src/manager/boot_entries.rs
++++ b/crates/oxhive-vm/src/manager/boot_entries.rs
+@@ -8,17 +8,17 @@ use std::collections::BTreeMap;
+ 
+ /// Where the store begins, after the header of the volume.
+ const STORE: usize = 0x48;
+-const FIRST: usize = STORE + 28;
+-const HEAD: usize = 60;
++pub(super) const FIRST: usize = STORE + 28;
++pub(super) const HEAD: usize = 60;
+ const MOST_ENTRY: usize = 4 << 10;
+ const MOST_ENTRIES: usize = 64;
+ /// Always free for the firmware and the system.
+-const KEEP: usize = 64 << 10;
++pub(super) const KEEP: usize = 64 << 10;
+ const KIND: [u8; 16] = [0x78, 0x2c, 0xf3, 0xaa, 0x7b, 0x94, 0x9a, 0x43, 0xa1, 0x80, 0x2e, 0x14, 0x4e, 0xc3, 0x77, 0x92];
+ /// EFI_GLOBAL_VARIABLE.
+-const GLOBAL: [u8; 16] = [0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11, 0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c];
+-const ADDED: u8 = 0x3f;
+-const LEAVING: u8 = 0x3e;
++pub(super) const GLOBAL: [u8; 16] = [0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11, 0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c];
++pub(super) const ADDED: u8 = 0x3f;
++pub(super) const LEAVING: u8 = 0x3e;
+ 
+ struct Var {
+     at: usize,
+@@ -31,16 +31,24 @@ fn is_ours(name: &str) -> bool {
+     name == "BootOrder" || name.strip_prefix("Boot").is_some_and(|n| n.len() == 4 && n.bytes().all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b)))
+ }
+ 
+-/// The entries that there are, and where what is free begins and ends.
+-fn look(b: &[u8]) -> Option<(Vec<Var>, usize, usize)> {
+-    let u32_at = |at: usize| Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize);
++pub(super) fn u32_at(b: &[u8], at: usize) -> Option<usize> {
++    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize)
++}
++
++/// Where the store of variables ends, if it is one of these.
++pub(super) fn bounds(b: &[u8]) -> Option<usize> {
+     if b.get(0x28..0x2c)? != b"_FVH" || b.get(STORE..STORE + 16)? != KIND {
+         return None;
+     }
+-    let end = STORE.checked_add(u32_at(STORE + 16)?).filter(|e| *e <= b.len())?;
++    STORE.checked_add(u32_at(b, STORE + 16)?).filter(|e| *e <= b.len())
++}
++
++/// The entries that there are, and where what is free begins and ends.
++fn look(b: &[u8]) -> Option<(Vec<Var>, usize, usize)> {
++    let end = bounds(b)?;
+     let (mut at, mut out) = (FIRST, vec![]);
+     while at + HEAD <= end && b[at..at + 2] == [0xaa, 0x55] {
+-        let (name, data) = (u32_at(at + 36)?, u32_at(at + 40)?);
++        let (name, data) = (u32_at(b, at + 36)?, u32_at(b, at + 40)?);
+         let (from, middle) = (at + HEAD, (at + HEAD).checked_add(name)?);
+         let last = middle.checked_add(data).filter(|e| *e <= end)?;
+         let state = b[at + 2];
+diff --git a/crates/oxhive-vm/src/manager/card_address/tests.rs b/crates/oxhive-vm/src/manager/card_address/tests.rs
+index e0959eb3..a10b8714 100644
+--- a/crates/oxhive-vm/src/manager/card_address/tests.rs
++++ b/crates/oxhive-vm/src/manager/card_address/tests.rs
+@@ -210,3 +210,124 @@ async fn a_copy_gets_another_and_its_backup_keeps_it() {
+     let back = m.restore_backup(backup, None, false, vec![]).await.unwrap();
+     assert_eq!(macs(m, back)[0], A, "it is the same machine, which knows its cards");
+ }
++
++/// A card that somebody else can see: on a bridge of the node.
++fn on_bridge(slot: u8, bridge: &str) -> Value {
++    json!({ "slot": slot, "mode": "bridge", "bridge": bridge })
++}
++
++fn having(cards: Value) -> Settings {
++    serde_json::from_value(json!({ "name": "lab", "cores": 1, "memory_mib": 64, "networks": cards })).unwrap()
++}
++
++/// Each node numbers its machines by itself, and the bridges of two may reach the same network.
++#[tokio::test(flavor = "multi_thread")]
++async fn the_same_number_in_two_nodes_is_not_the_same_address() {
++    let (a, b) = (Lab::new().await, Lab::new().await);
++    let mut seen = BTreeSet::new();
++    for m in [&a.0, &b.0] {
++        m.delete(100).await.unwrap();
++        let cards = json!([{ "mode": "user" }, { "mode": "bridge", "bridge": "br0" }, { "mode": "named", "network": "lan" }]);
++        assert_eq!(m.create(Some(100), having(cards), vec![]).await.unwrap(), 100);
++        let mine = macs(m, 100);
++        assert_eq!(mine[0], FIRST, "behind NAT nobody else sees it");
++        assert!(mine[1..].iter().all(|a| a.starts_with("56:6f:") && seen.insert(a.clone())), "{mine:?} {seen:?}");
++        // One more later, and one that leaves NAT, which keeps what it got when it goes on to another place or comes back.
++        m.update(100, having(json!([on_bridge(0, "br0"), on_bridge(1, "br0"), { "slot": 2, "mode": "named", "network": "lan" }, on_bridge(3, "br1")])), false).await.unwrap();
++        let now = macs(m, 100);
++        assert_eq!(now[1..3], mine[1..]);
++        assert!([0, 3].iter().all(|i| now[*i].starts_with("56:6f:") && seen.insert(now[*i].clone())), "{now:?} {seen:?}");
++        m.update(100, having(json!([{ "slot": 0, "mode": "named", "network": "lan" }, { "slot": 1, "mode": "user" }, on_bridge(2, "br1"), on_bridge(3, "br0")])), false).await.unwrap();
++        assert_eq!(macs(m, 100), now);
++        // Of the one that was made from it, nobody knows.
++        let copy = m.clone_vm(100, serde_json::from_value::<NewClone>(json!({ "name": "copy" })).unwrap()).await.unwrap();
++        let others = macs(m, copy);
++        assert!([0, 2, 3].iter().all(|i| others[*i].starts_with("56:6f:") && seen.insert(others[*i].clone())), "{others:?} {seen:?}");
++    }
++}
++
++/// A machine of before, whose card on a bridge has the address of its number. Its system, a DHCP server or a license know it by that one.
++#[tokio::test(flavor = "multi_thread")]
++async fn one_of_before_keeps_the_address_of_its_number() {
++    let lab = Lab::new().await;
++    let m = lab.0.clone();
++    let old = |bridge: &str| having(json!([on_bridge(0, bridge), { "slot": 1, "mode": "named", "network": "lan" }]));
++    let e = m.entry(100).unwrap();
++    let vm = e.vm();
++    m.save(&e, Vm { settings: Settings { autostart: None, ..old("br0") }, ..vm }).unwrap();
++    let same = |m: &Manager, id: u32, when: &str| {
++        assert_eq!(macs(m, id), [FIRST, SECOND], "{when}");
++        assert!(m.entry(id).unwrap().vm().settings.networks.iter().all(|c| c.mac.is_none()), "{when}: an older version reads the same");
++    };
++    same(&m, 100, "at first");
++    m.update(100, Settings { cores: 2, ..old("br0") }, false).await.unwrap();
++    same(&m, 100, "after another change");
++    let mut said = old("br0");
++    said.networks.iter_mut().for_each(|c| c.hardware_address = Some(String::new()));
++    m.update(100, said, false).await.unwrap();
++    same(&m, 100, "after asking for the one of Oxhive");
++    m.update(100, old("br1"), false).await.unwrap();
++    same(&m, 100, "in another bridge");
++    // Going through NAT it is the same card until it leaves it.
++    m.update(100, having(json!([{ "slot": 0, "mode": "user" }, { "slot": 1, "mode": "named", "network": "lan" }])), false).await.unwrap();
++    same(&m, 100, "behind NAT");
++    m.save(&e, Vm { settings: old("br1"), ..e.vm() }).unwrap();
++
++    m.snapshot_create(100, "s").await.unwrap();
++    m.snapshot_rollback(100, "s").await.unwrap();
++    m.set_template(100, true).await.unwrap();
++    m.set_template(100, false).await.unwrap();
++    same(&m, 100, "after a snapshot and being a template");
++    m.backup(100, false).await.unwrap();
++    let backup = lab.newest().await["id"].as_str().unwrap().to_string();
++    m.put_back(backup.clone(), vec![], false).await.unwrap();
++    same(&m, 100, "restored over itself");
++    m.keep_restored(100).await.unwrap();
++    let other = m.restore_backup(backup.clone(), Some(200), false, vec![]).await.unwrap();
++    same(&m, other, "restored with another number as the same machine");
++    m.delete(other).await.unwrap();
++    m.delete(100).await.unwrap();
++    m.restore_backup(backup, Some(100), false, vec![]).await.unwrap();
++    same(&m, 100, "restored after it was deleted");
++
++    // Another process of Oxhive, or another node, only has what is written of it.
++    let written: Vm = serde_json::from_slice(&std::fs::read(m.vm_dir(100).join("config.json")).unwrap()).unwrap();
++    assert_eq!(written.settings.networks.iter().map(|c| written.mac(c)).collect::<Vec<_>>(), [FIRST, SECOND]);
++    // One card more does not change those that there were.
++    let mut more = old("br1");
++    more.networks.push(serde_json::from_value(on_bridge(2, "br1")).unwrap());
++    m.update(100, more, false).await.unwrap();
++    let now = macs(&m, 100);
++    assert!(now[..2] == [FIRST, SECOND] && now[2].starts_with("56:6f:"), "{now:?}");
++}
++
++/// Its card has an address of its own, and QEMU, what waits for a start and a memory that is kept go on with that one.
++#[tokio::test(flavor = "multi_thread")]
++async fn a_given_address_stays_while_it_runs_waits_and_sleeps() {
++    let lab = Lab::new().await;
++    let m = lab.0.clone();
++    // The tests have no bridge to start it on: it goes back behind NAT, and keeps it.
++    m.update(100, having(json!([on_bridge(0, "br0"), { "slot": 1, "mode": "user" }])), false).await.unwrap();
++    let own = macs(&m, 100);
++    let nat = || having(json!([{ "slot": 0, "mode": "user" }, { "slot": 1, "mode": "user" }]));
++    m.update(100, nat(), false).await.unwrap();
++    assert!(own[0].starts_with("56:6f:") && macs(&m, 100) == own);
++    m.start(100).await.unwrap();
++    // The other one leaves NAT on its next start. What it gets is already chosen, and does not change each time.
++    let next = || json!(m.view(100).unwrap())["next_macs"].clone();
++    let leaves = having(json!([{ "slot": 0, "mode": "user" }, on_bridge(1, "br0")]));
++    m.update(100, leaves.clone(), true).await.unwrap();
++    let waits = next();
++    assert!(waits[0] == own[0].as_str() && waits[1].as_str().unwrap().starts_with("56:6f:"), "{waits}");
++    m.update(100, Settings { memory_mib: 128, ..leaves }, true).await.unwrap();
++    assert_eq!((next(), macs(&m, 100)), (waits, own.clone()));
++    // Undone, nothing is left of it.
++    m.update(100, nat(), true).await.unwrap();
++    assert_eq!((next(), macs(&m, 100)), (Value::Null, own.clone()));
++    m.suspend(100).await.unwrap();
++    m.start(100).await.unwrap();
++    assert_eq!(macs(&m, 100), own);
++    let said = m.entry(100).unwrap().qmp("human-monitor-command", Some(json!({ "command-line": "info network" }))).await.unwrap();
++    assert!(own.iter().all(|a| said.as_str().unwrap().to_ascii_lowercase().contains(a)), "{said}");
++    m.stop(100).await.unwrap();
++}
+diff --git a/crates/oxhive-vm/src/manager/changes.rs b/crates/oxhive-vm/src/manager/changes.rs
+index 2529bbb4..1e768110 100644
+--- a/crates/oxhive-vm/src/manager/changes.rs
++++ b/crates/oxhive-vm/src/manager/changes.rs
+@@ -245,6 +245,70 @@ mod tests {
+         lab.end().await;
+     }
+ 
++    /// Others have lost data here: the notes of what changed do not know the new part, or are of the size of before.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn a_disk_that_grows_between_two_backups_comes_back_whole() {
++        let lab = Lab::new().await;
++        let m = lab.0.clone();
++        let mut size = m.entry(100).unwrap().vm().disks[0].size_gib;
++        for (case, (running, again)) in [(true, false), (true, true), (false, false), (false, true)].into_iter().enumerate() {
++            m.start(100).await.unwrap();
++            lab.fill(0, 1 + case as u8, 16).await;
++            lab.saved().await;
++            lab.guest(0, "write -P 3 5M 4k").await;
++            if !running {
++                m.stop(100).await.unwrap();
++            }
++            let old = size << 10;
++            size += 1;
++            m.resize_disk(100, 0, size).await.unwrap();
++            // Only once the other one: both ways in one backup.
++            if case == 1 {
++                m.resize_disk(100, 1, size + 1).await.unwrap();
++            }
++            if !running {
++                m.start(100).await.unwrap();
++            }
++            // Over the old end, in the last block of all, and in what there was.
++            for io in [format!("write -P 21 {}k 2M", (old << 10) - 1020), format!("write -P 22 {}k 4k", (size << 20) - 4), "write -P 23 700M 64k".into(), "write -z 9M 1M".into()] {
++                lab.guest(0, &io).await;
++            }
++            lab.guest(1, &format!("write -P 24 {}M 1M", 30 + case)).await;
++            let (mut last, mut partial) = lab.saved().await;
++            if again {
++                lab.guest(0, &format!("write -P 25 {}M 3M", old + 300)).await;
++                lab.guest(0, "write -P 26 6M 12k").await;
++                (last, partial) = lab.saved().await;
++                assert!(partial, "once its size is known, only what changed is read again");
++            }
++            println!("case {case}: running {running}, again {again}, partial {partial}");
++            assert_eq!(last[0].size, size << 30);
++            let id = lab.newest().await["id"].as_str().unwrap().to_string();
++            assert_eq!(m.restore_backup(id, Some(300), false, vec![]).await.unwrap(), 300);
++            lab.is_the_truth(&last).await;
++            lab.same_disks(100, 300).await;
++            m.delete(300).await.unwrap();
++        }
++        // While one is being made. It may have to wait, but nothing is lost.
++        m.start(100).await.unwrap();
++        lab.fill(0, 9, 256).await;
++        let grow = async {
++            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
++            m.resize_disk(100, 0, size + 1).await
++        };
++        let (_, grown) = tokio::join!(lab.saved(), grow);
++        println!("while one is made: {grown:?}");
++        if grown.is_err() {
++            m.resize_disk(100, 0, size + 1).await.unwrap();
++        }
++        lab.guest(0, &format!("write -P 27 {}k 2M", (size << 20) - 1020)).await;
++        let (last, _) = lab.saved().await;
++        let id = lab.newest().await["id"].as_str().unwrap().to_string();
++        m.restore_backup(id, Some(300), false, vec![]).await.unwrap();
++        lab.is_the_truth(&last).await;
++        lab.same_disks(100, 300).await;
++    }
++
+     #[tokio::test(flavor = "multi_thread")]
+     async fn what_was_not_noted_is_found_said_and_kept() {
+         let lab = Lab::new().await;
+diff --git a/crates/oxhive-vm/src/manager/ha.rs b/crates/oxhive-vm/src/manager/ha.rs
+index eb98bc48..b809886b 100644
+--- a/crates/oxhive-vm/src/manager/ha.rs
++++ b/crates/oxhive-vm/src/manager/ha.rs
+@@ -22,9 +22,6 @@ use super::ended::By;
+ const TURN: Duration = Duration::from_secs(4);
+ /// Less than `oxhive-ha` waits for an answer.
+ const LOOK: Duration = Duration::from_secs(4);
+-/// The same for a node that did not answer in time the last time: it may have much to do, and each question left halfway begins again
+-/// from nothing. Also less than `oxhive-ha` waits.
+-const LONG_LOOK: Duration = Duration::from_secs(12);
+ /// For the other nodes to hear of a machine that is going to be protected.
+ const TELL: Duration = Duration::from_secs(2);
+ 
+@@ -165,8 +162,6 @@ pub(super) struct Mine {
+     /// What its shared copy was made from the last time.
+     pub(super) copied: tokio::sync::Mutex<Option<String>>,
+     pub(super) told: known::Told,
+-    /// The nodes that did not say in time, the last time, whether it can go there.
+-    slow: Mutex<BTreeSet<String>>,
+ }
+ 
+ const LOCK_LONG: Duration = Duration::from_secs(300);
+@@ -626,11 +621,7 @@ impl Manager {
+             }
+             self.check_trip(id, &node, None, Some(super::migrate::Disks::Stay), true).await
+         };
+-        let slow = |change: &dyn Fn(&mut BTreeSet<String>) -> bool| self.entry(id).is_ok_and(|e| change(&mut e.ha.slow.lock().unwrap()));
+-        let limit = if slow(&|s| s.contains(&node)) { LONG_LOOK } else { LOOK };
+-        let r = tokio::time::timeout(limit, look).await;
+-        slow(&|s| if r.is_err() { s.insert(node.clone()) } else { s.remove(&node) });
+-        match r {
++        match tokio::time::timeout(LOOK, look).await {
+             Err(_) => no("The other node does not answer in time".into(), true),
+             Ok(Err(e)) => no(e.message, true),
+             Ok(Ok(v)) => {
+diff --git a/crates/oxhive-vm/src/manager/ha/tests.rs b/crates/oxhive-vm/src/manager/ha/tests.rs
+index dadd9a51..c981fe8b 100644
+--- a/crates/oxhive-vm/src/manager/ha/tests.rs
++++ b/crates/oxhive-vm/src/manager/ha/tests.rs
+@@ -903,6 +903,21 @@ async fn another_node_takes_it_and_the_first_one_lets_go() {
+     assert!(p.a.record_of(&e).shared.is_none() && p.b.ha_can_start(VM, &id).await["yes"] == false);
+ }
+ 
++/// One that comes from its number, as those of before, and one of its own.
++#[tokio::test]
++async fn the_node_that_takes_it_gives_it_the_same_addresses() {
++    let p = Pair::new("bios").await;
++    let with = |second: Value| Settings { networks: serde_json::from_value(json!([{ "slot": 0, "mode": "user" }, second])).unwrap(), ..p.a.view(VM).unwrap().vm.settings };
++    for second in [json!({ "slot": 1, "mode": "bridge", "bridge": "br0" }), json!({ "slot": 1, "mode": "user" })] {
++        p.a.update(VM, with(second), false).await.unwrap();
++    }
++    let macs = p.a.view(VM).unwrap().macs;
++    assert!(macs[0].starts_with("52:54:00:") && macs[1].starts_with("56:6f:"), "{macs:?}");
++    let id = p.left().await;
++    p.b.ha_start(VM, &id, 2, guard::now() + 60_000).await.unwrap();
++    assert_eq!(p.b.view(VM).unwrap().macs, macs);
++}
++
+ /// Another node started it while it ran here without a deadline. It writes nothing more, it is not ended, and nothing lets it go on
+ /// but a person, unless the other one has had its disk.
+ #[tokio::test(flavor = "multi_thread")]
+diff --git a/crates/oxhive-vm/src/manager/import.rs b/crates/oxhive-vm/src/manager/import.rs
+index 7fd9432f..8e110cda 100644
+--- a/crates/oxhive-vm/src/manager/import.rs
++++ b/crates/oxhive-vm/src/manager/import.rs
+@@ -957,7 +957,7 @@ impl Manager {
+             self.img_kept(&drive, ["resize".as_ref(), "-q".as_ref(), "-f".as_ref(), "qcow2".as_ref(), drive.path.as_os_str(), size.as_ref()]).await?;
+         }
+         if let Some(vars) = plan.vars.filter(|_| settings.firmware == Firmware::Uefi && !arm) {
+-            let mut new = qemu::template(&self.firmware(&settings)?.1)?;
++            let mut new = self.new_vars(&settings)?;
+             if boot_entries::carry(&vars, &mut new) {
+                 write_atomic(&qemu::vars_path(&dir.0), &new)?;
+             }
+diff --git a/crates/oxhive-vm/src/manager/migrate.rs b/crates/oxhive-vm/src/manager/migrate.rs
+index f525b2f9..701950cc 100644
+--- a/crates/oxhive-vm/src/manager/migrate.rs
++++ b/crates/oxhive-vm/src/manager/migrate.rs
+@@ -1547,11 +1547,17 @@ impl Manager {
+     // ---- Prior check ----
+ 
+     pub(super) async fn versions(&self, arch: Arch) -> anyhow::Result<((u64, u64), Vec<String>)> {
+-        let version = self.told_by_qemu(arch, "--version").await?;
++        let run = async |args: &[&str]| {
++            let mut cmd = Program::qemu(&self.tools.of(arch), Default::default());
++            cmd.args(args).kill_on_drop(true);
++            let out = tokio::time::timeout(Duration::from_secs(20), cmd.output()).await.map_err(|_| anyhow::anyhow!("QEMU does not answer"))??;
++            anyhow::Ok(String::from_utf8_lossy(&out.stdout).into_owned())
++        };
++        let version = run(&["--version"]).await?;
+         let number = version.split_whitespace().skip_while(|w| *w != "version").nth(1).unwrap_or_default();
+         let mut parts = number.split('.').map(|n| n.parse::<u64>().ok());
+         let (Some(Some(major)), Some(Some(minor))) = (parts.next(), parts.next()) else { bail!("cannot read the version of QEMU") };
+-        let machines = self.told_by_qemu(arch, "-machine help").await?.lines().filter_map(|l| l.split_whitespace().next()).map(Into::into).collect();
++        let machines = run(&["-machine", "help"]).await?.lines().filter_map(|l| l.split_whitespace().next()).map(Into::into).collect();
+         Ok(((major, minor), machines))
+     }
+ 
+@@ -1731,8 +1737,6 @@ impl Manager {
+ 
+     /// Everything on this side that prevents receiving the machine. Changes nothing.
+     async fn objections(&self, o: &Offer) -> Vec<String> {
+-        #[cfg(test)]
+-        tests::be_slow(&self.data).await;
+         let (vm, s) = (&o.vm, &o.vm.settings);
+         let mut no = vec![];
+         if let Err(e) = s.validate() {
+@@ -3782,7 +3786,7 @@ impl Manager {
+         if careless(&self.data) {
+             args.iter_mut().for_each(|a| *a = a.replace("cache.no-flush=off", "cache.no-flush=on"));
+         }
+-        let log = std::fs::File::create(dir.join("qemu.log"))?;
++        let log = super::new_log(&dir.join("qemu.log"))?;
+         let reach = reach::machine(&plugged, dir, &drives, &self.iso_dir(), code, std::slice::from_ref(&live.accel))?;
+         // Its state arrives with the memory.
+         let tpm = match &self.tools.swtpm {
+diff --git a/crates/oxhive-vm/src/manager/migrate/tests.rs b/crates/oxhive-vm/src/manager/migrate/tests.rs
+index cb826345..e9c299a5 100644
+--- a/crates/oxhive-vm/src/manager/migrate/tests.rs
++++ b/crates/oxhive-vm/src/manager/migrate/tests.rs
+@@ -292,16 +292,6 @@ struct Lab {
+     _room: Room,
+ }
+ 
+-/// Data folders of nodes that take this long to say whether a machine can come.
+-static SLOW: Mutex<BTreeMap<PathBuf, Duration>> = Mutex::new(BTreeMap::new());
+-
+-pub(super) async fn be_slow(data: &Path) {
+-    let long = SLOW.lock().unwrap().get(data).copied();
+-    if let Some(d) = long {
+-        tokio::time::sleep(d).await;
+-    }
+-}
+-
+ impl Lab {
+     /// Machine 100 on A, with two disks. All that goes to B crosses a wire that can be cut.
+     fn new() -> Self {
+@@ -545,6 +535,22 @@ fn moves_a_running_machine_that_never_stops_writing() {
+     lab.b.run(lab.b.m().start(VM)).unwrap();
+ }
+ 
++/// One that comes from its number, as those of before, and one of its own. There is no bridge here to start on, so it goes back behind NAT with it.
++#[test]
++fn the_addresses_of_its_cards_go_with_it() {
++    let lab = Lab::new();
++    let with = |second: Value| crate::model::Settings { networks: serde_json::from_value(json!([{ "slot": 0, "mode": "user" }, second])).unwrap(), ..lab.a.m().view(VM).unwrap().vm.settings };
++    for second in [json!({ "slot": 1, "mode": "bridge", "bridge": "br0" }), json!({ "slot": 1, "mode": "user" })] {
++        lab.a.run(lab.a.m().update(VM, with(second), false)).unwrap();
++    }
++    let macs = lab.a.m().view(VM).unwrap().macs;
++    assert!(macs[0].starts_with("52:54:00:") && macs[1].starts_with("56:6f:"), "{macs:?}");
++    lab.start();
++    let (state, text) = lab.result(lab.launch(lab.trip()));
++    assert_eq!(state, State::Ok, "{text}");
++    assert_eq!(lab.b.m().view(VM).unwrap().macs, macs);
++}
++
+ #[test]
+ fn what_was_guaranteed_goes_with_it_only_where_it_can_be_kept() {
+     let lab = Lab::new();
+diff --git a/crates/oxhive-vm/src/manager/migrate/tests/stay.rs b/crates/oxhive-vm/src/manager/migrate/tests/stay.rs
+index 14a79bea..f65ff859 100644
+--- a/crates/oxhive-vm/src/manager/migrate/tests/stay.rs
++++ b/crates/oxhive-vm/src/manager/migrate/tests/stay.rs
+@@ -588,46 +588,6 @@ fn two_nodes_that_an_nfs_server_takes_for_one_do_not_share_disks() {
+     NFS.lock().unwrap().retain(|(d, _)| *d != s.lab.a.data && *d != s.lab.b.data);
+ }
+ 
+-/// Maintenance does not begin until it is known where each machine can go.
+-#[test]
+-fn a_node_that_takes_long_to_answer_is_given_more_time() {
+-    let s = Shared::new();
+-    s.lab.start();
+-    let (m, data) = (s.lab.a.m(), s.lab.b.data.clone());
+-    let to = m.nodes.peer(&s.lab.b_print()).unwrap().name;
+-    let ask = || {
+-        let began = Instant::now();
+-        (s.lab.a.run(m.ha_can_move(VM, &to)), began.elapsed())
+-    };
+-    SLOW.lock().unwrap().insert(data.clone(), Duration::from_secs(6));
+-    let (v, took) = ask();
+-    assert!(v["yes"] == false && v["late"] == true && took < Duration::from_secs(6), "it is told soon: {v} {took:?}");
+-    let (v, took) = ask();
+-    assert!(v["yes"] == true && took >= Duration::from_secs(6), "{v} {took:?}");
+-    SLOW.lock().unwrap().insert(data.clone(), Duration::from_secs(60));
+-    assert!([ask(), ask()].iter().all(|(v, took)| v["late"] == true && *took < Duration::from_secs(15)), "it is not waited for without end");
+-    SLOW.lock().unwrap().remove(&data);
+-    assert_eq!(ask().0["yes"], true);
+-}
+-
+-/// Each start of QEMU may take seconds on a node with much to do.
+-#[test]
+-fn a_qemu_is_only_asked_once_what_it_always_says() {
+-    let s = Shared::new();
+-    let m = s.lab.b.m();
+-    let first = s.lab.b.run(m.versions(Default::default())).unwrap();
+-    // Now what it would say is known by what is kept.
+-    for (_, text) in m.queues.told.lock().unwrap().values_mut() {
+-        *text = text.replace("pc-q35", "pc-other").replace("version ", "version 9");
+-    }
+-    let again = s.lab.b.run(m.versions(Default::default())).unwrap();
+-    assert!(again.0 != first.0 && again.1.iter().any(|t| t.starts_with("pc-other")), "{again:?}");
+-    for ((_, _, size), _) in m.queues.told.lock().unwrap().values_mut() {
+-        *size += 1;
+-    }
+-    assert_eq!(s.lab.b.run(m.versions(Default::default())).unwrap(), first, "another program is asked again");
+-}
+-
+ #[test]
+ fn without_choosing_the_disks_only_travel_if_they_have_to() {
+     let s = Shared::new();
+diff --git a/crates/oxhive-vm/src/manager/move_disk.rs b/crates/oxhive-vm/src/manager/move_disk.rs
+index f2180e44..b49fac90 100644
+--- a/crates/oxhive-vm/src/manager/move_disk.rs
++++ b/crates/oxhive-vm/src/manager/move_disk.rs
+@@ -1053,6 +1053,64 @@ pub(super) mod tests {
+         check_guest(&d, SECTORS).await;
+     }
+ 
++    /// Grows its first disk, stopped or running, and moves it through `places` while its guest writes, also in the new part. Then all of it
++    /// is looked at. The last place has to be its folder.
++    pub async fn grows_and_moves(d: &Drives, places: &[Option<String>], running: bool) {
++        let m = d.lab.0.clone();
++        install_guest(d).await;
++        if !running {
++            m.resize_disk(100, 0, 3).await.unwrap();
++        }
++        m.start(100).await.unwrap();
++        until_written(&m, 100).await;
++        if running {
++            m.resize_disk(100, 0, 3).await.unwrap();
++        }
++        // What each MiB has to have.
++        let mut model = vec![0u8; 3 << 10];
++        model[64..256].fill(7);
++        d.lab.guest(0, "write -P 5 1023M 2M").await;
++        d.lab.guest(0, "write -P 6 3071M 1M").await;
++        model[1023..1025].fill(5);
++        model[3071] = 6;
++        for (turn, place) in places.iter().enumerate() {
++            let writes = async {
++                let mut done = vec![];
++                for n in 0..40usize {
++                    // Some again over those of the last turn, and some of before it grew.
++                    let (at, value) = (if n % 4 == 0 { 300 + n } else { 1030 + n * 50 + turn / 2 }, (10 + turn * 40 + n) as u8);
++                    d.lab.guest(0, &format!("write -P {value} {at}M 1M")).await;
++                    done.push((at, value));
++                }
++                done
++            };
++            let (moved, done) = tokio::join!(m.move_disk(100, 0, place.clone()), writes);
++            moved.unwrap();
++            done.into_iter().for_each(|(at, value)| model[at] = value);
++            assert_eq!(m.entry(100).unwrap().block_devices(1).await.unwrap()[0].size, 3 << 30);
++        }
++        until_written(&m, SECTORS).await;
++        m.stop(100).await.unwrap();
++        check_guest(d, SECTORS).await;
++        let raw = d.root.0.join("whole.raw");
++        qemu::img(&m.tools, ["convert".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "-O".as_ref(), "raw".as_ref(), d.file(&m, 0).as_os_str(), raw.as_os_str()]).await.unwrap();
++        let (mut f, mut had) = (File::open(&raw).unwrap(), vec![0; 1 << 20]);
++        assert_eq!(f.metadata().unwrap().len(), 3 << 30);
++        for (at, value) in model.iter().enumerate() {
++            f.read_exact(&mut had).unwrap();
++            // Those of its guest are looked at above.
++            assert!(at < 3 || had == vec![*value; 1 << 20], "MiB {at} should have {value}");
++        }
++        std::fs::remove_file(raw).unwrap();
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn a_disk_that_grew_moves_whole_while_its_guest_writes() {
++        for running in [true, false] {
++            grows_and_moves(&Drives::new().await, &[to(A), to(Some("b")), None], running).await;
++        }
++    }
++
+     #[tokio::test(flavor = "multi_thread")]
+     async fn a_machine_without_space_waits_and_loses_nothing() {
+         let d = Drives::new().await;
+diff --git a/crates/oxhive-vm/src/manager/processors.rs b/crates/oxhive-vm/src/manager/processors.rs
+index 0b833fc6..aabdff22 100644
+--- a/crates/oxhive-vm/src/manager/processors.rs
++++ b/crates/oxhive-vm/src/manager/processors.rs
+@@ -17,13 +17,7 @@ pub(super) struct Processors {
+     kin: Mutex<Option<Vec<String>>>,
+ }
+ 
+-/// Which program it is: when it is updated, it is another one.
+-pub(super) type Binary = (PathBuf, Option<SystemTime>, u64);
+-
+-pub(super) fn binary(program: &Path) -> Binary {
+-    let file = std::fs::metadata(program);
+-    (program.into(), file.as_ref().ok().and_then(|m| m.modified().ok()), file.map_or(0, |m| m.len()))
+-}
++type Binary = (PathBuf, Option<SystemTime>, u64);
+ 
+ pub(super) struct Asked {
+     pub(super) offered: Offered,
+@@ -49,7 +43,8 @@ impl Manager {
+     pub(super) async fn asked_processor(&self) -> anyhow::Result<Arc<Asked>> {
+         anyhow::ensure!(self.has_levels(), "this node does not have KVM, so its machines have a processor made by QEMU");
+         let mut asked = self.processors.asked.lock().await;
+-        let now = binary(&self.tools.system);
++        let file = std::fs::metadata(&self.tools.system);
++        let now = (self.tools.system.clone(), file.as_ref().ok().and_then(|m| m.modified().ok()), file.map_or(0, |m| m.len()));
+         if let Some((program, a)) = &*asked && *program == now {
+             return Ok(a.clone());
+         }
+diff --git a/crates/oxhive-vm/src/manager/queues.rs b/crates/oxhive-vm/src/manager/queues.rs
+index 76502800..3498398a 100644
+--- a/crates/oxhive-vm/src/manager/queues.rs
++++ b/crates/oxhive-vm/src/manager/queues.rs
+@@ -7,7 +7,6 @@
+ //! that type of machine. If one day it makes them as long, the machine goes.
+ 
+ use super::backup::Helper;
+-use super::processors::Binary;
+ use super::*;
+ 
+ const LONGEST: u64 = 1024;
+@@ -19,8 +18,6 @@ pub(super) const LOOKS: (u64, u64) = (11, 1);
+ pub(super) struct Queues {
+     /// By program and type of machine, whether it makes them long.
+     asked: tokio::sync::Mutex<BTreeMap<(String, String), bool>>,
+-    /// What each program said of itself, by what it was asked.
+-    pub(super) told: Mutex<BTreeMap<(PathBuf, &'static str), (Binary, String)>>,
+ }
+ 
+ /// The queue in which the length of that device is its own. In a network card a person may choose that of the first one.
+@@ -54,32 +51,14 @@ impl Entry {
+ }
+ 
+ impl Manager {
+-    /// What the QEMU of this node writes when it is asked that, which only changes with the program. To know whether a machine can come,
+-    /// another node asks every few seconds, and on a node with much to do each start of QEMU may take seconds.
+-    pub(super) async fn told_by_qemu(&self, arch: Arch, what: &'static str) -> anyhow::Result<String> {
+-        let tools = self.tools.of(arch);
+-        let (key, now) = ((tools.system.clone(), what), processors::binary(&tools.system));
+-        if let Some((program, text)) = self.queues.told.lock().unwrap().get(&key)
+-            && *program == now
+-        {
+-            return Ok(text.clone());
+-        }
+-        let mut cmd = Program::qemu(&tools, Default::default());
+-        cmd.args(what.split(' ')).kill_on_drop(true);
+-        let out = tokio::time::timeout(Duration::from_secs(20), cmd.output()).await.map_err(|_| anyhow::anyhow!("QEMU does not answer"))??;
+-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+-        // One that failed is asked again.
+-        if out.status.success() && !text.is_empty() {
+-            self.queues.told.lock().unwrap().insert(key, (now, text.clone()));
+-        }
+-        Ok(text)
+-    }
+-
+     /// Whether the QEMU of this node can go on with a machine of that type with long queues, made by that revision.
+     pub(super) async fn takes_long_queues(&self, arch: Arch, machine: &str, made_by: &str) -> anyhow::Result<bool> {
+         anyhow::ensure!(crate::model::is_safe_name(machine, 64), "invalid type of machine");
+         let tools = self.tools.of(arch);
+-        let version = self.told_by_qemu(arch, "--version").await?.lines().next().unwrap_or_default().trim().to_string();
++        let mut cmd = Program::qemu(&tools, Default::default());
++        cmd.arg("--version").kill_on_drop(true);
++        let out = tokio::time::timeout(Duration::from_secs(20), cmd.output()).await.context("QEMU does not answer")??;
++        let version = String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or_default().trim().to_string();
+         if version.ends_with(&format!(" {made_by}")) {
+             return Ok(true);
+         }
+diff --git a/crates/oxhive-vm/src/manager/secure_keys.rs b/crates/oxhive-vm/src/manager/secure_keys.rs
+new file mode 100644
+index 00000000..0cbca5fc
+--- /dev/null
++++ b/crates/oxhive-vm/src/manager/secure_keys.rs
+@@ -0,0 +1,204 @@
++//! The certificates of Microsoft of 2023, in the memory of the UEFI firmware.
++//!
++//! Those of 2011 expired in 2026. What they signed goes on starting, because a firmware does not look at the date, but what is signed since
++//! then is signed with the ones of 2023, and Debian 13 gives a memory that has only the old ones. The new ones are added beside them:
++//! discs of before still need those. Each one goes only where the one that it follows is, so whoever took
++//! those of Microsoft out does not get them back.
++//!
++//! A new machine has them from its first start. One that already has its memory only gets them when a person asks for it: the TPM
++//! measures these variables, and whatever is encrypted with it, as BitLocker, asks for its recovery key.
++
++use super::boot_entries::{ADDED, FIRST, GLOBAL, HEAD, KEEP, LEAVING, bounds, u32_at};
++use anyhow::{Result, ensure};
++
++/// EFI_IMAGE_SECURITY_DATABASE_GUID.
++const IMAGES: [u8; 16] = [0xcb, 0xb2, 0x19, 0xd7, 0x3a, 0x3d, 0x96, 0x45, 0xa3, 0xbc, 0xda, 0xd0, 0x0e, 0x67, 0x65, 0x6f];
++/// EFI_CERT_X509_GUID.
++const X509: [u8; 16] = [0xa1, 0x59, 0xc0, 0xa5, 0xe4, 0x94, 0xa7, 0x4a, 0x87, 0xb5, 0xab, 0x15, 0x5c, 0x2b, 0xf0, 0x72];
++/// The owner that Microsoft asks to write beside its certificates.
++const MICROSOFT: [u8; 16] = [0xbd, 0x9a, 0xfa, 0x77, 0x59, 0x03, 0x32, 0x4d, 0xbd, 0x60, 0x28, 0xf4, 0xe7, 0x8f, 0x78, 0x4b];
++
++/// Which variable, the name inside the certificate of 2011, and the one that follows it.
++type New = (&'static str, [u8; 16], &'static [u8], &'static [u8]);
++static NEW: [New; 4] = [
++    ("KEK", GLOBAL, b"Microsoft Corporation KEK CA 2011", include_bytes!("../certs/microsoft-kek-2k-ca-2023.der")),
++    ("db", IMAGES, b"Microsoft Windows Production PCA 2011", include_bytes!("../certs/windows-uefi-ca-2023.der")),
++    ("db", IMAGES, b"Microsoft Corporation UEFI CA 2011", include_bytes!("../certs/microsoft-uefi-ca-2023.der")),
++    ("db", IMAGES, b"Microsoft Corporation UEFI CA 2011", include_bytes!("../certs/microsoft-option-rom-uefi-ca-2023.der")),
++];
++
++struct Found {
++    at: usize,
++    data: std::ops::Range<usize>,
++}
++
++fn has(b: &[u8], what: &[u8]) -> bool {
++    b.windows(what.len()).any(|w| w == what)
++}
++
++/// The one in force with that name, and where what is free begins and ends.
++fn find(b: &[u8], name: &str, of: &[u8; 16]) -> Option<(Option<Found>, usize, usize)> {
++    let end = bounds(b)?;
++    let name: Vec<u8> = name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
++    let (mut at, mut found, mut leaving) = (FIRST, None, None);
++    while at + HEAD <= end && b[at..at + 2] == [0xaa, 0x55] {
++        let from = (at + HEAD).checked_add(u32_at(b, at + 36)?)?;
++        let last = from.checked_add(u32_at(b, at + 40)?).filter(|e| *e <= end)?;
++        if b[at + 44..at + HEAD] == *of && b.get(at + HEAD..from) == Some(&name[..]) {
++            match b[at + 2] {
++                ADDED => found = Some(Found { at, data: from..last }),
++                // It is replaced by another one, which may not have been written.
++                LEAVING => leaving = Some(Found { at, data: from..last }),
++                _ => {}
++            }
++        }
++        at = last.next_multiple_of(4);
++    }
++    Some((found.or(leaving), at, end))
++}
++
++/// Which ones it lacks. None if this is not a memory that is understood.
++fn lacks(b: &[u8]) -> Option<Vec<usize>> {
++    let mut out = vec![];
++    for (i, (name, of, old, new)) in NEW.iter().enumerate() {
++        let data = find(b, name, of)?.0.map_or(&[][..], |f| &b[f.data]);
++        if has(data, old) && !has(data, new) {
++            out.push(i);
++        }
++    }
++    Some(out)
++}
++
++pub(super) fn is_old(b: &[u8]) -> bool {
++    lacks(b).is_some_and(|l| !l.is_empty())
++}
++
++/// Adds the ones that it lacks. False if none was. If it fails, `b` is as it was.
++pub(super) fn add(b: &mut [u8]) -> Result<bool> {
++    let Some(missing) = lacks(b) else { anyhow::bail!("the UEFI variables are not laid out as expected") };
++    let mut new = b.to_vec();
++    for (name, of) in [("KEK", GLOBAL), ("db", IMAGES)] {
++        let certs: Vec<&[u8]> = missing.iter().map(|i| &NEW[*i]).filter(|n| n.0 == name).map(|n| n.3).collect();
++        if certs.is_empty() {
++            continue;
++        }
++        let Some((Some(old), at, end)) = find(&new, name, &of) else { anyhow::bail!("the UEFI variable {name} is not there") };
++        let mut data = new[old.data.clone()].to_vec();
++        for c in certs {
++            // A list with a single certificate: its kind, its length, nothing between, and that of each entry.
++            data.extend(X509);
++            [28 + 16 + c.len(), 0, 16 + c.len()].iter().for_each(|n| data.extend((*n as u32).to_le_bytes()));
++            data.extend(MICROSOFT);
++            data.extend(c);
++        }
++        let mut all = new[old.at..old.data.start].to_vec();
++        all[2] = ADDED;
++        all[40..44].copy_from_slice(&(data.len() as u32).to_le_bytes());
++        all.extend(data);
++        all.resize(all.len().next_multiple_of(4), 0xff);
++        ensure!(at + all.len() + KEEP <= end && new[at..at + all.len()].iter().all(|b| *b == 0xff), "there is no room left in the UEFI variables");
++        new[at..at + all.len()].copy_from_slice(&all);
++        // As deleted: a bit less, which is all that this memory can do.
++        new[old.at + 2] &= 0xfd;
++    }
++    b.copy_from_slice(&new);
++    Ok(!missing.is_empty())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn with(vars: &[(&str, u8, &[u8; 16], &[u8])]) -> Vec<u8> {
++        let mut b = crate::qemu::template(std::path::Path::new("/there/is/none")).unwrap();
++        let mut at = FIRST;
++        for (name, state, of, data) in vars {
++            let name: Vec<u8> = name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
++            let mut v = vec![0xaa, 0x55, *state, 0, 0x27, 0, 0, 0];
++            v.extend([7; 28]);
++            v.extend((name.len() as u32).to_le_bytes());
++            v.extend((data.len() as u32).to_le_bytes());
++            v.extend(*of);
++            v.extend(name);
++            v.extend(*data);
++            b[at..at + v.len()].copy_from_slice(&v);
++            at = (at + v.len()).next_multiple_of(4);
++        }
++        b
++    }
++
++    const OLD: [(&str, u8, &[u8; 16], &[u8]); 3] = [
++        ("PK", ADDED, &GLOBAL, b"of whoever made it"),
++        ("KEK", ADDED, &GLOBAL, b"..Microsoft Corporation KEK CA 2011.."),
++        ("db", ADDED, &IMAGES, b"..Microsoft Windows Production PCA 2011..Microsoft Corporation UEFI CA 2011.."),
++    ];
++
++    fn now(b: &[u8], name: &str) -> Vec<u8> {
++        let of = if name == "db" { IMAGES } else { GLOBAL };
++        b[find(b, name, &of).unwrap().0.unwrap().data].to_vec()
++    }
++
++    #[test]
++    fn those_of_2023_go_beside_those_that_they_follow() {
++        let mut b = with(&OLD);
++        let before = b.clone();
++        assert!(is_old(&b) && add(&mut b).unwrap() && !is_old(&b));
++        assert_eq!(b.len(), before.len());
++        assert_eq!(now(&b, "PK"), OLD[0].3);
++        assert!(now(&b, "KEK").starts_with(OLD[1].3) && now(&b, "db").starts_with(OLD[2].3), "what they had stays");
++        assert_eq!((now(&b, "KEK").len(), now(&b, "db").len()), (OLD[1].3.len() + 44 + NEW[0].3.len(), OLD[2].3.len() + NEW[1..].iter().map(|n| 44 + n.3.len()).sum::<usize>()));
++        // Its attributes and its time are the ones that it had.
++        let at = find(&b, "db", &IMAGES).unwrap().0.unwrap().at;
++        assert_eq!((&b[at + 4..at + 8], &b[at + 8..at + 36]), (&[0x27, 0, 0, 0][..], &[7; 28][..]));
++        // Only once.
++        let after = b.clone();
++        assert!(!add(&mut b).unwrap() && b == after);
++    }
++
++    #[test]
++    fn whoever_took_out_those_of_microsoft_does_not_get_them() {
++        let mut own = with(&[("KEK", ADDED, &GLOBAL, b"mine"), ("db", ADDED, &IMAGES, b"mine too")]);
++        let before = own.clone();
++        assert!(!is_old(&own) && !add(&mut own).unwrap() && own == before);
++        let mut windows = with(&[OLD[1], ("db", ADDED, &IMAGES, b"Microsoft Windows Production PCA 2011")]);
++        assert!(add(&mut windows).unwrap());
++        assert!(has(&now(&windows, "db"), b"Windows UEFI CA 2023") && !has(&now(&windows, "db"), b"Microsoft UEFI CA 2023"));
++        // Nothing at all, as with Secure Boot off.
++        assert!(!add(&mut with(&[])).unwrap());
++    }
++
++    #[test]
++    fn only_the_ones_in_force_count() {
++        let mut b = with(&[("db", 0x3d, &IMAGES, NEW[1].3), ("db", LEAVING, &IMAGES, OLD[2].3), ("db", ADDED, &GLOBAL, b"of another")]);
++        assert!(add(&mut b).unwrap() && now(&b, "db").starts_with(OLD[2].3));
++    }
++
++    #[test]
++    fn what_is_not_understood_is_left_as_it_was() {
++        let full = vec![1; 200 << 10];
++        for mut b in [vec![], vec![0xff; 540_672], with(&OLD)[..300].to_vec(), with(&[&OLD[..], &[("Other", ADDED, &GLOBAL, &full[..])]].concat())] {
++            let before = b.clone();
++            assert!(add(&mut b).is_err() && b == before);
++        }
++        let (good, mut seed) = (with(&OLD), 7u64);
++        for _ in 0..3_000 {
++            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
++            let mut b = good.clone();
++            b[0x28 + (seed >> 33) as usize % 400] = (seed >> 24) as u8;
++            let _ = add(&mut b);
++            assert_eq!(b.len(), good.len());
++        }
++    }
++
++    /// With what Debian gives, if it is here.
++    #[test]
++    fn the_memory_of_this_system_ends_with_all_of_them() {
++        for file in ["/usr/share/OVMF/OVMF_VARS_4M.ms.fd", "/usr/share/AAVMF/AAVMF_VARS.ms.fd"] {
++            let Ok(mut b) = std::fs::read(file) else { continue };
++            add(&mut b).unwrap();
++            for (name, .., new) in &NEW {
++                assert!(has(&now(&b, name), new), "{file}: {name}");
++            }
++        }
++    }
++}
+diff --git a/crates/oxhive-vm/src/manager/security.rs b/crates/oxhive-vm/src/manager/security.rs
+index c94cf17e..66a7e44d 100644
+--- a/crates/oxhive-vm/src/manager/security.rs
++++ b/crates/oxhive-vm/src/manager/security.rs
+@@ -32,6 +32,16 @@ impl Manager {
+         self.tools.uefi.as_ref().ok_or_else(|| Error::bad("Cannot find the QEMU UEFI firmware on this machine"))
+     }
+ 
++    /// The UEFI variables of a machine that has none yet.
++    pub(super) fn new_vars(&self, s: &Settings) -> Result<Vec<u8>> {
++        let mut vars = qemu::template(&self.firmware(s)?.1)?;
++        // Without them it still starts all that was signed until 2026.
++        if s.secure_boot && let Err(e) = secure_keys::add(&mut vars) {
++            eprintln!("Warning: a new machine is left without the certificates of Secure Boot of 2023: {e:#}");
++        }
++        Ok(vars)
++    }
++
+     /// How a machine runs here, from what the node prefers to the last resort.
+     pub(super) fn accel_of(&self, s: &Settings) -> Vec<String> {
+         let mut accel = crate::arm::accel(s.arch(), &self.accel);
+@@ -47,7 +57,7 @@ impl Manager {
+         if s.firmware != Firmware::Uefi {
+             return Ok(());
+         }
+-        let (code, template) = self.firmware(s)?;
++        let (code, _) = self.firmware(s)?;
+         // Those of ARM have a memory for each, of a whole size.
+         let join = cfg!(target_os = "linux") && s.arch() == Arch::X86_64;
+         let vars = qemu::vars_path(dir);
+@@ -55,7 +65,7 @@ impl Manager {
+             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+             b => Some(b?),
+         };
+-        let new = qemu::flash(old.clone(), &std::fs::read(code)?, &qemu::template(template)?, join);
++        let new = qemu::flash(old.clone(), &std::fs::read(code)?, &self.new_vars(s)?, join);
+         if old.as_ref() != Some(&new) {
+             write_atomic(&vars, &new)?;
+         }
+@@ -97,6 +107,41 @@ impl Manager {
+         qemu::vars_path(&dir).exists() || tpm::state_path(&dir).exists()
+     }
+ 
++    /// Whether what it trusts ends with the certificates of 2011. Null if it is not known, or without Secure Boot.
++    pub(super) fn old_keys(&self, e: &Entry, vm: &Vm) -> Option<bool> {
++        if !vm.settings.secure_boot {
++            return None;
++        }
++        let dir = self.vm_dir(vm.id);
++        let of = std::fs::metadata(qemu::vars_path(&dir)).and_then(|m| Ok((m.modified()?, m.len()))).ok()?;
++        let mut seen = e.keys.lock().unwrap();
++        // It is asked for each second, and it hardly ever changes.
++        if seen.as_ref().is_none_or(|(at, _)| *at != of) {
++            *seen = Some((of, secure_keys::is_old(&qemu::read_vars(&dir).ok()?)));
++        }
++        seen.as_ref().map(|s| s.1)
++    }
++
++    /// Adds the certificates of 2023 to a machine that already has its variables, and keeps the ones of before in a file.
++    /// Only when a person asks for it: what the TPM measures changes, and BitLocker asks for its recovery key.
++    pub async fn renew_keys(&self, id: u32) -> Result<()> {
++        let e = self.entry(id)?;
++        let _op = self.turn_of(&e).await?;
++        e.require_stopped()?;
++        self.require_free(&e)?;
++        if !e.vm().settings.secure_boot {
++            return Err(Error::bad("Secure Boot is off in this machine"));
++        }
++        let path = qemu::vars_path(&self.vm_dir(id));
++        let old = qemu::vars_if_any(&self.vm_dir(id))?.ok_or_else(|| Error::conflict("This machine has not started yet: it will have the new certificates when it does"))?;
++        let mut new = old.clone();
++        if !secure_keys::add(&mut new).map_err(|e| Error::conflict(format!("The certificates were not added: {e:#}")))? {
++            return Err(Error::conflict("This machine already has the certificates of 2023, or it does not trust those of Microsoft"));
++        }
++        write_atomic(&free_name(&path), &old)?;
++        Ok(write_atomic(&path, &new)?)
++    }
++
+     /// The only way to change them after the first start. Nothing is destroyed: the TPM keeps its
+     /// state for when it is turned on again, and the previous variables are set aside.
+     pub async fn set_security(&self, id: u32, secure_boot: bool, tpm: bool) -> Result<()> {
+@@ -311,6 +356,38 @@ mod tests {
+         assert_eq!(aside, ["keys", "plain", "later"]);
+     }
+ 
++    /// Needs the firmware with the keys of Microsoft (package ovmf).
++    #[tokio::test(flavor = "multi_thread")]
++    async fn the_certificates_of_2023_are_in_a_new_machine_and_in_an_old_one_only_if_asked() {
++        let lab = lab(|t| t.secure = Tools::find(None).unwrap().secure).await;
++        let (m, e) = (&lab.0, lab.0.entry(100).unwrap());
++        let Some((_, template)) = m.tools.secure.clone() else { return };
++        let on = Settings { firmware: Firmware::Uefi, secure_boot: true, memory_mib: 128, ..e.vm().settings };
++        m.update(100, on.clone(), false).await.unwrap();
++        assert_eq!(m.view(100).unwrap().old_keys, None, "it has no variables yet");
++        assert!(m.renew_keys(100).await.unwrap_err().message.contains("has not started yet"));
++        assert!(!secure_keys::is_old(&m.new_vars(&on).unwrap()));
++
++        // One of before. Its start changes nothing of what it trusts.
++        let old = std::fs::read(&template).unwrap();
++        if !secure_keys::is_old(&old) {
++            return;
++        }
++        let (dir, path) = (m.vm_dir(100), qemu::vars_path(&m.vm_dir(100)));
++        std::fs::write(&path, &old).unwrap();
++        m.prepare_firmware(&on, &dir).unwrap();
++        let ready = std::fs::read(&path).unwrap();
++        assert!(ready.starts_with(&old) && m.view(100).unwrap().old_keys == Some(true));
++
++        m.renew_keys(100).await.unwrap();
++        let new = std::fs::read(&path).unwrap();
++        assert_eq!((new.len(), &new[old.len()..], m.view(100).unwrap().old_keys), (ready.len(), &ready[old.len()..], Some(false)));
++        assert_eq!(std::fs::read(dir.join("efi-vars.old.fd")).unwrap(), ready);
++        assert!(m.renew_keys(100).await.unwrap_err().message.contains("already has the certificates"));
++        m.set_security(100, false, false).await.unwrap();
++        assert!(m.renew_keys(100).await.unwrap_err().message.contains("Secure Boot is off") && m.view(100).unwrap().old_keys.is_none());
++    }
++
+     #[tokio::test(flavor = "multi_thread")]
+     async fn a_restored_machine_keeps_its_tpm_and_a_copy_does_not() {
+         let lab = lab(|_| ()).await;
+diff --git a/crates/oxhive-vm/src/manager/shared.rs b/crates/oxhive-vm/src/manager/shared.rs
+index d3a6fe90..b4de3bae 100644
+--- a/crates/oxhive-vm/src/manager/shared.rs
++++ b/crates/oxhive-vm/src/manager/shared.rs
+@@ -617,9 +617,11 @@ impl Manager {
+         self.shared.state().networks.values().filter(|e| e.definition.members.iter().any(is)).map(|e| e.definition.name.clone()).collect()
+     }
+ 
+-    /// Cards of a network between nodes have an address of their own, because each node numbers its
+-    /// machines by itself. On the others it comes from the number, unless another machine has that one: a restored
+-    /// one keeps those of the number that it had. Those that were already there keep theirs.
++    /// A new card that is not behind NAT has an address of its own: each node numbers its machines by itself, so that of the
++    /// number is also of the machine with that number in another node, and the bridges of both may reach the same network. So
++    /// does one that leaves NAT, and one that enters a network between nodes. Behind NAT nobody else sees it, and it comes from
++    /// the number unless another machine of this node has that one: a restored one keeps those of the number that it had.
++    /// Those that were already there keep theirs.
+     pub(super) fn give_macs(&self, vm: &Vm, cards: &mut [Socket], before: &[Socket]) {
+         let (s, of) = (self.shared.state(), vm.address_of.unwrap_or(vm.id));
+         let others = self.entries().into_iter().map(|e| e.vm()).chain(self.arriving()).filter(|v| v.id != vm.id);
+@@ -633,8 +635,9 @@ impl Manager {
+                 _ => None,
+             };
+             let on = |b: &Socket, name: &String| matches!(&b.network, Network::Named { network, .. } if network == name);
+-            let there = before.iter().any(|b| b.slot == c.slot && shared.is_none_or(|name| on(b, name)));
+-            if !there && (shared.is_some() || used.contains(&vm.mac(c))) {
++            let nat = |c: &Socket| matches!(c.network, Network::User { .. });
++            let there = before.iter().any(|b| b.slot == c.slot && shared.map_or(nat(c) || !nat(b), |name| on(b, name)));
++            if !there && (!nat(c) || used.contains(&vm.mac(c))) {
+                 c.mac = CardMac::random(of);
+             }
+         }
+@@ -1163,6 +1166,32 @@ mod tests {
+         assert!(mac().starts_with("56:6f:"), "{}", mac());
+     }
+ 
++    /// Versions before gave the cards of a network of the node the address of the number of their machine.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn a_restored_machine_does_not_bring_the_groups_of_a_number() {
++        let lab = crate::manager::backup::tests::Lab::new().await;
++        let m = &lab.0;
++        let e = m.entry(100).unwrap();
++        let old: Settings = serde_json::from_value(json!({ "name": "old", "cores": 1, "memory_mib": 64, "networks": [{ "slot": 0, "mode": "named", "network": "net1" }] })).unwrap();
++        m.save(&e, Vm { settings: old, ..e.vm() }).unwrap();
++        let mac = || { let vm = m.entry(100).unwrap().vm(); vm.mac(&vm.settings.networks[0]) };
++        let of_its_number = "52:54:00:00:00:64";
++        assert_eq!(mac(), of_its_number);
++        m.backup(100, false).await.unwrap();
++        let backup = lab.newest().await["id"].as_str().unwrap().to_string();
++        for grouped in [false, true] {
++            m.delete(100).await.unwrap();
++            m.shared.change(|s| {
++                let macs = grouped.then(|| of_its_number.to_string()).into_iter().collect();
++                let definition = Definition { groups: vec![crate::shared::Group { name: "db".into(), macs }], ..definition(1) };
++                s.networks.insert(definition.id.clone(), Joined { definition, accepted: true, from: None, addresses: Default::default(), resting: Default::default(), conflicts: Default::default() });
++                Ok(())
++            }).unwrap();
++            assert_eq!(m.restore_backup(backup.clone(), None, false, vec![]).await.unwrap(), 100);
++            assert_eq!(mac() == of_its_number, !grouped, "{}", mac());
++        }
++    }
++
+     #[test]
+     fn a_newer_node_goes_on_being_heard() {
+         let dir = std::env::temp_dir().join(format!("oxhive-greeting-{}", std::process::id()));
+diff --git a/crates/oxhive-vm/src/manager/snap_rule.rs b/crates/oxhive-vm/src/manager/snap_rule.rs
+index 9d1f70d2..653e9f34 100644
+--- a/crates/oxhive-vm/src/manager/snap_rule.rs
++++ b/crates/oxhive-vm/src/manager/snap_rule.rs
+@@ -23,6 +23,10 @@ const LONGEST: Duration = Duration::from_secs(10);
+ /// Two clocks may differ by this much.
+ const SLACK: u64 = 3600;
+ const MOST: u64 = 50_000;
++/// A rule stops its machine for one thousandth of the time at most.
++const SHARE: u64 = 1000;
++/// Whatever the last one took, which may have been the bad luck of one moment.
++const APART: u64 = 86400;
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+ #[serde(deny_unknown_fields)]
+@@ -243,9 +247,16 @@ impl Manager {
+             true => self.last_automatic(&e).await.ok(),
+             false => None,
+         };
+-        let next = last.zip(rule.every_hours).map(|(l, h)| l.map_or(now(), |l| (l + u64::from(h) * 3600).max(now())));
++        let next = last.zip(rule.every_hours).map(|(l, h)| l.map_or(now(), |l| (l + self.between(&uid, h)).max(now())));
++        let spaced = rule.every_hours.is_some_and(|h| self.between(&uid, h) > u64::from(h) * 3600);
+         let waiting = self.snaps.waiting.lock().unwrap().get(&uid).map(|w| w.0.clone());
+-        Ok(json!({ "rule": own, "revision": careful::mark(&own), "general": r.general, "last": last.flatten(), "next": next, "waiting": waiting, "kept": self.snaps.kept.lock().unwrap().get(&uid), "held_ms": self.snaps.held.lock().unwrap().get(&uid) }))
++        Ok(json!({ "rule": own, "revision": careful::mark(&own), "general": r.general, "last": last.flatten(), "next": next, "waiting": waiting, "kept": self.snaps.kept.lock().unwrap().get(&uid), "spaced": spaced, "held_ms": self.snaps.held.lock().unwrap().get(&uid) }))
++    }
++
++    /// Seconds between two automatic ones: those of the rule, or more if the last one stopped the machine for long.
++    fn between(&self, uid: &str, hours: u32) -> u64 {
++        let stopped: u64 = self.snaps.held.lock().unwrap().get(uid).map_or(0, |h| h.iter().flatten().sum());
++        (stopped * SHARE / 1000).min(APART).max(u64::from(hours) * 3600)
+     }
+ 
+     pub(super) fn note_held(&self, vm: &Vm, work: Work, held: Duration) {
+@@ -458,7 +469,7 @@ impl Manager {
+             };
+             // If its disks do not answer, the next time.
+             let Ok(last) = self.last_automatic(&e).await else { continue };
+-            if last.is_none_or(|l| now().saturating_sub(l) >= u64::from(hours) * 3600) {
++            if last.is_none_or(|l| now().saturating_sub(l) >= self.between(&uid, hours)) {
+                 due.push((e, uid, rule.keep));
+             }
+         }
+@@ -601,6 +612,34 @@ mod tests {
+         assert!(goes(&p).is_empty() && p.to_string().contains("unsure"), "{p}");
+     }
+ 
++    #[tokio::test(flavor = "multi_thread")]
++    async fn one_that_stops_the_machine_for_long_is_made_less_often() {
++        let lab = Lab::new().await;
++        let m = &lab.0;
++        let (e, uid) = entry(m).await;
++        let hours = |stopped: [Option<u64>; 2], every: u32| {
++            m.snaps.held.lock().unwrap().insert(uid.clone(), stopped);
++            m.between(&uid, every) as f64 / 3600.0
++        };
++        assert_eq!((m.between("another", 2), hours([Some(3_000), None], 1), hours([Some(1_000), Some(2_600)], 1)), (7200, 1.0, 1.0));
++        assert_eq!((hours([Some(11_000), Some(25_000)], 1), hours([Some(11_000), Some(25_000)], 24), hours([Some(167_000), None], 1), hours([Some(167_000), None], 48)), (10.0, 24.0, 24.0, 48.0));
++
++        m.set_snapshot_rule(LAST(2)).unwrap();
++        m.start(100).await.unwrap();
++        m.refresh(&e).await;
++        // Two hours ago, which is more than its rule asks for.
++        m.automatic_snapshot(100, Keep::last(2), now()).await.unwrap();
++        m.snaps.last.lock().unwrap().insert(uid.clone(), Some(now() - 7200));
++        let seen = async |stopped: u64| {
++            m.snaps.held.lock().unwrap().insert(uid.clone(), [Some(stopped), None]);
++            (m.snapshots_due().await.unwrap().len(), m.snapshot_rule_view(100).await.unwrap()["spaced"].clone())
++        };
++        assert_eq!(seen(200).await, (1, json!(false)));
++        assert_eq!(seen(9_000).await, (0, json!(true)), "nine seconds are for two hours and a half");
++        assert_eq!(seen(7_000).await, (1, json!(true)));
++        lab.end().await;
++    }
++
+     #[tokio::test(flavor = "multi_thread")]
+     async fn each_machine_may_have_its_own() {
+         let lab = Lab::new().await;
+diff --git a/crates/oxhive-vm/src/manager/storage.rs b/crates/oxhive-vm/src/manager/storage.rs
+index f85b49e5..2b1f70e8 100644
+--- a/crates/oxhive-vm/src/manager/storage.rs
++++ b/crates/oxhive-vm/src/manager/storage.rs
+@@ -135,6 +135,8 @@ pub(super) struct Spot {
+ struct Space {
+     free: u64,
+     total: u64,
++    /// See `files_left`.
++    left: Option<(u64, u64)>,
+     /// What each file takes up; none if it is not there.
+     files: Vec<Option<u64>>,
+     /// Only in pools: what is wrong with them, and every volume.
+@@ -285,6 +287,19 @@ pub(super) fn space(path: &Path) -> anyhow::Result<(u64, u64)> {
+     }
+ }
+ 
++/// How many more files its file system takes, and in all. None where only the space limits them.
++pub(crate) fn files_left(path: &Path) -> Option<(u64, u64)> {
++    #[cfg(unix)]
++    {
++        rustix::fs::statvfs(path).ok().map(|s| (s.f_favail, s.f_files)).filter(|(_, all)| *all > 0)
++    }
++    #[cfg(not(unix))]
++    {
++        let _ = path;
++        None
++    }
++}
++
+ pub fn free_space(path: &Path) -> anyhow::Result<u64> {
+     Ok(space(path)?.0)
+ }
+@@ -775,7 +790,7 @@ impl Site {
+             self.claim(&own)?;
+         }
+         let (free, total) = space(path)?;
+-        Ok(Space { free, total, files: files.iter().map(|f| allocated(f).ok()).collect(), ..Default::default() })
++        Ok(Space { free, total, left: files_left(path), files: files.iter().map(|f| allocated(f).ok()).collect(), ..Default::default() })
+     }
+ 
+     /// Closing a file of a network drive that does not answer waits for it, even if the process is
+@@ -1614,7 +1629,7 @@ impl Manager {
+         let kind = mount_of(mounts, &site.spec.path).filter(|_| site.spec.pool.is_none() && site.spec.replicated.is_none()).map(|(kind, _)| kind);
+         let mut out = json!({
+             "name": site.name(), "path": site.spec.path, "kind": kind, "ready": seen.is_ok(), "disks": disks.len(), "machines": machines,
+-            "promised": promised, "safe_writes": Value::Null, "safely": Value::Null, "share": Value::Null, "problem": Value::Null, "warnings": [], "free": Value::Null, "total": Value::Null, "written": Value::Null, "missing_space": 0, "no_locks": false,
++            "promised": promised, "safe_writes": Value::Null, "safely": Value::Null, "share": Value::Null, "problem": Value::Null, "warnings": [], "free": Value::Null, "total": Value::Null, "files_left": Value::Null, "written": Value::Null, "missing_space": 0, "no_locks": false,
+         });
+         let nfs = site.name().is_some() && kind.as_ref().is_some_and(|k| k.starts_with("nfs"));
+         if nfs || site.name().is_some() && kind.as_ref().is_some_and(|k| ["cifs", "smb3"].contains(&k.as_str())) {
+@@ -1677,6 +1692,7 @@ impl Manager {
+             warnings.extend(site.safe_writes.lock().unwrap().warning().map(String::from));
+         }
+         (out["free"], out["total"], out["written"], out["missing_space"], out["warnings"]) = (json!(space.free), json!(space.total), json!(written), json!(short), json!(warnings));
++        out["files_left"] = json!(space.left);
+         if site.safely().is_some() {
+             out["safely"] = json!({ "since": site.safely(), "left": self.left_unsafe(site).await });
+         }
+diff --git a/crates/oxhive-vm/src/manager/storage/replicated.rs b/crates/oxhive-vm/src/manager/storage/replicated.rs
+index c76d556d..dd33e606 100644
+--- a/crates/oxhive-vm/src/manager/storage/replicated.rs
++++ b/crates/oxhive-vm/src/manager/storage/replicated.rs
+@@ -54,6 +54,12 @@ pub(in crate::manager) fn is_open_as(file: &str, disk: &Path) -> bool {
+     if is_replicated(disk) { named(file).is_some_and(|(_, p)| p.as_deref() == Some(disk)) } else { Path::new(file) == disk }
+ }
+ 
++/// GiB that an image can have in `bytes` of a disk, besides `snapshots` of when it had `old` GiB. Each one may end up keeping a whole copy.
++fn most(bytes: u64, old: u64, snapshots: u64) -> u64 {
++    let left = bytes.saturating_sub(volumes::room(old << 30).saturating_mul(snapshots));
++    (1..=left >> 30).rev().find(|g| volumes::room(g << 30) <= left).unwrap_or(0)
++}
++
+ /// By which a machine on its way here has a disk. Not the same for all of them: once its device is gone QEMU only says the
+ /// name, and another disk with it would pass for this one.
+ fn name_of(id: &str, disk: u64) -> String {
+@@ -259,7 +265,7 @@ impl Site {
+         match self.ask_store::<bool>(Ask::Delete { disk: id, mine: true }).await {
+             Err(e) if e.absent => None,
+             Ok(false) => {
+-                eprintln!("Warning: the replicated disk {id:012x} was not deleted: a machine of another node had it last");
++                eprintln!("Warning: the replicated disk {id:012x} was not deleted: a machine of another node had it last, or has it now");
+                 Some(Ok(()))
+             }
+             Err(e) if e.message.contains("no such") => Some(Ok(())),
+@@ -441,6 +447,28 @@ impl Manager {
+         Ok(NewFile { path, place: Some(place), _held: held })
+     }
+ 
++    /// Before a disk grows to `size_gib`. What QEMU sees of a replicated one has a size that is fixed when it is created, from the
++    /// one that it had then, and its snapshots are inside too: an image that needs more would stop its machine once it is written.
++    pub(in crate::manager) async fn require_room_to_grow(&self, e: &Entry, vm: &Vm, index: usize, size_gib: u64) -> Result<()> {
++        let path = self.disk_file(vm, index)?;
++        let Some(id) = path.file_name().and_then(|n| n.to_str()).and_then(Replicated::parse) else { return Ok(()) };
++        let all = ask::<Vec<PoolState>>(&self.data, Ask::Status {}).await.map_err(refused)?;
++        let room = all.iter().flat_map(|p| &p.disks).find(|(d, _)| d.id == id).map(|(d, _)| d.blocks() * BLOCK as u64).context("the store of this node does not know that disk")?;
++        let snapshots = match e.runtime() {
++            Some(_) => e.block_devices(vm.disks.len()).await?.remove(index).snapshots,
++            None => self.disk_snapshots(&self.drive(vm.number(index), path).await?.path).await?,
++        }.len() as u64;
++        let d = &vm.disks[index];
++        let old = d.size_gib.max(d.place.as_ref().and_then(|p| p.widest).unwrap_or(0));
++        let most = most(room, old, snapshots);
++        if size_gib <= most {
++            return Ok(());
++        }
++        let can = if most > d.size_gib { format!("can grow up to {most} GiB") } else { "cannot grow".into() };
++        let (kept, delete) = if snapshots == 0 { (String::new(), "") } else { (format!(", and what its snapshots may need ({snapshots}) comes out of it too"), "delete snapshots, or ") };
++        Err(Error::conflict(format!("Where it is, this disk {can}: its room was fixed when it was created there{kept}. To make it larger, {delete}move it to another location, make it larger there and move it back")))
++    }
++
+     /// The replicated disks of a machine, by the number that the store gives them.
+     fn replicated_disks(&self, vm: &Vm) -> Result<Vec<(PathBuf, u64)>> {
+         let files = self.disk_files(vm)?;
+@@ -713,6 +741,20 @@ pub(in crate::manager) mod tests {
+         assert_eq!(file_options(Path::new("/a,b.qcow2"), None), "file.driver=file,file.filename=/a,,b.qcow2");
+     }
+ 
++    #[test]
++    fn the_largest_that_fits_counts_its_snapshots() {
++        let room = |first: u64| (first * api::ROOM + 16) << 30;
++        assert_eq!([(1, 0), (10, 0), (100, 0)].map(|(first, n)| most(room(first), first, n)), [31, 175, 1615]);
++        // 10 GiB, later 100, with snapshots of after it grew.
++        assert_eq!([1, 2].map(|n| most(room(10), 100, n)), [75, 0]);
++        assert_eq!(most(room(10), 10, 15), 24);
++        for (bytes, old, n) in [(room(10), 10, 3), (room(1), 1, 20), (room(4096), 9000, 7), (0, 1, 0)] {
++            let g = most(bytes, old, n);
++            let taken = |g: u64| volumes::room(g << 30) + n * volumes::room(old << 30);
++            assert!((g == 0 || taken(g) <= bytes) && taken(g + 1) > bytes, "{bytes} {old} {n}: {g}");
++        }
++    }
++
+     // ---- With the service, as another process ----
+ 
+     #[cfg(unix)]
+@@ -720,7 +762,7 @@ pub(in crate::manager) mod tests {
+         use super::super::super::tests::{Drives, message};
+         use super::*;
+         use crate::manager::backup::tests::Lab;
+-        use crate::manager::move_disk::tests::{check_guest, install_guest, until_written, writes};
++        use crate::manager::move_disk::tests::{check_guest, grows_and_moves, install_guest, until_written, writes};
+         use oxhive_store::daemon::{Daemon, Options};
+         use std::process::{Child, Command, Stdio};
+ 
+@@ -997,6 +1039,51 @@ pub(in crate::manager) mod tests {
+             s.until("nothing is left", |p| p.disks.is_empty()).await;
+         }
+ 
++        /// It would be taken, and its machine would stop once what is written goes past the end of the room.
++        #[tokio::test(flavor = "multi_thread")]
++        async fn a_disk_does_not_grow_past_its_room() {
++            let s = Site::new(3).await;
++            let (d, m) = (&s.d, s.d.lab.0.clone());
++            let size = || m.entry(100).unwrap().vm().disks[0].size_gib;
++            let seen = || async {
++                let drive = m.drive(0, m.disk_file(&m.entry(100).unwrap().vm(), 0).unwrap()).await.unwrap();
++                let v: Value = serde_json::from_str(&qemu::img(&m.tools, ["info".as_ref(), "-f".as_ref(), "qcow2".as_ref(), "--output=json".as_ref(), drive.path.as_os_str()]).await.unwrap()).unwrap();
++                v["virtual-size"].as_u64().unwrap() >> 30
++            };
++            m.move_disk(100, 0, safe("")).await.unwrap();
++            // Both with the machine off and on.
++            for on in [false, true] {
++                if on { m.start(100).await.unwrap() }
++                let no = message(m.resize_disk(100, 0, 40)).await;
++                assert!(no.contains("up to 31 GiB") && no.contains("move it back") && !no.contains("snapshots"), "{no}");
++                assert_eq!(size(), 1);
++            }
++            m.snapshot_create(100, "s").await.unwrap();
++            let no = message(m.resize_disk(100, 0, 31)).await;
++            assert!(no.contains("up to 30 GiB") && no.contains("may need (1)"), "{no}");
++            m.stop(100).await.unwrap();
++            assert_eq!(seen().await, 1, "refused before anything is changed");
++            assert_eq!(message(m.resize_disk(100, 0, 31)).await, no);
++            m.resize_disk(100, 0, 30).await.unwrap();
++            // Another one could need all that is left.
++            m.snapshot_create(100, "t").await.unwrap();
++            let no = message(m.resize_disk(100, 0, 31)).await;
++            assert!(no.contains("cannot grow") && no.contains("delete snapshots"), "{no}");
++            for one in ["s", "t"] { m.snapshot_delete(100, one).await.unwrap() }
++            m.resize_disk(100, 0, 31).await.unwrap();
++            assert_eq!((size(), seen().await), (31, 31));
++            assert!(message(m.resize_disk(100, 0, 40)).await.contains("cannot grow"));
++            // As it says: elsewhere, and back.
++            m.move_disk(100, 0, None).await.unwrap();
++            m.resize_disk(100, 0, 40).await.unwrap();
++            m.move_disk(100, 0, safe("")).await.unwrap();
++            m.start(100).await.unwrap();
++            m.resize_disk(100, 0, 500).await.unwrap();
++            d.lab.guest(0, "write -P 7 499G 1M").await;
++            m.stop(100).await.unwrap();
++            assert_eq!((size(), seen().await), (500, 500));
++        }
++
+         #[tokio::test(flavor = "multi_thread")]
+         async fn the_guest_does_not_notice_that_the_service_dies() {
+             let mut s = Site::new(3).await;
+@@ -1072,6 +1159,14 @@ pub(in crate::manager) mod tests {
+             s.d.holds(0, &[(0, 6), (3, 6), (4, 7), (11, 7), (12, 0)]).await;
+         }
+ 
++        #[tokio::test(flavor = "multi_thread")]
++        async fn a_disk_that_grew_comes_and_goes_whole() {
++            for running in [true, false] {
++                let s = Site::new(3).await;
++                grows_and_moves(&s.d, &[safe(""), None], running).await;
++            }
++        }
++
+         #[tokio::test(flavor = "multi_thread")]
+         async fn an_old_description_does_not_take_the_disks_with_it() {
+             let mut s = Site::new(3).await;
+diff --git a/crates/oxhive-vm/src/manager/storage/volumes.rs b/crates/oxhive-vm/src/manager/storage/volumes.rs
+index a6e37b7a..d2bab231 100644
+--- a/crates/oxhive-vm/src/manager/storage/volumes.rs
++++ b/crates/oxhive-vm/src/manager/storage/volumes.rs
+@@ -49,7 +49,7 @@ pub(crate) fn driver_of(path: &Path) -> &'static str {
+ 
+ /// What an image of this size can take up without snapshots. QEMU allocates from the start, so
+ /// the end stays empty: there the node could look for marks of its own.
+-fn room(bytes: u64) -> u64 {
++pub(super) fn room(bytes: u64) -> u64 {
+     (bytes + bytes / 2048 + 64 * MIB).next_multiple_of(4 * MIB)
+ }
+ 
+@@ -106,7 +106,7 @@ impl Site {
+         drop(lock);
+         *self.volumes.recent.lock().unwrap() = Some((Instant::now(), s.free));
+         let used = |f: &PathBuf| s.volumes.iter().find(|v| f.file_name().is_some_and(|n| n == v.name.as_str())).map(|v| v.used);
+-        Ok(Space { free: s.free, total: s.total, files: files.iter().map(used).collect(), notes: s.warnings, volumes: s.volumes, several: None })
++        Ok(Space { free: s.free, total: s.total, files: files.iter().map(used).collect(), notes: s.warnings, volumes: s.volumes, several: None, left: None })
+     }
+ 
+     /// Asking a pool starts a program: too much for every step of a copy.
+diff --git a/crates/oxhive-vm/src/manager/storage/volumes/tests.rs b/crates/oxhive-vm/src/manager/storage/volumes/tests.rs
+index eb3f2c35..b6c44ad6 100644
+--- a/crates/oxhive-vm/src/manager/storage/volumes/tests.rs
++++ b/crates/oxhive-vm/src/manager/storage/volumes/tests.rs
+@@ -238,8 +238,22 @@ async fn moves_to_and_from_folders() {
+             m.move_disk(100, 0, place).await.unwrap();
+             lab.guest(0, &format!("write -P {value} {value}M 1M")).await;
+         }
++        // And once it has grown, out of the volume and into it.
++        for (gib, place) in [(2u64, None), (3, to("p"))] {
++            m.resize_disk(100, 0, gib).await.unwrap();
++            let last = (gib << 10) - 1;
++            lab.guest(0, &format!("write -P {gib} {}M 2M", last - 1024)).await;
++            lab.guest(0, &format!("write -P 9 {last}M 1M")).await;
++            let writes = async {
++                for n in 0..20 {
++                    lab.guest(0, &format!("write -P {} {}M 1M", 10 + n, last - 900 + n * 10)).await;
++                }
++            };
++            let (moved, ()) = tokio::join!(m.move_disk(100, 0, place), writes);
++            moved.unwrap();
++        }
+         m.stop(100).await.unwrap();
+-        holds(m, 100, 0, &[(0, 3), (5, 5), (6, 6), (7, 7), (8, 8), (63, 3), (64, 0)]).await;
++        holds(m, 100, 0, &[(0, 3), (5, 5), (6, 6), (7, 7), (8, 8), (63, 3), (64, 0), (1022, 0), (1023, 2), (1024, 2), (1025, 0), (1147, 10), (1337, 29), (1338, 0), (2047, 3), (2048, 3), (2171, 10), (2361, 29), (3070, 0), (3071, 9)]).await;
+         assert_eq!(volumes(m).await.len(), 1);
+         m.move_disk(100, 0, None).await.unwrap();
+         assert_eq!(volumes(m).await, []);
+diff --git a/crates/oxhive-vm/src/manager/tests.rs b/crates/oxhive-vm/src/manager/tests.rs
+index 90b388e0..7c972dbc 100644
+--- a/crates/oxhive-vm/src/manager/tests.rs
++++ b/crates/oxhive-vm/src/manager/tests.rs
+@@ -119,3 +119,27 @@ fn a_write_that_hangs_only_stops_its_own_file_and_not_for_ever() {
+     assert!(!WRITING.0.lock().unwrap().iter().any(|p| p.starts_with(&dir)), "nobody writes there now");
+     std::fs::remove_dir_all(dir).unwrap();
+ }
++
++#[test]
++fn the_log_of_a_machine_that_runs_keeps_only_its_end() {
++    use std::io::Write;
++    let dir = std::env::temp_dir().join(format!("oxhive-log-{}", crate::auth::random_hex(6).unwrap()));
++    std::fs::create_dir(&dir).unwrap();
++    let path = dir.join("qemu.log");
++    shorten(&path).expect("one that is not there is nothing");
++    std::fs::write(&path, "of the last start").unwrap();
++    // Whoever writes has it open all the time.
++    let mut log = new_log(&path).unwrap();
++    let line = |n: u32| format!("complaint number {n}, and some more so that it fills up\n");
++    log.write_all(line(0).as_bytes()).unwrap();
++    shorten(&path).unwrap();
++    assert_eq!(std::fs::read_to_string(&path).unwrap(), line(0), "a short one stays as it is");
++    let last = 100_000;
++    (1..=last).for_each(|n| log.write_all(line(n).as_bytes()).unwrap());
++    shorten(&path).unwrap();
++    log.write_all(line(last + 1).as_bytes()).unwrap();
++    let text = std::fs::read_to_string(&path).unwrap();
++    assert!(text.len() < 300 << 10 && text.starts_with("(what it said before") && !text.contains('\0'), "{}", text.len());
++    assert!(text.ends_with(&(line(last) + &line(last + 1))) && text.lines().skip(1).all(|l| l.starts_with("complaint")));
++    std::fs::remove_dir_all(dir).unwrap();
++}
+diff --git a/crates/oxhive-vm/src/manager/vault.rs b/crates/oxhive-vm/src/manager/vault.rs
+index 2bce1228..64b122d2 100644
+--- a/crates/oxhive-vm/src/manager/vault.rs
++++ b/crates/oxhive-vm/src/manager/vault.rs
+@@ -446,6 +446,17 @@ impl Vault {
+         }
+     }
+ 
++    /// How many more files that drive takes, and in all, if it is not that of the data and it has a limit.
++    pub fn own_files(&self) -> Option<(u64, u64)> {
++        if self.is_beside(self.data()) {
++            return None;
++        }
++        match self.apart().ok()? {
++            Some(a) => a.files().ok().flatten(),
++            None => self.dir.ancestors().find(|p| p.is_dir()).and_then(storage::files_left),
++        }
++    }
++
+     /// The same if it is not the drive of the data.
+     pub fn own_space(&self) -> Option<(u64, u64)> {
+         if self.is_beside(self.data()) { None } else { self.space() }
+diff --git a/crates/oxhive-vm/src/openapi.json b/crates/oxhive-vm/src/openapi.json
+index a88e84d0..a16f9529 100644
+--- a/crates/oxhive-vm/src/openapi.json
++++ b/crates/oxhive-vm/src/openapi.json
+@@ -5455,6 +5455,10 @@
+       },
+       "Security": {
+         "properties": {
++          "certificates_2023": {
++            "description": "Adds the certificates of Microsoft of 2023 to those that the machine trusts, if it has Secure Boot. It changes what its TPM measures, so BitLocker asks for its recovery key the next time unless it was suspended.",
++            "type": "boolean"
++          },
+           "secure_boot": {
+             "type": "boolean"
+           },
+diff --git a/crates/oxhive-vm/src/rollout.rs b/crates/oxhive-vm/src/rollout.rs
+index e85f4ebd..254a2182 100644
+--- a/crates/oxhive-vm/src/rollout.rs
++++ b/crates/oxhive-vm/src/rollout.rs
+@@ -103,6 +103,8 @@ const TO_UPDATE: u32 = 1200;
+ const TO_EMPTY: u32 = 2400;
+ /// How many plans are asked for while something is not known. Each one already waits 20 s for it.
+ const TO_DECIDE: u32 = 15;
++/// How many looks in a row at replicated disks that are not complete and say the same. While they are copied it changes.
++const TO_SETTLE: u32 = 2400;
+ 
+ type Step<T = ()> = std::result::Result<T, String>;
+ 
+@@ -148,6 +150,40 @@ fn taken(e: No) -> String {
+     }
+ }
+ 
++/// Until every replicated disk that this node knows of is complete, with what it waits for in its reason. The node before has just
++/// restarted, and what was written meanwhile is not in its copies: without this one too, there may be none left that has it.
++async fn whole(n: &impl Net, r: &mut Rollout, i: usize) -> Step {
++    let node = r.nodes[i].node.clone();
++    let (mut first, mut left) = (None, TO_SETTLE);
++    let end = loop {
++        let why = match n.ask(&node, Method::GET, "/storage/replicated", None).await {
++            // A version from before them.
++            Err(e) if e.status == Some(404) => break Ok(()),
++            Err(e) => Some(format!("it is not known how its replicated disks are: {}", e.message)),
++            Ok(v) => {
++                let disks = || v["locations"].as_array().into_iter().flatten().flat_map(|l| l["disks"].as_array().into_iter().flatten());
++                let at = |d: &Value| (d["disk"]["id"].as_u64(), d["state"]["at"].as_u64());
++                // RULE: what is known of a disk may be of up to a minute ago, from before the last node restarted. So each one is looked at again.
++                let seen: &Vec<_> = first.get_or_insert_with(|| disks().map(at).collect());
++                let bad = disks().find(|d| d["state"]["safety"] != "complete").map(|d| (d, d["state"]["words"].as_str().unwrap_or("it is not known how it is").trim_end_matches('.')));
++                let old = disks().find(|d| seen.contains(&at(d))).map(|d| (d, "it is being looked at again"));
++                bad.or(old).map(|(d, words)| format!("waiting until its replicated disks are complete. {}: {words}", d["disk"]["label"].as_str().unwrap_or("One of them")))
++            }
++        };
++        let Some(why) = why else { break Ok(()) };
++        left = if r.nodes[i].why.as_ref() == Some(&why) { left - 1 } else { TO_SETTLE };
++        if n.asked_to_stop() { break Err("somebody asked to stop while its replicated disks were not complete".into()) }
++        if left == 0 { break Err(format!("nothing changed in two hours {why}")) }
++        if left == TO_SETTLE {
++            r.nodes[i].why = Some(why);
++            n.save(r)?;
++        }
++        n.wait(LOOK).await;
++    };
++    if r.nodes[i].why.take().is_some() && end.is_ok() { n.save(r)? }
++    end
++}
++
+ /// Written down before the step is made.
+ fn to(n: &impl Net, r: &mut Rollout, i: usize, stage: Stage) -> Step {
+     r.nodes[i].stage = stage;
+@@ -172,6 +208,8 @@ async fn one(n: &impl Net, r: &mut Rollout, i: usize) -> Step {
+                 return Err("there is no way back from this version there, so it has to be updated on its own page".into());
+             }
+             if r.maintenance { empty(n, r, i).await? }
++            // Another node may have failed since the first look.
++            whole(n, r, i).await?;
+             to(n, r, i, Stage::Updating)?;
+             match n.ask(&node, Method::POST, "/updates/start", Some(json!({ "version": version }))).await {
+                 // Without an answer it may have begun: that is seen by looking at it.
+@@ -292,12 +330,17 @@ async fn run(n: &impl Net, mut r: Rollout) -> Step<Rollout> {
+     for i in 0..r.nodes.len() {
+         if r.nodes[i].stage == Stage::Done { continue }
+         let begun = r.nodes[i].stage != Stage::Waiting;
++        let ready = if begun || n.asked_to_stop() { Ok(()) } else { whole(n, &mut r, i).await };
+         if !begun && n.asked_to_stop() { return end(n, r, How::Stopped, Some("somebody asked for it".into())) }
+         if !begun && !n.allowed() {
+             let why = format!("{} may no longer do it", r.user);
+             return end(n, r, How::Stopped, Some(why));
+         }
+-        match one(n, &mut r, i).await {
++        let went = match ready {
++            Ok(()) => one(n, &mut r, i).await,
++            no => no,
++        };
++        match went {
+             Ok(()) => to(n, &mut r, i, Stage::Done)?,
+             Err(e) => {
+                 r.nodes[i].stage = Stage::Failed;
+@@ -517,6 +560,15 @@ mod tests {
+         saves: usize,
+         cut: Option<usize>,
+         stop: bool,
++        /// Of a disk that is in all of them, where there is one: when somebody last looked at it, how many answers are still of before the
++        /// last node restarted, and how many after them say that it is being copied.
++        disk_at: Option<u64>,
++        stale: u32,
++        behind: u32,
++        /// What it says does not change, or it cannot be asked.
++        still: bool,
++        mute: Option<u16>,
++        waited: Vec<String>,
+     }
+ 
+     struct Fake(Mutex<World>);
+@@ -528,11 +580,20 @@ mod tests {
+     impl Net for Fake {
+         async fn ask(&self, node: &Option<String>, method: Method, path: &str, _: Option<Value>) -> std::result::Result<Value, No> {
+             let mut w = self.0.lock().unwrap();
++            let w = &mut *w;
+             let name = node.clone().unwrap_or("me".into());
+             if method != Method::GET { w.log.push(format!("{name} {method} {path}")) }
+             let o = w.nodes.get_mut(&name).unwrap();
+             if o.lost { return Err(No { status: None, message: "it does not answer".into() }) }
+             Ok(match path {
++                "/storage/replicated" => {
++                    if let Some(status) = w.mute { return Err(no(status, "it says nothing of them")) }
++                    let Some(at) = &mut w.disk_at else { return Ok(json!({ "running": false, "locations": [] })) };
++                    let copied = if w.stale > 0 { w.stale -= 1; true } else { *at += 1; w.behind == 0 };
++                    if !copied && !w.still { w.behind -= 1 }
++                    let state = if copied { json!({ "safety": "complete", "words": "2 complete copies.", "at": at }) } else { json!({ "safety": "at_risk", "words": format!("Copying {} MiB.", w.behind), "at": at }) };
++                    json!({ "running": true, "locations": [{ "disks": [] }, { "disks": [{ "disk": { "id": 7, "label": "db-0" }, "state": state }] }] })
++                }
+                 "/updates" => {
+                     if o.phase == "restarting" {
+                         if o.left > 0 { o.left -= 1; return Err(No { status: None, message: "restarting".into() }) }
+@@ -560,6 +621,8 @@ mod tests {
+                 "/updates/start" => {
+                     if !o.ready { return Err(no(409, "it is not there")) }
+                     assert_eq!(o.maintenance, Some("ready"), "{name} is not empty yet");
++                    assert_eq!((w.stale, w.behind), (0, 0), "{name} would restart with a disk that is not complete");
++                    if w.disk_at.is_some() { (w.stale, w.behind) = (3, 5) }
+                     (o.phase, o.left) = ("restarting".into(), 3);
+                     Value::Null
+                 }
+@@ -580,13 +643,16 @@ mod tests {
+             let mut w = self.0.lock().unwrap();
+             w.saves += 1;
+             if w.cut.is_some_and(|c| w.saves > c) { return Err("cut".into()) }
++            w.waited.extend(r.nodes.iter().filter(|p| p.stage != Stage::Failed).filter_map(|p| Some(format!("{}: {}", p.name, p.why.as_ref()?))));
+             w.disk = Some(r.clone());
+             Ok(())
+         }
+         fn asked_to_stop(&self) -> bool {
+             self.0.lock().unwrap().stop
+         }
+-        async fn wait(&self, _: Duration) {}
++        async fn wait(&self, _: Duration) {
++            tokio::task::yield_now().await;
++        }
+     }
+ 
+     fn world(change: impl FnOnce(&mut World)) -> (Fake, Rollout) {
+@@ -680,15 +746,57 @@ mod tests {
+         assert!(r.state == How::Stopped && f.0.into_inner().unwrap().log.is_empty());
+     }
+ 
++    #[tokio::test]
++    async fn waits_between_nodes_until_the_replicated_disks_are_complete() {
++        let (f, r) = world(|w| (w.disk_at, w.behind) = (Some(1), 2));
++        let r = run(&f, r).await.unwrap();
++        let w = f.0.into_inner().unwrap();
++        assert!(r.state == How::Done && r.nodes.iter().all(|p| p.why.is_none()) && w.nodes.values().all(|o| o.installed == "2"), "{r:?}");
++        // It says for what in each node, also in the first one, and that the answer was of before.
++        for (name, words) in [("a", "Copying 1 MiB"), ("b", "being looked at again"), ("b", "Copying 4 MiB"), ("me", "Copying 4 MiB")] {
++            assert!(w.waited.iter().any(|l| l.starts_with(&format!("{name}: waiting")) && l.contains("db-0") && l.contains(words)), "{name} {words}: {:?}", w.waited);
++        }
++
++        // Nothing is touched while one is not, nor while nobody knows.
++        for change in [|w: &mut World| (w.disk_at, w.behind, w.still) = (Some(1), 1, true), |w: &mut World| w.mute = Some(502)] {
++            let (f, r) = world(change);
++            let r = run(&f, r).await.unwrap();
++            assert!(r.state == How::Stopped && r.nodes[0].stage == Stage::Failed && r.nodes[0].why.as_ref().unwrap().contains("nothing changed in two hours"), "{r:?}");
++            assert!(f.0.into_inner().unwrap().log.is_empty());
++        }
++        // One from before there were any does not have the question.
++        let (f, r) = world(|w| w.mute = Some(404));
++        assert_eq!(run(&f, r).await.unwrap().state, How::Done);
++    }
++
++    /// Between nodes it is not a failure. In one that is already empty it is, because it stays so.
++    #[tokio::test]
++    async fn a_person_can_stop_it_while_it_waits_for_the_disks() {
++        for emptied in [false, true] {
++            let (f, mut r) = world(|w| (w.disk_at, w.behind, w.still) = (Some(1), 1, true));
++            if emptied {
++                (r.nodes[0].stage, r.nodes[0].ours) = (Stage::Emptying, true);
++                let mut w = f.0.lock().unwrap();
++                let a = w.nodes.get_mut("a").unwrap();
++                (a.maintenance, a.ready) = (Some("ready"), true);
++            }
++            let (ended, ()) = tokio::join!(run(&f, r), async { f.0.lock().unwrap().stop = true });
++            let r = ended.unwrap();
++            assert!(r.state == How::Stopped && f.0.lock().unwrap().log.is_empty(), "{r:?}");
++            let (stage, why) = (r.nodes[0].stage, r.nodes[0].why.clone().unwrap_or_default());
++            assert!(if emptied { stage == Stage::Failed && why.contains("asked to stop") && why.contains("still in maintenance") } else { stage == Stage::Waiting && why.is_empty() }, "{r:?}");
++        }
++    }
++
+     /// This node restarts in the middle, and could do it at any other moment.
+     #[tokio::test]
+     async fn goes_on_after_a_cut_at_any_moment() {
+-        for breaks in [false, true] {
+-            let (f, r) = world(|w| w.nodes.get_mut("b").unwrap().breaks = breaks);
++        for (breaks, disk_at) in [(false, None), (true, None), (false, Some(1)), (true, Some(1))] {
++            let (f, r) = world(|w| { w.nodes.get_mut("b").unwrap().breaks = breaks; w.disk_at = disk_at });
+             run(&f, r).await.unwrap();
+             let saves = f.0.into_inner().unwrap().saves;
+             for cut in 0..saves {
+-                let (f, r) = world(|w| { w.nodes.get_mut("b").unwrap().breaks = breaks; w.cut = Some(cut) });
++                let (f, r) = world(|w| { w.nodes.get_mut("b").unwrap().breaks = breaks; w.disk_at = disk_at; w.cut = Some(cut) });
+                 assert!(run(&f, r).await.is_err());
+                 let disk = { let mut w = f.0.lock().unwrap(); w.cut = None; w.disk.clone().unwrap() };
+                 let r = run(&f, disk).await.unwrap();
+diff --git a/crates/oxhive-vm/src/setup.rs b/crates/oxhive-vm/src/setup.rs
+index b7ad9666..08eff282 100644
+--- a/crates/oxhive-vm/src/setup.rs
++++ b/crates/oxhive-vm/src/setup.rs
+@@ -182,6 +182,14 @@ impl Manager {
+         }
+     }
+ 
++    /// For the alerts. None if nobody can say it now.
++    pub(crate) fn clock_notices(&self) -> Option<Vec<Value>> {
++        let seen = self.setup.seen.lock().unwrap();
++        let (Ok(s), at) = seen.as_ref()? else { return None };
++        let kept = self.setup.kept().clone().unwrap_or_default();
++        (at.elapsed() < 3 * EVERY).then(|| clock_said(&kept.view(&s.points)))?
++    }
++
+     /// Names that this node has to find: with other servers of names they are tried.
+     fn names_needed(&self) -> Vec<String> {
+         let hosts = self.nodes.peers().into_iter().filter_map(|p| Some(p.address?.rsplit_once(':')?.0.to_string()));
+@@ -189,6 +197,17 @@ impl Manager {
+     }
+ }
+ 
++/// Of the points as the page shows them. One that somebody keeps so is no alert.
++fn clock_said(points: &[Value]) -> Option<Vec<Value>> {
++    let p = points.iter().find(|p| p["id"] == "time.synced")?;
++    if p["good"].as_bool()? || p["kept"]["holds"] == true {
++        return Some(vec![]);
++    }
++    let why = p["unfixed"].as_str().map(|w| format!(" Why: {w}.")).unwrap_or_default();
++    let detail = format!("{}.{why} {} The page of how the node should be says what to do.", p["is"].as_str().unwrap_or_default(), p["why"].as_str().unwrap_or_default());
++    Some(vec![json!({ "subject": "time", "title": "Nothing keeps the clock of this node in time", "detail": detail })])
++}
++
+ pub(crate) fn said(f: impl std::fmt::Display) -> Error {
+     let m = f.to_string();
+     let mut c = m.chars();
+@@ -653,6 +672,17 @@ mod tests {
+         assert!(!of(&["time.zone", "time.synced"], Some("UTC")) && !of(&["ssh.root"], Some("UTC")) && !of(&[], Some("UTC")));
+     }
+ 
++    #[test]
++    fn a_clock_that_nobody_keeps_is_told() {
++        let p = |good, is: &str| Point { id: "time.synced".into(), what: "The clock".into(), is: is.into(), should: "In time with a server".into(), good, why: "Because.".into(), notes: vec![], fix: false, unfixed: None };
++        let mut k = Kept::default();
++        let said = |k: &Kept, good, is: &str| clock_said(&k.view(&[p(good, is)])).map(|n| n.len());
++        assert_eq!((said(&k, Some(true), "In time"), said(&k, Some(false), "Not in time yet"), said(&k, None, "?")), (Some(0), Some(1), None));
++        assert_eq!(clock_said(&[]), None, "without that point nothing is known");
++        k.exceptions.insert("time.synced".into(), Exception { is: "Not in time yet".into(), reason: "no Internet".into(), by: "ana".into(), at: 1 });
++        assert_eq!((said(&k, Some(false), "Not in time yet"), said(&k, Some(false), "Nobody keeps it in time")), (Some(0), Some(1)), "only for what was seen");
++    }
++
+     #[test]
+     fn a_certificate_is_told_in_time() {
+         let at = |ends: i64, own: bool| certificate(&json!({ "by": if own { "self" } else { "files" }, "certificate": { "ends": ends } }), 1_000_000).good;
+diff --git a/crates/oxhive-vm/src/tls.rs b/crates/oxhive-vm/src/tls.rs
+index 915c7138..63822542 100644
+--- a/crates/oxhive-vm/src/tls.rs
++++ b/crates/oxhive-vm/src/tls.rs
+@@ -340,6 +340,23 @@ impl Certs {
+         acme::ask_now(self, clock)
+     }
+ 
++    /// For the alerts.
++    pub(crate) fn notices(&self, clock: i64) -> Vec<Value> {
++        let Some(p) = self.current().filter(|p| about_to_end(p.starts, p.ends, clock)) else { return vec![] };
++        let over = p.ends <= clock;
++        let title = if over { "The certificate of the page has expired".into() } else { format!("The certificate of the page ends in {} days", (p.ends - clock) / DAY) };
++        let who = if self.own.is_some() {
++            "It is the one of the files that this node was given, and only you can renew it: put the new one in the same files, and it is taken without a restart."
++        } else if p.self_signed {
++            "This node makes it again by itself, and it could not."
++        } else {
++            "This node asks its authority for another one by itself, and it has not got it: the page of the certificate says why."
++        };
++        let why = self.problem.lock().unwrap().as_ref().map(|w| format!(" The last time: {w}.")).unwrap_or_default();
++        let detail = format!("With one that expired browsers refuse to open the page. {who}{why}");
++        vec![json!({ "subject": "web", "title": title, "detail": detail, "critical": over })]
++    }
++
+     fn trouble(&self, text: Option<&str>) {
+         *self.problem.lock().unwrap() = text.map(String::from);
+     }
+@@ -349,7 +366,7 @@ impl Certs {
+         let (mut failed, mut said, mut warned) = (None, None, 0);
+         loop {
+             let clock = now() as i64;
+-            if let Some(p) = self.current().filter(|p| p.ends - clock < (WARN_DAYS * DAY).min((p.ends - p.starts) / 4) && clock - warned >= DAY) {
++            if let Some(p) = self.current().filter(|p| about_to_end(p.starts, p.ends, clock) && clock - warned >= DAY) {
+                 warned = clock;
+                 let left = (p.ends - clock) / DAY;
+                 eprintln!("Warning: the HTTPS certificate {}", if p.ends <= clock { "has expired".into() } else { format!("expires in {left} days") });
+@@ -384,6 +401,11 @@ impl Certs {
+     }
+ }
+ 
++/// Some are only for a few days.
++fn about_to_end(starts: i64, ends: i64, clock: i64) -> bool {
++    ends - clock < (WARN_DAYS * DAY).min((ends - starts) / 4)
++}
++
+ /// A DNS name or an address, for the certificate.
+ pub fn check_name(n: &str) -> std::result::Result<String, String> {
+     let dns = !n.is_empty() && n.len() <= 253 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._*".contains(&b));
+diff --git a/crates/oxhive-vm/src/tls/tests.rs b/crates/oxhive-vm/src/tls/tests.rs
+index 3d68ea34..3197828b 100644
+--- a/crates/oxhive-vm/src/tls/tests.rs
++++ b/crates/oxhive-vm/src/tls/tests.rs
+@@ -52,6 +52,25 @@ fn good(certs: &Certs) -> String {
+     certs.current().unwrap().fingerprint.clone()
+ }
+ 
++#[test]
++fn a_certificate_near_its_end_is_told_to_the_alerts() {
++    let (d, days) = (Folder::new(), |n: i64| NOW + n * DAY);
++    let certs = d.certs(true, &[]);
++    let told = |clock: i64| certs.notices(clock).pop().map(|n| (n["title"].as_str().unwrap().to_string(), n["critical"] == true));
++    assert_eq!(told(NOW), None, "there is none yet");
++    d.put(&signed(days(-300), days(90)));
++    certs.refresh(NOW).unwrap();
++    assert_eq!((told(NOW), told(days(76))), (None, None));
++    assert_eq!(told(days(80)), Some(("The certificate of the page ends in 10 days".into(), false)));
++    assert_eq!(told(days(90)), Some(("The certificate of the page has expired".into(), true)));
++    certs.trouble(Some("the key is another one"));
++    assert!(certs.notices(days(80))[0]["detail"].as_str().unwrap().ends_with("without a restart. The last time: the key is another one."));
++    // One of seven days is not always about to end.
++    d.put(&signed(NOW, days(7)));
++    certs.refresh(NOW).unwrap();
++    assert_eq!((told(days(5)), told(days(6)).is_some()), (None, true));
++}
++
+ #[test]
+ fn without_encryption_only_on_this_machine() {
+     for a in ["127.0.0.1:80", "[::1]:80"] {
+diff --git a/crates/oxhive-vm/src/tpm.rs b/crates/oxhive-vm/src/tpm.rs
+index d9dd47d6..5e8816c9 100644
+--- a/crates/oxhive-vm/src/tpm.rs
++++ b/crates/oxhive-vm/src/tpm.rs
+@@ -172,7 +172,7 @@ pub async fn start(swtpm: &Path, vm_dir: &Path, confine: Mode) -> Result<Started
+         let _ = std::fs::remove_file(f);
+     }
+     private_folder(&vm_dir.join("tpm"))?;
+-    let out = std::fs::File::create(&log)?;
++    let out = crate::manager::new_log(&log)?;
+     let mut cmd = Program::new(swtpm, confine, crate::reach::tpm(vm_dir));
+     // Relative paths: its options have no way to escape a comma, and sockets have short names.
+     cmd.current_dir(vm_dir)
+diff --git a/crates/oxhive-vm/src/watch.rs b/crates/oxhive-vm/src/watch.rs
+index 00b04c2c..ff101c04 100644
+--- a/crates/oxhive-vm/src/watch.rs
++++ b/crates/oxhive-vm/src/watch.rs
+@@ -45,7 +45,7 @@ pub fn feed() -> Router<App> {
+     Router::new().route("/watch/state", get(state)).layer(Extension(Pending::default()))
+ }
+ 
+-async fn state(State(app): State<App>, Extension(pending): Extension<Pending>, headers: HeaderMap) -> Result<Json<Value>> {
++async fn state(State(app): State<App>, https: Option<Extension<Arc<crate::tls::Certs>>>, Extension(pending): Extension<Pending>, headers: HeaderMap) -> Result<Json<Value>> {
+     let given = headers.get(header::AUTHORIZATION).and_then(|v| v.as_bytes().strip_prefix(b"Bearer "));
+     let token = read(&app.manager.data, "api.token").unwrap_or_default();
+     if token.is_empty() || !given.is_some_and(|g| bool::from(g.ct_eq(token.as_bytes()))) {
+@@ -93,13 +93,13 @@ async fn state(State(app): State<App>, Extension(pending): Extension<Pending>, h
+         .iter()
+         .map(|t| json!({ "id": t.id, "started": t.started, "ok": match t.state { TaskState::Running => None, s => Some(s == TaskState::Ok) } }))
+         .collect();
+-    Ok(Json(json!({ "node": app.manager.node(), "stores": stores, "vms": vms, "memory_ends": app.manager.memory_ends(), "boxes": boxes, "boxes_error": boxes_error, "backups": backups, "backups_error": error, "tasks": tasks, "audit": crate::audit_api::feed(&app.tasks.audit), "drives": crate::care::feed(&app), "actions": app.manager.action_notices(), "qemu": app.manager.flaw_notices(), "locks": app.manager.lock_notices() , "shelf_full": app.manager.shelf_full(), "access": app.manager.left_notices(), "ups": app.manager.ups_notices(), "mirror": app.manager.mirror_notices().await })))
++    Ok(Json(json!({ "node": app.manager.node(), "stores": stores, "vms": vms, "memory_ends": app.manager.memory_ends(), "boxes": boxes, "boxes_error": boxes_error, "backups": backups, "backups_error": error, "tasks": tasks, "audit": crate::audit_api::feed(&app.tasks.audit), "drives": crate::care::feed(&app), "actions": app.manager.action_notices(), "qemu": app.manager.flaw_notices(), "locks": app.manager.lock_notices(), "shelf_full": app.manager.shelf_full(), "access": app.manager.left_notices(), "ups": app.manager.ups_notices(), "mirror": app.manager.mirror_notices().await, "certificate": https.map(|Extension(c)| c.notices(now() as i64)), "clock": app.manager.clock_notices() })))
+ }
+ 
+ /// One that is not there has no space, but it has a reason.
+ fn location(l: &Value, copies: &HashMap<String, Value>) -> Option<Value> {
+     let n = |k: &str| l[k].as_u64().unwrap_or(0);
+-    Some(json!({ "name": format!("location-{}", l["name"].as_str()?), "total": n("total"), "free": n("free"), "problem": l["problem"], "copies": copies.get(l["name"].as_str()?) }))
++    Some(json!({ "name": format!("location-{}", l["name"].as_str()?), "total": n("total"), "free": n("free"), "files_left": l["files_left"], "problem": l["problem"], "copies": copies.get(l["name"].as_str()?) }))
+ }
+ 
+ fn machine(v: &Value, tasks: &[Task]) -> Value {
+@@ -138,7 +138,7 @@ pub(crate) fn stop_asked(id: u32, tasks: &[Task], now: u64) -> bool {
+ 
+ fn space(name: &str, dir: PathBuf) -> Option<Value> {
+     let (total, free) = (fs4::total_space(&dir).ok()?, fs4::available_space(&dir).ok()?);
+-    Some(json!({ "name": name, "total": total, "free": free }))
++    Some(json!({ "name": name, "total": total, "free": free, "files_left": crate::manager::storage::files_left(&dir) }))
+ }
+ 
+ #[cfg(unix)]
+@@ -164,7 +164,8 @@ async fn backups(app: &App, pending: &Pending) -> Result<(Value, Option<Value>)>
+             let mut notices = m.backup_notices().await;
+             notices.extend(m.unrested(&all["items"]));
+             all["notices"] = json!(notices);
+-            let drive = m.backup_space().await?.map(|(free, total)| json!({ "name": "backups", "total": total, "free": free }));
++            let files = m.backup_files().await?;
++            let drive = m.backup_space().await?.map(|(free, total)| json!({ "name": "backups", "total": total, "free": free, "files_left": files }));
+             Ok((summary(&all), drive))
+         })
+     });
+diff --git a/crates/oxhive-vm/tests/shared.rs b/crates/oxhive-vm/tests/shared.rs
+index e329b3a5..3823a59e 100644
+--- a/crates/oxhive-vm/tests/shared.rs
++++ b/crates/oxhive-vm/tests/shared.rs
+@@ -269,27 +269,6 @@ async fn a_machine_made_from_another_has_cards_that_nobody_had() {
+     assert!(again != first && again != copy, "{again}");
+ }
+ 
+-/// A card from before the network was between nodes comes from the number of its machine.
+-#[tokio::test]
+-async fn a_restored_machine_does_not_bring_the_groups_of_a_number() {
+-    let (a, b) = tokio::join!(Node::new(), Node::new());
+-    pair(&[&a, &b]);
+-    let settings = json!({ "name": "old", "cores": 1, "memory_mib": 64, "networks": [{ "mode": "named", "network": "red" }] });
+-    a.task("POST", "/vms", json!({ "id": 100, "settings": settings, "disks": [{ "size_gib": 1 }] })).await.unwrap();
+-    a.task("POST", "/networks/shared", json!({ "name": "red", "cidr": "10.9.0.0/24", "members": [b.id()], "shares": 4 })).await.unwrap();
+-    a.until("its card", |n| n["members"][0]["cards"][0]["mac"].is_string()).await;
+-    let old = a.cards(&a).await[0].0.clone();
+-    assert_eq!(old, "52:54:00:00:00:64");
+-    a.edit(|c| c["groups"] = json!([{ "name": "db", "macs": [old] }])).await.unwrap();
+-    a.task("POST", "/vms/100/backups", Value::Null).await.unwrap();
+-    let backup = a.call("GET", "/backups", Value::Null).await.1["items"][0]["id"].as_str().unwrap().to_string();
+-    a.task("DELETE", "/vms/100", Value::Null).await.unwrap();
+-    a.until("the card is gone", |n| n["members"][0]["cards"] == json!([])).await;
+-    a.task("POST", &format!("/backups/{backup}/restore"), json!({})).await.unwrap();
+-    a.until("its card again", |n| n["members"][0]["cards"][0]["mac"].is_string()).await;
+-    assert_ne!(a.cards(&a).await[0].0, old);
+-}
+-
+ #[tokio::test]
+ async fn no_node_knows_of_one_restored_beside_its_original_until_it_is_connected() {
+     let (a, b, _) = two().await;
+diff --git a/crates/oxhive-vm/tests/tools/decides.mjs b/crates/oxhive-vm/tests/tools/decides.mjs
+index fa5649f5..f580d8e4 100644
+--- a/crates/oxhive-vm/tests/tools/decides.mjs
++++ b/crates/oxhive-vm/tests/tools/decides.mjs
+@@ -1,4 +1,5 @@
+-// What the page decides by itself, without a server: the line that pairs two nodes, and which machines are told as stopped by themselves.
++// What the page decides by itself, without a server: the line that pairs two nodes, which machines are told as stopped by themselves,
++// and which ones of two nodes have the same address.
+ // node crates/oxhive-vm/tests/tools/decides.mjs
+ import assert from "node:assert/strict";
+ import { readFileSync } from "node:fs";
+@@ -34,6 +35,14 @@ assert.ok(!fallen(machine({}, { alerts: [{ key: "vm_memory:7", silenced_until: n
+ assert.ok(fallen(machine({}, over("vm_stopped:7", now - 900))));
+ assert.ok(fallen(machine({}, over("vm_stopped:70", now - 30))));
+ 
++// Two machines of two nodes with the address of their number, on a bridge and running. It is told once.
++const { sameAddresses } = taken("signs.js", "export function sameAddresses", "function nodeSigns", "sameAddresses", { reached: (N) => N.state === "ok" });
++const holds = (name, vms, state = "ok") => { const N = { name, base: name && `/at/${name}`, state }; N.vms = vms.map((v, i) => ({ id: 100 + i, key: `${name}/${100 + i}`, href: "#", status: "running", home: N, settings: { name: `m-${name}`, networks: [{ mode: "user" }, { mode: v.mode ?? "bridge" }] }, macs: ["52:54:00:00:00:64", v.mac ?? "52:54:00:10:00:64"], ...v })); return N; };
++const told = (...all) => all.map((N) => sameAddresses(N, all).map((s) => s.title));
++assert.deepEqual(told(holds("", [{}]), holds("south", [{}])), [[], ["m-south and m-, of , have the same hardware address"]]);
++for (const more of [{ mode: "user" }, { mode: "named" }, { mac: "56:6f:00:00:00:01" }, { status: "stopped" }, { migration: {} }, { macs: undefined }]) assert.deepEqual(told(holds("", [{}]), holds("south", [more])), [[], []], JSON.stringify(more));
++assert.deepEqual(told(holds("", [{}], "lost"), holds("south", [{}])), [[], []]);
++
+ // Two readings of a slow node, and the first one ends last: what is drawn is how the machine is now, and not how it was.
+ let ends = [], items = null;
+ const { snapshotsPanel } = taken("snapshots.js", "/** The panel in the page of a machine", "export const generalSnapshots", "snapshotsPanel", {
+diff --git a/crates/oxhive-vm/ui/alerts.js b/crates/oxhive-vm/ui/alerts.js
+index 91a49a48..b808cb68 100644
+--- a/crates/oxhive-vm/ui/alerts.js
++++ b/crates/oxhive-vm/ui/alerts.js
+@@ -27,7 +27,7 @@ function blind(a) {
+ 
+ /** What an alert is about, as the sign of its page names it: a place of the storage, where "" is the data folder, or a drive. */
+ export function placeOf(key) {
+-  const [rule, id] = [key.split(":")[0], key.split(":").at(-1)];
++  const [rule, id] = [key.split(":")[0], key.split(":")[1]];
+   if (rule.startsWith("drive_")) return `drive:${id}`;
+   return rule !== "disk_space" || id === "backups" ? null : id.startsWith("location-") ? id.slice(9) : "";
+ }
+diff --git a/crates/oxhive-vm/ui/machine.js b/crates/oxhive-vm/ui/machine.js
+index 2aadfe28..34ef9b1f 100644
+--- a/crates/oxhive-vm/ui/machine.js
++++ b/crates/oxhive-vm/ui/machine.js
+@@ -264,7 +264,7 @@ export function vmPage(S, id, show) {
+       // The machines there are decide the links.
+       const among = `${S.vms.map((v) => v.id)} ${Boolean(vm.sharing)} ${vm.copies?.count}`;
+       if (among !== linkKey) { linkKey = among; links = await api(`${url}/links`).catch(() => { linkKey = ""; return links; }); vm = find() ?? vm; }
+-      const key = JSON.stringify([S.encryption?.state, restoredKey(vm), vm.was_in, vm.groups_unknown, vm.had, sharedKey(vm), stoppedOf(vm), devicesKey(vm), vm.aside, vm.suspended, vm.agent?.late, vm.protected, vm.isolated, S.state, S.limit, vm.unread, vm.status, vm.settings, vm.next, vm.damaged, vm.unchecked, vm.doubtful, vm.problem, vm.macs, vm.disks, vm.numbers, vm.serials, vm.detached, vm.changes, vm.unsettled, waiting(vm), leaving(vm), returning(vm), vm.template, vm.guest, isWindows(vm), Boolean(vm.clone), Boolean(vm.export), Boolean(vm.disk_move), canMove(S), links, vm.tpm_lost, vm.confinement, vm.migration?.stage, vm.migration?.decide, vm.security_fixed]);
++      const key = JSON.stringify([S.encryption?.state, restoredKey(vm), vm.was_in, vm.groups_unknown, vm.had, sharedKey(vm), stoppedOf(vm), devicesKey(vm), vm.aside, vm.suspended, vm.old_keys, vm.agent?.late, vm.protected, vm.isolated, S.state, S.limit, vm.unread, vm.status, vm.settings, vm.next, vm.damaged, vm.unchecked, vm.doubtful, vm.problem, vm.macs, vm.disks, vm.numbers, vm.serials, vm.detached, vm.changes, vm.unsettled, waiting(vm), leaving(vm), returning(vm), vm.template, vm.guest, isWindows(vm), Boolean(vm.clone), Boolean(vm.export), Boolean(vm.disk_move), canMove(S), links, vm.tpm_lost, vm.confinement, vm.migration?.stage, vm.migration?.decide, vm.security_fixed]);
+       if (key !== last) { last = key; draw(vm); }
+       farNote(vm, better);
+       drawSystem(vm);
+diff --git a/crates/oxhive-vm/ui/security.js b/crates/oxhive-vm/ui/security.js
+index 08b15029..2d1930af 100644
+--- a/crates/oxhive-vm/ui/security.js
++++ b/crates/oxhive-vm/ui/security.js
+@@ -60,16 +60,18 @@ export const editSecurity = (vm, node) => {
+   return openDialog(`Firmware security of ${s.name}`, [
+     onOff("Secure Boot", "secure_boot", s.secure_boot, node.security.secure_boot_missing),
+     onOff("TPM 2.0", "tpm", s.tpm, node.security.tpm_missing), ...reasons(node.security),
+-    h("p", {}, "If the system encrypts its disk with BitLocker or similar, it will ask for the recovery key after either change. Have it at hand, or suspend the encryption first from inside the machine."),
++    ...(vm.old_keys ? [select("Certificates of 2023", "certificates_2023", [["", "Leave it with those of 2011"], ["on", "Add them"]], ""), muted(OLD_KEYS)] : []),
++    h("p", {}, "If the system encrypts its disk with BitLocker or similar, it will ask for the recovery key after any of these changes. Have it at hand, or suspend the encryption first from inside the machine."),
+     muted("Changing Secure Boot resets the UEFI variables, including the boot order; with it on, a system that is not signed does not start. Turning the TPM off keeps what it stores, in case it is turned on again."),
+     field(`Type ${s.name} to confirm`, "confirm", { autocomplete: "off" }),
+   ], "Change", async (f) => {
+     if (f.get("confirm") !== s.name) throw new Error("The name does not match");
+     const read = (name) => (f.has(name) ? f.get(name) === "on" : s[name]);
+-    await keep((q) => run(`${vm.url}/security${q}`, { method: "PUT", body: { secure_boot: read("secure_boot"), tpm: read("tpm") } }));
++    await keep((q) => run(`${vm.url}/security${q}`, { method: "PUT", body: { secure_boot: read("secure_boot"), tpm: read("tpm"), ...(f.get("certificates_2023") === "on" && { certificates_2023: true }) } }));
+   }, { danger: true });
+ };
+ 
++const OLD_KEYS = "This machine trusts only the certificates of Microsoft of 2011. What it has goes on starting, but a disc or an update signed since they expired in 2026 may not. Adding those of 2023 keeps the old ones.";
+ const levels = { full: "Full", partial: "Partial", none: "None" };
+ /** How the QEMU of a running machine is confined, and why not more. */
+ export const confinementLines = (vm) => (vm.confinement ? [["Confinement", [
+@@ -79,7 +81,7 @@ export const confinementLines = (vm) => (vm.confinement ? [["Confinement", [
+ 
+ /** Rows for the hardware panel. */
+ export const securityLines = (vm) => (vm.settings.firmware !== "uefi" || isArm(vm.settings) ? [] : [
+-  ["Secure Boot", vm.settings.secure_boot ? ["On", shortForSecure(vm.settings) && h("small", { class: "error" }, shortForSecure(vm.settings))].filter(Boolean) : "Off"],
++  ["Secure Boot", vm.settings.secure_boot ? ["On", shortForSecure(vm.settings) && h("small", { class: "error" }, shortForSecure(vm.settings)), vm.old_keys && h("small", {}, "With the certificates of 2011 only: see Firmware security")].filter(Boolean) : "Off"],
+   ["TPM 2.0", vm.tpm_lost ? h("span", { class: "error" }, "Stopped: restart the machine") : vm.settings.tpm ? "On" : "Off"]]);
+ 
+ // ---- Copies ----
+diff --git a/crates/oxhive-vm/ui/signs.js b/crates/oxhive-vm/ui/signs.js
+index deffff6e..398a87da 100644
+--- a/crates/oxhive-vm/ui/signs.js
++++ b/crates/oxhive-vm/ui/signs.js
+@@ -6,7 +6,7 @@ import { everywhere, limitTo } from "./users.js";
+ import { alertSigns, placeOf } from "./alerts.js";
+ import { backupSigns } from "./backups.js";
+ import { cure, storageSigns } from "./storage.js";
+-import { reached } from "./nodes.js";
++import { fleet, reached } from "./nodes.js";
+ import { replicatedSigns } from "./replicated.js";
+ import { shortForSecure } from "./security.js";
+ import { actions, fallen } from "./machines.js";
+@@ -35,6 +35,18 @@ function machineSigns(N) {
+   });
+ }
+ 
++/** Machines that run on a bridge with the address of one of another node: versions before took it from the number of the machine, and every
++ * node has a machine 100. Whether both bridges reach the same network is not known here. Each two are told once, in the second node of `all`. */
++export function sameAddresses(N, all) {
++  const cards = (X) => X.vms.filter((v) => v.status === "running" && !v.migration).flatMap((v) => (v.macs ?? []).filter((_, i) => v.settings.networks[i]?.mode === "bridge").map((mac) => [mac, v]));
++  const theirs = new Map(all.slice(0, Math.max(0, all.findIndex((X) => X.base === N.base))).filter(reached).flatMap(cards));
++  return cards(N).filter(([mac]) => theirs.has(mac)).map(([mac, v]) => {
++    const o = theirs.get(mac);
++    return { key: `vm:${v.key}:${mac}`, level: "note", vm: v.id, title: `${v.settings.name} and ${o.settings.name}, of ${o.home.name}, have the same hardware address`, act: { label: "Open", href: v.href },
++      detail: `Both have a card on a bridge with ${mac}. If their bridges reach the same network, each one takes the traffic of the other: switch one off and write another address in its card. New cards already get one of their own.` };
++  });
++}
++
+ function nodeSigns(N) {
+   const out = [], link = (label, path) => ({ label, href: `${N.link}${path}` });
+   if (N.node?.audit_failing) out.push({ key: "audit", level: "bad", path: "/audit", title: "What is done is not being recorded", detail: "The audit log cannot be written. Until it can, nothing can be deleted and no permission changed.", act: link("See why", "/audit") });
+@@ -64,7 +76,7 @@ export function signsOf(N) {
+     const from = (fn) => { try { return fn(); } catch (e) { console.error(e); return []; } };
+     // Of another node, its own page may have read something newer.
+     const known = N.base && !N.slow ? Object.assign(Object.create(N), Object.fromEntries(Object.entries(N.health ?? {}).filter(([, v]) => v))) : N;
+-    const own = [...from(() => machineSigns(N)), ...(everywhere() ? [() => nodeSigns(known), () => storageSigns(known), () => alertSigns(known)].flatMap(from) : []), ...from(() => backupSigns(known)), ...from(() => replicatedSigns(known)),
++    const own = [...from(() => machineSigns(N)), ...from(() => sameAddresses(N, fleet.list())), ...(everywhere() ? [() => nodeSigns(known), () => storageSigns(known), () => alertSigns(known)].flatMap(from) : []), ...from(() => backupSigns(known)), ...from(() => replicatedSigns(known)),
+       ...PAGES.flatMap((p) => (p.sign && p.needs(N) ? from(() => [p.sign(N)].flat().filter(Boolean).map((s) => ({ key: p.path, path: p.path, act: { label: "Open", href: `${N.link}${p.path}` }, ...s }))) : []))];
+     // The alerts tell again what is already here, with less to do about it.
+     const SAME = { audit: "audit", module: "services", backup_store: "backups", cluster_margin: "margin" };
+diff --git a/crates/oxhive-vm/ui/snapshots.js b/crates/oxhive-vm/ui/snapshots.js
+index 69f5fee4..dcf9b011 100644
+--- a/crates/oxhive-vm/ui/snapshots.js
++++ b/crates/oxhive-vm/ui/snapshots.js
+@@ -113,7 +113,7 @@ export function snapshotsPanel(S, id) {
+       shown.length ? h("ul", {}, shown.map((x) => h("li", { "data-key": x.name }, h("span", { class: "grow" }, nameOf(x), h("small", {}, `${date(x.created)}${x.memory ? x.memory.lost ? ", with a memory that cannot be used" : `, with ${bytes(x.memory.bytes)} of memory` : ""}${x.copies == null ? "" : x.copies ? `, used by ${plural(x.copies, "copy", "copies")}` : ", no copy uses it any more"}`)), menuButton(() => items(x), `Actions for ${called(x)}`)))) : h("p", { class: "muted" }, "None yet"),
+       newest.length > SHOWN && btn(all ? "Show fewer" : `Show all ${newest.length}`, () => { all = !all; draw(vm); }, "plain"),
+       made && vm.disks.length > 0 && h("p", { class: "muted" }, `${snapshotText(made)}${rule.next && !w ? off ? ". The next one, as soon as it runs" : `. The next one, on ${date(rule.next)}` : ""}. `, can("administrator", "vm-configure", id) && reached(S) && !vm.template && !vm.unread && btn("Change…", () => editOwn(url, name, rule), "plain")),
+-      held > 1000 && h("p", { class: "muted" }, `The last one stopped the machine for ${(held / 1000).toFixed(1)} s, taking or deleting it. That grows with what its disks have written.`),
++      held > 1000 && h("p", { class: "muted" }, `The last one stopped the machine for ${(held / 1000).toFixed(1)} s, taking or deleting it. That grows with what its disks have written.${rule.spaced && !off ? " So the automatic ones are made further apart than their rule says." : ""}`),
+     ]);
+     if (focused && !el.contains(document.activeElement)) el.querySelector("button")?.focus();
+   }
+diff --git a/crates/oxhive-watch/README.md b/crates/oxhive-watch/README.md
+index 53ab46b8..d35c9afc 100644
+--- a/crates/oxhive-watch/README.md
++++ b/crates/oxhive-watch/README.md
+@@ -26,7 +26,7 @@ destinations, alerts only show in the interface.
+ | `vm_space` | A file system inside a machine is 90% full with less than 20 GiB free, or will be full within 24 hours at the rate of the last 6 hours and of the last one. It is what its guest agent says: without one there is no alert. One for each machine, with all of them. It ends below 85%, or with 30 GiB free | 5 min |
+ | `container_space` | The disk of a container that runs, or one of its volumes, is 90% full. It ends below 85% | 5 min |
+ | `groups` | A machine came from another node, by a move or by high availability, or was restored, and here it is not in some of the groups of the firewall where it was. A copy whose original is still there, or that is not connected to its networks, is no alert. It ends when it is put in them, or when somebody says in *Networks* that it does not go there | 1 min |
+-| `disk_space` | In the drive of the machines, of the containers, of the backups or of a storage location: it is not available, less than 10% free, or full within 24 hours at the rate of the last 6 hours and of the last one | 5 min |
++| `disk_space` | In the drive of the machines, of the containers, of the backups or of a storage location: it is not available, less than 10% free, or full within 24 hours at the rate of the last 6 hours and of the last one. Also when less than 10% of the files that it takes are left, although it has space: ext4 decides how many when it is formatted. That one is `disk_space:NAME:files` | 5 min |
+ | `copies_at_risk` | A storage location kept in [several nodes](../../docs/REPLICATED.md) has disks without all their copies. It lasts until they are complete | 1 min |
+ | `copies_stopped` | Disks of such a location cannot be used, for lack of nodes or because a person has to decide | 30 s |
+ | `backup` | Of a machine or a container: a damaged backup or, with automatic backups on, none good for one and a half intervals (between 2 and 24 hours of margin) | 1 min |
+@@ -43,6 +43,8 @@ destinations, alerts only show in the interface.
+ | `qemu` | Machines that run a QEMU that can lose what they write when their disks are copied. One alert for the node, with their names. It ends when all of them have been started again with one that is corrected; see [`docs/MIGRATION.md`](../../docs/MIGRATION.md#a-fault-of-qemu-80-to-102-that-loses-writes) | 1 min |
+ | `mirror` | Of the drives of the system, that are a mirror: one failed or is not there, what it has could not all be copied, or they were used one without the other (critical); one is being filled, the node may not start from one, they are not the same, or the service that keeps them does not answer. See [ISO.md](../../docs/ISO.md) | 30 s |
+ | `ups` | The node is on battery (critical), its UPS has not been read for a minute, or the UPS says that its battery has to be changed | At once |
++| `page_certificate` | The certificate that browsers are shown ends in less than 14 days, or has less than a quarter of its life left if it is a short one. It is critical when it has expired | 1 min |
++| `clock` | Nothing keeps the clock of the node in time: no service does it, or none of its servers has answered. Not if somebody said on the page of how the node should be that it stays so | 30 min |
+ | `locks` | Machines protected by high availability with disks in a location without locks that other nodes see. One alert for each location, with their names. Only their deadline keeps two copies apart; see [`docs/HA.md`](../../docs/HA.md) | 1 min |
+ | `access_lost` | High availability started a machine here, and somebody who had it on the other node has not got it here. It names them. It ends when they have it, when the machine leaves or after a day | At once |
+ | `cluster_disk` | The disk of this node takes 0.25 s or more for each write of the cluster. Somewhere between 0.4 and 1 s, protected machines begin to be stopped when the leader of the cluster fails; see [`docs/HA.md`](../../docs/HA.md) | 1 min |
+diff --git a/crates/oxhive-watch/src/rules.rs b/crates/oxhive-watch/src/rules.rs
+index 950c0c06..0e2bbe82 100644
+--- a/crates/oxhive-watch/src/rules.rs
++++ b/crates/oxhive-watch/src/rules.rs
+@@ -40,6 +40,8 @@ pub enum Rule {
+     AccessLost,
+     Ups,
+     Mirror,
++    PageCertificate,
++    Clock,
+     NoData,
+ }
+ 
+@@ -59,7 +61,7 @@ pub struct Spec {
+ }
+ 
+ impl Rule {
+-    pub const ALL: [Rule; 32] = [Rule::VmStopped, Rule::VmMemory, Rule::VmSpace, Rule::Groups, Rule::ContainerStopped, Rule::ContainerSpace, Rule::DiskSpace, Rule::CopiesAtRisk, Rule::CopiesStopped, Rule::Backup, Rule::BackupStore, Rule::Attack, Rule::Module, Rule::Node, Rule::Cluster, Rule::ClusterDisk, Rule::ClusterMargin, Rule::Audit, Rule::DriveFailing, Rule::DriveWorn, Rule::NodeMemory, Rule::Scheduled, Rule::Qemu, Rule::Locks, Rule::CopyChanged, Rule::MachineAccess, Rule::Connections, Rule::ClusterRoom, Rule::AccessLost, Rule::Ups, Rule::Mirror, Rule::NoData];
++    pub const ALL: [Rule; 34] = [Rule::VmStopped, Rule::VmMemory, Rule::VmSpace, Rule::Groups, Rule::ContainerStopped, Rule::ContainerSpace, Rule::DiskSpace, Rule::CopiesAtRisk, Rule::CopiesStopped, Rule::Backup, Rule::BackupStore, Rule::Attack, Rule::Module, Rule::Node, Rule::Cluster, Rule::ClusterDisk, Rule::ClusterMargin, Rule::Audit, Rule::DriveFailing, Rule::DriveWorn, Rule::NodeMemory, Rule::Scheduled, Rule::Qemu, Rule::Locks, Rule::CopyChanged, Rule::MachineAccess, Rule::Connections, Rule::ClusterRoom, Rule::AccessLost, Rule::Ups, Rule::Mirror, Rule::PageCertificate, Rule::Clock, Rule::NoData];
+ 
+     pub fn spec(self) -> Spec {
+         let (name, label, critical, hold, clear) = match self {
+@@ -102,6 +104,9 @@ impl Rule {
+             Rule::Ups => ("ups", "Power of the node, as its UPS says", false, 0, 30),
+             // The service that says it starts again with each update. Filling a drive is told by a note that is not critical.
+             Rule::Mirror => ("mirror", "Drives of the system", false, 30, 30),
++            Rule::PageCertificate => ("page_certificate", "Certificate of the page about to end", false, 60, 60),
++            // A node that has just started is not in time yet, and it is looked at every quarter of an hour.
++            Rule::Clock => ("clock", "Clock of the node not in time", false, 1800, 0),
+             Rule::NoData => ("no_data", "No data to watch", true, 120, 30),
+         };
+         Spec { name, label, critical, hold, clear }
+@@ -299,6 +304,8 @@ pub fn evaluate(cfg: &Rules, m: &mut Memory, supervised: bool, obs: &Observation
+         told(&mut f, Rule::Locks, &feed.locks);
+         told(&mut f, Rule::Ups, &feed.ups);
+         told(&mut f, Rule::Mirror, &feed.mirror);
++        told(&mut f, Rule::PageCertificate, &feed.certificate);
++        told(&mut f, Rule::Clock, &feed.clock);
+         known(&mut f, feed);
+         told(&mut f, Rule::AccessLost, &feed.access);
+         if let Some(a) = &feed.audit {
+@@ -610,7 +617,7 @@ fn space(f: &mut Findings, cfg: &Rules, m: &mut Memory, now: u64, feed: &Feed, a
+     f.known.insert(Rule::DiskSpace);
+     // The drive of the backups cannot be measured while it does not answer.
+     if feed.backups.is_none() {
+-        f.unknown.insert(key(Rule::DiskSpace, "backups"));
++        f.unknown.extend(["backups", "backups:files"].map(|s| key(Rule::DiskSpace, s)));
+     } else {
+         m.space.retain(|name, _| feed.stores.iter().any(|s| s.name == *name));
+     }
+@@ -636,6 +643,15 @@ fn space(f: &mut Findings, cfg: &Rules, m: &mut Memory, now: u64, feed: &Feed, a
+             }
+             detail += if s.name == "containers" { " When it is almost full, the containers wait until there is room." } else { " A machine that cannot write is paused." };
+             f.problems.push(Problem { rule: Rule::DiskSpace, subject: s.name.clone(), title: format!("The drive of {of} is running out of space"), detail, acceptable: false });
++        } else if let Some((left, all)) = s.files_left {
++            // A drive with a lot of space that takes no more files is as full as another. If it lacks both, one alert is enough.
++            let subject = format!("{}:files", s.name);
++            let least = cfg.disk_free_percent * if active.contains(&key(Rule::DiskSpace, &subject)) { 1.2 } else { 1.0 };
++            let percent = left as f64 / all.max(1) as f64 * 100.0;
++            if percent < least {
++                let detail = format!("{left} more fit, of {all} ({percent:.0}%), although it has {} free. Without any left nothing new can be written there{}. How many fit was decided when it was formatted: delete what is not needed, or take part of it to another drive.", size(s.free), if s.name == "backups" { ", and each backup needs thousands" } else { "" });
++                f.problems.push(Problem { rule: Rule::DiskSpace, subject, title: format!("The drive of {of} is running out of files"), detail, acceptable: false });
++            }
+         }
+     }
+ }
+diff --git a/crates/oxhive-watch/src/source.rs b/crates/oxhive-watch/src/source.rs
+index 3acdbcd0..c91c3757 100644
+--- a/crates/oxhive-watch/src/source.rs
++++ b/crates/oxhive-watch/src/source.rs
+@@ -42,6 +42,9 @@ pub struct Store {
+     pub name: String,
+     pub total: u64,
+     pub free: u64,
++    /// How many more files fit, and in all. Null where only the space limits them. An older server does not tell it.
++    #[serde(default)]
++    pub files_left: Option<(u64, u64)>,
+     /// Why it cannot be used, and then its space is not known.
+     #[serde(default)]
+     pub problem: Option<String>,
+@@ -276,6 +279,12 @@ pub struct Feed {
+     /// The mirror of the drives of the system. Null if this node has none.
+     #[serde(default)]
+     pub mirror: Option<Vec<Notice>>,
++    /// What there is to say of the certificate that browsers are shown. Null if this node does not serve HTTPS. An older server does not tell it.
++    #[serde(default)]
++    pub certificate: Option<Vec<Notice>>,
++    /// Whether something keeps the clock of the node in time. Null if it is not known. An older server does not tell it.
++    #[serde(default)]
++    pub clock: Option<Vec<Notice>>,
+ }
+ 
+ #[derive(Clone, Debug, PartialEq, Deserialize)]
+diff --git a/crates/oxhive-watch/tests/delivery.rs b/crates/oxhive-watch/tests/delivery.rs
+index f9e11771..326cd2e3 100644
+--- a/crates/oxhive-watch/tests/delivery.rs
++++ b/crates/oxhive-watch/tests/delivery.rs
+@@ -268,7 +268,7 @@ async fn mail_travels_encrypted_or_not_at_all() {
+ 
+ fn observation(at: u64, status: &str) -> Observation {
+     let vm = Vm { id: 100, name: "web".into(), status: status.into(), cores: 1, memory: 1, disks: 1, ..Vm::default() };
+-    let feed = Feed { node: Node { hostname: Some("hive1".into()), ..Node::default() }, stores: vec![], vms: vec![vm], memory_ends: vec![], boxes: None, boxes_error: None, backups: Some(Backups::default()), backups_error: None, tasks: vec![], audit: None, drives: None, actions: None, qemu: None, locks: None, shelf_full: None, access: None, ups: None, mirror: None };
++    let feed = Feed { node: Node { hostname: Some("hive1".into()), ..Node::default() }, stores: vec![], vms: vec![vm], memory_ends: vec![], boxes: None, boxes_error: None, backups: Some(Backups::default()), backups_error: None, tasks: vec![], audit: None, drives: None, actions: None, qemu: None, locks: None, shelf_full: None, access: None, ups: None, mirror: None, certificate: None, clock: None };
+     Observation { at, vm: Reading::Ok(feed), supervisor: Reading::Absent, cluster: Reading::Absent }
+ }
+ 
+diff --git a/crates/oxhive-watch/tests/lifecycle.rs b/crates/oxhive-watch/tests/lifecycle.rs
+index 4e0d15f6..c121f187 100644
+--- a/crates/oxhive-watch/tests/lifecycle.rs
++++ b/crates/oxhive-watch/tests/lifecycle.rs
+@@ -15,8 +15,8 @@ fn vm(status: &str) -> Vm {
+ 
+ fn feed(vms: Vec<Vm>) -> Feed {
+     let node = Node { hostname: Some("hive1".into()), version: "1".into(), uptime: 5, cores: 4, cpu_percent: 50.0, memory_total: 8 * GIB, memory_used: GIB };
+-    let stores = vec![Store { name: "machines".into(), total: 1000 * GIB, free: 500 * GIB, problem: None, copies: None }];
+-    Feed { node, stores, vms, memory_ends: vec![], boxes: Some(vec![]), boxes_error: None, backups: Some(Backups::default()), backups_error: None, tasks: vec![], audit: None, drives: None, actions: None, qemu: None, locks: None, shelf_full: None, access: None, ups: None, mirror: None }
++    let stores = vec![Store { name: "machines".into(), total: 1000 * GIB, free: 500 * GIB, files_left: None, problem: None, copies: None }];
++    Feed { node, stores, vms, memory_ends: vec![], boxes: Some(vec![]), boxes_error: None, backups: Some(Backups::default()), backups_error: None, tasks: vec![], audit: None, drives: None, actions: None, qemu: None, locks: None, shelf_full: None, access: None, ups: None, mirror: None, certificate: None, clock: None }
+ }
+ 
+ struct Lab {
+@@ -473,10 +473,44 @@ fn disk_space() {
+     assert_eq!(l.mail(), [[ev("disk_space:machines", "ended")]]);
+ }
+ 
++#[test]
++fn a_drive_that_takes_no_more_files() {
++    let mut l = Lab::new(vec![]);
++    l.feed().stores.push(Store { name: "backups".into(), total: 100 * GIB, free: 80 * GIB, files_left: Some((20_000, 100_000)), problem: None, copies: None });
++    let set = |l: &mut Lab, free: u64, left: u64| {
++        let s = l.feed().stores.last_mut().unwrap();
++        (s.free, s.files_left) = (free * GIB, Some((left, 100_000)));
++    };
++    l.pass(600);
++    assert!(l.firing().is_empty());
++    set(&mut l, 80, 9_000);
++    l.pass(600);
++    assert_eq!(l.firing(), ["disk_space:backups:files"]);
++    assert_eq!(l.mail(), [[ev("disk_space:backups:files", "started")]]);
++    // It takes more to end than to start.
++    set(&mut l, 80, 11_000);
++    l.pass(900);
++    assert_eq!(l.firing(), ["disk_space:backups:files"]);
++    // The drive does not answer: there is no news of it.
++    let kept = l.feed().stores.pop().unwrap();
++    let backups = l.feed().backups.take();
++    l.pass(900);
++    assert!(l.firing().contains(&"disk_space:backups:files".into()), "{:?}", l.firing());
++    l.feed().stores.push(kept);
++    l.feed().backups = backups;
++    set(&mut l, 80, 13_000);
++    l.pass(900);
++    assert!(l.firing().is_empty());
++    // Without space either, only that is said.
++    set(&mut l, 5, 0);
++    l.pass(600);
++    assert_eq!(l.firing(), ["disk_space:backups"]);
++}
++
+ #[test]
+ fn storage_locations() {
+     let mut l = Lab::new(vec![]);
+-    l.feed().stores.push(Store { name: "location-nas".into(), total: 0, free: 0, problem: Some("Location nas does not answer".into()), copies: None });
++    l.feed().stores.push(Store { name: "location-nas".into(), total: 0, free: 0, files_left: None, problem: Some("Location nas does not answer".into()), copies: None });
+     l.pass(600);
+     assert_eq!(l.firing(), ["disk_space:location-nas"], "without its figures there is still an alert");
+     let s = l.feed().stores.last_mut().unwrap();
+@@ -491,7 +525,7 @@ fn storage_locations() {
+ #[test]
+ fn disks_kept_in_several_nodes() {
+     let mut l = Lab::new(vec![]);
+-    let store = |copies: &str| Store { name: "location-safe".into(), total: 100 * GIB, free: 50 * GIB, problem: None, copies: Some(copies.into()) };
++    let store = |copies: &str| Store { name: "location-safe".into(), total: 100 * GIB, free: 50 * GIB, files_left: None, problem: None, copies: Some(copies.into()) };
+     l.feed().stores.push(store("complete"));
+     l.pass(600);
+     let set = |l: &mut Lab, copies: &str| *l.feed().stores.last_mut().unwrap() = store(copies);
+@@ -958,6 +992,36 @@ fn the_battery_of_the_node_is_told_at_once() {
+     assert!(l.firing().is_empty());
+ }
+ 
++#[test]
++fn the_certificate_of_the_page_is_told() {
++    let mut l = Lab::new(vec![]);
++    l.feed().certificate = Some(vec![Notice { subject: "web".into(), title: "The certificate of the page".into(), detail: "Renew it.".into(), critical: false }]);
++    l.pass(120);
++    assert_eq!((l.firing(), l.mail()), (vec!["page_certificate:web".into()], vec![vec![ev("page_certificate:web", "started")]]));
++    // A node that does not serve HTTPS says nothing.
++    l.feed().certificate = None;
++    l.pass(3600);
++    assert_eq!(l.firing(), ["page_certificate:web"]);
++    l.feed().certificate = Some(vec![]);
++    l.pass(600);
++    assert!(l.firing().is_empty());
++}
++
++#[test]
++fn a_clock_that_nobody_keeps_is_told_once_it_lasts() {
++    let mut l = Lab::new(vec![]);
++    let wrong = || Some(vec![Notice { subject: "time".into(), title: "Nothing keeps the clock in time".into(), detail: "Not in time yet.".into(), critical: false }]);
++    // As a node that has just started, until its server answers.
++    l.feed().clock = wrong();
++    l.pass(1200);
++    l.feed().clock = Some(vec![]);
++    l.pass(600);
++    assert!(l.firing().is_empty() && l.mail().is_empty());
++    l.feed().clock = wrong();
++    l.pass(2400);
++    assert_eq!((l.firing(), l.mail()), (vec!["clock:time".into()], vec![vec![ev("clock:time", "started")]]));
++}
++
+ #[test]
+ fn protected_machines_without_locks_are_told_until_there_are() {
+     let mut l = Lab::new(vec![]);

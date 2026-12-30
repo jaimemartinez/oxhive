@@ -15,10 +15,16 @@ const BEST: u8 = 85;
 /// aims at. Below the worst quality it is the pictures that become fewer, down to one each `SLOWEST`.
 const FILM: usize = 500_000;
 const FILM_PICTURES: usize = 20;
+/// In an Android, where films and games are what it is for: only through a way this short, and while nothing arrives late.
+/// The bytes are those of a picture of `POINTS`, and a larger one may take more, up to `LIVELY_MOST`.
+const LIVELY: (usize, usize) = (2_000_000, 30);
+const POINTS: usize = 1280 * 720;
+const LIVELY_MOST: usize = 4_500_000;
+const NEAR: Duration = Duration::from_millis(30);
 const FILM_WORST: u8 = 35;
 const SLOWEST: Duration = Duration::from_millis(80);
-/// Who has just touched something waits for nothing.
-const HURRY: Duration = Duration::from_millis(250);
+/// Who has just touched something waits for nothing. A list that a finger threw goes on by itself this long.
+pub const HURRY: Duration = Duration::from_millis(1500);
 
 struct Sent {
     number: u32,
@@ -46,11 +52,13 @@ pub struct Flow {
     /// Until then nothing else is sent, because of a film.
     pause: Option<Instant>,
     touched: Option<Instant>,
+    /// The points of its picture, if the machine is an Android.
+    pub lively: Option<usize>,
 }
 
 impl Flow {
     pub fn new(now: Instant) -> Self {
-        Self { sent: VecDeque::new(), flying: 0, arrived: (0, now), trips: VecDeque::new(), way: None, drain: false, quality: 75, moving: 75, pause: None, touched: None }
+        Self { sent: VecDeque::new(), flying: 0, arrived: (0, now), trips: VecDeque::new(), way: None, drain: false, quality: 75, moving: 75, pause: None, touched: None, lively: None }
     }
 
     pub fn trip(&self) -> Duration {
@@ -78,8 +86,12 @@ impl Flow {
 
     /// `bytes` of the last picture were of what does not stop moving.
     pub fn film(&mut self, bytes: usize, now: Instant) {
-        self.pause = (bytes > 0).then(|| now + Duration::from_secs_f64(bytes as f64 / FILM as f64).min(SLOWEST));
-        let aim = FILM / FILM_PICTURES;
+        let (most, pictures) = match self.lively {
+            Some(points) if self.trip() < NEAR && self.quality >= 75 => ((LIVELY.0 * points / POINTS).clamp(LIVELY.0, LIVELY_MOST), LIVELY.1),
+            _ => (FILM, FILM_PICTURES),
+        };
+        self.pause = (bytes > 0).then(|| now + Duration::from_secs_f64(bytes as f64 / most as f64).min(SLOWEST));
+        let aim = most / pictures;
         if bytes > aim {
             self.moving = self.moving.saturating_sub(if bytes > 2 * aim { 12 } else { 4 }).max(FILM_WORST);
         } else if bytes < aim * 7 / 10 {
@@ -210,6 +222,22 @@ mod tests {
         let quality = f.moving;
         f.film(0, now + HURRY * 2);
         assert!(f.pause(now + HURRY * 2).is_none() && f.moving >= quality);
+        // An Android has more, when it is near.
+        let mut f = Flow::new(t0);
+        f.lively = Some(1280 * 720);
+        f.film(60_000, t0);
+        assert_eq!(f.pause(t0), Some(SLOWEST), "nothing is known of the network yet");
+        f.sent(1, 60_000, t0);
+        f.drawn(1, t0 + Duration::from_millis(3));
+        f.film(60_000, t0);
+        assert_eq!(f.pause(t0).unwrap().as_millis(), 30);
+        // As many pictures of a larger screen, and never without end.
+        f.lively = Some(1920 * 1080);
+        f.film(135_000, t0);
+        assert_eq!(f.pause(t0).unwrap().as_millis(), 30);
+        f.lively = Some(8192 * 8192);
+        f.film(135_000, t0);
+        assert_eq!(f.pause(t0).unwrap().as_millis(), 30);
     }
 
     #[test]
