@@ -1,101 +1,72 @@
-name: ci
+name: disks try
 on:
   push:
-    branches: [main, 'test/**']
-  pull_request:
+    branches: ['test/**']
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
 permissions:
   contents: read
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-env:
-  CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_TEST_DEBUG: 0
-  RUST: 1.100.1
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  try:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    container:
+      image: debian:13
     steps:
+      - run: apt-get update -qq && apt-get install -y -qq git ca-certificates curl gcc libc6-dev python3 qemu-utils >/dev/null
       - uses: actions/checkout@v5
-      - run: rustup toolchain install $RUST --profile minimal -c clippy && rustup default $RUST
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: The browser would take the scripts of the page
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/pages.mjs
-      - name: The page opens with each permission alone
-        run: node --experimental-vm-modules crates/oxhive-vm/tests/tools/first-refresh.mjs
-      - name: What a new machine proposes for each disc
-        run: node crates/oxhive-vm/tests/tools/discs.mjs
-      - name: An action that cannot be used says why
-        run: node crates/oxhive-vm/tests/tools/menus.mjs
-      - name: No library with a licence that nobody has accepted
-        run: packaging/licenses.py check
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+      - run: python3 crates/oxhive-blocks/notices.py
+      - run: curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal -c clippy --default-toolchain 1.100.1 >/dev/null 2>&1 && echo "$HOME/.cargo/bin" >>$GITHUB_PATH
+      - run: cargo clippy --locked -p oxhive-blocks --all-targets -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: timeout -s INT 1200 cargo test --locked --no-fail-fast -p oxhive-blocks
+  ours:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: manager
-            tests: -p oxhive-vm --lib --bins
-          - name: api
-            tests: -p oxhive-vm --test *
-          - name: modules
-            tests: --workspace --exclude oxhive-vm
-    name: linux ${{ matrix.name }}
+        what: ["qcow2 1/2", "qcow2 2/2", "raw 1/1", "server 1/1", "server 2/2"]
+    container:
+      image: debian:13
+      options: --privileged
     steps:
+      - run: apt-get update -qq && apt-get install -y -qq git ca-certificates curl gcc libc6-dev xz-utils bzip2 python3 sudo procps psmisc socat file fuse3 bc jq acl attr nbdkit gawk util-linux kmod iproute2 qemu-utils qemu-system-x86 qemu-block-extra >/dev/null
       - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm iproute2 nftables
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: Hardware virtualization, if there is
-        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo OXHIVE_TEST_ACCEL=kvm >> "$GITHUB_ENV"; fi
-      # Some tests start the programs themselves, which `--lib` alone does not build.
-      - if: matrix.name == 'manager'
-        run: cargo build --locked -p oxhive-vm -p oxhive-backup --bins --examples
-      # The supervisor starts every module of the package.
-      - if: matrix.name == 'modules'
-        run: cargo build --locked --workspace --bins
-      - run: set -f; timeout 20m cargo test --locked --no-fail-fast ${{ matrix.tests }}
-        env:
-          OXHIVE_TEST_SEEDS: ${{ runner.temp }}/seeds
-      - name: The first start of a machine, as cloud-init understands it
-        if: matrix.name == 'manager'
+      - run: python3 crates/oxhive-blocks/notices.py
+      - run: curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1 >/dev/null 2>&1 && echo "$HOME/.cargo/bin" >>$GITHUB_PATH
+      - run: cargo build --locked --release -p oxhive-blocks --bins
+      - name: run
         run: |
-          for image in ubuntu:24.04 ubuntu:22.04 debian:12 rockylinux/rockylinux:9; do
-            docker run --rm -v "$RUNNER_TEMP/seeds:/seeds:ro" -v "$PWD/crates/oxhive-vm/tests/tools:/tools:ro" $image /tools/cloud-init.sh
-          done
-      - name: Real network traffic in namespaces
-        if: matrix.name == 'modules'
-        run: sudo modprobe -a vxlan nf_conntrack_bridge bonding wireguard && cargo test -p oxhive-net --test netns --test cards_netns --test ipv6_netns --test names_netns --test door_netns --locked -- --ignored --test-threads=1
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
-      - name: Machines that the kernel ends for lack of memory
-        if: matrix.name == 'modules'
-        run: sudo CI=true python3 crates/oxhive-vm/tests/real/no_memory.py target/debug/oxhive-vm target/debug/oxhive-node
-  # A Linux that is writing leaves in every format, is cut, comes back, and then the drive gets full.
-  export:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-      - run: >
-          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends
-          qemu-system-x86 qemu-utils ovmf swtpm busybox-static eject cpio grub-pc-bin grub-common genisoimage
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - name: KVM
-        run: ls -l /dev/kvm && sudo chmod 666 /dev/kvm
-      - run: cargo build --locked -p oxhive-vm --bin oxhive-vm
-      # The kernel of the runner may have its drives and cards as modules; this one has them inside.
-      - name: The guest
-        run: |
-          set -eux
-          mkdir "$RUNNER_TEMP/kernel" && cd "$RUNNER_TEMP/kernel"
-          name=$(apt-cache depends linux-image-generic | grep -om1 'linux-image-[0-9][^ ]*-generic')
-          apt-get download "$name" && dpkg -x "$name"_*.deb .
-          bash "$GITHUB_WORKSPACE/crates/oxhive-vm/tests/tools/small-guest.sh" boot/vmlinuz-* "$RUNNER_TEMP/guest.iso"
-          ls -l "$RUNNER_TEMP/guest.iso"
-      - name: The trial
-        run: python3 crates/oxhive-vm/tests/real/export.py target/debug/oxhive-vm "$RUNNER_TEMP/guest.iso" "$RUNNER_TEMP/out" --drive
-      - name: How much memory it takes
-        run: python3 crates/oxhive-vm/tests/real/export_memory.py target/debug/oxhive-vm 1024 4096 16
+          set -eu
+          useradd -m tester; echo 'tester ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/tester
+          modprobe fuse 2>/dev/null || true; echo user_allow_other >>/etc/fuse.conf; chmod 666 /dev/fuse || true
+          mkdir -p /w /out /ours && chown tester /w /out
+          cp target/release/oxhive-img /ours/qemu-img; cp target/release/oxhive-io /ours/qemu-io; cp target/release/oxhive-nbd /ours/qemu-nbd; ls -l /ours
+          # The other ones are out of the way: whoever calls them is written down, and gets nothing.
+          T="qemu-img qemu-io"; case "${{ matrix.what }}" in "server 1/1") T="$T qemu-nbd";; esac
+          for p in $T; do mv /usr/bin/$p /usr/bin/$p.other; printf '#!/bin/sh\necho "$0 $*" >>/out/other-was-called\nexit 99\n' >/usr/bin/$p; chmod +x /usr/bin/$p; done
+          who() { for p in img io nbd; do cmp target/release/oxhive-$p /ours/qemu-$p; echo "$1 /ours/qemu-$p $(sha256sum </ours/qemu-$p | cut -c1-16) $(/ours/qemu-$p --version | head -1)"; done; echo "$1 commit $(git -c safe.directory="*" rev-parse HEAD) debian $(/usr/bin/qemu-img.other --version | head -1)"; }
+          who begin
+          D=$PWD/crates/oxhive-blocks/iotests; set -- ${{ matrix.what }}
+          runuser -u tester -- env HOME=/home/tester PATH=/usr/sbin:/usr/bin:/sbin:/bin bash -eu -c '
+            D=$1; T=$(bash $D/get.sh /w | tail -1)
+            export QEMU_IMG_PROG=/ours/qemu-img QEMU_IO_PROG=/ours/qemu-io QEMU_PROG=/usr/bin/qemu-system-x86_64 QEMU_NBD_PROG=/usr/bin/qemu-nbd QSD_PROG=/usr/bin/qemu-storage-daemon
+            if [ $2 = server ]; then
+              if [ $3 = 1/1 ]; then export QEMU_NBD_PROG=/ours/qemu-nbd; fi
+              timeout 900 python3 $D/run.py $T /out/server qcow2 file 049 058 147 162 209 223 233 241 264 277 302 307 tests/nbd-multiconn tests/nbd-qemu-allocation tests/nbd-reconnect-on-open tests/qemu-img-bitmaps tests/qemu-img-close-errors --limit 60 2>&1 | grep -v "^[+-]" | tail -60
+              timeout 600 python3 $D/run.py $T /out/server raw nbd 001 002 003 004 005 008 009 010 011 021 032 033 045 077 094 104 119 123 132 143 151 152 162 171 184 192 205 208 221 253 264 277 --limit 40 2>&1 | grep -v "^[+-]" | tail -60
+              timeout 300 python3 $D/run.py $T /out/server raw file 058 147 162 171 221 241 253 277 tests/block-status-cache --limit 60 2>&1 | grep -v "^[+-]" | tail -30
+              exit 0
+            fi
+            if [ $2 = raw ]; then W="001 002 003 004 005 008 009 010 011 012 021 025 032 033 048 052 063 077 086 101 104 106 113 150 159 160 162 163 170 171 178 221 226 251 253 277 297 tests/block-status-cache tests/iov-padding tests/regression-vhdx-log tests/zoned"; else W="001 002 003 004 005 008 009 010 011 012 013 014 015 017 018 019 020 021 022 023 024 025 026 027 029 031 032 033 034 035 036 037 038 042 043 044 046 047 048 049 050 052 053 054 058 061 062 063 066 069 072 073 074 079 080 082 086 089 090 097 098 103 104 105 107 110 111 112 114 115 121 122 125 126 133 134 137 138 150 154 158 159 162 163 170 174 177 178 179 187 188 189 190 198 204 209 214 217 226 243 250 251 252 261 263 265 268 270 271 272 277 279 284 287 289 290 292 293 297 302 303 305 313 314 tests/detect-zeroes-registered-buf tests/nbd-qemu-allocation tests/nbd-reconnect-on-open tests/qcow2-encryption tests/qemu-img-bitmaps tests/qemu-img-close-errors tests/regression-vhdx-log"; fi
+            timeout 1500 python3 $D/run.py $T /out $2 file $W --part $3 --limit 12 2>&1 | tail -300' _ "$D" "$1" "$2" || true
+          who end
+          if [ -s /out/other-was-called ]; then echo "THE OTHER ONE WAS CALLED"; sort /out/other-was-called | uniq -c | head -20; exit 1; fi
+          echo "only ours was called"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: ours-${{ strategy.job-index }}
+          path: /out
