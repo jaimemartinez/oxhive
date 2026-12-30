@@ -3,15 +3,17 @@
 
 use super::*;
 use super::far_place;
+use super::hands::Hands;
 use crate::error::NotNow;
 use anyhow::{bail, ensure};
-use oxhive_backup::{Cost, RecoveryKey, Repo, Secret, refused};
+use oxhive_backup::{Apart, Cost, RecoveryKey, Repo, Secret, is_silent, refused};
 
 /// How long what was seen far away is taken for what there is.
 const SEEN: Duration = Duration::from_secs(45);
 const FORMAT: &str = "format.json";
+const SPARE: &str = "format.copy.json";
 /// Time to print or write down a recovery key before typing it back.
-const OFFER: Duration = Duration::from_secs(1800);
+pub(super) const OFFER: Duration = Duration::from_secs(1800);
 
 /// Where the backups go. Each key is a file with a passphrase, outside the repositories.
 #[derive(Default)]
@@ -30,10 +32,19 @@ pub enum Place {
 }
 
 /// A recovery key that was shown and nobody has typed back yet.
-struct Offer {
-    by: String,
-    at: Instant,
-    key: RecoveryKey,
+pub(super) struct Offer {
+    pub(super) by: String,
+    pub(super) at: Instant,
+    pub(super) key: RecoveryKey,
+}
+
+/// One that is open.
+pub(super) struct Open {
+    /// The `format.json` it was opened with: a passphrase takes a while on purpose.
+    header: Vec<u8>,
+    repo: Arc<Repo>,
+    /// The process that has its folder, if it is another one.
+    by: Option<Arc<Apart>>,
 }
 
 pub(super) struct Vault {
@@ -49,17 +60,57 @@ pub(super) struct Vault {
     mark: PathBuf,
     /// Remembers the unencrypted or older repository this one took over from.
     previous: Option<PathBuf>,
-    /// With the `format.json` it was opened with: a passphrase takes a while on purpose.
-    open: Mutex<Option<(Vec<u8>, Arc<Repo>)>>,
+    /// Nothing else touches its folder.
+    pub(super) hands: Hands,
+    pub(super) open: Mutex<Option<Open>>,
     offer: Mutex<Option<Offer>>,
 }
 
 fn has_repo(dir: &Path) -> bool {
-    [FORMAT, "format.copy.json"].iter().any(|f| dir.join(f).is_file())
+    [FORMAT, SPARE].iter().any(|f| dir.join(f).is_file())
+}
+
+/// Whether there are backups in a repository that is not used any more. None if it cannot be told: its
+/// drive may only be disconnected.
+fn has_backups(data: &Path, dir: &Path) -> Option<bool> {
+    if let Some(a) = Hands::new(data, dir).get().ok()? {
+        let there = a.has(FORMAT).ok()? || a.has(SPARE).ok()?;
+        return if there { a.has_backups().ok() } else { None };
+    }
+    if !has_repo(dir) {
+        return None;
+    }
+    match std::fs::read_dir(dir.join("backups")) {
+        Ok(mut d) => d.next().map_or(Some(false), |f| f.ok().map(|_| true)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
+fn existing(dir: &Path, by: Option<&Arc<Apart>>, secret: Option<&Secret>) -> anyhow::Result<Repo> {
+    by.map_or_else(|| Repo::open_existing(dir, secret), |a| Repo::open_existing_through(dir, a, secret))
+}
+
+/// The one that is in that folder, whatever drive it is on.
+pub(super) fn open_there(data: &Path, dir: &Path, secret: &Secret) -> anyhow::Result<Repo> {
+    existing(dir, Hands::new(data, dir).get()?.as_ref(), Some(secret))
+}
+
+/// Of the place of before, from when it changed until its backups are here or somebody leaves them.
+#[derive(Serialize, Deserialize)]
+struct Waits {
+    dir: PathBuf,
+    /// False if nobody could look.
+    seen: bool,
 }
 
 fn read_path(file: &Path) -> Option<PathBuf> {
     std::fs::read_to_string(file).ok().map(PathBuf::from)
+}
+
+#[cfg(unix)]
+fn device(p: &Path) -> Option<u64> {
+    p.ancestors().find_map(|p| std::fs::metadata(p).ok()).map(|m| std::os::unix::fs::MetadataExt::dev(&m))
 }
 
 /// Whether both are in the same file system: together they would be lost, or one of them is
@@ -67,8 +118,6 @@ fn read_path(file: &Path) -> Option<PathBuf> {
 pub(super) fn same_drive(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        let device = |p: &Path| p.ancestors().find_map(|p| std::fs::metadata(p).ok()).map(|m| m.dev());
         device(a) == device(b)
     }
     #[cfg(not(unix))]
@@ -78,6 +127,12 @@ pub(super) fn same_drive(a: &Path, b: &Path) -> bool {
 }
 
 impl Vault {
+    /// Where it is, and where its key is.
+    pub(super) fn folders(&self) -> Vec<PathBuf> {
+        let key = self.key_file.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+        [self.dir.clone()].into_iter().chain(self.repos.iter().chain(&self.previous).cloned()).chain(key).collect()
+    }
+
     /// The first repository and, if there is one, the second.
     pub fn both(data: &Path, p: Places) -> anyhow::Result<(Arc<Self>, Option<Arc<Self>>)> {
         let saved = if p.second.is_none() { far_place::saved(data) } else { None };
@@ -85,9 +140,10 @@ impl Vault {
         if let [a, b] = &repos[..] {
             ensure!(!a.starts_with(b) && !b.starts_with(a), "the second copy of the backups needs a folder apart from the first, better on another drive");
         }
-        let new = |dir, key_file, mark, previous| {
+        let new = |dir: PathBuf, key_file, mark, previous| {
             let previous = Option::map(previous, |f: &str| data.join(f));
-            Arc::new(Self { dir, far: None, seen: Default::default(), key_file, repos: repos.clone(), mark: data.join(mark), previous, open: Default::default(), offer: Default::default() })
+            let hands = Hands::new(data, &dir);
+            Arc::new(Self { dir, hands, far: None, seen: Default::default(), key_file, repos: repos.clone(), mark: data.join(mark), previous, open: Default::default(), offer: Default::default() })
         };
         let first = new(p.first, p.first_key, "backup-location", Some("backup-previous"));
         let second = p.second.map(|(dir, key)| new(dir, Some(key), "backup-copy-location", None));
@@ -97,6 +153,7 @@ impl Vault {
     pub(super) fn far_away(data: &Path, s: far_place::Saved) -> Arc<Self> {
         Arc::new(Self {
             repos: vec![s.file.clone()],
+            hands: Hands::new(data, &s.file),
             dir: s.file,
             far: Some(s.name),
             seen: Default::default(),
@@ -112,6 +169,7 @@ impl Vault {
     pub(super) fn site(data: &Path, name: &str, dir: PathBuf, key_file: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             repos: vec![dir.clone()],
+            hands: Hands::new(data, &dir),
             dir,
             far: None,
             seen: Default::default(),
@@ -136,9 +194,30 @@ impl Vault {
         NotNow(format!("{} cannot be used now: {e}", self.location().display()))
     }
 
+    /// The process that has its folder, if this one must not touch it.
+    fn apart(&self) -> anyhow::Result<Option<Arc<Apart>>> {
+        if self.is_far() { Ok(None) } else { self.hands.get() }
+    }
+
+    /// Unix seconds since its drive does not answer. Nothing is asked of the drive.
+    pub(super) fn silent_since(&self) -> Option<u64> {
+        if self.is_far() { None } else { self.hands.silent_since() }
+    }
+
     fn header(&self) -> std::io::Result<Vec<u8>> {
         if self.far.is_none() {
-            return std::fs::read(self.dir.join(FORMAT));
+            let no = std::io::Error::other::<anyhow::Error>;
+            let Some(a) = self.apart().map_err(no)? else { return std::fs::read(self.dir.join(FORMAT)) };
+            let mut got = a.header();
+            if got.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+                && let Some(a) = self.hands.other_than(&a).map_err(no)?
+            {
+                got = a.header();
+            }
+            if !got.as_ref().is_err_and(is_silent) {
+                self.hands.answered();
+            }
+            return got;
         }
         let mut seen = self.seen.lock().unwrap();
         if let Some((at, b)) = &*seen
@@ -155,7 +234,10 @@ impl Vault {
     /// An error if the place cannot be reached: that is not the same as having nothing.
     fn has_repo(&self) -> anyhow::Result<bool> {
         if self.far.is_none() {
-            return Ok(has_repo(&self.dir));
+            return Ok(match self.apart()? {
+                Some(a) => a.has(FORMAT)? || a.has(SPARE)?,
+                None => has_repo(&self.dir),
+            });
         }
         match self.header() {
             Ok(_) => Ok(true),
@@ -170,8 +252,15 @@ impl Vault {
     }
 
     fn secret(&self) -> anyhow::Result<Option<Secret>> {
-        let repos: Vec<&Path> = self.repos.iter().map(PathBuf::as_path).collect();
-        self.key_file.as_ref().map(|f| Secret::from_file(f, &repos)).transpose()
+        let Some(file) = &self.key_file else { return Ok(None) };
+        let own = self.apart()?;
+        // Of the others on a drive of their own, what their path says: looking there is not for this process.
+        let real = |r: &PathBuf| match &own {
+            Some(a) if *r == self.dir => Some(a.real().unwrap_or_else(|_| normal(r))),
+            _ if mounts::drive_of(r).is_some_and(|p| !self.mark.starts_with(p)) => Some(normal(r)),
+            _ => r.canonicalize().ok(),
+        };
+        Secret::from_file_outside(file, &self.repos.iter().filter_map(real).collect::<Vec<_>>()).map(Some)
     }
 
     /// Where the drive it was on is mounted, for those that `fstab` does not have. Without it, an
@@ -210,8 +299,14 @@ impl Vault {
         bail!(NotNow(format!("The backups are not in {}: the drive of {point} is not mounted. Is it connected?{moved}", at.display())))
     }
 
+    fn data(&self) -> &Path {
+        self.mark.parent().unwrap_or(Path::new("/"))
+    }
+
     fn note(&self) -> anyhow::Result<()> {
         let (known, file) = (self.known(), self.drive_file());
+        // Without its drive, what is in its folder is of the drive of the system.
+        let lost = !known && self.previous.is_some() && read_path(&self.mark).zip(read_path(&file)).is_some_and(|(old, p)| old.starts_with(&p) && !mounts::is_there(&p));
         // One that has the data too is missed before any of this.
         let drive = if self.is_far() { None } else { mounts::drive_of(&self.dir).filter(|p| !self.mark.starts_with(p)) };
         // Forgotten before the place changes: what is said there is of the other one.
@@ -224,8 +319,11 @@ impl Vault {
             return Ok(());
         }
         if let (Some(file), Some(old)) = (&self.previous, read_path(&self.mark))
-            && std::fs::read_dir(old.join("backups")).is_ok_and(|mut d| d.next().is_some())
+            && let seen = has_backups(self.data(), &old).filter(|_| !lost)
+            && seen != Some(false)
         {
+            // Beside: an earlier version reads the other one, and only offers to bring them.
+            write_atomic(&self.waits_file(), &serde_json::to_vec(&Waits { dir: old.clone(), seen: seen.is_some() })?)?;
             write_atomic(file, old.to_string_lossy().as_bytes())?;
         }
         write_atomic(&self.mark, self.location().to_string_lossy().as_bytes())
@@ -239,12 +337,21 @@ impl Vault {
             *open = None;
             return Err(e);
         }
+        // One that was given up ends when nobody has it.
+        open.take_if(|o| o.by.as_ref().is_some_and(|a| a.is_over()));
         let format = self.header();
-        // The contents also tell whether another repository, or another key, took its place.
-        if let (Some((before, repo)), Ok(now)) = (&*open, &format)
-            && before == now
+        if let Err(e) = &format
+            && is_silent(e)
         {
-            return Ok(repo.clone());
+            bail!(NotNow(e.to_string()));
+        }
+        let by = self.apart()?;
+        // The contents also tell whether another repository, or another key, took its place.
+        if let (Some(o), Ok(now)) = (&*open, &format)
+            && o.header == *now
+            && o.by.as_ref().map(Arc::as_ptr) == by.as_ref().map(Arc::as_ptr)
+        {
+            return Ok(o.repo.clone());
         }
         // Without reaching it nothing says that it changed, but nothing can be done with it either.
         if let Err(e) = &format
@@ -259,7 +366,8 @@ impl Vault {
             && !self.is_far()
             && e.kind() == std::io::ErrorKind::PermissionDenied
         {
-            bail!(NotNow(format!("{:#}", refused(&self.dir, &self.dir.join(FORMAT), std::io::Error::from(e.kind())))));
+            let why = by.as_ref().map_or_else(|| refused(&self.dir, &self.dir.join(FORMAT), std::io::Error::from(e.kind())), |a| a.refused(FORMAT));
+            bail!(NotNow(format!("{why:#}")));
         }
         let (at, far) = (self.location(), self.is_far());
         let at = at.display();
@@ -271,15 +379,15 @@ impl Vault {
             ensure!(self.key_file.is_none(), NotNow(format!("The encrypted repository in {at} has not been created yet, so there is nothing in it: create it in \"Backups\"")));
         }
         let repo = match self.secret()? {
-            None => Repo::open(&self.dir)?,
+            None => by.as_ref().map_or_else(|| Repo::open(&self.dir), |a| Repo::open_through(&self.dir, a))?,
             Some(_) if format.as_ref().is_ok_and(|b| serde_json::from_slice::<Value>(b).is_ok_and(|v| v["format"] == 1)) => {
                 bail!("The backups in {at} are not encrypted, and a key was given for them. Give the server another folder: an encrypted repository can be created there, and these backups brought to it")
             }
-            Some(secret) => Repo::open_existing(&self.dir, Some(&secret))?,
+            Some(secret) => existing(&self.dir, by.as_ref(), Some(&secret))?,
         };
         let repo = Arc::new(repo);
         self.note()?;
-        *open = Some((format.or_else(|_| self.header())?, repo.clone()));
+        *open = Some(Open { header: format.or_else(|_| self.header())?, repo: repo.clone(), by });
         Ok(repo)
     }
 
@@ -307,7 +415,7 @@ impl Vault {
             Ok(repo) => return (if repo.encrypted() { "ready" } else { "plain" }, None),
             Err(e) => e,
         };
-        if self.without_drive().is_some() {
+        if self.without_drive().is_some() || self.silent_since().is_some() {
             return ("absent", Some(format!("{e:#}")));
         }
         if self.has_repo().unwrap_or(true) {
@@ -327,7 +435,43 @@ impl Vault {
         if self.is_far() || self.without_drive().is_some() {
             return None;
         }
-        self.dir.ancestors().find(|p| p.is_dir()).and_then(|p| free_space(p).ok())
+        self.space().map(|s| s.0)
+    }
+
+    /// Free and in all, of the drive that a folder is on.
+    fn space(&self) -> Option<(u64, u64)> {
+        match self.apart().ok()? {
+            Some(a) => a.space().ok(),
+            None => self.dir.ancestors().find(|p| p.is_dir()).and_then(|p| storage::space(p).ok()),
+        }
+    }
+
+    /// The same if it is not the drive of the data.
+    pub fn own_space(&self) -> Option<(u64, u64)> {
+        if self.is_beside(self.data()) { None } else { self.space() }
+    }
+
+    /// Whether it is on the same drive as that folder, which this process can touch.
+    pub(super) fn is_beside(&self, folder: &Path) -> bool {
+        #[cfg(unix)]
+        match self.apart() {
+            Ok(None) => {}
+            Ok(Some(a)) => return a.device().ok().is_some_and(|d| device(folder) == Some(d)),
+            Err(_) => return false,
+        }
+        same_drive(&self.dir, folder)
+    }
+
+    /// Whether the two would be lost together.
+    pub(super) fn is_with(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        match (self.apart(), other.apart()) {
+            (Ok(_), Ok(None)) => {}
+            (Ok(None), Ok(Some(_))) => return other.is_beside(&self.dir),
+            (Ok(Some(a)), Ok(Some(b))) => return a.device().ok().is_some_and(|d| b.device().ok() == Some(d)),
+            _ => return false,
+        }
+        self.is_beside(&other.dir)
     }
 
     // ---- Creation, once somebody proves that the recovery key was kept ----
@@ -374,7 +518,10 @@ impl Vault {
         };
         let confirmed = o.key.confirm(typed).map_err(|e| Error::bad(format!("{e:#}")))?;
         let cost = if cfg!(test) { Cost { memory_kib: 8, passes: 1 } } else { Cost::default() };
-        Repo::create_encrypted(&self.dir, &passphrase, &confirmed, cost)?;
+        match self.apart()? {
+            Some(a) => Repo::create_encrypted_through(&self.dir, &a, &passphrase, &confirmed, cost)?,
+            None => Repo::create_encrypted(&self.dir, &passphrase, &confirmed, cost)?,
+        };
         *offer = None;
         Ok(self.note()?)
     }
@@ -386,12 +533,27 @@ impl Vault {
         read_path(self.previous.as_ref()?).filter(|p| *p != self.dir)
     }
 
+    fn waits_file(&self) -> PathBuf {
+        self.mark.with_file_name("backup-previous-waits")
+    }
+
+    /// The place of before, if no automatic backup begins until somebody decides about it, and
+    /// whether backups were seen there. Not of a change made by an earlier version, which did not
+    /// stop them.
+    pub fn waits(&self) -> Option<(PathBuf, bool)> {
+        let previous = self.previous()?;
+        let w: Waits = serde_json::from_slice(&std::fs::read(self.waits_file()).ok()?).ok()?;
+        (w.dir == previous).then_some((previous, w.seen))
+    }
+
     pub fn open_previous(&self) -> anyhow::Result<Repo> {
         let dir = self.previous().context("There is no previous repository")?;
-        Repo::open_existing(&dir, None).or_else(|e| match self.secret()? {
-            Some(s) => Repo::open_existing(&dir, Some(&s)),
+        let by = Hands::new(self.data(), &dir).get()?;
+        existing(&dir, by.as_ref(), None).or_else(|e| match self.secret()? {
+            Some(s) => existing(&dir, by.as_ref(), Some(&s)),
             None => Err(e),
         })
+        .with_context(|| format!("The backups in {} cannot be opened. If their drive is gone for good, leave them and begin here from nothing", dir.display()))
     }
 
     pub fn forget_previous(&self) -> anyhow::Result<()> {

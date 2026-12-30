@@ -1,0 +1,140 @@
+// Own
+//! The processors of the machine, with KVM, and what is heard from them and from the devices.
+use crate::boards::{Board, Made, Wanted};
+use oxhive_engine_base::{Machine, Refused};
+use oxhive_engine_boot::linux::Start;
+use oxhive_engine_kvm::{Event, Setup, Vm};
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::mpsc::Sender;
+
+/// What the guest asks for, or what happened to it.
+#[derive(Debug)]
+pub enum What {
+    Restart,
+    PowerOff,
+    /// It starts again too, but hardly any guest does it on purpose. With the registers.
+    TripleFault(String),
+    Crashed,
+    /// It cannot go on, and why.
+    Broken(String),
+    /// The same, and of no processor: a restart does not mend it.
+    NoMemory(String),
+    /// An error of a drive: which one, whether it was writing, whether it has no room left and what the system said. It waits for somebody to say what to do.
+    Drive(Trouble),
+}
+
+#[derive(Debug)]
+pub struct Trouble {
+    pub drive: String,
+    pub writing: bool,
+    pub full: bool,
+    pub text: String,
+}
+
+/// The way to whoever does what is asked for.
+#[derive(Clone)]
+pub struct Heard {
+    to: Sender<(u64, What)>,
+    /// How many times the machine has started again. Each thing goes with the one that it was said in.
+    pub at: Arc<AtomicU64>,
+}
+
+impl Heard {
+    pub fn new(to: Sender<(u64, What)>) -> Heard {
+        Heard { to, at: Arc::default() }
+    }
+    /// It never waits: it is called by the processors, and with the locks of the devices held.
+    pub fn say(&self, what: What) {
+        let _ = self.to.send((self.at.load(SeqCst), what));
+    }
+}
+
+/// How they were asked for.
+pub struct Kvm {
+    device: PathBuf,
+    model: Option<String>,
+}
+
+impl Kvm {
+    /// `Err` if this node cannot.
+    pub fn find(device: Option<&str>, model: Option<String>) -> Result<Kvm, String> {
+        let device = PathBuf::from(device.unwrap_or("/dev/kvm"));
+        std::fs::File::options().read(true).write(true).open(&device).map_err(|e| {
+            // The words of the system, without its number.
+            let e = e.to_string();
+            format!("Could not access KVM kernel module: {}", e.split(" (os error").next().unwrap_or(&e))
+        })?;
+        Ok(Kvm { device, model })
+    }
+}
+
+pub struct Processors(Vm);
+
+impl Processors {
+    /// The machine of a board, with its processors if it asks for them: one without any place for them has none.
+    pub fn make(board: &Board, wanted: &Wanted, kvm: &Kvm, heard: &Heard) -> Result<(Made, Option<Processors>), Refused> {
+        let made = RefCell::new(None);
+        let kernel = |machine: &Arc<Machine>| {
+            if kvm.model.is_none() {
+                return Err(Refused::new("-cpu host has to be asked for: the other models are not there yet"));
+            }
+            let heard = heard.clone();
+            let setup = Setup { device: kvm.device.clone(), most: wanted.cpus, port_61: true, ..Setup::default() };
+            let vm = Vm::new(machine, &setup, move |event| {
+                heard.say(match event {
+                    Event::Restart { .. } => What::Restart,
+                    Event::TripleFault { why, .. } => What::TripleFault(why),
+                    Event::PowerOff => What::PowerOff,
+                    Event::Crashed { .. } => What::Crashed,
+                    Event::Broken { cpu: Some(_), why } => What::Broken(why),
+                    Event::Broken { cpu: None, why } => What::NoMemory(why),
+                });
+            })?;
+            let lines = vm.lines()?;
+            *made.borrow_mut() = Some(vm);
+            Ok(lines)
+        };
+        let whole = (board.make)(wanted, Some(&kernel))?;
+        let Some(mut vm) = made.into_inner() else { return Ok((whole, None)) };
+        for id in 0..wanted.cpus {
+            let leaves = vm.leaves(id)?;
+            vm.add_cpu(id, &leaves)?;
+        }
+        Ok((whole, Some(Processors(vm))))
+    }
+    /// What the kernel takes for itself of the addresses of the guest.
+    pub fn taken(&self) -> (u64, u64) {
+        oxhive_engine_kvm::TAKEN
+    }
+    /// The first one begins here, in 64 bits, when it goes. The others wait for it to call them. They have to be stopped.
+    pub fn begin(&self, s: Start) -> Result<(), Refused> {
+        let first = self.0.cpus().first().ok_or_else(|| Refused::new("there is no processor"))?;
+        first.registers(move |r, x| {
+            (r.rip, r.rsi, r.rflags) = (s.rip, s.rsi, 2);
+            (x.cs.base, x.cs.limit, x.cs.selector, x.cs.type_, x.cs.present, x.cs.dpl, x.cs.db, x.cs.s, x.cs.l, x.cs.g) = (0, u32::MAX, 0x10, 11, 1, 0, 0, 1, 1, 1);
+            let mut data = x.cs;
+            (data.selector, data.type_, data.db, data.l) = (0x18, 3, 1, 0);
+            (x.ds, x.es, x.fs, x.gs, x.ss) = (data, data, data, data, data);
+            (x.gdt.base, x.gdt.limit) = s.gdt;
+            // Protection and pages on, with addresses of 36 bits or more, in 64 bits.
+            (x.cr0, x.cr3, x.cr4, x.efer) = (0x8000_0011, s.cr3, 0x20, 0x500);
+        })
+    }
+    pub fn go(&self) -> Result<(), Refused> {
+        self.0.go()
+    }
+    pub fn stop(&self) -> Result<(), Refused> {
+        self.0.stop()
+    }
+    /// They have to be stopped.
+    pub fn reset(&self) -> Result<(), Refused> {
+        self.0.reset()
+    }
+    /// The number of the thread of each one.
+    pub fn list(&self) -> Vec<u32> {
+        self.0.cpus().iter().map(|c| c.thread().unsigned_abs()).collect()
+    }
+}

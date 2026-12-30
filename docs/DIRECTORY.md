@@ -41,7 +41,7 @@ A person is the number that the directory never gives to somebody else: `objectG
 `entryUUID` or the attribute you choose with the others. A new person with the name of one who left is
 another user. If a user of here already has the name, the new one gets another, such as `ana-2`.
 
-These users have no password, second factor nor API tokens here. **At least one administrator always keeps
+These users have no password nor API tokens here. **At least one administrator always keeps
 a password of Oxhive**, so a failure of the directory never locks everybody out.
 
 ## Who leaves
@@ -57,7 +57,8 @@ the sessions that came through the directory, except that of whoever changes the
 
 ## What it does not do
 
-- It does not ask for a second factor.
+- It has no second factor of its own. If the [sign-in rules](ACCESS.md#the-rules) require one, its accounts set up an app here at their next
+  sign-in, and the code is asked for after the password. An administrator removes the one of whoever lost it.
 - Changing the password in the directory does not end the open sessions; disabling the account does.
 - Groups inside groups count only with Active Directory. Its primary group (usually *Domain Users*) does not
   count, because it does not list its members.
@@ -81,6 +82,7 @@ With a real OpenLDAP 2.6.10 and with Samba 4.19.5 as an Active Directory domain 
 
 - in both, `ldaps://` and StartTLS, certificates of an unknown authority or for another name, wrong and empty passwords, and
   names made to change the search;
+- in both, a second factor that is required: the person sets up an app at the login, and its code is asked for from then on;
 - in OpenLDAP, groups of both kinds, somebody without a rule, and an account closed there;
 - in Samba, a group inside another one, the three ways to type the name (`ana`, `EXAMPLE\ana`, `ana@ad.example.com`), the
   primary group, which does not count, and accounts that are disabled, expired or have to change the password first.

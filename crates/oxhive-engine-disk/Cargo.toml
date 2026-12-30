@@ -1,0 +1,11 @@
+[package]
+name = "oxhive-engine-disk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "What is behind the devices that are disks: it does what they ask with an image, in threads of its own"
+publish.workspace = true
+
+[dependencies]
+oxhive-blocks = { path = "../oxhive-blocks" }
+oxhive-engine-base = { path = "../oxhive-engine-base" }
