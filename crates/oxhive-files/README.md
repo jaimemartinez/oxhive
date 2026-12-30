@@ -17,8 +17,8 @@ end, and what is not understood is refused with a reason instead of guessed.
 Then:
 
 ```sh
-OXHIVE_FILES_IMAGES=DIR cargo test --release -p oxhive-files
+OXHIVE_FILES_IMAGES=DIR cargo test --release -p oxhive-files --test images -- --ignored
 ```
 
 compares every file with the hash that the kernel read, and damages the images at random to see
-that nothing worse than an error comes out. Without the variable, those tests do nothing.
+that nothing worse than an error comes out.

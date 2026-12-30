@@ -190,6 +190,7 @@ impl Guard {
         // Until the last line a failure leaves the machine as it was.
         fuse.set(until)?;
         leash.tie(pid)?;
+        super::forget_release(std::path::Path::new("."));
         Ok(Self { pid, until, fuse, leash, listener, qemu })
     }
 
@@ -231,6 +232,8 @@ impl Guard {
                 }
             }
             Ask::Release => {
+                // Before, so that a server that ends without hearing it does not take the machine for one that has lost its guard.
+                std::fs::write(super::LET_GO, self.pid.to_string())?;
                 self.leash.untie()?;
                 self.fuse.set(0)?;
                 let _ = std::fs::remove_file("guard.sock");
