@@ -159,7 +159,7 @@ pub async fn text(State(app): State<App>, Path(id): Path<u32>, headers: HeaderMa
     {
         return Err(line.err().unwrap());
     }
-    Ok(ws.max_message_size(64 << 10).on_upgrade(async move |mut socket| {
+    Ok(ws.max_message_size(64 << 10).max_frame_size(64 << 10).on_upgrade(async move |mut socket| {
         let line = line.and_then(|l| if l.looking.fetch_add(1, Ordering::Relaxed) >= MAX_LOOKING {
             drop(Looks(l));
             Err(Error::conflict("Too many people have this text console open"))
