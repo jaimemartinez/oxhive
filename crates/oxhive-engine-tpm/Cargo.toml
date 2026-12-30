@@ -1,0 +1,18 @@
+[package]
+name = "oxhive-engine-tpm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The TPM of the machines of the engine: its registers, and the way to swtpm and to the TPM of the node"
+publish.workspace = true
+
+[features]
+trials = ["oxhive-engine-base/trials"]
+
+[dependencies]
+oxhive-engine-base = { path = "../oxhive-engine-base" }
+rustix = { version = "1", features = ["event", "fs", "net"] }
+
+[dev-dependencies]
+oxhive-engine-base = { path = "../oxhive-engine-base", features = ["trials"] }
+tempfile = "3"

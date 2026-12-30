@@ -3,7 +3,7 @@
 #[path = "repo.rs"]
 mod rules;
 
-use oxhive_backup::{CHUNK, Meta, RecoveryKey, Repo, Secret};
+use oxhive_backup::{Apart, CHUNK, Meta, RecoveryKey, Repo, Secret};
 use rules::common::*;
 use std::fs;
 use std::path::PathBuf;
@@ -231,6 +231,7 @@ fn the_key_file_must_be_private_and_outside() {
     assert!(matches!(Secret::from_file(&out, &[&d.0]).unwrap(), Secret::Recovery(_)));
 }
 
+/// With `TMPDIR` in the drive to measure, and after `cargo build --release -p oxhive-backup --examples`:
 /// `cargo test --release -p oxhive-backup --test encrypted -- --ignored --nocapture cost`
 #[test]
 #[ignore = "only measures"]
@@ -239,9 +240,18 @@ fn cost() {
     let data = noise(512, 27);
     let speed = |t: Instant| format!("{:.0} MiB/s", 512.0 / t.elapsed().as_secs_f64());
     for round in 0..3 {
-        for enc in [false, true] {
-            let d = Dir::new(&format!("cost-{round}-{enc}"));
-            let r = if enc { encrypted(&d.0, "a") } else { Repo::open(&d.0).unwrap() };
+        for (enc, apart) in [(false, false), (true, false), (true, true)] {
+            let d = Dir::new(&format!("cost-{round}-{enc}-{apart}"));
+            let r = if apart {
+                let mut run = std::process::Command::new(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).with_file_name("release/examples/keep-folder"));
+                run.arg(&d.0);
+                let by = Apart::start(&d.0, run, Default::default()).unwrap();
+                Repo::create_encrypted_through(&d.0, &by, &secret("a"), &recovery().0, CHEAP).unwrap()
+            } else if enc {
+                encrypted(&d.0, "a")
+            } else {
+                Repo::open(&d.0).unwrap()
+            };
             let t = Instant::now();
             let b = save(&r, &data);
             let first = speed(t);
@@ -250,7 +260,7 @@ fn cost() {
             let again = speed(t);
             let t = Instant::now();
             assert_eq!(verify(&r, &b.id), 0);
-            println!("encrypted {enc}: first {first}, unchanged {again}, verify {}, {} bytes added", speed(t), b.added);
+            println!("encrypted {enc}, apart {apart}: first {first}, unchanged {again}, verify {}, {} bytes added", speed(t), b.added);
         }
     }
     let d = Dir::new("cost-open");

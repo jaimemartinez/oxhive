@@ -49,6 +49,11 @@ impl Dir {
         let shards = fs::read_dir(self.0.join("chunks")).unwrap();
         shards.flat_map(|s| fs::read_dir(s.unwrap().path()).unwrap()).map(|f| f.unwrap().path()).collect()
     }
+
+    /// All the pieces, also those that have no name yet.
+    pub fn left(&self) -> usize {
+        self.chunks().len() + fs::read_dir(self.0.join("tmp")).unwrap().count()
+    }
 }
 
 impl Drop for Dir {

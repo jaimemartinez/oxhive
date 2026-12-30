@@ -181,7 +181,7 @@ impl Updater {
             let mut h = this.system();
             // If `recover` did not get to run, its part is done now.
             let done = match job.phase {
-                Phase::Installing | Phase::Undoing => engine::recover(&mut h, job),
+                Phase::Installing | Phase::Undoing => whole(&mut h, job),
                 _ => Ok(job),
             }.and_then(|j| engine::resume(&mut h, j));
             this.finish(h, done);
@@ -194,7 +194,7 @@ impl Updater {
             eprintln!("Halfway: {e}. Trying again in 10 seconds");
             std::thread::sleep(Duration::from_secs(10));
             let job = self.job();
-            done = if job.phase.under_way() { engine::recover(&mut h, job).and_then(|j| engine::resume(&mut h, j)) } else { Ok(job) };
+            done = if job.phase.under_way() { whole(&mut h, job).and_then(|j| engine::resume(&mut h, j)) } else { Ok(job) };
         }
         let job = self.job();
         println!("Ended: {:?}. {}", job.phase, job.why.as_deref().unwrap_or_default());
@@ -276,13 +276,19 @@ impl Updater {
     }
 }
 
+/// The files of one version. Without the volume of the data it waits: who gives up here would leave the packages of the node halfway.
+fn whole(h: &mut System, job: Job) -> std::result::Result<Job, String> {
+    crate::package::data_there()?;
+    engine::recover(h, job)
+}
+
 /// Before the services start. Without anything halfway it does nothing.
 pub fn recover(set: Settings) -> anyhow::Result<()> {
     let up = Updater::new(set)?;
     let job = up.job();
     if job.phase.under_way() {
         let mut h = up.system();
-        let job = engine::recover(&mut h, job).map_err(anyhow::Error::msg)?;
+        let job = whole(&mut h, job).map_err(anyhow::Error::msg)?;
         println!("After a cut: {:?}. {}", job.phase, job.why.unwrap_or_default());
     }
     Ok(())
