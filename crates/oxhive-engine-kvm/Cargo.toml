@@ -1,0 +1,27 @@
+[package]
+name = "oxhive-engine-kvm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The processors of a machine of the engine with KVM, and what the kernel does for it: its memory, its interrupts and its clocks"
+publish.workspace = true
+
+[features]
+# What only the tests ask: which writes came out, and when each one was marked.
+trials = ["oxhive-engine-base/trials"]
+
+[dependencies]
+oxhive-engine-base = { path = "../oxhive-engine-base" }
+kvm-bindings = { version = "0.14.2", features = ["fam-wrappers"] }
+kvm-ioctls = "0.25.1"
+libc = "0.2"
+rustix = { version = "1", features = ["time"] }
+vmm-sys-util = "0.15"
+
+[dev-dependencies]
+acpi_tables = "0.2.1"
+oxhive-blocks = { path = "../oxhive-blocks" }
+oxhive-engine-boot = { path = "../oxhive-engine-boot" }
+oxhive-engine-chips = { path = "../oxhive-engine-chips" }
+oxhive-engine-disk = { path = "../oxhive-engine-disk" }
+oxhive-engine-virtio = { path = "../oxhive-engine-virtio" }
