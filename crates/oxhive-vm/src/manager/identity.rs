@@ -28,6 +28,13 @@ struct Gone {
     id: u32,
     name: String,
     deleted: u64,
+    /// The groups of the firewall where it was, as the network module said then. Only here, because a backup can be
+    /// written by others. Not there if it was not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    groups: Option<net_groups::Names>,
+    /// One that was restored has already gone into them: any other is another copy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    used: bool,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -46,7 +53,7 @@ pub(super) struct Owners {
 }
 
 impl Owners {
-    fn uid<'a>(&'a self, b: &'a Backup) -> Option<&'a str> {
+    pub(super) fn uid<'a>(&'a self, b: &'a Backup) -> Option<&'a str> {
         b.meta.config["identity"].as_str().or_else(|| self.known.claimed.get(&b.id).map(String::as_str))
     }
 
@@ -60,6 +67,10 @@ impl Owners {
             many if number.is_some_and(|n| many.contains(&n)) => (number, Of::Own),
             _ => (number, Of::Earlier),
         }
+    }
+
+    pub(super) fn has(&self, uid: &str) -> bool {
+        self.here.contains_key(uid)
     }
 
     pub(super) fn is_own(&self, b: &Backup, id: u32) -> bool {
@@ -89,6 +100,52 @@ impl Manager {
         write_atomic(&self.data.join(FILE), &serde_json::to_vec_pretty(&k)?)
     }
 
+    /// So that a task is never taken for one of the next machine with the same number.
+    pub fn tell_identities(self: &Arc<Self>, tasks: &crate::tasks::Tasks) {
+        let this = Arc::downgrade(self);
+        tasks.know_machines(move |id| {
+            let m = this.upgrade()?;
+            m.entry(id).ok().and_then(|e| e.vm().identity).or_else(|| m.box_identities().remove(&id))
+        });
+        let this = Arc::downgrade(self);
+        tasks.know_names(move |id| {
+            let m = this.upgrade()?;
+            m.entry(id).ok().map(|e| e.vm().settings.name).or_else(|| Some(m.known_box(id)?.settings.name))
+        });
+    }
+
+    /// Whether that machine was deleted here. Not knowing is an error.
+    pub(super) fn was_deleted(&self, identity: &str) -> anyhow::Result<bool> {
+        Ok(self.known()?.gone.contains_key(identity))
+    }
+
+    /// Another machine or container of this node with the identity of this one.
+    pub(super) fn same_identity(&self, vm: &Vm) -> Option<u32> {
+        let uid = vm.identity.as_ref()?;
+        let machines = self.entries().into_iter().map(|e| e.vm()).filter_map(|v| Some((v.id, v.identity?)));
+        machines.chain(self.box_identities()).find(|(id, u)| *id != vm.id && u == uid).map(|(id, _)| id)
+    }
+
+    /// The description of a machine that another node wrote. It only brings what is of the machine: what is of
+    /// a node, only somebody on that node gives.
+    pub(super) fn require_only_its_own(&self, vm: &Vm) -> Result<()> {
+        // It is part of the names of files.
+        if vm.identity.as_ref().is_some_and(|i| !is_safe_name(i, 64)) {
+            return Err(Error::bad("The identity of the machine is not valid"));
+        }
+        vm.require_open("this node does not have their keys")?;
+        vm.require_no_devices("They stay in the other node")?;
+        if !vm.detached.is_empty() {
+            return Err(Error::conflict("It has detached disks, which stay in the other node: attach them or delete them there first"));
+        }
+        // They are accepted for an identity.
+        let folders = [Some(&vm.settings), vm.next.as_ref()].into_iter().flatten().any(|s| s.folders.as_ref().is_some_and(|f| !f.is_empty()));
+        match self.same_identity(vm).filter(|_| folders) {
+            Some(other) => Err(Error::conflict(format!("It has the same identity as {other} of this node, so it cannot have folders of this node: take them away from it first"))),
+            None => Ok(()),
+        }
+    }
+
     /// If the file is damaged, what only it knew is unknown again, which deletes nothing.
     pub(super) fn owners(&self) -> Owners {
         let mut here: HashMap<String, Vec<u32>> = HashMap::new();
@@ -104,14 +161,29 @@ impl Manager {
     }
 
     /// The machine is going away and its number may be used again.
-    pub(super) fn remember_gone(&self, vm: &Vm) -> Result<()> {
+    pub(super) fn remember_gone(&self, vm: &Vm, groups: Option<net_groups::Names>) -> Result<()> {
         let Some(uid) = vm.identity.clone() else { return Ok(()) };
-        self.remember_gone_as(uid, vm.id, &vm.settings.name)
+        self.remember_gone_as(uid, vm.id, &vm.settings.name, groups)
     }
 
-    pub(super) fn remember_gone_as(&self, uid: String, id: u32, name: &str) -> Result<()> {
-        let gone = Gone { id, name: name.into(), deleted: now() };
+    pub(super) fn remember_gone_as(&self, uid: String, id: u32, name: &str, groups: Option<net_groups::Names>) -> Result<()> {
+        let gone = Gone { id, name: name.into(), deleted: now(), groups, used: false };
         Ok(self.change_known(|k| _ = k.gone.insert(uid, gone))?)
+    }
+
+    /// In which groups it was when it was deleted here, and whether one that is restored goes into them: with `take`, and only the
+    /// first time. If it cannot be written that it was used, it does not count.
+    pub(super) fn groups_when_gone(&self, uid: &str, take: bool) -> Option<(net_groups::Names, bool)> {
+        let had = self.known().ok()?.gone.remove(uid)?;
+        let mut first = false;
+        if take && !had.used {
+            let done = self.change_known(|k| if let Some(g) = k.gone.get_mut(uid) { first = !std::mem::replace(&mut g.used, true) });
+            if let Err(e) = done {
+                eprintln!("Warning: the groups of the networks where a deleted machine or container was cannot be used: {e:#}");
+                first = false;
+            }
+        }
+        Some((had.groups?, first))
     }
 
     /// What is written about backups that are not there any more. The second repository keeps what
@@ -156,6 +228,58 @@ mod tests {
     use super::*;
     use crate::manager::retain::{OwnRule, Policy};
     use oxhive_backup::retention::Keep;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_machine_that_comes_brings_only_what_is_its_own() {
+        let lab = Lab::new().await;
+        let m = &lab.0;
+        m.give_identity(&m.entry(100).unwrap()).unwrap();
+        let here = m.entry(100).unwrap().vm();
+        let plain = Vm { id: 300, identity: Some("0a".repeat(16)), settings: settings("comes"), disks: vec![], address_of: None, ..here.clone() };
+        let asked = async |change: &dyn Fn(&mut Vm)| {
+            let mut vm = plain.clone();
+            change(&mut vm);
+            let (by_move, by_copy) = (m.check_networks(&vm).await, m.place_here(&mut vm, &Default::default(), "b").await);
+            assert_eq!(by_move.is_ok(), by_copy.is_ok());
+            by_move.err().map(|e| e.message).unwrap_or_default()
+        };
+        assert_eq!(asked(&|_| ()).await, "");
+        assert_eq!(asked(&|v| v.identity = None).await, "");
+        let held: crate::devices::Held = serde_json::from_value(json!({ "slot": 12, "device": "usb:1234:0001:port:1-1", "name": "Key", "what": "Other" })).unwrap();
+        assert!(asked(&|v| v.devices = vec![held.clone()]).await.contains("devices"));
+        let detached = crate::model::Detached { disk: here.disks[0].clone(), since: 1 };
+        assert!(asked(&|v| v.detached = vec![detached.clone()]).await.contains("detached"));
+        for bad in ["", "../x", "a/b", "a".repeat(65).as_str()] {
+            assert!(asked(&|v| v.identity = Some(bad.into())).await.contains("identity"), "{bad}");
+        }
+        // Folders are accepted for an identity, and that one is of the machine that is here.
+        let folders: Settings = serde_json::from_value(json!({ "name": "comes", "cores": 1, "memory_mib": 64, "networks": [], "folders": [{ "name": "films" }] })).unwrap();
+        assert_eq!(asked(&|v| v.settings = folders.clone()).await, "");
+        let twin = |v: &mut Vm| v.identity = here.identity.clone();
+        assert_eq!(asked(&twin).await, "");
+        assert!(asked(&|v| { twin(v); v.settings = folders.clone() }).await.contains("folders"));
+        assert!(asked(&|v| { twin(v); v.next = Some(folders.clone()) }).await.contains("folders"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_rules_of_a_machine_that_is_here_are_not_of_another_with_its_identity() {
+        use super::super::luggage::Kit;
+        let lab = Lab::new().await;
+        let m = &lab.0;
+        m.give_identity(&m.entry(100).unwrap()).unwrap();
+        let here = m.entry(100).unwrap().vm();
+        let rule = |last| Kit { backups: Some(OwnRule { keep: Keep::last(last), protect_days: None }), snapshots: None };
+        m.unpack(&here, &rule(9)).unwrap();
+        let twin = Vm { id: 300, ..here.clone() };
+        let kept = || m.luggage(&here).unwrap().own;
+        m.unpack(&twin, &rule(1)).unwrap();
+        assert_eq!(kept(), rule(9));
+        m.leave_rules(&twin);
+        assert_eq!(kept(), rule(9));
+        // Its own still change.
+        m.leave_rules(&here);
+        assert!(kept().is_empty());
+    }
 
     fn settings(name: &str) -> Settings {
         serde_json::from_value(json!({ "name": name, "cores": 1, "memory_mib": 64, "networks": [] })).unwrap()
