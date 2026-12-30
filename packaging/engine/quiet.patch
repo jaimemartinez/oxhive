@@ -1,0 +1,449 @@
+diff --git a/crates/oxhive-engine-base/src/lib.rs b/crates/oxhive-engine-base/src/lib.rs
+index 946381d03..925d6094c 100644
+--- a/crates/oxhive-engine-base/src/lib.rs
++++ b/crates/oxhive-engine-base/src/lib.rs
+@@ -17,7 +17,7 @@ pub use device::{Answer, Area, Cx, Device, Input, Letters, Lines, Opt, Options,
+ pub use keep::{Kind, Made};
+ pub use machine::{Back, Door, Finds, Machine, Outside, Setup, Shown, Sink, Slot, Spent, Token};
+ pub use memory::{Beyond, Lent, Memory, Part};
+-pub use packet::{APART, Arrived, Cut, Cutting, Frame, Packet, Shared, Takes, Work};
++pub use packet::{APART, Arrived, Cut, Cutting, Frame, Packet, Takes, Work};
+ pub use state::{Buffer, State, Value};
+ pub use words::{Ask, Fifo, Ns, Order, Place, Refused, Size, Space, Window};
+ 
+diff --git a/crates/oxhive-engine-base/src/packet.rs b/crates/oxhive-engine-base/src/packet.rs
+index 75b4da9d5..411b2dc09 100644
+--- a/crates/oxhive-engine-base/src/packet.rs
++++ b/crates/oxhive-engine-base/src/packet.rs
+@@ -3,62 +3,8 @@
+ //!
+ //! Whoever is outside takes a packet with any work from a device, and does it if what is beyond cannot. A device says which it takes.
+ use crate::device::Pieces;
+-use std::fmt;
+-use std::ops::Deref;
+ use std::sync::Arc;
+ 
+-/// Bytes that do not change, and that several may have. They may be the first ones of a longer piece of memory, which whoever read them takes again once nobody else has it.
+-#[derive(Clone)]
+-pub struct Shared {
+-    all: Arc<[u8]>,
+-    len: usize,
+-}
+-
+-impl Shared {
+-    /// The first `len` of those.
+-    pub fn first(all: Arc<[u8]>, len: usize) -> Shared {
+-        Shared { len: len.min(all.len()), all }
+-    }
+-}
+-impl Deref for Shared {
+-    type Target = [u8];
+-    #[inline]
+-    fn deref(&self) -> &[u8] {
+-        &self.all[..self.len]
+-    }
+-}
+-impl PartialEq for Shared {
+-    fn eq(&self, other: &Shared) -> bool {
+-        self[..] == other[..]
+-    }
+-}
+-impl Eq for Shared {}
+-impl fmt::Debug for Shared {
+-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+-        self[..].fmt(f)
+-    }
+-}
+-impl From<Arc<[u8]>> for Shared {
+-    fn from(all: Arc<[u8]>) -> Shared {
+-        Shared { len: all.len(), all }
+-    }
+-}
+-impl From<&[u8]> for Shared {
+-    fn from(b: &[u8]) -> Shared {
+-        Arc::<[u8]>::from(b).into()
+-    }
+-}
+-impl From<Vec<u8>> for Shared {
+-    fn from(b: Vec<u8>) -> Shared {
+-        Arc::<[u8]>::from(b).into()
+-    }
+-}
+-impl<const N: usize> From<[u8; N]> for Shared {
+-    fn from(b: [u8; N]) -> Shared {
+-        b[..].into()
+-    }
+-}
+-
+ crate::choice! {
+     /// What is inside of a packet that is still to be cut.
+     pub enum Cutting {
+@@ -99,7 +45,7 @@ crate::state! {
+     /// From the first address on, without the sum at the end (CRC). A copy costs nothing: they are the same bytes.
+     #[derive(Eq)]
+     pub struct Packet: "packet", version 1 {
+-        pub bytes: Shared,
++        pub bytes: Arc<[u8]>,
+         pub work: Work,
+     }
+ }
+@@ -108,7 +54,7 @@ crate::state! {
+ #[derive(Clone, PartialEq, Eq, Debug)]
+ pub enum Frame {
+     /// The device made it.
+-    Own(Shared),
++    Own(Arc<[u8]>),
+     /// Still in the memory of the guest, who may change it meanwhile.
+     Guest(Pieces),
+ }
+diff --git a/crates/oxhive-engine-base/src/state.rs b/crates/oxhive-engine-base/src/state.rs
+index 936e492da..c358b5d8c 100644
+--- a/crates/oxhive-engine-base/src/state.rs
++++ b/crates/oxhive-engine-base/src/state.rs
+@@ -359,8 +359,8 @@ impl<const N: usize> Value for Fifo<N> {
+     }
+ }
+ 
+-/// Its device says in `check` how many it may have.
+-impl Value for crate::packet::Shared {
++/// Bytes that do not change. Its device says in `check` how many it may have.
++impl Value for Arc<[u8]> {
+     fn kind(out: &mut String) {
+         out.push_str("fixed bytes");
+     }
+diff --git a/crates/oxhive-engine-cards/src/e1000e/mod.rs b/crates/oxhive-engine-cards/src/e1000e/mod.rs
+index 7e8566290..b61f56184 100644
+--- a/crates/oxhive-engine-cards/src/e1000e/mod.rs
++++ b/crates/oxhive-engine-cards/src/e1000e/mod.rs
+@@ -12,6 +12,7 @@ use oxhive_engine_net::hash::{self, kinds};
+ use oxhive_engine_net::heads::{self, Carried, Heads, Ip};
+ use oxhive_engine_net::{cut, sum};
+ use oxhive_engine_pci::{About, Bar, Cap, Cx, Extended, Function, Messages, Pci, Seat, Wide};
++use std::sync::Arc;
+ 
+ mod phy;
+ #[cfg(test)]
+@@ -269,7 +270,7 @@ impl Setup {
+ 
+ /// A packet that is about to be written, and what is said of it in each of its descriptors.
+ struct Coming {
+-    bytes: Shared,
++    bytes: Arc<[u8]>,
+     /// With its CRC, if the guest wants it.
+     len: usize,
+     tag: Option<u16>,
+@@ -476,7 +477,7 @@ impl E1000e {
+         let heads = Heads::of(p);
+         // The tag goes apart if the guest wants it so.
+         let tag = (regs.has(CTRL, CTRL_VME) && regs.is_tagged(p)).then(|| heads::word(p, 14));
+-        let bytes: Shared = if tag.is_some() { [&p[..12], &p[16..]].concat().into() } else { p.clone() };
++        let bytes: Arc<[u8]> = if tag.is_some() { [&p[..12], &p[16..]].concat().into() } else { p.clone() };
+         // That the guest does not know what the last 4 are is no matter: it was told that they are there.
+         let len = bytes.len() + if regs.has(RCTL, RCTL_SECRC) { 0 } else { 4 };
+         let sums = regs.get(RXCSUM);
+diff --git a/crates/oxhive-engine-cards/src/eepro100/mod.rs b/crates/oxhive-engine-cards/src/eepro100/mod.rs
+index 5932e2f3e..6d10d7f7e 100644
+--- a/crates/oxhive-engine-cards/src/eepro100/mod.rs
++++ b/crates/oxhive-engine-cards/src/eepro100/mod.rs
+@@ -9,6 +9,7 @@ use crate::wire::{News, Wire, address_of};
+ use oxhive_engine_base::*;
+ use oxhive_engine_net::sum;
+ use oxhive_engine_pci::{About, Bar, Cap, Cx, Function, Pci, Seat, Wide};
++use std::sync::Arc;
+ 
+ #[cfg(test)]
+ mod tests;
+@@ -398,7 +399,7 @@ impl Eepro100 {
+             self.raise(NO_ROOM);
+             return false;
+         }
+-        let bytes: Shared = if self.s.config[18] & 4 != 0 { [&p[..], &(!sum::crc(p)).to_le_bytes()].concat().into() } else { p.clone() };
++        let bytes: Arc<[u8]> = if self.s.config[18] & 4 != 0 { [&p[..], &(!sum::crc(p)).to_le_bytes()].concat().into() } else { p.clone() };
+         let len = bytes.len().min(room);
+         self.writes.part(at + 16, &bytes, 0, len);
+         self.writes.small(at + 12, &(len as u16).to_le_bytes());
+diff --git a/crates/oxhive-engine-cards/src/igb/mod.rs b/crates/oxhive-engine-cards/src/igb/mod.rs
+index 0aa7d8b27..b3fcea71c 100644
+--- a/crates/oxhive-engine-cards/src/igb/mod.rs
++++ b/crates/oxhive-engine-cards/src/igb/mod.rs
+@@ -13,6 +13,7 @@ use oxhive_engine_net::hash::{self, kinds};
+ use oxhive_engine_net::heads::{self, Carried, Heads, Ip, word};
+ use oxhive_engine_net::{cut, sum};
+ use oxhive_engine_pci::{About, Bar, Cap, Cx, Extended, Function, Messages, Pci, Seat, Virtuals, Wide};
++use std::sync::Arc;
+ 
+ mod phy;
+ mod places;
+@@ -741,7 +742,7 @@ impl Igb {
+             (regs.has(CTRL, CTRL_VME), regs.has(RCTL, RCTL_SECRC))
+         };
+         let tag = self.tag(p).filter(|_| cuts_tag);
+-        let bytes: Shared = match tag {
++        let bytes: Arc<[u8]> = match tag {
+             Some((_, at)) => [&p[..at], &p[at + 4..]].concat().into(),
+             None => p.clone(),
+         };
+diff --git a/crates/oxhive-engine-cards/src/intel.rs b/crates/oxhive-engine-cards/src/intel.rs
+index 5587eb4c6..631559c1d 100644
+--- a/crates/oxhive-engine-cards/src/intel.rs
++++ b/crates/oxhive-engine-cards/src/intel.rs
+@@ -3,10 +3,11 @@
+ // Spec: docs/engine-specs/e1000e.md
+ //! What the gigabit cards of Intel have in common: their registers, which packets are for them, and what a guest asks for with the descriptors that it sends.
+ use crate::later::Later;
+-use oxhive_engine_base::{Buffer, Cutting, Memory, Order, Shared, Work, state};
++use oxhive_engine_base::{Buffer, Cutting, Memory, Order, Work, state};
+ use oxhive_engine_net::cut;
+ use oxhive_engine_net::heads::{self, word};
+ use oxhive_engine_net::sum;
++use std::sync::Arc;
+ 
+ /// Where each register is. The names are those of the manual.
+ #[rustfmt::skip]
+@@ -425,7 +426,7 @@ pub struct Found {
+     pub packet: Option<Ready>,
+ }
+ pub struct Ready {
+-    pub bytes: Shared,
++    pub bytes: Arc<[u8]>,
+     pub work: Work,
+     pub pieces: u32,
+     /// All that goes in the cable, with the CRC of each piece.
+diff --git a/crates/oxhive-engine-cards/src/later.rs b/crates/oxhive-engine-cards/src/later.rs
+index a63a0115d..abe2d174c 100644
+--- a/crates/oxhive-engine-cards/src/later.rs
++++ b/crates/oxhive-engine-cards/src/later.rs
+@@ -3,11 +3,12 @@
+ //!
+ //! A call of a device that ends in a panic is done again, and only what it wrote in the memory stays from the first time. If it read a descriptor there, the second time it would find another one. So first it reads, then it decides, and
+ //! what it writes goes last, in its order. A guest that puts its descriptors over its packets sees them change all at once, which is as good an answer as any.
+-use oxhive_engine_base::{Beyond, Memory, Shared};
++use oxhive_engine_base::{Beyond, Memory};
+ use oxhive_engine_pci::Cx;
++use std::sync::Arc;
+ 
+ enum What {
+-    Part(Shared, u32, u32),
++    Part(Arc<[u8]>, u32, u32),
+     Small([u8; 32], u8),
+     /// Whole, after all that is before it: whoever sees it sees the rest.
+     Byte(u8),
+@@ -34,7 +35,7 @@ impl Later {
+     fn push(&mut self, at: u64, what: What) {
+         self.all.push((self.who, at, what));
+     }
+-    pub fn part(&mut self, at: u64, bytes: &Shared, from: usize, to: usize) {
++    pub fn part(&mut self, at: u64, bytes: &Arc<[u8]>, from: usize, to: usize) {
+         self.push(at, What::Part(bytes.clone(), from as u32, to as u32));
+     }
+     /// Up to 32 bytes.
+diff --git a/crates/oxhive-engine-cards/src/pcnet/mod.rs b/crates/oxhive-engine-cards/src/pcnet/mod.rs
+index e8e5ea7a0..9340c3909 100644
+--- a/crates/oxhive-engine-cards/src/pcnet/mod.rs
++++ b/crates/oxhive-engine-cards/src/pcnet/mod.rs
+@@ -418,7 +418,7 @@ impl Pcnet {
+         (to[0] & 1 == 1 && self.s.csr[8 + n / 16] >> (n % 16) & 1 == 1).then_some(LAFM)
+     }
+     /// Gives a packet to the guest, with 4 bytes of CRC that are `last`, or nothing if they are already there. False if there is no room for it yet.
+-    fn receive(&mut self, bytes: &Shared, last: Option<[u8; 4]>, bad: bool, cx: &mut Cx<'_, '_>) -> bool {
++    fn receive(&mut self, bytes: &std::sync::Arc<[u8]>, last: Option<[u8; 4]>, bad: bool, cx: &mut Cx<'_, '_>) -> bool {
+         let Some(filter) = self.is_for_us(bytes) else { return true };
+         if bytes.len() > LONGEST {
+             return true;
+diff --git a/crates/oxhive-engine-cards/src/rtl8139/mod.rs b/crates/oxhive-engine-cards/src/rtl8139/mod.rs
+index a42f683fb..7dc0f7844 100644
+--- a/crates/oxhive-engine-cards/src/rtl8139/mod.rs
++++ b/crates/oxhive-engine-cards/src/rtl8139/mod.rs
+@@ -61,6 +61,7 @@ use oxhive_engine_base::*;
+ use oxhive_engine_net::heads::{self, Carried, Heads, Ip};
+ use oxhive_engine_net::{cut, sum};
+ use oxhive_engine_pci::{About, Bar, Cx, Function, Pci, Seat, Wide};
++use std::sync::Arc;
+ 
+ #[cfg(test)]
+ mod tests;
+@@ -300,7 +301,7 @@ impl Rtl8139 {
+         Some(kind)
+     }
+     /// Gives a packet to the guest. False if there is no room for it yet.
+-    fn receive(&mut self, p: &Shared, cx: &mut Cx<'_, '_>) -> bool {
++    fn receive(&mut self, p: &Arc<[u8]>, cx: &mut Cx<'_, '_>) -> bool {
+         if p.len() > LONGEST {
+             return true;
+         }
+@@ -332,7 +333,7 @@ impl Rtl8139 {
+             return false;
+         }
+         let head = u32::from(kind) | 1 | (p.len() as u32 + 4) << 16;
+-        let all: Shared = [&head.to_le_bytes(), p, &(!sum::crc(p)).to_le_bytes()].concat().into();
++        let all: Arc<[u8]> = [&head.to_le_bytes(), p, &(!sum::crc(p)).to_le_bytes()].concat().into();
+         let (ring, at) = (u64::from(self.s.ring), self.s.at as usize);
+         let before = size as usize - at;
+         if all.len() <= before || size < 65536 && self.s.receives & NO_WRAP != 0 {
+@@ -345,7 +346,7 @@ impl Rtl8139 {
+         self.s.at = (self.s.at + needs) % size;
+         true
+     }
+-    fn receive_in_pieces(&mut self, p: &Shared, kind: u16, cx: &mut Cx<'_, '_>) -> bool {
++    fn receive_in_pieces(&mut self, p: &Arc<[u8]>, kind: u16, cx: &mut Cx<'_, '_>) -> bool {
+         let Ok(memory) = cx.memory() else { return false };
+         let tag = (self.s.plus & TAKES_TAGS != 0 && p.len() >= 18 && heads::word(p, 12) == heads::TAG).then(|| [p[14], p[15]]);
+         let bytes = if tag.is_some() { [&p[..12], &p[16..]].concat().into() } else { p.clone() };
+@@ -435,7 +436,7 @@ impl Rtl8139 {
+         }
+         if self.s.sends & LOOP == LOOP {
+             let mut all = Vec::new();
+-            cut::done(&bytes, &work, |p| all.push(Shared::from(p)));
++            cut::done(&bytes, &work, |p| all.push(Arc::<[u8]>::from(p)));
+             for p in all {
+                 if self.receives() {
+                     // Without room it is lost: there is no cable where it could wait.
+diff --git a/crates/oxhive-engine-cards/src/tulip/mod.rs b/crates/oxhive-engine-cards/src/tulip/mod.rs
+index f5cde94a8..452ac3711 100644
+--- a/crates/oxhive-engine-cards/src/tulip/mod.rs
++++ b/crates/oxhive-engine-cards/src/tulip/mod.rs
+@@ -9,6 +9,7 @@ use crate::wire::{News, Wire, address_of};
+ use oxhive_engine_base::*;
+ use oxhive_engine_net::sum;
+ use oxhive_engine_pci::{About, Bar, Cx, Function, Pci, Seat, Wide};
++use std::sync::Arc;
+ 
+ mod mii;
+ #[cfg(test)]
+@@ -305,7 +306,7 @@ impl Tulip {
+         }
+         let Some(why) = self.is_for_us(p) else { return true };
+         let Ok(memory) = cx.memory() else { return false };
+-        let bytes: Shared = [&p[..], &(!sum::crc(p)).to_le_bytes()].concat().into();
++        let bytes: Arc<[u8]> = [&p[..], &(!sum::crc(p)).to_le_bytes()].concat().into();
+         // All the room first: nothing is touched if it is not enough.
+         let (mut at, mut room, mut all) = (self.s.receive_at, 0, Vec::new());
+         while room < bytes.len() {
+diff --git a/crates/oxhive-engine-cards/src/vmxnet3/mod.rs b/crates/oxhive-engine-cards/src/vmxnet3/mod.rs
+index c4ec5135e..54818e445 100644
+--- a/crates/oxhive-engine-cards/src/vmxnet3/mod.rs
++++ b/crates/oxhive-engine-cards/src/vmxnet3/mod.rs
+@@ -9,6 +9,7 @@ use oxhive_engine_base::*;
+ use oxhive_engine_net::heads::{self, Carried, Heads, Ip};
+ use oxhive_engine_net::{MOST, cut, sum};
+ use oxhive_engine_pci::{About, Bar, Cap, Cx, Extended, Function, Link, Messages, Pci, Seat, Wide};
++use std::sync::Arc;
+ 
+ mod ring;
+ #[cfg(test)]
+@@ -253,7 +254,7 @@ impl Vmxnet3 {
+                 counts: [0; 10],
+             });
+         }
+-        let nothing: Shared = vec![0; 8192 * 16].into();
++        let nothing: Arc<[u8]> = vec![0; 8192 * 16].into();
+         for (n, q) in all.iter().enumerate() {
+             self.writes.part(q.done.base, &nothing, 0, q.done.len as usize * 16);
+             if n < counts[0].into() {
+@@ -463,7 +464,7 @@ impl Vmxnet3 {
+             return true;
+         }
+         let tag = (self.s.features & TAKES_TAGS != 0 && p.len() >= 18 && heads::word(p, 12) == heads::TAG).then(|| heads::word(p, 14));
+-        let bytes: Shared = if tag.is_some() { [&p[..12], &p[16..]].concat().into() } else { p.clone() };
++        let bytes: Arc<[u8]> = if tag.is_some() { [&p[..12], &p[16..]].concat().into() } else { p.clone() };
+         let Ok(memory) = cx.memory() else { return false };
+         let (all, q) = match self.room(bytes.len(), memory) {
+             Room::Enough(all, q) => (all, q),
+diff --git a/crates/oxhive-engine-net/src/net.rs b/crates/oxhive-engine-net/src/net.rs
+index d7fcce979..643d1410a 100644
+--- a/crates/oxhive-engine-net/src/net.rs
++++ b/crates/oxhive-engine-net/src/net.rs
+@@ -32,7 +32,7 @@ use crate::filter::{Filter, Verdict, Way};
+ use crate::socket::with_room;
+ use crate::turn::{Answers, Ends, Turn, is_thread, lock, straight};
+ use crate::{LEAST, MOST};
+-use oxhive_engine_base::{Answer, Arrived, Back, APART, Frame, Lent, Memory, Outside, Packet, Pieces, Request, Shared, Takes, Token, Work};
++use oxhive_engine_base::{Answer, Arrived, Back, APART, Frame, Lent, Memory, Outside, Packet, Pieces, Request, Takes, Token, Work};
+ use std::collections::VecDeque;
+ use std::sync::{Arc, Mutex};
+ use std::time::{Duration, Instant};
+@@ -927,7 +927,7 @@ fn lend(memory: &Mutex<Memory>, pieces: &Pieces, lent: &mut Vec<Lent>) -> bool {
+     let memory = lock(memory);
+     pieces.iter().all(|(at, len)| memory.lend_all(*at, (*len).into(), false, lent).is_ok())
+ }
+-fn copied(memory: &Mutex<Memory>, bytes: Frame) -> Option<Shared> {
++fn copied(memory: &Mutex<Memory>, bytes: Frame) -> Option<Arc<[u8]>> {
+     let pieces = match bytes {
+         Frame::Own(b) => return Some(b),
+         Frame::Guest(p) => p,
+diff --git a/crates/oxhive-engine-net/src/tap.rs b/crates/oxhive-engine-net/src/tap.rs
+index d31999528..7b97c761f 100644
+--- a/crates/oxhive-engine-net/src/tap.rs
++++ b/crates/oxhive-engine-net/src/tap.rs
+@@ -28,16 +28,14 @@
+ //!
+ //! **The `unsafe` of this crate is here**: the calls to the kernel that say how a tap is. Each one takes a number, or a structure of which the kernel says the size.
+ #![allow(unsafe_code)]
+-use crate::MOST;
+ use crate::far::{Far, Got};
+ use crate::socket::with_room;
+-use oxhive_engine_base::{Cut, Cutting, APART, Lent, Packet, Shared, Takes, Work};
++use oxhive_engine_base::{Cut, Cutting, APART, Lent, Packet, Takes, Work};
+ use rustix::fs::{Mode, OFlags, open};
+ use rustix::io::Errno;
+ use rustix::ioctl::{Getter, IntegerSetter, Setter, Updater, ioctl};
+-use std::io::{self, IoSlice, IoSliceMut};
++use std::io::{self, IoSlice};
+ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+-use std::sync::Arc;
+ 
+ /// `struct ifreq`: the name in the first 16 bytes, and here the flags after it.
+ #[repr(C, align(8))]
+@@ -66,15 +64,8 @@ const ECN: usize = 0x08;
+ /// What goes before each packet if the tap has it: flags, how it is to be cut, headers, size, where the sum begins and where it goes.
+ pub const HEAD: usize = 10;
+ 
+-/// Where long packets are read. Asking the system for as much memory for each one, and giving it back, costs more than its copy. How many there are at most, and from how many bytes on a packet stays there instead of
+-/// being copied to a piece of its own.
+-const ROOMS: usize = 16;
+-const LONG: usize = 4096;
+-
+ /// One queue of a tap.
+ pub struct Tap {
+-    /// The first one that nobody has is taken, so that there are no more than those that are needed at once.
+-    rooms: Vec<Arc<[u8]>>,
+     fd: OwnedFd,
+     said: String,
+     has_head: bool,
+@@ -149,7 +140,7 @@ impl Tap {
+     }
+     fn with(fd: OwnedFd, has_head: bool) -> io::Result<Tap> {
+         let said = format!("fd={}", fd.as_raw_fd());
+-        let tap = Tap { rooms: Vec::new(), fd, said, has_head, takes: Takes::default() };
++        let tap = Tap { fd, said, has_head, takes: Takes::default() };
+         if has_head {
+             // Another one may have left it with another size.
+             tap.set_head(HEAD)?;
+@@ -291,27 +282,6 @@ impl Far for Tap {
+     }
+     fn receive(&mut self, takes: Takes) -> io::Result<Option<Packet>> {
+         self.take(takes)?;
+-        let free = self.rooms.iter_mut().position(|r| Arc::get_mut(r).is_some());
+-        if free.is_none() && self.rooms.len() < ROOMS {
+-            self.rooms.push(vec![0; MOST + 1].into());
+-        }
+-        // With all of them taken, the last one is too.
+-        let at = free.unwrap_or(self.rooms.len() - 1);
+-        if let Some(room) = self.rooms.get_mut(at)
+-            && let Some(bytes) = Arc::get_mut(room)
+-        {
+-            let mut head = [0; HEAD];
+-            let own = if self.has_head { HEAD } else { 0 };
+-            let n = match rustix::io::readv(&self.fd, &mut [IoSliceMut::new(&mut head[..own]), IoSliceMut::new(bytes)]) {
+-                Ok(n) => n,
+-                Err(Errno::AGAIN | Errno::INTR) => return Ok(None),
+-                Err(e) => return Err(e.into()),
+-            };
+-            let Some(len) = n.checked_sub(own) else { return Ok(None) };
+-            let work = if self.has_head { from_head(&head) } else { Work::default() };
+-            let bytes = if len < LONG { room[..len].into() } else { Shared::first(room.clone(), len) };
+-            return Ok(Some(Packet { bytes, work }));
+-        }
+         with_room(|room| {
+             let n = match rustix::io::read(&self.fd, &mut *room) {
+                 Ok(n) => n,
